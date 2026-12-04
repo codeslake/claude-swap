@@ -1407,7 +1407,8 @@ class TestExportUnderARelabelledConfig:
             _seed_account(s, num, email, creds={"claudeAiOauth": {
                 "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
             }})
-        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+        # T3630: Raw, as Claude Code writes it: cswap's writer drops the ids (#199).
+        get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "at-2-live", "refreshToken": "rt-2-live",
             "accountUuid": "acct-2",
         }}))

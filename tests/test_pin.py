@@ -9446,6 +9446,14 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # the server's memo instead: the resolver's recorded-slot fallback
             # is a guess, and `is_live` rewrites the live credential.
             "switcher.py:_store_sign_in",
+            # THE STRICT-MODE RAISE INSIDE `_live_identity_matches`
+            # (T0888): the resolver's own merge literal combines
+            # #199's `strict=` fail-closed check with #210's
+            # `_live_login_identity` in one method -- the raise-only
+            # call is a TOCTOU-style config read, the same reason
+            # `_reject_identity_drift_since_verify` above is exempt,
+            # and neither PR branch alone defines this call site.
+            "switcher.py:_live_identity_matches",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
