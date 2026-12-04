@@ -4499,8 +4499,9 @@ class TestActiveAccountRefresh:
         switcher = self._switcher(sample_sequence_data)
         switcher.platform = Platform.LINUX
         for num, email in (("1", "test@example.com"), ("2", "account2@example.com")):
-            switcher._write_account_credentials(num, email, self._REFRESHED)
-        switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            # T3630: one grant seeded into both slots is setup, attested; and the login is written as Claude Code writes it, ids included.
+            switcher._write_account_credentials(num, email, self._REFRESHED, attributed=True)
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "sk-x", "refreshToken": "rt-foreign",
             "expiresAt": 9999999999000,
             "accountUuid": "uuid-foreign", "organizationUuid": "org-foreign",
