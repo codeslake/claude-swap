@@ -9190,14 +9190,28 @@ class ClaudeAccountSwitcher:
                         # while no grant is spent: a stash that fails after the
                         # POST could leave the successor in no durable store.
                         # One row per login, or a live write that keeps
-                        # failing adds one a pass.
+                        # failing adds one a pass. Only this slot's own
+                        # unowned-login row counts (the sweep keeps that one),
+                        # and a spent predecessor (the backup is its later
+                        # generation) holds no grant to keep.
+                        # shortcut: a fresh login of an account no backup
+                        # holds, stamped within the 5 s jitter of this slot's
+                        # backup and of no other's, reads as its spent
+                        # predecessor; upgrade if a
+                        # recorded consume ledger exists.
                         try:
                             live_fp = oauth.credential_fingerprint(live)
                             if not any(
-                                oauth.credential_fingerprint(
+                                (row or {}).get("reason") == "unowned-live-login"
+                                and str(row.get("configSlot")) == account_num
+                                and oauth.credential_fingerprint(
                                     self._store._read_unclaimed_credential(i)[0]
                                 ) == live_fp
-                                for i in self._store._list_unclaimed_credentials()
+                                for i, row in
+                                self._store._list_unclaimed_credentials().items()
+                            ) and not self._unresolved_row_is_slots_own_rotation(
+                                account_num, live, backup,
+                                self._get_sequence_data(),
                             ):
                                 self._stash_live_credential(
                                     live, "unowned-live-login", account_num, None
@@ -11200,7 +11214,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                     # probe (`_probe_target_credential` ->
                     # `consume_backup_grant`) 401'd without the escalation
                     # ever resolving an identity, so the row carries only
-                    # `liveOauthAccount`, never `resolvedIdentity`. The
+                    # `liveOauthAccount` (for `unowned-live-login`, the config
+                    # label, which names no one), never `resolvedIdentity`. The
                     # lineage stamp against this slot's own stored backup
                     # (checked below, once the credential bytes are read)
                     # stands in for the missing verdict.
@@ -11309,9 +11324,15 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         a DIFFERENT slot, the same check the r_email branch above runs via
         `_slot_owning_resolved_identity` -- needed here too because this
         slot's OWN record can carry no uuid to contradict it with directly.
+        An ``unowned-live-login`` row passes without reading it: its
+        ``liveOauthAccount`` is the config's label, so the lineage checks decide.
         """
         if meta.get("reason") in ("foreign", "alien", "known-foreign"):
             return False
+        if meta.get("reason") == "unowned-live-login":
+            # Its liveOauthAccount is the config's label, not evidence of whose
+            # login this is; (b) and (d) decide.
+            return True
         live = meta.get("liveOauthAccount")
         if not isinstance(live, dict):
             return False
@@ -11351,9 +11372,11 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         every real refresh, so a later one there is what proves "minted
         after", the one thing the lineage stamp cannot.
 
-        (d) No OTHER slot's stored backup may carry that same stamp: two
-        slots sharing a lineage stamp means the row's owner is ambiguous,
-        and this heal refuses rather than guess. UNKNOWN is not a licence
+        (d) No OTHER slot's stored backup may carry that same stamp, the row's
+        or ``stored``'s (the restore skip passes the live login as ``stored``,
+        and it is that login's owner in doubt): two slots sharing a lineage
+        stamp means the owner is ambiguous, and this heal refuses rather than
+        guess. UNKNOWN is not a licence
         here either: a slot this loop cannot read the backup of, or cannot
         even look up an email for, is not proven silent -- it refuses the
         whole lineage arm rather than treat "could not check" as "does not
@@ -11389,10 +11412,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             if not other_backup:
                 continue
             other_at = _refresh_expiry(other_backup)
-            if (
-                other_at is not None
-                and not newer_login(row_at, other_at)
-                and not newer_login(other_at, row_at)
+            if other_at is not None and any(
+                not newer_login(at, other_at) and not newer_login(other_at, at)
+                for at in (row_at, stored_at)
             ):
                 return False
         return True
