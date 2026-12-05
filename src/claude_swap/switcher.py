@@ -6533,6 +6533,32 @@ class ClaudeAccountSwitcher:
             ]
         return fits[0] if len(fits) == 1 else None
 
+    def _backup_holds_login(
+        self, accounts: dict, num: str, live: str, cached: bool = True
+    ) -> bool:
+        """Whether slot ``num``'s backup holds ``live``'s lineage."""
+        backup = self._read_account_credentials(
+            num, accounts[num].get("email", ""), cached=cached
+        )
+        return bool(backup) and (
+            backup == live
+            or oauth.credential_fingerprint(backup)
+            == oauth.credential_fingerprint(live)
+        )
+
+    def _login_owner_unknown(self, login: str) -> bool:
+        """Whether nothing says whose ``login`` is: a grant that carries no
+        account ids and that no slot's backup holds."""
+        if oauth.login_account_ids(login) or not (
+            oauth.extract_oauth_data(login) or {}
+        ).get("refreshToken"):
+            return False
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        return not any(
+            self._backup_holds_login(accounts, num, login, cached=False)
+            for num in accounts
+        )
+
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True
     ) -> tuple[str | None, ActiveCredentials | None]:
@@ -6596,26 +6622,16 @@ class ClaudeAccountSwitcher:
                 num for num, account in accounts.items()
                 if self._login_ids_fit_slot(account, *ids) is False
             }
-        fingerprint = oauth.credential_fingerprint(live)
-
-        def holds(num: str) -> bool:
-            backup = self._read_account_credentials(
-                num, accounts[num].get("email", ""), cached=cached
-            )
-            return bool(backup) and (
-                backup == live
-                or oauth.credential_fingerprint(backup) == fingerprint
-            )
-
         if (
             label_slot is not None
             and label_slot not in ruled_out
-            and holds(label_slot)
+            and self._backup_holds_login(accounts, label_slot, live, cached)
         ):
             return label_slot, active
         holders = [
             num for num in accounts
-            if num != label_slot and num not in ruled_out and holds(num)
+            if num != label_slot and num not in ruled_out
+            and self._backup_holds_login(accounts, num, live, cached)
         ]
         if len(holders) == 1:
             return holders[0], active
@@ -8513,7 +8529,24 @@ class ClaudeAccountSwitcher:
                 creds = active.value or ""
                 self._record_active_verdict(active)
                 if not (read_only or self._suppress_login_restore_write):
-                    creds = self._store._strip_stamped_ids_from_live(active)
+                    keep_ids = False
+                    if current_identity is not None and oauth.login_account_ids(creds):
+                        # Without the ids `_active_slot` answers the label,
+                        # else the one backup holding the login. Keep them
+                        # unless the label names this slot and that answer
+                        # is it: a renewal Claude Code makes without them
+                        # is answered by the label alone.
+                        accounts = data.get("accounts", {})
+                        label = self._find_account_slot(data, *current_identity)
+                        held = [
+                            n for n in accounts
+                            if self._backup_holds_login(accounts, n, creds)
+                        ]
+                        keep_ids = label != str(num) or (
+                            label not in held and len(held) == 1
+                        )
+                    if not keep_ids:
+                        creds = self._store._strip_stamped_ids_from_live(active)
                     if str(data.get("activeAccountNumber")) == str(num):
                         creds = self._store._reseat_blank_keychain_login(
                             active, str(num), email, creds,
@@ -8933,6 +8966,14 @@ class ClaudeAccountSwitcher:
                     # right now — defer rather than fight it.
                     restore_source = None
                     posted = False
+                    # Judged before this pass moves the backup. A login that
+                    # says nothing about whose it is and that no backup holds
+                    # is not overwritten unkept: only the label made this slot
+                    # its owner.
+                    owner_unknown = (
+                        oauth.credential_fingerprint(live) != backup_fp
+                        and self._login_owner_unknown(live)
+                    )
                     # A prior pass may have already POSTed the backup's
                     # refresh token and failed to persist the successor
                     # anywhere durable (the both-fail arm below stashes it
@@ -9109,6 +9150,7 @@ class ClaudeAccountSwitcher:
                                 adopted_live is not None or bool(live_verdict)
                             )
                             if attributed_live:
+                                owner_unknown = False
                                 if adopted_live is not None:
                                     refresh_input = adopted_live
                                     backup = adopted_live
@@ -9143,6 +9185,31 @@ class ClaudeAccountSwitcher:
                         # another actor is mutating the store; defer.
                         return _defer(force_refresh)
                     input_oauth = oauth.extract_oauth_data(refresh_input)
+                    if owner_unknown and refresh_input != live:
+                        # The write below replaces this login. Keep it first,
+                        # while no grant is spent: a stash that fails after the
+                        # POST could leave the successor in no durable store.
+                        # One row per login, or a live write that keeps
+                        # failing adds one a pass.
+                        try:
+                            live_fp = oauth.credential_fingerprint(live)
+                            if not any(
+                                oauth.credential_fingerprint(
+                                    self._store._read_unclaimed_credential(i)[0]
+                                ) == live_fp
+                                for i in self._store._list_unclaimed_credentials()
+                            ):
+                                self._stash_live_credential(
+                                    live, "unowned-live-login", account_num, None
+                                )
+                        except Exception:
+                            self._logger.warning(
+                                "Account %s: the live login names no account "
+                                "and no backup holds it, and it could not be "
+                                "stashed; deferring the refresh.",
+                                account_num, exc_info=True,
+                            )
+                            return _defer(force_refresh)
                     if (
                         refresh_input == backup
                         and backup_usable
@@ -14368,7 +14435,13 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             else:
                 if stored is None:
                     stored, by_uuid = _slot_fingerprints()
-                if fp is not None and fp in stored:
+                if fp is not None and fp in stored and not (
+                    # A collect pass hands the labelled slot the LIVE login as
+                    # its credential, so that slot always "stores" the login
+                    # this row was stashed for: the label's word, not a copy.
+                    row.get("reason") == "unowned-live-login"
+                    and stored[fp] == str(row.get("configSlot"))
+                ):
                     why = f"Account-{stored[fp]} already stores that credential"
                 else:
                     why = None
