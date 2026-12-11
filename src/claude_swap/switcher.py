@@ -12185,7 +12185,24 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             )
 
     def _usage_by_account(self) -> dict[str, dict | str | None]:
-        """Map account number → decision-grade usage value for managed accounts."""
+        """Map account number → decision-grade usage value for managed accounts.
+
+        ``models=()`` (account-wide 5h/7d only), deliberately, and every
+        other ``decision_value()`` call in this file (the CLI's
+        ``--list``/``--status`` JSON, the lockstep-usage duplicate-account
+        heuristic) matches it, except ``_availability_by_slot``, which scopes
+        by the configured models so ``--usable-first`` ranks an account as
+        the engine reads it. A pinned model's scoped window is a property of
+        `cswap auto`'s ``AutoSwitchSettings.model``, which lives on the
+        ENGINE, not on ``ClaudeAccountSwitcher``: these callers hold no model
+        to scope by. A manual `cswap switch`/`--list`/`--status` shows the
+        account-wide picture; only the auto-switch engine (which holds
+        ``self._models``) folds a pinned model's window into what it reads
+        as "rolled" or "spent". Widening these to a model needs resolving one
+        from settings at a single default-resolution site (the way
+        ``cli.py``'s CLI-merged-model resolution already does), not a new
+        parameter threaded through every caller.
+        """
         accounts_info = self._build_accounts_info()
         entries = self._collect_usage_entries(accounts_info)
         return {num: entry.decision_value() for num, entry in entries.items()}
@@ -12434,6 +12451,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         for num, _email, _org_name, _org_uuid, _is_active, _creds, _alias in accounts_info:
             snum = str(num)
             entry = entries.get(snum)
+            # models=() — see `_usage_by_account`; this compares only the
+            # account-wide 5h/7d windows anyway (below), not a scoped one.
             usage = entry.decision_value() if entry else None
             if not isinstance(usage, dict):
                 continue
@@ -12483,7 +12502,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         threshold, weekly_threshold, models = self._poll_policy_inputs()
         now = self._usage_store.clock()
         values = {
-            str(info[0]): entries[str(info[0])].decision_value()
+            str(info[0]): entries[str(info[0])].decision_value(models)
             for info in accounts_info
         }
         if models and load_settings(self.backup_dir).strategy == "dynamic":
@@ -12529,6 +12548,15 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             # recent enough to act on (≤ STALE_OK_S), else unavailable. Showing
             # older measurements is a human-display affordance only — scripts
             # keying on usageStatus == "ok" must not act on arbitrarily old data.
+            # A relevant window whose own reset has already elapsed is also
+            # dropped from a FRESH reading (#325, usage_store._drop_rolled_
+            # windows); if that leaves nothing (every relevant window
+            # rolled), the status is not "ok" either, even for a
+            # just-fetched row. On an older, deliberately-stale reading ANY
+            # rolled window nulls the whole thing outright, not just the
+            # window that rolled.
+            # models=() — see `_usage_by_account`; `--list` shows the
+            # account-wide picture, never a model-pinned one.
             # A walled row's `decision_value()` is `_walled_decision_value`'s
             # SYNTHETIC full reading, built for the switch decision only (see
             # `UsageEntry.walled`'s own docstring: "display still reads
@@ -12837,6 +12865,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         # unavailable, not "ok" with old numbers, and a walled row's
         # synthetic switch-decision reading never substitutes for the real
         # measurement either.
+        # models=() — see `_usage_by_account`; `--status` shows the
+        # account-wide picture, never a model-pinned one.
         status, usage = usage_fields(json_decision_value(entry), entry.fetched_at)
         active: dict = {
             "number": int(account_num),
