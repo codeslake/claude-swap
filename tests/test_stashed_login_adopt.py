@@ -164,7 +164,8 @@ class TestAdoptStashedLoginForSlot:
         live = json.dumps(live)
         (temp_home / ".claude" / ".credentials.json").write_text(live)
         healthy = _creds("rt-backup-healthy")
-        switcher._write_account_credentials("2", "owner@example.com", healthy)
+        # T3630: setup standing in for the slot's own prior backup, as #210 bf3c9bac attests its own seeds.
+        switcher._write_account_credentials("2", "owner@example.com", healthy, attributed=True)
         entry_id = self._stash(switcher)
         _strike(switcher, creds=live)
         assert switcher.current_account_number() == "2", "premise: slot 2 active"
