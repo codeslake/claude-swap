@@ -104,6 +104,14 @@ class AutoSwitchSettings:
     # the re-write cost (measured: one cold landing cost ~19 5h-points on a
     # 19-session fleet). The Ultra (Max 20x) figure; a Max 5x account pays 4x it.
     cold_switch_cost_pct: float = 20.0
+    # `dynamic` only: the 7d room (Ultra points) a candidate needs to be the primary over
+    # staying put. The cost of one REAL switch (a change of primary), measured on lmd42
+    # 2026-11-09..12-08 as cache-rewrite excess: ~7.5 M ieq a switch (6.1 M when the target
+    # was touched in the hour before, 9.4 M cold), against ~7.7 M ieq per 7d Ultra point,
+    # so about 1 point. 7.5 M is the switch, 7.7 M the point. The audit's ~1.05 M ieq a
+    # switch also averages in warm-turn round trips (~0.6 M), which this cost does not price.
+    # 0 prices nothing.
+    switch_cost_pct: float = 1.0
     # `dynamic` only: how long a healthy active is held before rotating to a
     # warm partner, so both accounts' caches stay inside `cache_ttl_seconds`.
     # With `alternation_chunk_pct` > 0 it applies only when the percent step
@@ -298,6 +306,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "coldSwitchCostPct", "cold_switch_cost_pct", "float", 0.0, 100.0,
             help="dynamic: headroom a cold candidate needs to be admitted (Ultra figure, x4 on Max 5x)",
+        ),
+        SettingSpec(
+            "autoswitch", "switchCostPct", "switch_cost_pct", "float", 0.0, 100.0,
+            help="dynamic: 7d room (Ultra points) a candidate needs to be worth a real switch",
         ),
         SettingSpec(
             "autoswitch", "alternationChunkSeconds", "alternation_chunk_seconds",
