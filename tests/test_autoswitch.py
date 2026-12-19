@@ -49,7 +49,7 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
@@ -23985,3 +23985,118 @@ class TestDynamicCandidateOrder:
         # 2 and 3 by the reset of their binding 7d window; 4's binding window is the
         # 5h one, which has no reset to schedule around.
         assert order == ["2", "3", "4"], order
+
+
+class TestLapsedLoginHeldOutOfRotation:
+    """A stored login past its ``refreshTokenExpiresAt`` mints nothing."""
+
+    @staticmethod
+    def _login_ends(harness: EngineHarness, num: int, email: str, days: float) -> None:
+        harness.switcher._write_account_credentials(
+            str(num),
+            email,
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}",
+                "refreshToken": f"rt-{num}",
+                "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000),
+            }}),
+        )
+
+    def test_a_lapsed_slot_is_not_switchable_and_a_later_end_is(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", 4)
+        # Slot 1 records no end at all: unknown stays switchable.
+        assert harness.switcher.switchable_account_numbers() == ["1", "3"]
+
+    def test_the_engine_passes_over_a_lapsed_slot(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome == TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_an_explicit_switch_to_a_lapsed_slot_is_still_accepted(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        harness.switcher.switch_to("2")
+        assert harness.active_number() == 2
+
+    @pytest.mark.parametrize("strategy", [None, "next-available", "best"])
+    def test_manual_rotation_passes_over_a_lapsed_slot(
+        self, harness, capsys, strategy
+    ):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        with patch.object(harness.switcher, "_usage_by_account", return_value={
+            "1": _usage(90.0), "2": _usage(0.0), "3": _usage(50.0)
+        }):
+            harness.switcher.switch(strategy=strategy)
+        assert harness.active_number() == 3
+        assert "run cswap login 2" in capsys.readouterr().out
+
+    def test_rotation_with_only_lapsed_targets_stays_and_names_login(
+        self, harness, capsys
+    ):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", -1)
+        harness.switcher.switch()
+        assert harness.active_number() == 1
+        assert "cswap login <number>" in capsys.readouterr().out
+
+    def test_the_live_slot_is_not_dropped_for_its_stored_end(self, harness):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
+
+    @pytest.mark.parametrize("ended", [(1,), (1, 2, 3)])
+    def test_with_no_live_login_a_lapsed_slot_is_not_activated(
+        self, harness, temp_home, ended
+    ):
+        for num, email in enumerate(("a", "b", "c"), start=1):
+            if num in ended:
+                self._login_ends(harness, num, f"{email}@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        if len(ended) == 3:
+            with pytest.raises(ConfigError, match="cswap login"):
+                harness.switcher.switch()
+        else:
+            harness.switcher.switch()
+            assert harness.active_number() == 2
+
+    def test_with_no_live_login_each_lapsed_slot_passed_is_named(
+        self, harness, temp_home, capsys
+    ):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        harness.switcher.switch()
+        assert harness.active_number() == 3
+        out = capsys.readouterr().out
+        assert out.count("run cswap login 1") == 1
+        assert out.count("run cswap login 2") == 1
+
+    def test_with_no_live_login_an_enabled_lapsed_slot_asks_for_login(
+        self, harness, temp_home, capsys
+    ):
+        harness.switcher.set_account_disabled("1", True)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        capsys.readouterr()
+        with pytest.raises(ConfigError, match="cswap login <number>"):
+            harness.switcher.switch()
+        out = capsys.readouterr().out
+        assert out.count("run cswap login 2") == 1
+        assert out.count("run cswap login 3") == 1
+
+    def test_with_no_live_login_all_disabled_and_lapsed_asks_to_re_enable(
+        self, harness, temp_home
+    ):
+        for num, email in enumerate(("a", "b", "c"), start=1):
+            harness.switcher.set_account_disabled(str(num), True)
+            self._login_ends(harness, num, f"{email}@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        with pytest.raises(ConfigError) as exc:
+            harness.switcher.switch()
+        assert str(exc.value) == (
+            "No accounts remain in rotation. Re-enable one with: "
+            "cswap enable <num|email>"
+        )
