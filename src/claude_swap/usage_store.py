@@ -151,7 +151,7 @@ BACKOFF_MAX_SHIFT = 32
 # window, never hours.
 #
 # Honoring it EXACTLY is not enough: the retry lands ON the deadline, where
-# the server is not reliably ready. Measured over this machine's whole log
+# the server is not reliably ready. Measured over one machine's whole log
 # (the "21 of 36"/"2 of 38" figures
 # do reproduce under the method below, on the OTHER of its two valid
 # readings; the figures below use the OPENING-deadline reading, those use
