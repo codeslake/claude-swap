@@ -483,6 +483,8 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
     ("switcher.py", "_adopt_login_into_owner"): 1,
     ("switcher.py", "_adopt_stashed_login_for_slot"): 1,
     ("switcher.py", "_adopt_into_dead_slot"): 1,
+    # #199's tier fill, a same-lineage CAS write, unattributed.
+    ("switcher.py", "_fill_slot_tier"): 1,
 }
 
 # A SECOND call reviewed ahead of the code, in a function the roster above DOES list
@@ -493,6 +495,11 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
 # an override could silently absorb an unreviewed second write; addition cannot.
 CROSS_PR_WRITE_SITE_DELTAS: dict[tuple[str, str], int] = {
     ("switcher.py", "_fetch_active_usage"): 1,
+    # the in-memory `_unpersisted` fast path, a second write
+    # inside the same function EXPECTED_WRITE_SITE_ROSTER already
+    # reviews once (the on-disk stash scan) -- keyed here, not
+    # there, so the count above stays #210's own branch exactly.
+    ("switcher.py", "_adopt_stashed_successor"): 1,
 }
 
 # The union below (`{**EXPECTED_WRITE_SITE_ROSTER, **CROSS_PR_WRITE_SITES}`) lets a
