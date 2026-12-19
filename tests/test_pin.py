@@ -13566,6 +13566,11 @@ class TestPinStampDoesNotNameTheActiveSlot:
         assert {n: s._read_account_credentials(n, e) for n, e in
                 (("2", self.TWO[0]), ("3", self.LIVE[0]))} == before
 
+    def test_a_stamped_login_no_backup_holds_has_an_unknown_owner(self, temp_home):
+        # A lineage no slot has: only the stamp could name an owner.
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]), lineage=99)
+        assert s._login_owner_unknown(live) is True
+
     def test_a_sibling_slot_of_the_pinned_uuid_keeps_its_own_ids(self, temp_home):
         from claude_swap import pin
 

@@ -6719,7 +6719,9 @@ class ClaudeAccountSwitcher:
     def _login_owner_unknown(self, login: str) -> bool:
         """Whether nothing says whose ``login`` is: a grant that carries no
         account ids and that no slot's backup holds."""
-        if oauth.login_account_ids(self._store._without_stripped_ids(login)) or not (
+        if self._login_ids_without_pin_stamp(
+            self._store._without_stripped_ids(login)
+        ) or not (
             oauth.extract_oauth_data(login) or {}
         ).get("refreshToken"):
             return False
