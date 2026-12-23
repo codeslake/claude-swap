@@ -4454,6 +4454,12 @@ class AutoSwitchEngine:
             and self._idle_hold_since > self.clock() + CLOCK_SLACK_S
         ):
             self._idle_hold_since = None  # a clock set back since: the hold starts over
+        if self._overload_backoff:
+            # Further ahead than a bar runs: written before the clock was set back.
+            latest = self.clock() + OVERLOAD_BACKOFF_S + CLOCK_SLACK_S
+            self._overload_backoff = {
+                n: until for n, until in self._overload_backoff.items() if until <= latest
+            }
         self._settle_wait_until = None
         # A demoted engine is ``dry_run`` too. Covers the whole tick on this
         # thread, the collector's passes included.

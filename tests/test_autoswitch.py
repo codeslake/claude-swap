@@ -26935,6 +26935,13 @@ class TestAStateStampFromAClockSetBack:
         }))
         assert last_engine_switch(tmp_path) == ("1", "manual")
 
+    @pytest.mark.parametrize(("back", "lands"), [(3600.0, 2), (0.0, 3)])
+    def test_a_5xx_bar_further_ahead_than_its_span_is_dropped(self, harness, back, lands):
+        harness.engine._overload_backoff = {"2": harness.clock.now + OVERLOAD_BACKOFF_S}
+        harness.clock.advance(-back)
+        harness.tick_with_usage({"1": _usage(100), "2": _usage(10), "3": _usage(20)})
+        assert harness.active_number() == lands
+
     def test_the_idle_hold_starts_over(self, harness):
         held = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
         harness.clock.advance(self.AHEAD_S)
