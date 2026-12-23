@@ -20763,6 +20763,87 @@ class TestTheDynamicArmsHonourTheOverloadAndRefusalBar:
         assert h.active_number() == (2 if bar is None else 1)
 
 
+class TestABarredAccountIsNoHealthyPeer:
+    """A refusal or a 5xx bar (`_barred_until`) keeps an account out of every
+    move a healthy `dynamic` active makes, not only out of the ranking."""
+
+    @staticmethod
+    def _tick(h, five: float, bars: dict[str, float]) -> TickOutcome:
+        now = h.clock.now
+        entries = {}
+        for n, pct, days in (("1", five, 5), ("2", 20.0, 2), ("3", 20.0, 6)):
+            usage = _usage7(pct, 30.0, _iso_at(now + days * 86400))
+            entries[n] = replace(
+                _entry_for(usage, now),
+                refused_until=bars[n] if bars.get(n, 0.0) > now else None,
+            )
+        h.events.clear()
+        return h.tick_with_entries(entries)
+
+    @staticmethod
+    def _fleet(temp_home) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="dynamic")
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @pytest.mark.parametrize("bar", ["refused", "backoff"])
+    def test_the_soonest_reset_is_not_taken_while_barred(self, temp_home, bar):
+        h = self._fleet(temp_home)
+        until = h.clock.now + OVERLOAD_BACKOFF_S
+        marks = {}
+        if bar == "refused":
+            marks = {"2": until}
+        else:
+            h.engine._overload_backoff["2"] = until
+        for _ in range(2):
+            assert self._tick(h, 20.0, marks) is TickOutcome.NO_ACTION
+            assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == ["below-threshold"]
+            assert h.active_number() == 1
+            h.clock.advance(OVERLOAD_BACKOFF_S / 3)
+        h.clock.advance(OVERLOAD_BACKOFF_S / 3 + 1)
+        assert self._tick(h, 20.0, marks) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize(
+        "five, outcome, landed",
+        [
+            (20.0, TickOutcome.NO_ACTION, 1),
+            (99.0, TickOutcome.BLOCKED, 1),
+            (100.0, TickOutcome.SWITCHED, 2),
+        ],
+        ids=["healthy-stays", "at-99-refused", "at-100-released"],
+    )
+    def test_every_peer_barred(self, temp_home, five, outcome, landed):
+        h = self._fleet(temp_home)
+        until = h.clock.now + OVERLOAD_BACKOFF_S
+        assert self._tick(h, five, {"2": until, "3": until}) is outcome
+        assert h.active_number() == landed
+
+    def test_the_panel_does_not_lead_with_a_refused_account(self, temp_home):
+        from claude_swap.tui import data as tui_data
+        from claude_swap.tui.data import AccountsSnapshot
+        from tests.test_tui import make_account
+
+        h = self._fleet(temp_home)
+        accounts = []
+        for n, days in ((1, 5), (2, 2), (3, 6)):
+            usage = _usage7(20.0, 30.0, _iso_at(h.clock.now + days * 86400))
+            entry = replace(
+                _entry_for(usage, h.clock.now),
+                refused_until=h.clock.now + 900.0 if n == 2 else None,
+            )
+            accounts.append(make_account(n, active=n == 1, entry=entry))
+        snap = AccountsSnapshot(accounts=tuple(accounts), active_number="1", taken_at=0.0)
+        reasons: dict[str, str] = {}
+        ordered, *_ = tui_data.rank_switch_candidates(
+            snap, h.settings, h.clock.now, "1", reasons_out=reasons
+        )
+        assert ordered == ["3"]
+        assert reasons["2"] == "barred after an API refusal"
+
+
 class TestARefusedAccountIsBarredFromTheEnginesPick:
     """The pin's refusal entry (`switch(current_refused=True)`) leaves the
     account the API refused and marks it for `REFUSAL_BAR_S`. The mark lives

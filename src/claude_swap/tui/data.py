@@ -29,6 +29,7 @@ from claude_swap.autoswitch import (
     ThresholdMap,
     _about_to_wall,
     _active_reading_blind,
+    _barred_until,
     _binding_at,
     _burn_rate,
     _classify_dynamic_trigger,
@@ -575,7 +576,7 @@ def rank_switch_candidates(
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
-    healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates)
+    healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates, now)
     by_hand = _newest_switch(state) == (active_number, "manual")
     walk = (
         dynamic_expiring_walk(
@@ -634,9 +635,14 @@ def rank_switch_candidates(
         if refusal is not None:
             hold_out["refusal"] = refusal
     reasons.update(dict.fromkeys(vetoed, "at or over its own threshold"))
+    barred = _barred_until(entries)
     for num in oauth_candidates:
         if num not in healthy_peers:
-            reasons.setdefault(num, "left while its usage was unreadable, not read since")
+            reasons.setdefault(
+                num,
+                "barred after an API refusal" if now < barred.get(num, 0.0)
+                else "left while its usage was unreadable, not read since",
+            )
     return ordered, rank_axis, trigger, unmodeled
 
 

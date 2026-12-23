@@ -2772,17 +2772,34 @@ def _healthy_peers(
     entries: Mapping[str, UsageEntry],
     current: str | None,
     oauth_candidates: Sequence[str],
+    now: float | None = None,
+    backoff: Mapping[str, float] | None = None,
 ) -> list[str]:
-    """``oauth_candidates`` less the account left under ``active-stale`` and not
-    read since (`_left_blind_unread`, `dynamic` only): the peers a healthy active's
-    own moves (the primary's walk, the rotation, the walled escape) may name. The
-    tick and the "Next best" panel both read it, so one fleet names one primary."""
-    unread = (
-        _left_blind_unread(state, entries, current)
-        if settings.strategy == "dynamic"
-        else None
-    )
-    return [n for n in oauth_candidates if n != unread]
+    """``oauth_candidates`` less, `dynamic` only, the account left under
+    ``active-stale`` and not read since (`_left_blind_unread`) and those barred
+    past ``now`` (`_barred_until`): the peers a healthy active's own moves (the
+    primary's walk, the rotation, the walled escape) may name. The tick and the
+    "Next best" panel both read it, so one fleet names one primary."""
+    if settings.strategy != "dynamic":
+        return list(oauth_candidates)
+    unread = _left_blind_unread(state, entries, current)
+    barred = _barred_until(entries, backoff)
+    return [
+        n for n in oauth_candidates
+        if n != unread and not (now or 0.0) < barred.get(n, 0.0)
+    ]
+
+
+def _barred_until(
+    entries: Mapping[str, UsageEntry], backoff: Mapping[str, float] | None = None
+) -> dict[str, float]:
+    """Until when each account is no landing spot: the API refused a model request on
+    it (``refused_until``), or the engine left it for a 5xx burst (``backoff``)."""
+    until = dict(backoff or {})
+    for n, entry in entries.items():
+        if entry.refused_until:
+            until[n] = max(until.get(n, 0.0), entry.refused_until)
+    return until
 
 
 def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> str:
@@ -4118,7 +4135,9 @@ class AutoSwitchEngine:
             wall is that while it is the active, so the classification below
             leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
             also feeds the poll cadence)."""
-            healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
+            healthy_peers = _healthy_peers(
+                settings, state, entries, current, oauth_candidates, now, self._overload_backoff
+            )
             walk: _WalkRows = []
             if settings.strategy == "dynamic":
                 walk = _walk_on(entries, usage, healthy_peers, now)
@@ -4511,13 +4530,8 @@ class AutoSwitchEngine:
         # `switch(current_refused=True)`, via the usage store) is barred like
         # one escaped for `overloaded`: same bar, same release, and the same
         # span (`REFUSAL_BAR_S`).
-        refusal_bar = {
-            n: e.refused_until for n, e in entries.items() if e.refused_until
-        }
-        overload_backoff = {
-            n: max(self._overload_backoff.get(n, 0.0), refusal_bar.get(n, 0.0))
-            for n in self._overload_backoff.keys() | refusal_bar.keys()
-        }
+        refusal_bar = _barred_until(entries)
+        overload_backoff = _barred_until(entries, self._overload_backoff)
         # The no-return bar itself lives in `_rank` below: it is a statement
         # about the CHOICE, so it belongs where the choice is made rather than
         # in this census of what exists. See `_no_return_account` for the
@@ -4741,15 +4755,6 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
         elif settings.strategy == "dynamic" and trigger == "dynamic-healthy":
             now = self.clock()
-            # The same bar on the alternation arm, which ranks `oauth_candidates` itself and never
-            # reaches `_dynamic_rank`. Rebound only in this arm: it returns, or falls through with
-            # `dynamic_ordered` drawn from this list, so the shared `no-candidates` check never reads it empty.
-            oauth_candidates = [
-                n for n in oauth_candidates if now >= (overload_backoff.get(n) or 0)
-            ]
-            healthy_peers = [
-                n for n in healthy_peers if now >= (overload_backoff.get(n) or 0)
-            ]
             # NOT `_dynamic_rank`: the no-return bar would permanently
             # block the deliberate, healthy alternation between two
             # unchanged accounts (never "recovered").
