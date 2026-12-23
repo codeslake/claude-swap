@@ -16261,7 +16261,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 try:
                     return check(target_account, pre_email, pre_org, strict=True)
                 except CredentialReadError as e:
-                    raise SwitchError(
+                    # The target slot's fault alone: an automatic switch tries the next.
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}): the session "
                         "profile's Keychain item cannot be read right now (locked "
                         "or no GUI session), and it may hold a newer login than "

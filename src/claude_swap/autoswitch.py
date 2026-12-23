@@ -56,7 +56,7 @@ from typing import ClassVar
 
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError, LockError
+from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
 from claude_swap.json_output import (
     SCHEMA_VERSION,
     USAGE_FOREIGN_CREDENTIAL,
@@ -1249,52 +1249,6 @@ def candidate_is_untrustworthy(entry: UsageEntry | None, now: float) -> bool:
             and entry.decision_value() is None
         )
     )
-
-
-def _binding_at(
-    value: dict | str | None,
-    settings: AutoSwitchSettings,
-    models: Sequence[str],
-    line: float,
-) -> BindingWindow | None:
-    """The window binding one account under ``settings``' lines on the window
-    set ``models`` (see ``lines.binding_window``), or None when it reports no
-    window. ``line`` is the account's effective threshold. A module function,
-    so the static ranking pass (and the "Next best" panel through it) needs no
-    engine instance."""
-    return binding_window(
-        oauth.relevant_windows(value if isinstance(value, dict) else None, models),
-        line,
-        settings.weekly_threshold,
-        scale=_ruler(settings),
-    )
-
-
-def _room_at(
-    value: dict | str | None,
-    settings: AutoSwitchSettings,
-    models: Sequence[str],
-    line: float,
-) -> float | None:
-    """Points left before one account's nearest line (see ``lines.line_room``),
-    or None when it reports no window. Same inputs as ``_binding_at``."""
-    return line_room(
-        oauth.relevant_windows(value if isinstance(value, dict) else None, models),
-        line,
-        settings.weekly_threshold,
-    )
-
-
-def _over_at(
-    value: dict | str | None,
-    settings: AutoSwitchSettings,
-    models: Sequence[str],
-    line: float,
-) -> bool | None:
-    """Whether any window is at or over its line (``_binding_at``'s verdict);
-    None when the account reports no window. A module function for the static pass."""
-    binding = _binding_at(value, settings, models, line)
-    return None if binding is None else binding.over
 
 
 MESSAGE_ERROR_SAMPLE = 5
@@ -4174,6 +4128,12 @@ class AutoSwitchEngine:
         # an account that is no longer live, so this tick decides nothing
         # from it.
         if self.switcher.current_account_number() != current:
+            self._emit(
+                NoSwitchEvent(
+                    reason="active-changed",
+                    detail="the active account changed while this check ran",
+                )
+            )
             return TickOutcome.NO_ACTION
         # The collect's own adopt can ALSO leave `current` unchanged
         # -- the live identity was already D's for the whole tick, and the
@@ -5823,16 +5783,22 @@ class AutoSwitchEngine:
                     )
                 continue
 
-        if logged_trigger:
-            # A discretionary pull never blocks or fails a healthy active.
+        if logged_trigger or spend_first:
+            # A discretionary pull, or the primary's unknown-reset probe, never blocks or
+            # fails a healthy active.
             self._emit(
                 NoSwitchEvent(
                     reason="below-threshold",
                     detail=(
                         f"active account is healthy ({pct_label(active_headroom)}% headroom, "
-                        f"not about to wall); {len(ordered)} expiring account(s) "
+                        f"not about to wall); {len(ordered)} "
+                        f"{'expiring' if logged_trigger else 'probe'} account(s) "
                         "could not be landed on"
                         + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
+                        + (
+                            "; " + _plan_note(_burn_rate(burn_record, now), walk, now, self._bars)
+                            if spend_first else ""
+                        )
                     ),
                 )
             )

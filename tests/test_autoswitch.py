@@ -50,8 +50,8 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
-from claude_swap.exceptions import ClaudeSwitchError, LockError
-from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
+from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError
+from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
 from claude_swap.models import Platform
@@ -114,7 +114,7 @@ def _blind_quarantine(h, num, email, reason="identity-conflict"):
     store = h.switcher._store
     real = store._read_account_credentials
 
-    def unreadable(account_num, e, failed=None, cached=False):
+    def unreadable(account_num, e, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (0)
         if account_num == num:
             if failed is not None:
                 failed.append(True)
@@ -5047,8 +5047,8 @@ class TestActiveStaleLanding:
 
         entries = {
             "1": self._blind(window(frozen, own_reset_s), now),
-            "2": self._read(window(10.0, peer_reset_s), now),
-            "3": self._read(window(20.0, 6 * 86400.0), now),
+            "2": replace(self._read(window(10.0, peer_reset_s), now), next_poll_at=now + 600.0, poll_interval_s=600.0),   # a peer on a plan, as #371 polls one slot and #199 every due peer
+            "3": replace(self._read(window(20.0, 6 * 86400.0), now), next_poll_at=now + 600.0, poll_interval_s=600.0),
         }
         fetched: list[set] = []
 
@@ -5881,7 +5881,7 @@ class TestQuarantineLifecycle:
         store = harness.switcher._store
         real_read = store._read_account_credentials
 
-        def unreadable(account_num, email, failed=None, cached=False):
+        def unreadable(account_num, email, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (1)
             if account_num == "2":
                 if failed is not None:
                     failed.append(True)
@@ -5942,7 +5942,7 @@ class TestQuarantineLifecycle:
         store = harness.switcher._store
         real_read = store._read_account_credentials
 
-        def unreadable(account_num, email, failed=None, cached=False):
+        def unreadable(account_num, email, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (2)
             if account_num == "2":
                 if failed is not None:
                     failed.append(True)
@@ -6005,7 +6005,7 @@ class TestQuarantineLifecycle:
         store = harness.switcher._store
         real_read = store._read_account_credentials
 
-        def unreadable(account_num, email, failed=None, cached=False):
+        def unreadable(account_num, email, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (3)
             if account_num == "2":
                 if failed is not None:
                     failed.append(True)
@@ -6103,7 +6103,7 @@ class TestQuarantineLifecycle:
         store = harness.switcher._store
         real_read = store._read_account_credentials
 
-        def unreadable(account_num, email, failed=None, cached=False):
+        def unreadable(account_num, email, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (4)
             if account_num == "2":
                 if failed is not None:
                     failed.append(True)
@@ -6283,7 +6283,7 @@ class TestQuarantineLifecycle:
         store = harness.switcher._store
         real_read = store._read_account_credentials
 
-        def unreadable(account_num, email, failed=None, cached=False):
+        def unreadable(account_num, email, failed=None, cached=False, **_kw):  # absorbs #286's probe_reassigned_slots (5)
             if account_num == "2":
                 if failed is not None:
                     failed.append(True)
@@ -11230,7 +11230,7 @@ class TestConsumeFirstProbesAnUnknownReset:
             h.switcher.backup_dir / "autoswitch_state.json",
             {"probeCooldown": {"2": h.clock.now + PROBE_COOLDOWN_S - 1}},
         )
-        h.engine._perform("2", "b@example.com", "proactive", (90.0, float("inf")))
+        h.engine._perform("2", "b@example.com", "proactive", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
         assert h.active_number() == 2
         assert "2" not in h.state().get("probeCooldown", {}), (
             "landing on a cooling-down account again must clear its cooldown"
@@ -11250,7 +11250,7 @@ class TestConsumeFirstProbesAnUnknownReset:
             h.switcher.backup_dir / "autoswitch_state.json",
             {"probeCooldown": {"2": h.clock.now - 1}},  # already elapsed
         )
-        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")))
+        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
         assert h.active_number() == 2
         cooldown = h.state().get("probeCooldown", {})
         assert cooldown.get("2") == h.clock.now + PROBE_COOLDOWN_S, (
@@ -11268,7 +11268,7 @@ class TestConsumeFirstProbesAnUnknownReset:
         cache lets the panel name a cooling-down account as its own next
         probe target for as long as that early return holds."""
         h = self._harness(temp_home)
-        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")))
+        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
         cooldown = h.state().get("probeCooldown", {})
         assert h.engine._last_probe_cooldown == cooldown, (
             f"got {h.engine._last_probe_cooldown!r}, state has {cooldown!r} "
@@ -11293,7 +11293,7 @@ class TestConsumeFirstProbesAnUnknownReset:
             {"lastSwitchAt": h.clock.now},
         )
         outcome = h.engine._perform(
-            "2", "b@example.com", "probe", (90.0, float("inf"))
+            "2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number()
         )
         assert outcome is TickOutcome.NO_ACTION, (
             f"got {outcome} — a probe switch must back off under the same "
@@ -24080,7 +24080,9 @@ class TestQuarantineRecordedBlind:
         with patch(
             "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
         ), patch.object(
-            harness.switcher, "_target_config", side_effect=OSError("gone")
+            harness.switcher, "_target_config",
+            # The first read is the check made before anything is backed up.
+            side_effect=['{"oauthAccount": {"emailAddress": "c@example.com"}}', OSError("gone")],
         ), pytest.raises(OSError):
             harness.switcher.switch_to("3", json_output=True)
 
@@ -24719,6 +24721,23 @@ class TestThePrimaryIsSpentToItsWall:
         fleet = {"1": _xw(h, 10.0, 40.0, 1 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
         return fleet
+
+    def test_a_probe_that_cannot_be_landed_on_holds_the_primary(self, temp_home):
+        """A `--model` window walls both accounts with room and 2 has no known 7d reset, so it is
+        probed from the primary's hold. It cannot be landed on: the healthy primary holds."""
+        h = _xw_harness(temp_home, model="Fable", threshold=90.0)
+        fable = {"scoped": [{"name": "Fable", "pct": 95.0}]}
+        usage = {
+            "1": {**_xw(h, 10.0, 10.0, 4 * _D), **fable},
+            "2": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}, **fable},
+            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
+            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        with _xw_live_session(h, "2"):
+            assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert _xw_hold(h).reason == "below-threshold"
+        assert "1 probe account(s) could not be landed on; #1: " in _xw_hold(h).detail
 
     def test_a_partner_at_97_leaves_for_the_primary_at_98_and_it_holds_there(self, temp_home):
         h = _xw_harness(temp_home, switch_cost_pct=0.0)  # the knob has its own tests
@@ -25408,6 +25427,7 @@ class TestASlotFaultIsPassedOver:
         "unreadable-config": "Permission denied",
         "no-oauth-account": "Invalid oauthAccount in backup",
         "profile-ahead": "has a session profile whose credential has rotated past",
+        "profile-unreadable": "the session profile's Keychain item cannot be read",
     }
 
     @staticmethod
@@ -25424,12 +25444,22 @@ class TestASlotFaultIsPassedOver:
             # The profile rotated past the backup and its adoption is undecidable.
             monkeypatch.setattr(
                 h.switcher, "_adopt_session_credential",
-                lambda num, *a: None if num == "2" else False,
+                lambda num, *a, **_strict: None if num == "2" else False,
             )
             monkeypatch.setattr(
                 h.switcher, "_session_profile_ahead",
-                lambda num, *a: "{}" if num == "2" else None,
+                lambda num, *a, **_strict: "{}" if num == "2" else None,
             )
+            return
+        if fault == "profile-unreadable":
+            from claude_swap.exceptions import CredentialReadError
+
+            def locked(num, *a, **_strict):
+                if num == "2":
+                    raise CredentialReadError("the Keychain item is locked")
+                return False
+
+            monkeypatch.setattr(h.switcher, "_adopt_session_credential", locked)
             return
         if fault == "unreadable-config":
             read = h.switcher._read_account_config
@@ -25552,10 +25582,8 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
 
     @staticmethod
     def _held_by_a_session(h, *seats):
-        return patch.object(
-            h.switcher, "live_session_pids_for",
-            side_effect=lambda num, email: [4242] if num in seats else [],
-        )
+        dirs = [h.switcher._session_dir(n, f"acct{n}@example.invalid") for n in seats]
+        return patch("claude_swap.session.scan_live_sessions", side_effect=lambda d: ([4242], 0) if d in dirs else ([], 0))
 
     def test_the_next_one_is_entered(self, temp_home):
         h = _xw_harness(temp_home)
