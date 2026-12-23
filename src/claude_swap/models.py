@@ -249,7 +249,19 @@ class AccountSnapshot:
     switchable: bool
     usage: UsageEntry
     alias: str = ""
-    disabled: bool = False  # held out of auto-rotation (still a valid explicit target)
+    # Held out of auto-rotation. Still an explicit `cswap switch` target, but a
+    # RUNNING engine leaves a disabled ACTIVE on its next tick, so the explicit
+    # switch holds only while auto is stopped.
+    disabled: bool = False
+    # The access token's fingerprint (oauth.access_token_fingerprint), taken
+    # fresh every snapshot. Lets a reconciler require it to match before
+    # carrying a stale "token expired" sentinel forward: unchanged bytes mean
+    # the rejected credential is still what's on disk (worth carrying even
+    # while a 429 backoff blocks every usage fetch), while a changed
+    # fingerprint means Claude Code already refreshed it, so the label drops
+    # on the next pass regardless of whether that refresh happened to land
+    # before or after the token's own local expiry.
+    access_token_fp: str | None = None
     #: Per-account auto-switch overrides. Appended last and defaulted, so every
     #: pre-existing construction site keeps working and yields the default.
     policy: AccountPolicy = AccountPolicy()
@@ -266,6 +278,16 @@ class AccountSnapshot:
     def display_tag(self) -> str:
         """Org tag for display: the org name, or 'personal'."""
         return self.org_name if self.org_name else "personal"
+
+    @property
+    def row(self) -> dict:
+        """This account in the account list's keys: what a confirmation that
+        shows it hands to remove or add as ``shown``."""
+        return {
+            "email": self.email,
+            "organizationName": self.org_name,
+            "organizationUuid": self.org_uuid,
+        }
 
 
 @dataclass(frozen=True)

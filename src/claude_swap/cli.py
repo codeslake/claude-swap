@@ -1360,11 +1360,12 @@ Defaults live in settings.json in the backup root; flags override them.
         choices=AUTOSWITCH_STRATEGIES,
         default=None,
         help=(
-            "Target selection: 'best' (most quota left; default), "
+            "Target selection: 'best' (most quota left), "
             "'weekly-first' (switch at the threshold like best, onto the "
-            "account whose weekly window resets soonest), "
+            "account whose weekly window resets soonest, among those with "
+            "quota left), "
             "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest), or 'priority-consume-first' (highest account "
+            "resets soonest; default), or 'priority-consume-first' (highest account "
             "priority, then soonest weekly reset; only targets below all switch lines)"
         ),
     )
@@ -1403,6 +1404,12 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def _say_stopped():
+        print(
+            f"\n{dimmed('Auto-switch stopped')}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
+
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1418,11 +1425,33 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
+        # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
+        # promises) must be handled wherever `_perform` can run, and `--once`
+        # runs it. KeyboardInterrupt is a BaseException — neither `except
+        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it — so
+        # it propagates out of `_perform` between `switch_to` and the state
+        # write: the account switched, `lastSwitchAt` never recorded, the LIVE
+        # lock still held. The next engine then sees no cooldown and can
+        # switch again immediately.
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop("SIGTERM"))
+        interrupted = []
+
+        def _interrupt(*_):
+            # ESCALATE. `stop()` is idempotent, so a second Ctrl-C hits its
+            # early return and does nothing — leaving a tick wedged in a
+            # network call with no way out but SIGKILL from another terminal,
+            # under a banner that says Ctrl-C stops it. Restoring the default
+            # makes the second signal raise KeyboardInterrupt.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            interrupted.append(True)
+            engine.stop("SIGINT")
+
+        signal.signal(signal.SIGINT, _interrupt)
+
         if args.once:
             sys.exit(engine.tick().value)
 
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -1433,7 +1462,12 @@ Defaults live in settings.json in the backup root; flags override them.
                 dimmed(
                     f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
                     f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    # THE ENGINE, NOT THE REQUEST. A demoted engine has
+                    # `dry_run` True while `args.dry_run` is False, and this
+                    # line then announces switching to somebody watching a
+                    # process that will switch nothing. `tui/autoview.py`
+                    # already reads it this way.
+                    f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
                 )
             )
             # Only here: --json and --once feed scripts and cron logs, and a
@@ -1450,7 +1484,11 @@ Defaults live in settings.json in the backup root; flags override them.
                     ),
                     file=sys.stderr,
                 )
-        sys.exit(engine.run_loop())
+        code = engine.run_loop()
+        if interrupted:
+            # Said here, not in the handler, which may run inside a print.
+            _say_stopped()
+        sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))
@@ -1458,10 +1496,7 @@ Defaults live in settings.json in the backup root; flags override them.
             error(f"Error: {e}")
         sys.exit(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
+        _say_stopped()
         sys.exit(130)
 
 
@@ -2114,7 +2149,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
+  %(prog)s tui [--auto]               interactive dashboard (--auto: auto-switch view, LIVE)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
@@ -2174,6 +2209,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=(
             "Emit machine-readable JSON to stdout (use with 'list', 'status', "
             "or 'switch'). See README 'JSON output for scripting'."
+        ),
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help=(
+            "Refresh nothing, save nothing and ask nothing, except that a "
+            "legacy state folder still moves (use with 'list' or 'status')"
         ),
     )
     parser.add_argument(
@@ -2405,6 +2448,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    # `cswap tui --auto`: open on the auto-switch view with the engine LIVE.
+    # The explicit flag is the consent the interactive path collects via the
+    # go-live modal. Not in the mutually-exclusive group — it modifies --tui.
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        dest="tui_auto",
+        help=argparse.SUPPRESS,
+    )
     group.add_argument(
         "--menubar",
         action="store_true",
@@ -2483,6 +2535,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.usable_first and not args.list:
         parser.error("--usable-first can only be used with 'list'")
 
+    # Only the tui branch consults it, so anywhere else it parsed cleanly and
+    # did nothing — `cswap watch --auto` opened the watch page in silence.
+    if args.tui_auto and not args.tui:
+        parser.error("--auto can only be used with 'tui'")
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -2490,6 +2547,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         # Token status is not part of the JSON v1 schema; reject rather than
         # silently ignore it (a future additive field can add it).
         parser.error("--token-status cannot be combined with --json")
+
+    if args.read_only and not (args.list or args.status):
+        parser.error("--read-only can only be used with 'list' or 'status'")
 
     if args.strategy is not None and not args.switch:
         parser.error("--strategy can only be used with bare 'switch'")
@@ -2580,7 +2640,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            read_only=args.read_only,
         )
 
         # Check for root (unless in container) - POSIX only
@@ -2617,6 +2679,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 show_token_status=args.token_status,
                 json_output=args.json,
                 usable_first=args.usable_first,
+                read_only=args.read_only,
             )
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
@@ -2645,7 +2708,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 args.switch_to, json_output=args.json, force=args.force
             )
         elif args.status:
-            payload = switcher.status(json_output=args.json)
+            payload = switcher.status(json_output=args.json, read_only=args.read_only)
         elif args.purge:
             switcher.purge()
             if sys.platform == "darwin":
@@ -2676,7 +2739,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
+            sys.exit(tui_run(
+                switcher,
+                start="auto" if args.tui_auto else "dashboard",
+                mouse=not args.no_mouse,
+            ))
         elif args.watch:
             from claude_swap.tui import run as tui_run
 
@@ -2721,11 +2788,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # don't immediately recreate <backup_root>/cache/update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
-    # `updates.check` is false, so no request goes to PyPI at all.
+    # `updates.check` is false, so no request goes to PyPI at all, and with
+    # --read-only, since the lookup is saved in the store.
     if (
         not args.purge
         and not args.upgrade
         and not args.json
+        and not args.read_only
         and load_update_settings(paths.get_backup_root()).check
     ):
         from claude_swap.update_check import check_for_update

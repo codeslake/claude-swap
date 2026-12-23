@@ -13,14 +13,20 @@ import json
 import plistlib
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
-from claude_swap import menubar, oauth
-from claude_swap.autoswitch import ErrorEvent
+from claude_swap import app_bundle, menubar, oauth
+from claude_swap.autoswitch import ConfigWarningEvent, ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    ClaudeAccountSwitcher,
+)
+from tests.test_switcher import _TWO_ORGS, _managing, _rows
 
 
 # --- notification identity -----------------------------------------------------
@@ -298,7 +304,7 @@ def test_format_account_label_quarantined_row_already_says_it():
         2, "loc@papaya.asia", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED],
         now=now, login_expires_at=now - 60, quarantined=True,
     )
-    assert label == "2  loc@papaya.asia  re-login needed"
+    assert label == "2  loc@papaya.asia  re-login may be needed"
 
 
 def test_format_account_label_usage_unavailable_still_carries_the_note():
@@ -307,6 +313,21 @@ def test_format_account_label_usage_unavailable_still_carries_the_note():
         2, "loc@papaya.asia", None, now=now, login_expires_at=now + 5 * 3600 + 7 * 60
     )
     assert label == "2  loc@papaya.asia  usage unavailable · re-login in 5h 7m"
+
+
+def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
+    class Engine:
+        demoted_from_live = False
+
+    engine = Engine()
+    assert menubar.auto_switch_item(False, engine) == ("Auto-switch accounts", 0)
+    assert menubar.auto_switch_item(True, None) == ("Auto-switch accounts", 1)
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
+    # The flag clears on a later promotion, so the item follows it live.
+    engine.demoted_from_live = True
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (dry run)", -1)
+    engine.demoted_from_live = False
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
 
 
 # --- usage logging -------------------------------------------------------------
@@ -322,8 +343,8 @@ def test_format_usage_log_full():
 
 
 def test_format_usage_log_without_clock():
-    usage = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 12.0}}
-    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: 5h 0% · 7d 12%"
+    usage = {"five_hour": {"pct": 4.0}, "seven_day": {"pct": 12.0}}
+    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: 5h 4% · 7d 12%"
 
 
 def test_format_usage_log_partial_window():
@@ -381,12 +402,12 @@ def test_format_title_7d_only():
 
 def test_format_title_both_windows():
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 42% · 18%"
+    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 5h 42% · 7d 18%"
 
 
 def test_format_title_both_windows_with_name():
     s = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
-    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 42% · 18%"
+    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 5h 42% · 7d 18%"
 
 
 def test_format_title_icon_only_when_off():
@@ -407,7 +428,7 @@ def test_format_title_scoped_after_windows_multiple_models():
         **_USAGE,
         "scoped": [{"name": "Fable", "pct": 55.0}, {"name": "Opus", "pct": 7.0}],
     }
-    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 42% · 18% · Fable 55% · Opus 7%"
+    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 5h 42% · 7d 18% · Fable 55% · Opus 7%"
 
 
 def test_format_title_scoped_off_by_default():
@@ -437,14 +458,15 @@ def test_format_title_both_drops_unavailable_windows():
 def test_format_title_both_keeps_available_window():
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
     # only 5h present -> 7d dropped, no trailing separator
-    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄ 9%"
+    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄ 5h 9%"
 
 
 def test_format_title_and_summary_with_a_null_five_hour_window():
     # Ultra accounts have no 5-hour limit; the usage API reports the window as null.
     usage = oauth.build_usage_result({"five_hour": None, "seven_day": {"utilization": 25.0}})
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    assert menubar.format_title("loc@x.com", usage, s) == "⇄ 25%"
+    # "both" labels each number here, so a lone 7d figure never reads as the 5h one.
+    assert menubar.format_title("loc@x.com", usage, s) == "⇄ 7d 25%"
     assert menubar.usage_summary(usage) == "7d 25%"
 
 
@@ -530,6 +552,7 @@ class _FakeEntry:
         self.sentinel = sentinel
         self.last_good = last_good
         self.fetched_at = fetched_at
+        self.plan = None
 
 
 class _FakeAcct:
@@ -543,11 +566,74 @@ class _FakeAcct:
         self.alias = alias
         self.disabled = disabled
         self.login_expires_at = login_expires_at
+        self.row = {"email": email}
 
 
 class _FakeSnap:
     def __init__(self, accounts):
         self.accounts = accounts
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["moved", "unchanged"])
+def test_remove_acts_on_the_row_of_its_menu_item(temp_home, monkeypatch, moved):
+    """The snapshot is replaced under a drawn menu: the slot holds another
+    account by the pick, and a third while the dialog is open."""
+    switcher = _managing(_TWO_ORGS)
+    apps, alerts = [], []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    def redraw():
+        apps[0].snapshot = menubar._adapt_snapshot(
+            switcher.accounts_snapshot(fetch=set())
+        )
+
+    def alert(title=None, message="", **_kwargs):
+        alerts.append(message)
+        if moved and title == "Remove account":
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            redraw()
+        return 1
+
+    rumps = MagicMock(App=App, alert=alert)
+    rumps.rumps.NSApp = object()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "threading", MagicMock())  # no refresh worker
+    menubar.run(switcher)
+    redraw()
+    rumps.MenuItem.reset_mock()
+    apps[0]._remove_menu(rumps)
+    pick = next(
+        item.kwargs["callback"]
+        for item in rumps.MenuItem.call_args_list
+        if item.args[0].startswith("2  ")
+    )
+    if moved:
+        ClaudeAccountSwitcher().swap_accounts("1", "2")
+        redraw()
+
+    pick(None)
+
+    assert alerts[0].startswith("Remove account 2 (me@x.com [org-two])?")
+    if moved:
+        assert (
+            "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]"
+            in alerts[-1]
+        )
+        assert sorted(_rows(switcher)) == ["1", "2"]
+    else:
+        assert len(alerts) == 1
+        assert sorted(_rows(switcher)) == ["1"]
 
 
 def test_account_display_usage_sentinel_note_last_good_or_none():
@@ -590,6 +676,65 @@ def test_adapt_snapshot_shape_and_active_selection():
 
 def test_adapt_snapshot_empty():
     assert menubar._adapt_snapshot(_FakeSnap([])) == menubar.EMPTY_SNAPSHOT
+
+
+def _menubar_app(tmp_path, monkeypatch, source):
+    """The app ``menubar.run`` builds, over a stand-in rumps and no worker."""
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps = MagicMock()
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar.launch_agent, "write_worker_stamp", lambda _dir: None)
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    monkeypatch.setattr(
+        "claude_swap.snapshot_source.SnapshotSource", lambda _switcher: source
+    )
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())  # no worker
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = config
+    switcher._get_current_account.return_value = ("b@example.com", "")
+
+    menubar.run(switcher)
+    return apps[0]
+
+
+def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
+    tmp_path, monkeypatch
+):
+    """The config file naming another account is not among the stamps the
+    snapshot source watches, so the refresh it starts has to say so."""
+    source = MagicMock()
+    app = _menubar_app(tmp_path, monkeypatch, source)
+    order = MagicMock()
+    order.attach_mock(source.invalidate, "invalidate")
+    app.refresh_async = order.refresh
+    app._refreshing = False
+    app._detect_active_change()
+    assert [c[0] for c in order.mock_calls] == ["invalidate", "refresh"]
+
+
+def test_a_promotion_marks_the_menu_for_a_rebuild(tmp_path, monkeypatch):
+    """The auto-switch item says "(dry run)" until the menu is rebuilt, and a
+    promotion reaches the menu bar as a config warning."""
+    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
+    app._dirty = False
+    app._on_engine_event(ConfigWarningEvent(message="this engine is now LIVE"))
+    app._drain_engine_events()
+    assert app._dirty
 
 
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
@@ -656,23 +801,22 @@ def test_measured_zero_and_missing_window_are_not_a_passed_reset():
     usage = {"seven_day": {"pct": 0.0, "resets_at": _iso(6 * 86400)}}
     assert menubar.usage_summary(usage, _NOW) == "7d 0% (6d 0h)"
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 0%"
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 7d 0%"
 
 
 def test_format_title_keeps_each_figure_in_place_past_a_reset():
-    # The title tells 5h from 7d by position alone, so a window past its
-    # reset leaves a placeholder instead of closing the gap.
+    # A window past its reset leaves a labelled placeholder, not a gap.
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
     five_passed = {
         "five_hour": {"pct": 19.0, "resets_at": _iso(-43 * 3600)},
         "seven_day": {"pct": 22.0, "resets_at": _iso(3 * 86400)},
     }
-    assert menubar.format_title("a@x.com", five_passed, s, _NOW) == "⇄ ? · 22%"
+    assert menubar.format_title("a@x.com", five_passed, s, _NOW) == "⇄ 5h ? · 7d 22%"
     weekly_passed = {
         "five_hour": {"pct": 19.0, "resets_at": _iso(3600)},
         "seven_day": {"pct": 95.0, "resets_at": _iso(-86400)},
     }
-    assert menubar.format_title("a@x.com", weekly_passed, s, _NOW) == "⇄ 19% · ?"
+    assert menubar.format_title("a@x.com", weekly_passed, s, _NOW) == "⇄ 5h 19% · 7d ?"
 
 
 def test_format_title_scoped_past_its_reset():
@@ -695,7 +839,7 @@ def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day()
         }],
     })
     both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
-    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 5h 39% · Fable 4%"
     weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
     assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
 
@@ -716,7 +860,7 @@ def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_s
     assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
     no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
     shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
-    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 5h 9% · Fable 55%"
 
 
 # --- run() app glue ------------------------------------------------------------
@@ -733,6 +877,58 @@ def test_run_without_rumps_raises_clean_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "rumps", None)
     with pytest.raises(ClaudeSwitchError, match=r"claude-swap\[menubar\]"):
         menubar.run(switcher=None)
+
+
+# --- switch notification -------------------------------------------------------
+
+def test_a_plain_switch_reports_the_propagation_delay():
+    title, body = menubar.switch_notification({"switched": True})
+    assert title == "Account switched"
+    assert "30s" in body
+
+
+def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
+    """An empty slot is a valid destination and leaves the machine LOGGED OUT.
+
+    "Account switched / takes effect within ~30s" tells the user to wait for
+    an account that will never arrive; the recovery step is `/login`.
+    """
+    title, body = menubar.switch_notification({
+        "switched": True,
+        "needsLogin": True,
+        "message": "Switched to Account-2 (b@example.com) — no stored login; "
+                   "run /login",
+    })
+    assert "30s" not in body, (
+        f"a logged-out landing was reported as a switch that propagates: "
+        f"{title!r} {body!r}"
+    )
+    assert "/login" in body, f"the recovery step was dropped: {body!r}"
+
+
+def test_a_deliberate_wait_is_not_titled_an_exhausted_fleet():
+    """The notification is the fourth surface, and it was not counted.
+
+    `AllExhaustedEvent`'s own comment enumerates "the panel, the JSON and the
+    log". This says the same sentence to the same user, and said "All accounts
+    exhausted" for a wait entered BECAUSE every candidate was READ and one
+    still holds quota.
+    """
+    from claude_swap.autoswitch import AllExhaustedEvent
+
+    wait = AllExhaustedEvent(
+        earliest_reset_at="2026-07-05T20:00:00Z", deliberate_wait=True
+    )
+    title, body = menubar.exhausted_notification(wait)
+    assert "exhausted" not in title.lower(), (
+        f"a deliberate wait was announced as an exhausted fleet: {title!r}"
+    )
+    assert body == wait.human(), "the body drifted from the shared renderer"
+
+    real = AllExhaustedEvent(earliest_reset_at=None, deliberate_wait=False)
+    assert menubar.exhausted_notification(real)[0] == "All accounts exhausted", (
+        "a genuinely exhausted fleet lost its own title"
+    )
 
 
 class TestFrameworkBuildWarning:
@@ -809,6 +1005,13 @@ def test_engine_error_is_surfaced_the_first_time():
     assert should_surface_engine_error(ev, {}, now=1000.0) is True
 
 
+def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
+    # run_loop's final non-transient error and the menu bar's own
+    # EngineStoppedEvent describe one stop; only the second is surfaced.
+    ev = ErrorEvent(message="engine stopped: unhandled error", transient=False)
+    assert should_surface_engine_error(ev, {}, now=1000.0) is False
+
+
 def test_engine_error_repeating_every_tick_is_not_a_notification_storm():
     ev = ErrorEvent(message="Current account credential is empty")
     seen: dict = {}
@@ -871,7 +1074,7 @@ def test_menu_note_keeps_the_state_and_drops_the_remedy():
 
     note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     assert "cswap login" in note, "premise: the note carries a remedy"
-    assert menubar.menu_note(note) == "re-login needed"
+    assert menubar.menu_note(note) == "re-login may be needed"
 
 
 def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
@@ -882,7 +1085,7 @@ def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
         UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
     )
     assert note.endswith("run: cswap login 4")
-    assert menubar.menu_note(note) == "re-login needed"
+    assert menubar.menu_note(note) == "re-login may be needed"
 
 
 def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
@@ -926,7 +1129,7 @@ def test_account_row_shows_the_sentinel_state_not_the_remedy():
     label = menubar.format_account_label(
         2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     )
-    assert label.endswith("re-login needed")
+    assert label.endswith("re-login may be needed")
     assert "cswap login" not in label
 
 
@@ -963,6 +1166,17 @@ def test_health_label_running():
         auto_enabled=True, engine_running=True, usage_age=30, refresh_interval=60
     )
     assert label == "Auto-switch running · usage read just now"
+    assert attention is False
+
+
+def test_health_label_demoted_engine_is_dry_run_not_running():
+    # An engine that lost the live lock stays hosted but only dry-runs; the
+    # auto-switch item already says so, and "stopped" would offer a restart
+    # that returns early while an engine is hosted.
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30, refresh_interval=60
+    )
+    assert label == "Auto-switch dry run · usage read just now"
     assert attention is False
 
 
