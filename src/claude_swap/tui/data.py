@@ -406,7 +406,7 @@ def rank_switch_candidates(
     reasons = {} if reasons_out is None else reasons_out
     models = parse_model_names(settings.model)
     consume_first = settings.strategy in CONSUME_FIRST_STRATEGIES
-    usage = {acc.number: acc.usage.decision_value() for acc in snap.accounts}
+    usage = {acc.number: acc.usage.decision_value(models) for acc in snap.accounts}
     entries = {acc.number: acc.usage for acc in snap.accounts}
     # The engine's own tick map (`_resolve_thresholds`): `.get` reads the
     # overrides only, `[num]` falls back to the global threshold.

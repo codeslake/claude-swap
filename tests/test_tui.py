@@ -9928,6 +9928,20 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     assert key.startswith("expiring window, then ") is (lands == 2)
 
 
+def test_dynamic_panel_drops_a_model_window_that_has_just_reset(temp_home):
+    """3's model window has reset since its reading, so the fleet is in no
+    blackout and the panel leads with 3, as the tick lands."""
+    from tests.test_autoswitch import _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    fleet = _blackout_fleet(h)
+    fleet["3"]["scoped"][0]["resets_at"] = _iso_in(-60)
+    ordered, *_ = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (h.active_number(), ordered[0]) == (3, "3")
+
+
 def test_dynamic_panel_reads_the_active_on_5h_and_7d_through_a_dip(temp_home):
     """2, full on the model, is active and 1 reads 96 under a line of 97: still a
     blackout, so the panel's trigger is the tick's healthy one, not `at-limit`."""
