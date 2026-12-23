@@ -9004,7 +9004,7 @@ class TestAddAccountWillNotRecordASplicedIdentity:
 
         src = inspect.getsource(_sw.ClaudeAccountSwitcher.add_account) + inspect.getsource(
             _sw.ClaudeAccountSwitcher._add_account_locked)
-        cap = src.find('oauth_data.get("accountUuid"')
+        cap = src.find('oauth_data.get("organizationName"')
         assert cap != -1, "the identity capture moved; this guard is blind"
         guard = src[:cap]
         assert "pin --clear" in guard, (

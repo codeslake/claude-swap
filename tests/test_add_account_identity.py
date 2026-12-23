@@ -750,7 +750,7 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
     got: list = []
     monkeypatch.setattr(
         type(s), "_reject_identity_drift_since_verify",
-        lambda self, verified, config: got.append(verified),
+        lambda self, verified, config=None: got.append(verified),
     )
     monkeypatch.setattr(
         type(s), "_get_current_identity_triple",
@@ -760,13 +760,10 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
          patch("claude_swap.oauth.fetch_oauth_profile",
                return_value={"uuid": read[2], "email": read[0],
                              "organizationUuid": read[1]}):
-        try:
-            s.add_account(slot=7, assume_yes=True)
-        except Exception:
-            pass
+        s.add_account(slot=7, assume_yes=True)
 
-    assert got, "the guard was never called"
-    assert got[0] is read, (
+    assert len(got) == 2, "one check on the stored text, one under the lock"
+    assert all(verified is read for verified in got), (
         "the guard was handed a REBUILT tuple; it must receive the object "
         "_get_current_identity_triple returned, or a sibling change that "
         "overwrites one of the unpacked names silently poisons it"
@@ -1618,6 +1615,8 @@ def test_extract_oauth_data_is_none_for_json_that_is_not_an_object():
     from claude_swap import oauth
     assert oauth.extract_oauth_data("[]") is None
     assert oauth.extract_oauth_data('"x"') is None
+
+
 @pytest.mark.parametrize("slot", [None, 7], ids=["refresh-in-place", "create"])
 def test_a_config_torn_mid_rewrite_in_that_window_is_refused_not_a_crash(
     temp_home: Path, mock_claude_config: Path, slot,
@@ -1695,3 +1694,101 @@ def test_the_identity_is_judged_on_the_config_text_that_gets_stored(
             s.add_account(slot=slot, assume_yes=True)
 
     assert blob.read_text(encoding="utf-8") == own
+
+
+PINNED = {"emailAddress": "pin@example.com", "organizationUuid": "org-pin",
+          "accountUuid": "u-pin", "organizationName": "Pin Org"}
+
+
+def test_a_pin_swing_before_the_stored_text_leaves_the_logins_own_ids(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """The config names the login when the identity is read and the pin when
+    the text to store is read. The pin seam lets that move through, so neither
+    the record nor the stored config may take the pin's fields.
+    """
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    cfg = s._get_claude_config_path()
+    cfg.write_text(json.dumps({"oauthAccount": {
+        "emailAddress": "ax@example.com", "organizationUuid": "org-ax",
+        "accountUuid": "u-ax"}}), encoding="utf-8")
+
+    def the_pin_swings_in(token):
+        cfg.write_text(json.dumps({"oauthAccount": PINNED}), encoding="utf-8")
+        return {"uuid": "u-ax", "email": "ax@example.com",
+                "organizationUuid": "org-ax"}
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               side_effect=the_pin_swings_in), \
+         patch("claude_swap.pin.identity_move_is_not_a_login",
+               return_value=True):
+        s.add_account(slot=7, assume_yes=True)
+
+    record = s._get_sequence_data()["accounts"]["7"]
+    assert (record["email"], record["uuid"], record["organizationUuid"],
+            record["organizationName"]) == (
+        "ax@example.com", "u-ax", "org-ax", "")
+    stored = json.loads(s._read_account_config("7", "ax@example.com"))
+    assert stored["oauthAccount"] == {
+        "emailAddress": "ax@example.com", "organizationUuid": "org-ax",
+        "accountUuid": "u-ax"}
+
+
+def _add_under_a_splice(s, slot, during_lookup, read_text=Path.read_text):
+    """`add_account` with the config naming the pin and the server naming ax@.
+    ``during_lookup`` runs before the text to store is read."""
+    def lookup(token):
+        during_lookup()
+        return {"uuid": "u-ax", "email": "ax@example.com",
+                "organizationUuid": ""}
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile", side_effect=lookup), \
+         patch.object(Path, "read_text", read_text), \
+         patch.object(s, "_config_names_the_pin", return_value=True), \
+         patch.object(s, "_login_identity_from_the_oracle",
+                      return_value=("ax@example.com", "", "u-ax")):
+        s.add_account(slot=slot, assume_yes=True)
+
+
+@pytest.mark.parametrize("slot", [None, 7], ids=["refresh-in-place", "create"])
+def test_a_torn_text_under_a_splice_is_refused_though_the_file_reads_whole_next(
+    temp_home: Path, mock_claude_config: Path, slot,
+):
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    cfg = s._get_claude_config_path()
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS):
+        s.add_account(slot=7, assume_yes=True)
+    blob = s.configs_dir / ".claude-config-7-ax@example.com.json"
+    good = blob.read_text(encoding="utf-8")
+    pinned = json.dumps({"oauthAccount": PINNED})
+    torn = '{"oauthAccount": {"emailAddr'
+    cfg.write_text(pinned, encoding="utf-8")
+    read_text = Path.read_text
+
+    def whole_again_after_one_read(path, *args, **kwargs):
+        text = read_text(path, *args, **kwargs)
+        if path == cfg and text == torn:
+            cfg.write_text(pinned, encoding="utf-8")
+        return text
+
+    with pytest.raises(ClaudeSwitchError, match="could not be read"):
+        _add_under_a_splice(
+            s, slot, lambda: cfg.write_text(torn, encoding="utf-8"),
+            whole_again_after_one_read)
+
+    assert blob.read_text(encoding="utf-8") == good
+
+
+def test_CONTROL_a_null_identity_in_the_stored_text_is_not_a_crash(
+    temp_home: Path, mock_claude_config: Path,
+):
+    s = _switcher(temp_home, mock_claude_config, "pin@example.com")
+    cfg = s._get_claude_config_path()
+
+    _add_under_a_splice(
+        s, 7, lambda: cfg.write_text('{"oauthAccount": null}', encoding="utf-8"))
+
+    stored = json.loads(s._read_account_config("7", "ax@example.com"))
+    assert stored["oauthAccount"]["emailAddress"] == "ax@example.com"

@@ -6182,7 +6182,7 @@ class ClaudeAccountSwitcher:
         for a caller that also needs the text it read."""
         if not data:
             return None
-        oauth_account = data.get("oauthAccount", {})
+        oauth_account = data.get("oauthAccount") or {}
         email = oauth_account.get("emailAddress", "")
         if not email:
             return None
@@ -7370,12 +7370,12 @@ class ClaudeAccountSwitcher:
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str], config: str | None = None
+        self, verified: tuple[str, str, str], config: dict | None = None
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
 
-        ``config`` is the ``.claude.json`` text about to be stored: judging
-        those bytes, not a read of its own, leaves no gap between the two.
+        ``config`` is the ``.claude.json`` text about to be stored, parsed:
+        judging it, not a read of its own, leaves no gap between the two.
         Without it the file as it reads now is judged: the check under the lock.
 
         ``add_account`` verifies a credential over the network and then reads
@@ -7386,19 +7386,8 @@ class ClaudeAccountSwitcher:
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
         """
-        if config is None:
-            now = self._get_current_identity_triple()
-        else:
-            try:
-                data = json.loads(config)
-            except ValueError:
-                data = None
-            if not isinstance(data, dict):
-                raise ConfigError(
-                    f"The Claude config could not be read while {verified[0]} was "
-                    f"being verified. Nothing was changed. Run the command again."
-                )
-            now = self._identity_triple_of(data)
+        now = (self._get_current_identity_triple() if config is None
+               else self._identity_triple_of(config))
         if now == verified:
             return
         # A PIN GIVES THIS FIELD A SECOND WRITER. The switch splices the pinned
@@ -8109,15 +8098,23 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        # The text about to be stored is judged, and the account uuid and org
-        # fields come from it. Under a splice it names the pin: the triple holds
-        # those fields, and the file is read only to refuse a torn one.
+        # Parsed once: what is judged is the text that gets stored.
+        try:
+            config_data = json.loads(current_config)
+        except ValueError:
+            config_data = None
+        if not isinstance(config_data, dict):
+            raise ConfigError(
+                f"The Claude config could not be read while {current_email} was "
+                f"being verified. Nothing was changed. Run the command again."
+            )
+        # Under a splice it names the pin: nothing to compare with.
         if not spliced:
-            self._reject_identity_drift_since_verify(identity, current_config)
-        elif self._read_json(config_path, strict=True) is None:
-            raise ConfigError("Claude config file not found")
-        oauth_data = {} if spliced else (
-            json.loads(current_config).get("oauthAccount") or {})
+            self._reject_identity_drift_since_verify(identity, config_data)
+        # The text can name the pin and still pass, so only one naming the
+        # verified login adds to the row.
+        oauth_data = (config_data["oauthAccount"]
+                      if self._identity_triple_of(config_data) == identity else {})
 
         with FileLock(self.lock_file):
             displaced = self._add_account_locked(
@@ -8145,11 +8142,12 @@ class ClaudeAccountSwitcher:
     ) -> tuple[str, str] | None:
         """Rest of :meth:`add_account`; the caller holds ``self.lock_file``.
 
-        ``identity``, ``current_creds``, ``current_config`` and ``oauth_data``
-        are the live login as verified. ``asked`` is the account list the
-        ``--slot`` question was asked from; without ``--slot`` it is None and
-        the slot is chosen here. ``spliced`` says that ``identity`` came from
-        the server, the config naming the pin. Returns the (email,
+        ``identity``, ``current_creds`` and ``current_config`` are the live
+        login as verified. ``oauth_data`` is the config's ``oauthAccount``
+        where it names that login, else empty. ``asked`` is the account list
+        the ``--slot`` question was asked from; without ``--slot`` it is None
+        and the slot is chosen here. ``spliced`` says that ``identity`` came
+        from the server, the config naming the pin. Returns the (email,
         organizationUuid) of the account that lost its slot to this one.
         """
         current_email, current_org_uuid, current_account_uuid = identity
@@ -8257,13 +8255,7 @@ class ClaudeAccountSwitcher:
                     f"Alias '{alias}' is already used by account {conflict}"
                 )
 
-        account_uuid = oauth_data.get("accountUuid", "") or ""
-        organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
-        if spliced:
-            # Under a splice those three name the pin; the login is the triple.
-            account_uuid, organization_uuid = current_account_uuid, current_org_uuid
-            organization_name = ""
 
         carried: dict = {}
         existing_org_name = ""
@@ -8285,8 +8277,8 @@ class ClaudeAccountSwitcher:
 
         record = {
             "email": current_email,
-            "uuid": account_uuid,
-            "organizationUuid": organization_uuid,
+            "uuid": current_account_uuid,
+            "organizationUuid": current_org_uuid,
             "organizationName": existing_org_name or organization_name,
             "added": get_timestamp(),
         }
@@ -8296,15 +8288,15 @@ class ClaudeAccountSwitcher:
         data["activeAccountNumber"] = int(account_num)
         self._store_slot(
             data, account_num, record, current_creds,
-            # Under a splice the live config names the pin, and the list on
-            # disk does not name this slot yet: the record does.
+            # The live config can name the pin, and the list on disk does not
+            # name this slot yet: the record does.
             self._config_naming_slot(
                 current_config, account_num, current_email, record
             ),
             displace_slot, migrate_from, adopted_live=True,
         )
-        tag = self._get_display_tag(current_email, existing_org_name or organization_name, organization_uuid)
-        self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
+        tag = self._get_display_tag(current_email, existing_org_name or organization_name, current_org_uuid)
+        self._logger.info(f"Added account {account_num}: {current_email} (org: {current_org_uuid or 'personal'})")
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
