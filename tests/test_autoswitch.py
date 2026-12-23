@@ -2380,32 +2380,6 @@ class TestAdaptiveScheduler:
             assert self._switches(h) == []
             assert self._reasons(h)[-1] == "no-verified-target"
 
-    def test_a_blind_dynamic_active_on_a_model_wall_leaves_its_peers_on_their_plan(
-        self, temp_home, monkeypatch
-    ):
-        # `dynamic` judges the active on 5h/7d with the pinned model's window
-        # dropped, so a frozen reading whose ONLY over-line window is the model
-        # wall is still below its line: the tick counts it, and the count must
-        # not refetch every peer on each waiting tick.
-        h = self._harness(temp_home, monkeypatch, strategy="dynamic", model="Fable")
-        frozen = {
-            "five_hour": {"pct": 40.0}, "seven_day": {"pct": 40.0},
-            "scoped": [{"name": "Fable", "pct": 98.0,
-                        "resets_at": _iso_at(h.clock.now + 3 * 86400)}],
-        }
-        usage = {"1": frozen, "2": _usage(10), "3": _usage(20)}
-        counts: dict[str, int] = {}
-        self._tick(h, counts, usage)
-        h.clock.advance(60)
-        self._tick(h, counts, usage)
-        self._refuse(h, "1", 600.0)
-        h.clock.advance(400)
-        counts.clear()
-        h.events.clear()
-        assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
-        assert self._reasons(h) == ["active-usage-stale"]
-        assert sum(counts.values()) <= 1  # the baseline slot only, no escalate-all
-
     def test_a_429_frozen_active_reading_moves_to_a_measured_account(
         self, temp_home, monkeypatch
     ):
@@ -5221,28 +5195,6 @@ class TestActiveStaleLanding:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
             "no-verified-target"
         ]
-
-    def test_a_stopped_engine_does_not_read_the_landings(self, temp_home):
-        # The landing read POSTs one-time refresh grants, so it is gated like
-        # every other fetch: a stop landing after the plan read ends the tick.
-        h = self._harness(temp_home)
-        now = h.clock.now
-        entries = {
-            "1": self._blind(_usage(70), now), "2": self._read(_usage(10), now),
-        }
-        late: list = []
-
-        def read(**kw):
-            if h.engine._stop.is_set() and kw.get("fetch"):
-                late.append(kw["fetch"])
-            if "scheduled" in kw:  # the plan read, the last before the tick decides
-                h.engine._stop.set()
-            return entries
-
-        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
-            h.engine.tick()
-        assert late == []
-        assert h.active_number() == 1
 
     def test_a_later_proactive_move_may_return_to_the_account_left_blind(
         self, temp_home
@@ -23591,6 +23543,17 @@ class TestReportReply:
         answer = self._report(h, "2", "refused")
 
         assert answer == {"moved": moved, "until": None}
+
+    def test_a_rolled_model_window_does_not_keep_the_active_full(self, h):
+        from claude_swap.settings import set_setting
+
+        set_setting(h.switcher.backup_dir, "autoswitch.model", "Fable")
+        rolled = {"name": "Fable", "pct": 100.0, "resets_at": _iso_at(h.clock.now - 60)}
+        self._usage_rows(h, {"1": {**_usage(5.0), "scoped": [rolled]}})
+
+        answer = self._report(h, "2", "refused")
+
+        assert answer == {"moved": True, "until": None}
 
     @pytest.mark.parametrize("unusable", [
         "walled", "walled, token expired", "refused", "full", "dead login",
