@@ -358,7 +358,8 @@ def account_card_text(
     for badge in _policy_badges(acc, "   "):
         text.append(badge, style=palette.muted)
     _append_plan(text, acc, "   ", palette)
-    age = data.format_age(acc.usage.age_s)
+    # A reading time of 0 is unknown, so it has no age.
+    age = None if acc.usage.fetched_at == 0 else data.format_age(acc.usage.age_s)
     if age:
         text.append(f"   {age}", style=palette.muted)
     text.append(login_segment(acc, login, now, "   "), style=palette.muted)

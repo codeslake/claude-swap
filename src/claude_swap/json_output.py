@@ -313,7 +313,7 @@ def usage_freshness_fields(
     data on fetch failure). Emitted under these names only alongside a
     non-null ``usage``; ``last_good_usage_fields`` reuses them renamed to
     ``lastGoodFetchedAt``/``lastGoodAgeSeconds`` for null-``usage`` rows."""
-    if fetched_at is None:
+    if not fetched_at:  # 0: written by a clock since set back, no time to show
         return {}
     fields: dict = {"usageFetchedAt": _timestamp(fetched_at)}
     if age_s is not None:
@@ -352,10 +352,9 @@ def last_good_usage_fields(
     if not isinstance(usage, dict) or fetched_at is None:
         return {}
     freshness = usage_freshness_fields(fetched_at, age_s)
-    out = {
-        "lastGoodUsage": usage_to_json(usage, fetched_at),
-        "lastGoodFetchedAt": freshness["usageFetchedAt"],
-    }
+    out = {"lastGoodUsage": usage_to_json(usage, fetched_at)}
+    if "usageFetchedAt" in freshness:
+        out["lastGoodFetchedAt"] = freshness["usageFetchedAt"]
     if "usageAgeSeconds" in freshness:
         out["lastGoodAgeSeconds"] = freshness["usageAgeSeconds"]
     return out

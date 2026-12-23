@@ -506,7 +506,7 @@ def _unreadable_reason(entries: dict | None, num: str, now: float) -> str:
             why = f"{why}, retry at {clock}"
         else:  # a successful fetch whose probe rejection set a Retry-After
             why = f"no poll before {clock}"
-    if entry.age_s is None:
+    if not entry.fetched_at:  # None, or 0 for an unknown time
         return why
     h, m = divmod(max(int(entry.age_s), 0) // 60, 60)
     age = f"{h}h {m}m" if h else f"{m}m" if m else "<1m"
@@ -2866,7 +2866,7 @@ def _barred_until(
 def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> str:
     """What the engine last knew of an active account that is
     ``_active_reading_blind``, for the events that explain a hold or a move."""
-    if binding is None or entry is None or entry.age_s is None:
+    if binding is None or entry is None or not entry.fetched_at:  # 0: unknown
         return "no current reading, usage refresh rate-limited"
     return (
         f"{binding.label} {pct_label(binding.pct)}% read "

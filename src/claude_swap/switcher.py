@@ -351,10 +351,10 @@ def last_seen_note(entry: UsageEntry) -> str | None:
     headroom = oauth.account_headroom(entry.last_good)
     if headroom is None:
         return None
-    return (
-        f"last seen {100 - headroom:.0f}% used · "
-        f"{format_age(int(entry.fetched_at * 1000))}"
-    )
+    note = f"last seen {100 - headroom:.0f}% used"
+    if not entry.fetched_at:  # 0: an unknown time
+        return note
+    return f"{note} · {format_age(int(entry.fetched_at * 1000))}"
 
 
 def _plan_marker(record: dict | None, now: float) -> str:
@@ -487,7 +487,7 @@ def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str 
         not has_rows
         or entry.age_s is None
         or entry.age_s <= _USAGE_AGE_NOTE_S
-        or entry.fetched_at is None
+        or not entry.fetched_at  # None, or 0 for an unknown time
     ):
         return None, None
     age = format_age(int(entry.fetched_at * 1000))

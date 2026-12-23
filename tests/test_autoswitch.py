@@ -5065,19 +5065,26 @@ class TestActiveStaleLanding:
         assert (outcome is TickOutcome.NO_ACTION) is waits
 
     @pytest.mark.parametrize(
-        "trusted, known",
-        [(True, "5h 70% read 15m ago"), (False, "no current reading")],
+        "timed, trusted, known",
+        [
+            (True, True, "5h 70% read 15m ago"),
+            (True, False, "no current reading"),
+            (False, True, "no current reading"),
+        ],
+        ids=["trusted", "lapsed", "unknown-time"],
     )
     def test_a_blind_account_with_no_peer_says_why_it_stays(
-        self, temp_home, trusted, known
+        self, temp_home, timed, trusted, known
     ):
         # Nowhere to go: "nothing to do" (exit code 2), never a "blocked" a
         # cron wrapper would act on, and not a bare "below-threshold" on a
         # reading that cannot show it. The same before and after the
         # reading's window resets inside the backoff.
         h = self._harness(temp_home, accounts=1)
+        # A time the store reads as 0 makes the age the whole clock.
+        age = 900.0 if timed else h.clock.now
         outcome = h.tick_with_entries(
-            {"1": self._blind(_usage(70), h.clock.now, trusted=trusted)}
+            {"1": self._blind(_usage(70), h.clock.now, age, trusted=trusted)}
         )
         assert outcome is TickOutcome.NO_ACTION
         hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -27089,3 +27096,16 @@ class TestAHeldRowWakesNobody:
         harness.clock.advance(1800)
         assert store.entries(identity)[num].held(harness.clock.now), "PREMISE"
         assert harness.engine._next_delay(TickOutcome.NO_ACTION) == 200
+
+
+@pytest.mark.parametrize(("fetched_at", "reason"), [
+    (1_000_000.0 - 7200, "last read 2h 0m ago, timeout"),
+    (0.0, "timeout"),  # written by a clock since set back: no time to count from
+], ids=["timed", "unknown-time"])
+def test_why_a_peer_is_unreadable_says_no_age_for_an_unknown_time(fetched_at, reason):
+    now = 1_000_000.0
+    entry = UsageEntry(
+        last_good=_usage(10), fetched_at=fetched_at, age_s=now - fetched_at,
+        consecutive_failures=1, last_error="timeout",
+    )
+    assert autoswitch._unreadable_reason({"2": entry}, "2", now) == reason

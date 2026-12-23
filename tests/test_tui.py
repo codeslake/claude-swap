@@ -30,11 +30,13 @@ from claude_swap.json_output import (
     USAGE_NO_CREDENTIALS,
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
+    last_good_usage_fields,
+    usage_freshness_fields,
 )
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.poll_policy import SERVE_TTL_S
 from claude_swap.settings import AutoSwitchSettings
-from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.switcher import ClaudeAccountSwitcher, _usage_age_head
 from claude_swap.tui import data as tui_data
 # Loads Textual at collection, so no single case pays for it inside its timing.
 from claude_swap.tui.autoview import AutoScreen
@@ -529,6 +531,19 @@ class TestFormatting:
             80,
         ).plain
         assert "last seen" not in api_key
+
+    def test_a_reading_with_a_time_of_zero_shows_no_age_or_date(self):
+        # 0 is what the store reads for a time written by a clock since set back.
+        entry = UsageEntry(
+            last_good={"five_hour": {"pct": 53.0}}, fetched_at=0.0, age_s=time.time()
+        )
+        assert usage_freshness_fields(entry.fetched_at, entry.age_s) == {}
+        assert list(last_good_usage_fields(
+            entry.last_good, entry.fetched_at, entry.age_s
+        )) == ["lastGoodUsage"]
+        assert _usage_age_head(entry, True) == (None, None)
+        sentinel = dataclasses.replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        assert tui_data.last_seen_note(sentinel) == "last seen 53% used"
 
     def test_account_card_uses_light_palette_when_passed(self):
         from claude_swap.tui.theme import ACCENT_LIGHT, CSWAP_LIGHT, Palette
@@ -2089,6 +2104,64 @@ class TestDashboard:
             await pilot.pause()
             cards = " ".join(c.render().plain for c in app.screen.query(AccountCard))
             assert tags(cards) == {"orgA", "orgB"}
+
+    async def test_a_reading_with_a_time_of_zero_shows_no_age_on_the_card(
+        self, tmp_path
+    ):
+        # 0 is what the store reads for a time written by a clock since set back.
+        entry = dataclasses.replace(
+            make_entry(53.0, 90.0), fetched_at=0.0, age_s=time.time()
+        )
+        stuck = dataclasses.replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry),
+                make_account(2, entry=stuck),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountCard
+
+            app.screen.action_open_switch()
+            await pilot.pause()
+            cards = " ".join(c.render().plain for c in app.screen.query(AccountCard))
+        assert "53%" in cards  # the reading still shows
+        assert "last seen 90% used" in cards
+        assert "ago" not in cards
+
+    async def test_a_reading_with_a_time_of_zero_shows_no_age_or_pace_on_the_panel(
+        self, tmp_path
+    ):
+        # The dashboard's full active card and its one-line rows. Counted from
+        # 1970, this weekly reset is four days into its week, so 90% would be
+        # marked ahead of pace.
+        reset = datetime.fromtimestamp(
+            (time.time() // 604800 + 2) * 604800 + 3 * 86400, tz=timezone.utc
+        ).isoformat()
+        entry = UsageEntry(
+            last_good={"seven_day": {"pct": 90.0, "resets_at": reset}},
+            fetched_at=0.0,
+            age_s=time.time(),
+        )
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry),
+                make_account(2, entry=entry),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+        assert panel.count("90%") == 2  # the card and the row
+        assert "ago" not in panel
+        assert "ahead" not in panel
 
     async def test_back_menu_entry_pops_submenu(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
