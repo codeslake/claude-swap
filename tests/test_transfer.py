@@ -317,12 +317,12 @@ class TestImportUnderTheLock:
                 lock.release()
             return not free
 
-        def creds(*args):
+        def creds(*args, **kwargs):  # the build passes its attestation
             held.append(is_held())
             if other.ident is None:
                 other.start()
                 other.join(1)  # done by then, unless it waits for the lock
-            write_creds(*args)
+            write_creds(*args, **kwargs)
 
         def roster(path, data):
             if path == s.sequence_file:

@@ -712,19 +712,25 @@ def _menubar_app(tmp_path, monkeypatch, source):
     return apps[0]
 
 
+@pytest.mark.parametrize(
+    "login, read", [("b@example.com", ["invalidate", "take"]), ("a@example.com", [])],
+    ids=["new", "same"],
+)
 def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, login, read
 ):
     """The config file naming another account is not among the stamps the
-    snapshot source watches, so the refresh it starts has to say so."""
+    snapshot source watches, so the worker that sees a new login has to say
+    so, and only then."""
     source = MagicMock()
     app = _menubar_app(tmp_path, monkeypatch, source)
-    order = MagicMock()
-    order.attach_mock(source.invalidate, "invalidate")
-    app.refresh_async = order.refresh
-    app._refreshing = False
-    app._detect_active_change()
-    assert [c[0] for c in order.mock_calls] == ["invalidate", "refresh"]
+    app.switcher._live_login_identity.return_value = (login, "")
+    app.switcher._active_slot.return_value = (None, None)
+    app.snapshot = {"active_email": "a@example.com"}
+    app._worker(False, probe=True)
+    assert [
+        c[0] for c in source.mock_calls if c[0] in ("invalidate", "take")
+    ] == read
 
 
 def test_a_promotion_marks_the_menu_for_a_rebuild(tmp_path, monkeypatch):

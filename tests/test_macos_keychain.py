@@ -774,7 +774,12 @@ def test_read_only_commands_leave_the_store_as_it_is(
     monkeypatch.setattr(Platform, "detect", classmethod(lambda cls: Platform.MACOS))
     seed = ClaudeAccountSwitcher()
     seed._setup_directories()
-    _seed_roster(seed, temp_home, fake_security)
+    _seed_roster(seed, temp_home, fake_security, slots=3)
+    # Slot 3's backup and config record are still under an old number, as a
+    # renumber of the roster alone leaves them.
+    fake_security.items[("claude-swap", "account-4-u3@example.com")] = (
+        fake_security.items.pop(("claude-swap", "account-3-u3@example.com")))
+    seed._write_json(seed.configs_dir / ".claude-config-4-u3@example.com.json", {})
     data = seed._get_sequence_data()
     for account in data["accounts"].values():
         del account["organizationUuid"], account["organizationName"]
@@ -794,4 +799,5 @@ def test_read_only_commands_leave_the_store_as_it_is(
             with patch.object(sys, "argv", ["cswap", *argv, "--read-only"]):
                 cli.main()
     fetch.assert_not_called()
+    assert fake_security.writes == 0, "a read-only command wrote the Keychain"
     assert _tree(seed.backup_dir) == before

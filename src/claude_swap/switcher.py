@@ -6532,7 +6532,11 @@ class ClaudeAccountSwitcher:
                     )
 
             new_login = self._is_new_login(account_num, current_email, current_creds)
-            self._write_account_credentials(account_num, current_email, current_creds)
+            # attributed=True: `current_creds` passed the capture's ownership
+            # check, and `account_num` was found from that same identity.
+            self._write_account_credentials(
+                account_num, current_email, current_creds, attributed=True
+            )
             # Before any step that can fail: the same command run again sees
             # the same login and would not stamp it.
             if new_login:
@@ -14558,6 +14562,20 @@ class ClaudeAccountSwitcher:
                         f"Backed up account {current_account} (config only; "
                         "its stored login is newer than the live one)"
                     )
+                    if kind == "unresolved":
+                        msg = (
+                            "The live credential's ownership could not be "
+                            "verified. It was not written into "
+                            f"Account-{current_account}, whose stored login "
+                            "ends later and was kept. If it has not expired, "
+                            "`cswap unclaimed` lists it. If it was another "
+                            "account's, sign in as that account and run: "
+                            "cswap add"
+                        )
+                        if emit_output:
+                            warning(msg)
+                        else:
+                            warnings_out.append(msg)
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
                     # failure, malformed response, non-OAuth blob). Fail

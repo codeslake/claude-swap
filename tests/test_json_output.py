@@ -584,6 +584,19 @@ class TestStatusJson:
         assert (status["active"]["managed"], status["active"]["number"]) == (True, 1)
         assert switcher.sequence_file.read_bytes() == before
 
+    def test_read_only_status_reads_the_live_login_without_the_server(
+        self, temp_home: Path, mock_claude_config: Path, monkeypatch,
+    ):
+        switcher = ClaudeAccountSwitcher()
+        asked = []
+        monkeypatch.setattr(
+            switcher, "_live_login_identity",
+            lambda *, ask_server=True: asked.append(ask_server), raising=False,
+        )
+        switcher.status(read_only=True)
+        switcher.status(json_output=True, read_only=True)
+        assert True not in asked
+
     def test_read_only_list_with_no_store_asks_nothing(
         self, temp_home: Path, mock_claude_config: Path, capsys,
     ):

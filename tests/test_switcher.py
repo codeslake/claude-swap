@@ -1443,6 +1443,72 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == successor
         assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
 
+    def test_a_pins_stamp_does_not_rule_out_the_newer_backup(
+        self, temp_home, sample_sequence_data, monkeypatch
+    ):
+        """Under a pin a login carries the pinned account's ids, whoever it
+        is, so they do not give the slot's newer backup to another account."""
+        from claude_swap import pin as _pin
+
+        live = self._login(
+            "rt-spent", expires_at=8_000_000_000_000, stamp=self._LINE_1
+        )
+        successor = self._login(
+            "rt-successor", "uuid-2", stamp=self._LINE_1 + 300
+        )
+        s = self._switcher(
+            sample_sequence_data, live, backups={"1": successor}
+        )
+        # Pinned once the backup is stored, as a backup the pin's stamp
+        # reached would hold it.
+        pinned = (self._EMAILS["2"], "")
+        monkeypatch.setattr(_pin, "pinned_identity", lambda _s: pinned)
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == successor
+
+    @pytest.mark.parametrize(
+        "stamp", [_LINE_1 + 86_400_000, None], ids=["a-later-one", "undated"]
+    )
+    def test_a_pins_stamp_rules_out_a_backup_of_another_sign_in(
+        self, temp_home, sample_sequence_data, monkeypatch, stamp
+    ):
+        """The pinned account's ids on a backup that is not of the live
+        login's sign-in still give it to that account."""
+        from claude_swap import pin as _pin
+
+        live = self._login(
+            "rt-1-renewed", expires_at=8_000_000_000_000, stamp=self._LINE_1
+        )
+        other = self._login("rt-pinned", "uuid-2", stamp=stamp)
+        s = self._switcher(sample_sequence_data, live, backups={"1": other})
+        pinned = (self._EMAILS["2"], "")
+        monkeypatch.setattr(_pin, "pinned_identity", lambda _s: pinned)
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+
+    @pytest.mark.parametrize("live_ends", [1_000_000_000_000, 8_000_000_000_000])
+    def test_an_unverified_login_set_aside_is_told_of_truthfully(
+        self, temp_home, sample_sequence_data, live_ends
+    ):
+        """An expired login is not kept by the stash, so the words claim
+        only what holds either way."""
+        live = self._login(
+            "rt-spent", expires_at=live_ends, stamp=live_ends
+        )
+        successor = self._login("rt-successor", "uuid-1", stamp=9_000_000_000_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": successor})
+        with self._lookup(False):
+            op = s.switch_to("2", json_output=True)
+
+        (said,) = [w for w in op["warnings"] if "could not be verified" in w]
+        assert "If it has not expired" in said and "preserved" not in said
+        assert self._backup(s, "1") == successor
+        assert bool(s.list_unclaimed_credentials()) is (live_ends > 2e12)
+
     @pytest.mark.parametrize("ruled_out_by", ["its-ids", "a-verdict"])
     def test_a_switch_away_repairs_a_backup_holding_another_accounts_login(
         self, temp_home, sample_sequence_data, ruled_out_by
@@ -5635,7 +5701,9 @@ class TestActiveAccountRefresh:
             switcher._collect_usage_entries(info)
 
         run_fetches.assert_not_called()  # premise: the backoff or hold blocked it
-        write_backup.assert_called_once_with("1", "test@example.com", fresh_login)
+        write_backup.assert_called_once_with(
+            "1", "test@example.com", fresh_login, attributed=True,  # the resync write is attested
+        )
 
     @staticmethod
     def _login_blob(refresh: str, ends_at: "int | None") -> str:
@@ -6850,7 +6918,9 @@ class TestActiveAccountRefresh:
 
         assert result.sentinel is None
         assert result.usage == {"five_hour": {"pct": 3}}
-        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        write_backup.assert_called_once_with(  # direct write
+            "1", "test@example.com", self._REFRESHED, attributed=True,
+        )
         write_live.assert_called_once_with(self._REFRESHED)
         assert switcher.list_unclaimed_credentials() == {}
 
@@ -10014,11 +10084,11 @@ class TestAddSlotDeletesNothingEarly:
         switcher = _move_onto(temp_home, "same-email")
         write, writes = switcher._write_account_credentials, []
 
-        def only_the_first(*args):
+        def only_the_first(*args, **kwargs):  # the build passes its attestation
             writes.append(True)
             if len(writes) > 1:
                 raise OSError("still full")
-            write(*args)
+            write(*args, **kwargs)
 
         with patch.object(switcher, "_write_account_credentials", only_the_first), \
              patch.object(switcher, "_write_json", side_effect=OSError("full")), \
@@ -10309,6 +10379,124 @@ class TestQuestionGoneStale:
                     "tok-d", "d@x.com", slot=2
                 ),
             }[command]()
+
+
+class TestASlotChangingHands:
+    """What goes with an account when its slot changes hands, and what is
+    left for after the lock."""
+
+    def test_a_move_takes_its_usage_row_along(self, temp_home):
+        switcher = _managing(_TWO)
+        switcher._usage_store._write_rows({
+            num: dict(switcher._usage_store._fresh_row((email, "")), of=email)
+            for num, email in (("1", "a@x.com"), ("2", "b@x.com"))
+        })
+
+        switcher.add_account_from_token("tok-a", "a@x.com", slot=2, assume_yes=True)
+
+        rows = switcher._usage_store._read_rows()
+        assert {num: row.get("of") for num, row in rows.items()} == {"2": "a@x.com"}
+
+    def test_another_accounts_tier_is_not_kept_under_a_shared_address(
+        self, temp_home
+    ):
+        def login(tag, tier):
+            blob = json.loads(_login_blob(tag))
+            blob["claudeAiOauth"]["subscriptionType"] = tier
+            return json.dumps(blob)
+
+        switcher = _managing(_TWO_ORGS)
+        switcher._write_account_credentials("2", "me@x.com", login("b", "team"), attributed=True)
+        _sign_in(temp_home, "c", "me@x.com", "org-three")
+        ClaudeAccountSwitcher()._write_credentials(login("c", "max"))
+
+        switcher.add_account(slot=2, assume_yes=True)
+
+        stored = json.loads(switcher._read_account_credentials("2", "me@x.com"))
+        assert stored["claudeAiOauth"]["subscriptionType"] == "max"
+
+    @pytest.mark.parametrize("command", ["remove", "add", "add-token"])
+    def test_the_pin_is_cleared_after_the_lock_is_dropped(self, temp_home, command):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+        seen = []
+
+        def clear(email, _org):
+            seen.append((email, _lock_is_free(switcher)))
+
+        with patch.object(switcher, "_clear_pin_if_removed", clear):
+            if command == "remove":
+                switcher.remove_account("2", assume_yes=True)
+            elif command == "add":
+                switcher.add_account(slot=2, assume_yes=True)
+            else:
+                switcher.add_account_from_token("tok-c", "c@x.com", slot=2, assume_yes=True)
+
+        assert seen == [("b@x.com", True)]
+
+    @pytest.mark.parametrize("command", ["add", "add-token", "import"])
+    def test_the_dead_login_question_says_whether_the_slot_is_live(
+        self, temp_home, tmp_path, command
+    ):
+        """Working that out can ask the server, so it is not left to be done
+        under the lock."""
+        from claude_swap.transfer import export_accounts, import_accounts
+
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "a", "a@x.com")
+        seen = []
+
+        def dead(num, _email, *, is_active=None):
+            seen.append((num, is_active))
+            return False
+
+        with patch.object(switcher, "_slot_token_dead", dead), patch.object(
+            switcher._usage_store, "clear_dead_token", side_effect=OSError("full")
+        ):
+            if command == "add":
+                switcher.add_account(slot=3, assume_yes=True)
+                expected = [("3", True)]
+            elif command == "add-token":
+                switcher.add_account_from_token("tok-d", "d@x.com", slot=4)
+                expected = [("4", False)]
+            else:
+                export_accounts(switcher, str(tmp_path / "out.json"))
+                import_accounts(switcher, str(tmp_path / "out.json"))
+                expected = [("1", True), ("2", False)]
+
+        assert seen == expected
+
+    def test_the_weekly_cap_is_written_under_the_lock(self, temp_home):
+        switcher = _managing(_TWO)
+        real = switcher._write_json
+        free = []
+
+        def write(path, data):
+            free.append(_lock_is_free(switcher))
+            real(path, data)
+
+        with patch.object(switcher, "_write_json", write):
+            switcher.set_account_weekly_cap("2", 80)
+
+        assert free == [False]
+
+    def test_a_re_add_under_a_pin_archives_the_slots_own_identity(self, temp_home):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "a", "a@x.com")
+        path = temp_home / ".claude.json"
+        config = json.loads(path.read_text())
+        own = config["oauthAccount"]
+        config["oauthAccount"] = {"emailAddress": "pin@x.com", "accountUuid": "uuid-pin"}
+        path.write_text(json.dumps(config))
+        resolved = ("a@x.com", own.get("organizationUuid", ""), own.get("accountUuid", ""))
+
+        with patch.object(switcher, "_config_names_the_pin", lambda *_: True), patch.object(
+            switcher, "_login_identity_from_the_oracle", lambda **_: resolved
+        ):
+            switcher.add_account()
+
+        stored = json.loads(switcher._read_account_config("1", "a@x.com"))
+        assert stored["oauthAccount"]["emailAddress"] == "a@x.com"
 
 
 class TestOtherWritersOfTheAccountList:
@@ -22944,6 +23132,7 @@ class TestPermanentlyUnreadableStashRow:
         from claude_swap.switcher import ERROR_NOTES
 
         assert "cswap unclaimed" in ERROR_NOTES["stash-unreadable"]
+        assert "saved successor" in oauth.ERROR_NOTES["stash-write-failed"]
         assert "stash-unreadable" in _DETERMINISTIC_REFRESH_ERRORS
 
     def test_in_memory_successor_write_failure_reports_its_own_reason(
@@ -25946,7 +26135,7 @@ class TestActiveReloginRecovery:
             temp_home, monkeypatch, self._cred("old", -7200)
         )
         s._write_account_credentials(
-            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER)
+            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER), attributed=True
         )
         live = self._signed_in("later", -60, self._LATER)
         TestActiveSlotFromLogin._write_live(s, live)
@@ -25973,7 +26162,7 @@ class TestActiveReloginRecovery:
         successor = self._signed_in(
             "successor", successor_expires_in_s, self._EARLIER
         )
-        s._write_account_credentials("1", self.EMAIL, older)
+        s._write_account_credentials("1", self.EMAIL, older, attributed=True)
         self._set_aside(s, successor, older)
         TestActiveSlotFromLogin._write_live(
             s, self._signed_in("later", -60, self._LATER)
@@ -25992,7 +26181,7 @@ class TestActiveReloginRecovery:
             temp_home, monkeypatch, self._cred("old", -7200)
         )
         s._write_account_credentials(
-            "1", self.EMAIL, self._signed_in("older", -7200, self._EARLIER)
+            "1", self.EMAIL, self._signed_in("older", -7200, self._EARLIER), attributed=True
         )
         live = self._signed_in("later", -60, self._LATER)
         self._set_aside(
@@ -26016,7 +26205,7 @@ class TestActiveReloginRecovery:
             temp_home, monkeypatch, self._cred("old", -7200)
         )
         s._write_account_credentials(
-            "1", self.EMAIL, self._signed_in("stored", 3600, self._EARLIER)
+            "1", self.EMAIL, self._signed_in("stored", 3600, self._EARLIER), attributed=True
         )
         login = json.loads(self._signed_in("later", -60, self._LATER))
         if live_is == "without-ids":
@@ -26052,7 +26241,7 @@ class TestActiveReloginRecovery:
             temp_home, monkeypatch, self._cred("old", -7200)
         )
         s._write_account_credentials(
-            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER)
+            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER), attributed=True
         )
         live = self._signed_in("later", -60, self._LATER)
         if not ids:
@@ -28470,6 +28659,172 @@ class TestLoginRestore:
             "N's own backup must still hold its login"
         )
 
+    def test_settle_keeps_the_config_on_the_pin_while_resolving_D_past_it(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """Merged-tree only (#199's own
+        branch has no pin module). A pinned host's config names the pin,
+        not N -- so the settle's own candidate derivation must ask
+        `_live_login_identity` (the pin-aware witness), never the raw
+        `_get_current_account` read, or D never resolves to N on any
+        pinned host at all. And once restored, `oauthAccount` must stay
+        the pin's identity, or a live Remote Control bridge tears down
+        (Rule 0) -- exactly the contract `switch()`'s own splice keeps.
+        """
+        from claude_swap import pin as _pin
+
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        pin_oauth = {
+            "emailAddress": "pin@example.com",
+            "accountUuid": "u-pin", "organizationUuid": "org-pin",
+        }
+        # The raw config read, exactly what a rotation leaves on a pinned
+        # host -- must NOT be what the settle derives D from.
+        monkeypatch.setattr(s, "_get_current_account",
+                             lambda: ("pin@example.com", "org-pin"))
+        # The correct witness: N's own identity, as `_live_login_identity`
+        # resolves it once it sees the config names the pin. The exact
+        # signature, not `**kw`: a
+        # `**kw`-only mock accepts an unexpected keyword silently, so a
+        # call drifting to a typo'd one (e.g. `ask_serve=False`) would
+        # still pass here while the real method raises TypeError.
+        monkeypatch.setattr(s, "_live_login_identity",
+                             lambda *, ask_server=True: ("c@example.com", "o-1"))
+        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        with patch.object(s, "_replan_new_active"), \
+             patch.object(s._store, "_log_detected_login"):
+            outcome = s._settle_login_restore()
+        assert outcome is LoginRestoreOutcome.RESTORED, (
+            "D must resolve to N (c@example.com) through "
+            "_live_login_identity even though the config names the pin"
+        )
+        live_config = json.loads((temp_home / ".claude.json").read_text())
+        assert live_config["oauthAccount"] == pin_oauth, (
+            "the restore must keep oauthAccount on the pin's identity, "
+            "not splice in A's own stored config"
+        )
+
+    def test_settle_is_not_confused_when_the_pins_own_identity_is_a_managed_slot(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """A pin
+        is ITSELF a managed slot's own login, so the raw
+        `_get_current_account` read a rotation leaves behind resolves to
+        a REAL slot (never `None`) here -- just the wrong one. The fixed
+        path never reaches that read at all, so this must stay RESTORED
+        whether or not the pin's own address happens to alias a slot.
+        """
+        from claude_swap import pin as _pin
+
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        sample_sequence_data["accounts"]["3"] = {
+            "email": "pin@example.com", "uuid": "u-pin",
+            "organizationUuid": "org-pin",
+        }
+        s._write_json(s.sequence_file, sample_sequence_data)
+        assert s._find_account_slot(
+            sample_sequence_data, "pin@example.com", "org-pin",
+        ) == "3", "the setup must give the pin's raw address a real slot"
+        pin_oauth = {
+            "emailAddress": "pin@example.com",
+            "accountUuid": "u-pin", "organizationUuid": "org-pin",
+        }
+        monkeypatch.setattr(s, "_get_current_account",
+                             lambda: ("pin@example.com", "org-pin"))
+        monkeypatch.setattr(s, "_live_login_identity",
+                             lambda *, ask_server=True: ("c@example.com", "o-1"))
+        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        with patch.object(s, "_replan_new_active"), \
+             patch.object(s._store, "_log_detected_login"):
+            outcome = s._settle_login_restore()
+        assert outcome is LoginRestoreOutcome.RESTORED
+
+    def test_settle_keeps_the_pin_in_the_fallback_write_when_the_config_is_gone(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """`_write_oauth_account_to_
+        live_config` writes its FALLBACK argument WHOLE when the live
+        config is absent under the lock -- so that fallback must
+        already carry the pin's identity, or the write lands A's own
+        stored `oauthAccount` over the pin (Rule 0).
+        """
+        from claude_swap import pin as _pin
+
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        pin_oauth = {
+            "emailAddress": "pin@example.com",
+            "accountUuid": "u-pin", "organizationUuid": "org-pin",
+        }
+        monkeypatch.setattr(s, "_get_current_account",
+                             lambda: ("pin@example.com", "org-pin"))
+        monkeypatch.setattr(s, "_live_login_identity",
+                             lambda *, ask_server=True: ("c@example.com", "o-1"))
+        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        (temp_home / ".claude.json").unlink()
+        with patch.object(s, "_replan_new_active"), \
+             patch.object(s._store, "_log_detected_login"):
+            outcome = s._settle_login_restore()
+        assert outcome is LoginRestoreOutcome.RESTORED
+        live_config = json.loads((temp_home / ".claude.json").read_text())
+        assert live_config["oauthAccount"] == pin_oauth, (
+            "the fallback write (no live config to splice into) must "
+            "still carry the pin's identity, not A's own stored config"
+        )
+
+    def test_a_settle_carries_the_pins_pointers_on_success_only(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """`switch()`'s own activation calls `_pin.carry_live_
+        pointers(self)` right after its live write, under the same
+        locks (switcher.py ~12662, ~13050), so a live Remote Control
+        bridge notices the move -- the settle's own activation never
+        did. Fakes the pin function with a side_effect that records
+        its argument, the sibling switch-path test's own shape
+        (`test_ordinary_switch_carries_live_pointers_too`), and
+        asserts it fires exactly once with the switcher `s` itself --
+        a bare `MagicMock` accepts any arity and would still pass
+        against a no-argument call, which #210's real `carry_live_
+        pointers(switcher)` signature (bbabfb68) does not accept
+        (it requires the switcher).
+        """
+        from claude_swap import pin as _pin
+
+        carried = []
+        monkeypatch.setattr(
+            _pin, "carry_live_pointers", lambda sw: carried.append(sw)
+        )
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        with patch.object(s, "_replan_new_active"), \
+             patch.object(s._store, "_log_detected_login"):
+            outcome = s._settle_login_restore()
+        assert outcome is LoginRestoreOutcome.RESTORED
+        assert carried == [s], (
+            "a RESTORED settle must carry the pin's live pointers "
+            "with the switcher itself, the same way switch()'s own "
+            "activation does after its live write"
+        )
+
+        carried.clear()
+        s2, login2, _active_backup2 = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s2, login2)
+
+        def _boom(*_a, **_k):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(s2, "_write_json", _boom)
+        with patch.object(s2, "_replan_new_active"), \
+             patch.object(s2._store, "_log_detected_login"):
+            outcome = s2._settle_login_restore()
+        assert outcome is LoginRestoreOutcome.NONE
+        assert carried == [], (
+            "a settle whose own write never landed must not carry "
+            "pointers for a login that never went live"
+        )
+
     def test_a_failed_restore_rolls_the_config_back_by_rename(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
     ):
@@ -28707,12 +29062,12 @@ class TestLoginRestore:
             # down calls `_ex` on the same pair regardless.
             real_read = s._store._read_account_credentials
 
-            def _unreadable_read(num, email, failed=None, cached=False):
+            def _unreadable_read(num, email, failed=None, cached=False, **kw):
                 if (num, email) == ("1", "c@example.com"):
                     if failed is not None:
                         failed.append(True)
                     return ""
-                return real_read(num, email, failed, cached=cached)
+                return real_read(num, email, failed, cached=cached, **kw)
 
             monkeypatch.setattr(s._store, "_read_account_credentials", _unreadable_read)
         elif condition == "write_suppressed":

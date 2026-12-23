@@ -853,7 +853,7 @@ class TestBootstrap:
             seeded_switcher._write_account_credentials(
                 ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
                     "accessToken": "stored-access", "expiresAt": 1,
-                }}),
+                }}), attributed=True,
             )
         else:
             monkeypatch.setattr(
@@ -899,7 +899,7 @@ class TestBootstrap:
             seeded_switcher._write_account_credentials(
                 ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
                     "accessToken": "stored-access", "expiresAt": 1,
-                }}),
+                }}), attributed=True,
             )
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
@@ -1480,7 +1480,7 @@ class TestBootstrap:
         seed = session_dir / ".credentials.json"
         if retired_by == "new-login":
             seeded_switcher._write_account_credentials(
-                ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+                ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
             )
         else:
             seed.unlink()

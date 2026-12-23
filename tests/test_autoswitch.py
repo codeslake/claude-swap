@@ -16864,8 +16864,8 @@ class TestQuarantineRecordedBlind:
         real_write = harness.switcher._write_account_credentials
         seen: list[dict] = []
 
-        def write_then_tick(num, email, creds):
-            real_write(num, email, creds)
+        def write_then_tick(num, email, creds, **kwargs):  # the build passes its attestation
+            real_write(num, email, creds, **kwargs)
             seen.append(_release_pass(harness))
 
         with patch.object(
@@ -16883,7 +16883,7 @@ class TestQuarantineRecordedBlind:
         """A restore asks the ledger too, with no engine pass in between."""
         _bar_blind(harness)
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _oauth_creds("new")
+            "2", "b@example.com", _oauth_creds("new"), attributed=True
         )
         assert "2" in _release_pass(harness), "premise: bound to the new login"
         data = harness.switcher._get_sequence_data()
@@ -16902,7 +16902,7 @@ class TestQuarantineRecordedBlind:
         """A `/login` can reach its slot before the `add` the notice names,
         which then sees the same login."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=int(new_login))
@@ -16947,7 +16947,7 @@ class TestQuarantineRecordedBlind:
             harness.switcher._delete_account_credentials("2", "b@example.com")
         else:
             harness.switcher._write_account_credentials(
-                "2", "b@example.com", _dated_creds("old")
+                "2", "b@example.com", _dated_creds("old"), attributed=True
             )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=int(new_login), issued=1)
@@ -16976,7 +16976,7 @@ class TestQuarantineRecordedBlind:
     ):
         """The switch writes that list again, with the stamp in it."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         _live_as_b(harness, _dated_creds("new", sign_in=1))
@@ -17006,7 +17006,7 @@ class TestQuarantineRecordedBlind:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         live = _dated_creds("new", sign_in=1, issued=1)
         _live_as_b(harness, live)
@@ -17037,7 +17037,7 @@ class TestQuarantineRecordedBlind:
         self, harness, path
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=1)
@@ -17061,7 +17061,7 @@ class TestQuarantineRecordedBlind:
         self, harness, new_login
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         parked = _dated_creds("new", sign_in=int(new_login))
@@ -17083,7 +17083,7 @@ class TestQuarantineRecordedBlind:
         self, harness
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         parked = _dated_creds("new", sign_in=1)
         harness.switcher._store._write_unclaimed_credential(parked, {
@@ -17116,7 +17116,7 @@ class TestQuarantineRecordedBlind:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         rotated = _dated_creds("new", issued=1)
@@ -17176,7 +17176,7 @@ class TestQuarantineRecordedBlind:
         Move and swap adopt it first, and then write the account list they
         read before. A refresh copies it into the backup on its own."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
+            "2", "b@example.com", _dated_creds("old"), attributed=True
         )
         _bar_blind(harness)
         profile_dir = harness.switcher._session_dir("2", "b@example.com")
