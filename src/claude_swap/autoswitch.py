@@ -1156,6 +1156,41 @@ def dynamic_candidate_order(
     return ordered, (f"expiring window, then {axis}" if front else axis)
 
 
+# The triggers that leave the active whatever a ranking of it would say.
+_ESCAPE_TRIGGERS = (
+    "at-limit", "failover", "weekly-capped", "overloaded", "disabled-active", "active-stale",
+)
+
+
+def dynamic_escape_order(
+    trigger: str,
+    ordered: Sequence[str],
+    headroom: dict[str, float | None],
+    usage: dict[str, dict | str | None],
+    entries: Mapping[str, UsageEntry],
+    bars: dict[str, float],
+    last_active_at: dict,
+    settings: AutoSwitchSettings,
+    now: float,
+    *,
+    current: str | None,
+    expiring: list[str],
+) -> tuple[list[str], str | None]:
+    """The accounts an escape admitted (``ordered``) in the order a `proactive` move
+    takes them (`dynamic_candidate_order`), those it would not take last, in the order
+    given; with what that sorted on. ``expiring`` is the walk over the accounts that
+    stay. `at-limit` keeps its own order (the window that blocked, who returns first)
+    behind the primary, which the next tick would move to anyway, and names no axis."""
+    if trigger == "at-limit":
+        front = [n for n in expiring if n in ordered]
+        return [*front, *(n for n in ordered if n not in front)], None
+    front, axis = dynamic_candidate_order(
+        ordered, headroom, usage, entries, bars, last_active_at, settings, now,
+        current=current, expiring=expiring,
+    )
+    return [*front, *(n for n in ordered if n not in front)], axis
+
+
 def _blackout_retry_admission_bar(
     floor_headroom: dict[str, float | None],
     current: str,
@@ -5323,6 +5358,16 @@ class AutoSwitchEngine:
                 entries=entries,
                 thresholds=thresholds,
             )
+            if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS:
+                # The primary of the accounts that stay: the active is being left.
+                rest = {n: value for n, value in usage.items() if n != current}
+                ordered, _ = dynamic_escape_order(
+                    trigger, ordered, headroom, usage, entries, self._bars, last_active_at,
+                    settings, decided_now, current=current,
+                    expiring=[n for n, _, _ in _walk_on(
+                        entries, rest, healthy_peers, decided_now, self._axis
+                    )],
+                )
 
         if trigger == "active-stale" and not ordered:
             # Every peer spent: wait for the earliest reset as an exhausted

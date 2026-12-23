@@ -25734,6 +25734,64 @@ class TestThePrimaryInAFleetWideModelBlackout:
         assert h.active_number() == 2
 
 
+class TestAnEscapeLandsWhereTheNextMoveWouldGo:
+    """1 is left by force. 2 resets first and has 4 points of 5h room, 3 is nearly
+    unused and resets next, 4 is untouched and reports no reset. `dynamic` lands
+    on 3, the primary of those that stay, not on 2 to move again."""
+
+    @staticmethod
+    def _leave(h, trigger: str) -> int:
+        entries = {
+            n: _entry_for(v, h.clock.now)
+            for n, v in {
+                "1": _xw(h, 100.0 if trigger == "at-limit" else 20.0, 60.0, 6 * _D),
+                "2": _xw(h, 96.0, 40.0, 3 * _D),
+                "3": _xw(h, 5.0, 10.0, 5 * _D),
+                "4": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+            }.items()
+        }
+        if trigger == "weekly-capped":
+            h.switcher.set_account_weekly_cap("1", 60)
+        elif trigger == "disabled-active":
+            h.switcher.set_account_disabled("1", True)
+        elif trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(entries["1"].last_good, h.clock.now)
+            h.engine._unhealthy_ticks, h.engine._health_account = 5, "1"
+        elif trigger == "failover":
+            entries["1"] = UsageEntry(consecutive_failures=9, last_error="timeout")
+            h.engine._unhealthy_ticks, h.engine._health_account = 5, "1"
+        burst = None
+        if trigger == "overloaded":
+            h.engine._message_trace_key, h.engine._message_trace_offset = (None, "1"), 1
+            burst = (5, 5, 9)
+        with patch.object(autoswitch, "_trace_path", return_value=None), patch.object(
+            autoswitch, "_message_error_burst", return_value=burst
+        ):
+            assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert _xw_switch(h).trigger == trigger
+        return h.active_number()
+
+    @pytest.mark.parametrize("trigger", [
+        "at-limit", "failover", "weekly-capped", "overloaded", "disabled-active",
+        "active-stale",
+    ])
+    def test_dynamic_lands_on_the_primary_of_those_that_stay(self, temp_home, trigger):
+        h = _xw_harness(temp_home)
+        assert self._leave(h, trigger) == 3
+
+    @pytest.mark.parametrize(("strategy", "trigger", "lands"), [
+        ("best", "at-limit", 4), ("best", "failover", 4),
+        ("consume-first", "at-limit", 3), ("consume-first", "failover", 3),
+    ])
+    def test_the_other_strategies_keep_their_own_order(
+        self, temp_home, strategy, trigger, lands
+    ):
+        h = _xw_harness(temp_home)
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+        assert self._leave(h, trigger) == lands
+
+
 class TestATickDoesNotUndoASwitchMadeWhileItRan:
     """1 is active and 2 is the tick's choice; the user switches to 3 while the tick
     reads usage."""

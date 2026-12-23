@@ -26,6 +26,7 @@ from claude_swap import oauth, printer, usage_store
 from claude_swap.autoswitch import (
     CONSUME_FIRST_STRATEGIES,
     STATE_FILENAME,
+    _ESCAPE_TRIGGERS,
     ThresholdMap,
     _about_to_wall,
     _active_reading_blind,
@@ -43,6 +44,7 @@ from claude_swap.autoswitch import (
     _read_state_file,
     _seven_day_reset_ts,
     dynamic_candidate_order,
+    dynamic_escape_order,
     dynamic_expiring_walk,
     empty_pass_refusal,
     no_peer_refusal,
@@ -567,6 +569,14 @@ def rank_switch_candidates(
         )
         if not dropped:   # the tick keeps the FIRST pass's readings when its 5h/7d retry empties too (`_rank_candidates`), so the retry's never replace them
             last_pass.update(any_known=any_known, active_reset_ts=reset_ts, waiting_for_recovery=waiting)
+        if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS and ordered:
+            rest = {n: value for n, value in usage.items() if n != active_number}
+            ordered, escape_axis = dynamic_escape_order(
+                trigger, ordered, headroom, usage, entries, bars, last, settings, now,
+                current=active_number,
+                expiring=[n for n, _, _ in _walk(rest, _headroom_by_account(rest, models))],
+            )
+            rank_axis = escape_axis or rank_axis
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
@@ -588,14 +598,14 @@ def rank_switch_candidates(
         models = ()  # as the tick's `_axis`
         model_headroom = _headroom_by_account(usage, ())
     by_hand = _newest_switch(state) == (active_number, "manual")
-    walk = (
-        dynamic_expiring_walk(
-            active_number, healthy_peers, usage, model_headroom, bars, policies,
+
+    def _walk(values: dict, headroom: dict) -> list:
+        return dynamic_expiring_walk(
+            active_number, healthy_peers, values, headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,
         )
-        if settings.strategy == "dynamic"
-        else []
-    )
+
+    walk = _walk(usage, model_headroom) if settings.strategy == "dynamic" else []
     expiring = [n for n, _, _ in walk]
     active_headroom = _dynamic_active_headroom(
         settings, models, usage, active_number, model_headroom.get(active_number),

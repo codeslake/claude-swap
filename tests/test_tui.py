@@ -10136,3 +10136,25 @@ async def test_the_engine_log_says_why_a_hand_switch_holds(temp_home, tmp_path, 
         )
         assert "you switched here by hand" in shown, shown
         assert "pts to 99%" in shown, shown
+
+
+@pytest.mark.parametrize("trigger", ["at-limit", "disabled-active"])
+def test_dynamic_panel_lists_first_where_an_escape_lands(temp_home, trigger):
+    """1 is left by force: 2 resets first with 4 points of 5h room, 3 resets next
+    and is nearly unused. The panel leads with 3, as the tick lands."""
+    from tests.test_autoswitch import _xw, _xw_harness
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    if trigger == "disabled-active":
+        h.switcher.set_account_disabled("1", True)
+    fleet = {
+        "1": _xw(h, 100.0 if trigger == "at-limit" else 20.0, 60.0, 6 * 86400),
+        "2": _xw(h, 96.0, 40.0, 3 * 86400),
+        "3": _xw(h, 5.0, 10.0, 5 * 86400),
+        "4": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+    }
+    ordered, _key, shown, _unmodeled = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (shown, ordered[0], h.active_number()) == (trigger, "3", 3)
+
