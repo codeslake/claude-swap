@@ -3318,7 +3318,7 @@ class TestPanelOrderIsTheEnginesOrder:
 
     @staticmethod
     def _tick_and_panel(
-        temp_home, fleet, *, tiers=None, caps=None, now=None, state=None, **kw
+        temp_home, fleet, *, tiers=None, caps=None, now=None, state=None, moved=True, **kw
     ):
         """Tick the real engine on ``fleet`` (account 1 active); return the
         account it switched to, the panel's ordered list and its rendered text
@@ -3326,7 +3326,7 @@ class TestPanelOrderIsTheEnginesOrder:
         moves the engine's clock off its fake epoch, for a fleet whose resets
         are read against the wall clock. ``state`` is the engine's state file as
         the tick reads it (``lastActiveAt``, the stay tracker); the panel reads
-        the same ``lastActiveAt``."""
+        the same ``lastActiveAt``. ``moved=False``: the tick holds account 1."""
         from claude_swap.autoswitch import TickOutcome
         from tests.test_autoswitch import EngineHarness
 
@@ -3346,7 +3346,9 @@ class TestPanelOrderIsTheEnginesOrder:
                 json.dumps({"schemaVersion": 1, **state})
             )
         last_active_at = (state or {}).get("lastActiveAt")
-        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.tick_with_usage(fleet) is (
+            TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION
+        )
         snap = AccountsSnapshot(
             accounts=[
                 make_account(
@@ -3830,11 +3832,9 @@ class TestPanelOrderIsTheEnginesOrder:
         assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
     def test_a_walled_active_lists_the_accounts_in_the_order_it_escapes_by(self, temp_home):
-        """Active 1 is walled on Fable (100%) while its 5h/7d read healthy, and
-        every peer is Fable-walled too. The walled escape takes whichever
-        recovers soonest (3, back in 1h) over the roomier 2 (back in 5h), which
-        the step's most-room key would list first; and an expiring window does
-        not pull the list, as it does not pull the tick."""
+        """Every account is full on Fable, so the tick and the list read 5h/7d:
+        1 has 5 points left and is worked on, and the list is the rotation's,
+        most room first (2), not the walled escape's soonest recovery (3)."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 0.0},
@@ -3845,18 +3845,17 @@ class TestPanelOrderIsTheEnginesOrder:
         engine_pick, ordered, rendered = self._tick_and_panel(
             temp_home, {"1": u(95.0, 4 * 3600), "2": u(40.0, 5 * 3600), "3": u(70.0, 3600)},
             strategy="dynamic", threshold=90.0, model="Fable", cooldown_seconds=0.0,
-            now=time.time(),
+            now=time.time(), moved=False,
         )
-        assert engine_pick == "3"
-        assert ordered == ["3", "2"], ordered
-        assert f"Next best ({ESCAPE_KEY})" in rendered, rendered
+        assert engine_pick == "1"
+        assert ordered == ["2", "3"], ordered
+        assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
     def test_a_walled_active_with_no_escape_lists_the_rotation_order(self, temp_home):
-        """Active 1 is walled on Fable but its own 5h/7d room (80) clears the
-        cold cost, so there is no blackout to escape: the escape admits nobody
-        and the tick rotates by the step, most room first. 3 (80 room, back in
-        5h) goes ahead of 2 (60, back in 1h), which the escape would list first;
-        the header is the rotation's."""
+        """Every account is full on Fable, so 1, with 80 points on 5h/7d, is a
+        healthy active like any other: no escape, and no rotation before the
+        step. The list is the rotation's, most room first: 3 (90, back in 5h)
+        goes ahead of 2 (60, back in 1h), which the escape would list first."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 20.0},
@@ -3875,8 +3874,9 @@ class TestPanelOrderIsTheEnginesOrder:
                     "ran": True,
                 },
             },
+            moved=False,
         )
-        assert engine_pick == "3"
+        assert engine_pick == "1"
         assert ordered == ["3", "2"], ordered
         assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
@@ -9890,6 +9890,82 @@ def _entries(h, fleet) -> dict:
     }
 
 
+@pytest.mark.parametrize("case", [
+    "full", "a-peer-at-98", "the-active-at-98", "a-peer-at-96", "a-peer-at-93",
+    "disabled", "capped", "quarantined",
+])
+def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
+    temp_home, case
+):
+    """The panel prices the primary as the tick does, and still lists the rest
+    behind it. A peer ends a blackout with over six points of room on the model; an
+    account no switch may land on ends none, however open its model window."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    lands, over = 2, {}
+    if case == "a-peer-at-98":
+        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=98.0)}
+    elif case == "the-active-at-98":
+        over = {"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=98.0)}
+    elif case == "a-peer-at-96":
+        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)}
+    elif case == "a-peer-at-93":
+        lands, over = 3, {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=93.0)}
+    elif case != "full":
+        over = {"4": _xw_fable(h, 10.0, 60.0, 4 * 86400, fable=5.0)}
+    if case == "disabled":
+        h.switcher.set_account_disabled("4", True)
+    elif case == "capped":
+        h.switcher.set_account_weekly_cap("4", 50)
+    elif case == "quarantined":
+        h.engine._quarantine("4", "acct4@example.invalid", "invalid_grant")
+    fleet = _blackout_fleet(h, **over)
+    ordered, key, *_ = _panel_of(h, _entries(h, fleet))
+    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+    assert h.active_number() == lands
+    assert ordered[0] == str(lands)
+    assert key.startswith("expiring window, then ") is (lands == 2)
+
+
+def test_dynamic_panel_reads_the_active_on_5h_and_7d_through_a_dip(temp_home):
+    """2, full on the model, is active and 1 reads 96 under a line of 97: still a
+    blackout, so the panel's trigger is the tick's healthy one, not `at-limit`."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable", threshold=97.0)
+    h.clock.now = time.time()
+    h.make_live("acct2@example.invalid", 2)
+    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=96.0)})
+    fleet["3"] = fleet["4"]
+    _ordered, _key, trigger, unmodeled = _panel_of(h, _entries(h, fleet), active="2")
+    assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+    assert (trigger, unmodeled) == ("dynamic-healthy", False)
+
+
+def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_home):
+    from tests.test_autoswitch import (
+        TestActiveStaleLanding, _left_blind_state, _xw_fable, _xw_harness,
+    )
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    _left_blind_state(h, left=2, landed_on=1)
+    fleet = _blackout_fleet(h, **{
+        "2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=50.0),
+        "3": _xw_fable(h, 10.0, 10.0, 3 * 86400),
+    })
+    entries = _entries(h, fleet)
+    entries["2"] = TestActiveStaleLanding._blind(fleet["2"], h.clock.now)
+    ordered, key, *_ = _panel_of(h, entries)
+    h.tick_with_entries(entries)
+    assert (h.active_number(), ordered[0]) == (3, "3")
+    assert key.startswith("expiring window, then ")
+
+
 def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):
     """3, chosen by hand, is judged on its frozen 95% on 7d, not the full model window."""
     from tests.test_autoswitch import TestActiveStaleLanding, _xw_fable, _xw_harness
@@ -9926,6 +10002,36 @@ def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackou
     assert trigger == "dynamic-healthy"
     assert ordered
     assert key == "7d reset within 24h, then most room"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_engine):
+    """Fable is full or nearly so everywhere (3 has 4 points): the screen lists the
+    account resetting first, 2, under the expiring-window header."""
+    import json
+    from types import SimpleNamespace
+
+    from textual.widgets import Static
+
+    from tests.test_autoswitch import _xw_fable
+
+    h = SimpleNamespace(clock=SimpleNamespace(now=time.time()))
+    fleet = _blackout_fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)})
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1, "autoswitch": {"model": "Fable", "strategy": "dynamic"},
+    }))
+    accounts = [
+        make_account(int(n), active=n == "1", entry=e)
+        for n, e in _entries(h, fleet).items()
+    ]
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        header, first, *_ = app.screen.query_one("#candidates", Static).render().plain.split("\n")
+    assert header.startswith("Next best (expiring window, then "), header
+    assert "user2@example.com" in first, first
 
 
 @pytest.mark.asyncio

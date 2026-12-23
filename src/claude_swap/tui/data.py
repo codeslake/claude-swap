@@ -37,6 +37,7 @@ from claude_swap.autoswitch import (
     _dynamic_active_headroom,
     _headroom_by_account,
     _healthy_peers,
+    _model_blackout,
     _model_window_binds_everywhere,
     _newest_switch,
     _read_state_file,
@@ -494,8 +495,8 @@ def rank_switch_candidates(
         with less headroom than a cold one can never clear against an about-to-wall
         active. `last_active_at` comes from the caller (`read_engine_state`, the
         state file the engine writes `lastActiveAt` to on every switch): an unmeasured
-        candidate reads cold, as in the engine. `expiring` is priced on the
-        model-gated headroom (a hand-chosen active read widened,
+        candidate reads cold, as in the engine. `expiring` is priced on the tick's
+        model windows, none in a model blackout (a hand-chosen active read widened,
         `dynamic_expiring_walk`), as the tick prices it, also on the unmodeled retry
         (`dropped`, whose cold floor is a tick-only admission and is not applied
         here). The active's own never-widened reading, or the widened one for an
@@ -569,7 +570,7 @@ def rank_switch_candidates(
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
-    # The primary the engine would walk to, priced on the model-gated headroom (a
+    # The primary the engine would walk to, priced on the tick's model windows (a
     # hand-chosen active read widened, `dynamic_expiring_walk`) as the tick prices
     # it, also on the unmodeled retry (`dropped`); it is the wall of the active when
     # it is the active (`_departure_wall`).
@@ -577,6 +578,15 @@ def rank_switch_candidates(
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
     healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates, now)
+    active_disabled = next(
+        (acc.disabled for acc in snap.accounts if acc.number == active_number), False
+    )
+    must_leave = active_disabled or _capped(active_number) is not None
+    if settings.strategy == "dynamic" and _model_blackout(
+        usage, None if must_leave else active_number, healthy_peers, models, bars
+    ):
+        models = ()  # as the tick's `_axis`
+        model_headroom = _headroom_by_account(usage, ())
     by_hand = _newest_switch(state) == (active_number, "manual")
     walk = (
         dynamic_expiring_walk(
@@ -587,9 +597,6 @@ def rank_switch_candidates(
         else []
     )
     expiring = [n for n, _, _ in walk]
-    active_disabled = next(
-        (acc.disabled for acc in snap.accounts if acc.number == active_number), False
-    )
     active_headroom = _dynamic_active_headroom(
         settings, models, usage, active_number, model_headroom.get(active_number),
         bars,

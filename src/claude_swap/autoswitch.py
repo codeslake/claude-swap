@@ -2557,6 +2557,34 @@ def _model_window_binds_everywhere(
     return saw_model_only_wall
 
 
+def _model_blackout(
+    usage: Mapping[str, dict | str | None],
+    current: str | None,
+    peers: Sequence[str],
+    models: tuple[str, ...],
+    bars: Mapping[str, float],
+) -> bool:
+    """Whether the ``models`` windows leave `dynamic` nobody to work on, so that the
+    tick decides as if no model were set.
+
+    ``peers`` are the accounts a switch may land on now (`_healthy_peers`), ``current``
+    is None for an active that must be left (disabled, over its weekly cap). None has
+    more room than its own wall with the models counted, a peer by more than
+    ``SPENT_HEADROOM_PCT``: a reading dips by a point, and a peer that just left its
+    wall must not end this. No reading is no room. Somebody must also have more room
+    without the models, or the full windows are the 5h or 7d ones."""
+    if not models:
+        return False
+    gated = _headroom_by_account(
+        {n: usage.get(n) for n in (current, *peers) if n is not None}, models
+    )
+    plain = _headroom_by_account({n: usage.get(n) for n in gated}, ())
+    return all(
+        (room or 0.0) <= _wall_headroom(bars.get(n)) + (n != current) * SPENT_HEADROOM_PCT
+        for n, room in gated.items()
+    ) and any((plain[n] or 0.0) > (room or 0.0) for n, room in gated.items())
+
+
 def record_manual_switch(
     switcher: ClaudeAccountSwitcher,
     source: str,
@@ -3207,6 +3235,13 @@ class AutoSwitchEngine:
         )
 
     # -- state file ---------------------------------------------------------
+
+    _blackout = False  # this tick's `_model_blackout`
+
+    @property
+    def _axis(self) -> tuple[str, ...]:
+        """The model windows this tick decides on: none in a model blackout."""
+        return () if self._blackout else self._models
 
     def _state_lock(self) -> FileLock:
         return FileLock(self.state_path.parent / STATE_LOCK_FILENAME)
@@ -3889,6 +3924,7 @@ class AutoSwitchEngine:
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
+        self._blackout = False
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         self._settle_wait_until = None
@@ -4117,20 +4153,21 @@ class AutoSwitchEngine:
         burn_record = state.get("burn")
         by_hand = _newest_switch(state) == (current, "manual")
 
-        def _walk_on(entries, usage, peers, now):
+        def _walk_on(entries, usage, peers, now, models):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
-                current, peers, usage, _headroom_by_account(usage, self._models),
+                current, peers, usage, _headroom_by_account(usage, models),
                 self._bars, policies, entries, last_active_at, settings, now,
                 _burn_rate(burn_record, now), by_hand,
             )
 
         def _plan_on(entries, usage, oauth_candidates, now):
-            """(healthy_peers, walk, wall): the peers a healthy active's own moves
-            may name (`_healthy_peers`: a rotation, an expiring window or the
+            """(healthy_peers, blackout, walk, wall): the peers a healthy active's own
+            moves may name (`_healthy_peers`: a rotation, an expiring window or the
             walled escape does not return to the account left under `active-stale`
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
-            rule), the primary's walk over them, and the wall the active leaves at.
+            rule), whether the models leave nobody to work on (`_model_blackout`),
+            the primary's walk over them, and the wall the active leaves at.
             The primary (`_expiring_walk`) is spent to `PRIMARY_WALL_PCT` and the
             wall is that while it is the active, so the classification below
             leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
@@ -4138,11 +4175,21 @@ class AutoSwitchEngine:
             healthy_peers = _healthy_peers(
                 settings, state, entries, current, oauth_candidates, now, self._overload_backoff
             )
-            walk: _WalkRows = []
+            blackout, walk = False, []
             if settings.strategy == "dynamic":
-                walk = _walk_on(entries, usage, healthy_peers, now)
+                must_leave = (
+                    _capped(current, usage) is not None
+                    or self.switcher.is_account_disabled(current)
+                )
+                blackout = _model_blackout(
+                    usage, None if must_leave else current, healthy_peers,
+                    self._models, self._bars,
+                )
+                walk = _walk_on(
+                    entries, usage, healthy_peers, now, () if blackout else self._models
+                )
             wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
-            return healthy_peers, walk, wall
+            return healthy_peers, blackout, walk, wall
 
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
@@ -4160,7 +4207,7 @@ class AutoSwitchEngine:
             overloaded=is_overloaded,
             departure_wall=lambda entries, usage, now: _plan_on(
                 entries, usage, _peers_on(usage)[3], now
-            )[2],
+            )[3],
         )
         # The collect pass above can itself settle a login restore
         # (`_resync_rotated_backup`'s no-drift return) mid-pass -- if the
@@ -4193,7 +4240,7 @@ class AutoSwitchEngine:
         now = self.clock() if settings.strategy == "dynamic" else None
         if now is not None and not self.dry_run:
             burn_record = self._track_burn(burn_record, usage, entries, now)
-        healthy_peers, walk, self._active_wall = _plan_on(
+        healthy_peers, self._blackout, walk, self._active_wall = _plan_on(
             entries, usage, oauth_candidates, now
         )
         expiring = [n for n, _, _ in walk]
@@ -4257,6 +4304,8 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         active_capped = _capped(current, usage)
+        # From here on a model blackout reads as a fleet with no model set (`_axis`).
+        headroom = _headroom_by_account(usage, self._axis)
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         # THE ACTUAL (never-widened) MODEL-GATED READING, kept alongside the
@@ -4268,7 +4317,7 @@ class AutoSwitchEngine:
         # nothing wrong with sitting here", which is what the escape needs.
         raw_active_headroom = active_headroom
         # THE MODEL BASIS, RE-PICKED EACH TICK (dynamic only). `headroom` is
-        # always model-gated (folds `self._models` in), so a pinned model's
+        # model-gated (folds `self._axis` in), so a pinned model's
         # own window can read the ACTIVE as blocked while its 5h/7d have
         # real room — the mirror image of "a model window is not a
         # blackout" for candidates, applied to the account we are sitting
@@ -4282,7 +4331,7 @@ class AutoSwitchEngine:
         # below re-derives `active_headroom` from a fresh `headroom` too —
         # calling the same helper there is what keeps them on one axis.
         active_headroom = _dynamic_active_headroom(
-            settings, self._models, usage, current, active_headroom, thresholds
+            settings, self._axis, usage, current, active_headroom, thresholds
         )
         # Whether the active is at its wall, for a healthy tick's own moves and for
         # a blind active alike. One the user switched to is read widened: where the
@@ -4496,7 +4545,7 @@ class AutoSwitchEngine:
             # spent on 5h/7d is left to the ranking's "at its limit" refusal, so an
             # exhausted fleet is still reported as one (read unmodeled: `dynamic`'s
             # model retry ranks on that axis). The veto reads both axes: a header probe
-            # with no window for the model is unknown on `self._models`, not on `()`.
+            # with no window for the model is unknown on `self._axis`, not on `()`.
             own_bars = {n: self._bars.get(n, bar) for n in eligible}
             spent = {
                 n for n, h in _headroom_by_account(usage, ()).items()
@@ -4627,7 +4676,8 @@ class AutoSwitchEngine:
 
         # A healthy active that is not the primary yields to it. A `walled` one leaves
         # by the walled escape below, which prices the landing and breaks ties by
-        # warmth; a hand-chosen one is not walled by a model window full everywhere.
+        # warmth. In a model blackout (`_model_blackout`) no active is walled by a
+        # model window, nor is a hand-chosen one by a model window full everywhere.
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
         # The active is itself the primary: it is spent to its wall.
@@ -4644,9 +4694,9 @@ class AutoSwitchEngine:
             model_window_dropped = False
             if (
                 not dynamic_ordered
-                and self._models
+                and self._axis
                 and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
+                    usage, self._axis, settings.threshold,
                     settings.weekly_threshold, thresholds,
                 )
             ):
@@ -4738,7 +4788,7 @@ class AutoSwitchEngine:
                 dynamic_ordered += ahead
                 peers = [n for n in healthy_peers if n not in dynamic_ordered]
                 ahead = _expiring_ahead(
-                    [n for n, _, _ in _walk_on(entries, usage, peers, now)],
+                    [n for n, _, _ in _walk_on(entries, usage, peers, now, self._axis)],
                     current, walled,
                 )
         elif by_hand and healthy and not walled:
@@ -4767,9 +4817,9 @@ class AutoSwitchEngine:
             if (
                 not warm_ordered
                 and not cold_ordered
-                and self._models
+                and self._axis
                 and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
+                    usage, self._axis, settings.threshold,
                     settings.weekly_threshold, thresholds,
                 )
             ):
@@ -4860,7 +4910,7 @@ class AutoSwitchEngine:
             # Warm pays no re-write cost, so its floor stays the bare,
             # unchanged `>=`.
             cold_set = set(cold_ordered)
-            axis_models = () if model_window_dropped else self._models
+            axis_models = () if model_window_dropped else self._axis
 
             def _clears_the_landing_floor(n):
                 return _clears_landing_floor(
@@ -4916,7 +4966,7 @@ class AutoSwitchEngine:
                         warm_ordered, cold_ordered, floor_headroom, current, _cold_cost,
                         dropped=model_window_dropped,
                     ),
-                    usage, self._models, thresholds, settings, last_active_at, now,
+                    usage, self._axis, thresholds, settings, last_active_at, now,
                 )
             if escapees:
                 if self._in_cooldown(state):
@@ -4952,9 +5002,9 @@ class AutoSwitchEngine:
                         _numeric_probe_cooldown(state.get("probeCooldown")), now,
                         settings.threshold, settings.weekly_threshold, thresholds,
                     )
-                    if self._models
+                    if self._axis
                     and _model_window_binds_everywhere(
-                        usage, self._models, settings.threshold,
+                        usage, self._axis, settings.threshold,
                         settings.weekly_threshold, thresholds,
                     )
                     else None
@@ -5149,7 +5199,7 @@ class AutoSwitchEngine:
                 )
                 # `dynamic` only, as in `_rank_candidates`: the blind active
                 # is judged on 5h/7d, so a model window is no blackout here.
-                if not landings and self._models and settings.strategy == "dynamic":
+                if not landings and self._axis and settings.strategy == "dynamic":
                     landings = self._rank_verified_landings(
                         headroom=_headroom_by_account(kw["usage"], ()),
                         models=(), **landing,
@@ -5173,7 +5223,7 @@ class AutoSwitchEngine:
                         current=current, active_enabled=active_in_rotation,
                         settings=settings, now=kw["now"], thresholds=thresholds,
                         policies=policies, overload_backoff=backoff,
-                        models=self._models,
+                        models=self._axis,
                     )
 
                 ranked = rank_priority(overload_backoff)
@@ -5242,7 +5292,7 @@ class AutoSwitchEngine:
                     n for n in oauth_candidates
                     if not _parked_exhausted(
                         entries.get(n), usage.get(n),
-                        () if settings.strategy == "dynamic" else self._models,
+                        () if settings.strategy == "dynamic" else self._axis,
                         self.clock(),
                     )
                 }
@@ -5263,7 +5313,7 @@ class AutoSwitchEngine:
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
             }
-            headroom = _headroom_by_account(usage, self._models)
+            headroom = _headroom_by_account(usage, self._axis)
             active_headroom = headroom.get(current)
             oauth_candidates = _after_refetch(oauth_candidates, usage)
 
@@ -5343,9 +5393,9 @@ class AutoSwitchEngine:
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
             }
-            headroom = _headroom_by_account(usage, self._models)
+            headroom = _headroom_by_account(usage, self._axis)
             active_headroom = _dynamic_active_headroom(
-                settings, self._models, usage, current, headroom.get(current),
+                settings, self._axis, usage, current, headroom.get(current),
                 thresholds,
             )
             decided_now = self.clock()
@@ -5370,7 +5420,7 @@ class AutoSwitchEngine:
             and active_in_rotation
             and self._priority_ready(
                 usage.get(current), headroom.get(current), settings,
-                thresholds[current], self._models,
+                thresholds[current], self._axis,
             )
         )
         if (
@@ -5613,7 +5663,7 @@ class AutoSwitchEngine:
             active_headroom,
             _binding_recovery_ts(
                 usage.get(current),
-                self._models,
+                self._axis,
                 decided_now,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
@@ -6195,7 +6245,7 @@ class AutoSwitchEngine:
                 return True
             peer_recovery_ts = _binding_recovery_ts(
                 usage.get(barred),
-                self._models,
+                self._axis,
                 now,
                 threshold=thresholds[barred],
                 weekly_threshold=settings.weekly_threshold,
@@ -6203,7 +6253,7 @@ class AutoSwitchEngine:
             )
             active_recovery_ts = _binding_recovery_ts(
                 usage.get(current),
-                self._models,
+                self._axis,
                 now,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
@@ -6298,7 +6348,7 @@ class AutoSwitchEngine:
         )
         if active_at_threshold:
             room = _room_at(
-                usage.get(barred), settings, self._models, thresholds[barred]
+                usage.get(barred), settings, self._axis, thresholds[barred]
             )
             if room is not None and room >= settings.hysteresis_pct:
                 return True
@@ -6328,7 +6378,7 @@ class AutoSwitchEngine:
         return (
             _binding_recovery_ts(
                 usage.get(barred),
-                self._models,
+                self._axis,
                 now,
                 threshold=thresholds[barred],
                 weekly_threshold=settings.weekly_threshold,
@@ -6549,7 +6599,7 @@ class AutoSwitchEngine:
         "probe" for the decision log; nobody else needs it.
 
         A MODEL WINDOW IS NOT A BLACKOUT — ONLY where it binds everywhere.
-        ``self._models`` folds a pinned model's scoped window into every
+        ``self._axis`` folds a pinned model's scoped window into every
         headroom read, so a candidate whose ONLY over-bar window is that
         model is dropped as an unhealthy landing exactly like one that is
         genuinely spent on 5h/7d. When every candidate AND the active
@@ -6597,7 +6647,7 @@ class AutoSwitchEngine:
         # `dynamic`'s primary pass.
         probe_out: dict = {}
         ordered, any_known, active_reset_ts, waiting, _axis = self._rank_candidates_pass(
-            models=self._models, headroom=headroom, active_headroom=headroom.get(current),
+            models=self._axis, headroom=headroom, active_headroom=headroom.get(current),
             probe_out=probe_out, **kw
         )
         probe_num = probe_out.get("probe_num")
@@ -6605,16 +6655,16 @@ class AutoSwitchEngine:
             self._last_probe_num = probe_num
             return ordered, any_known, active_reset_ts, waiting
         result = (ordered, any_known, active_reset_ts, waiting)
-        # `dynamic` ONLY. Any strategy with `self._models` set whose
+        # `dynamic` ONLY. Any strategy with `self._axis` set whose
         # model-gated pass empties re-ranked on 5h/7d alone and could move
         # there — including `best`/`consume-first`, which must never
         # re-target off a plain model-gated exhaustion the owner has not
         # asked either of them to look past.
         if (
             not ordered
-            and self._models
+            and self._axis
             and _model_window_binds_everywhere(
-                usage, self._models, settings.threshold,
+                usage, self._axis, settings.threshold,
                 settings.weekly_threshold, thresholds,
             )
         ):
@@ -7994,7 +8044,7 @@ class AutoSwitchEngine:
     ) -> BindingWindow | None:
         """The window binding this account under the tick's lines (see
         ``_binding_at``), or None when it reports no window. Reads
-        ``models`` (default ``self._models``) and the ``settings`` it is
+        ``models`` (default ``self._axis``) and the ``settings`` it is
         handed, never ``self.settings``: a tick snapshots its settings once,
         and the ranking helpers are exercised directly on bare engines. A
         caller ranking on another window set (dynamic's 5h/7d retry) passes
@@ -8006,7 +8056,7 @@ class AutoSwitchEngine:
         return _binding_at(
             value,
             settings,
-            self._models if models is None else models,
+            self._axis if models is None else models,
             settings.threshold if threshold is None else threshold,
         )
 
@@ -8034,14 +8084,14 @@ class AutoSwitchEngine:
         lines (see ``lines.line_room``), or None when it reports no window.
         Same inputs as ``_binding``."""
         return _room_at(
-            value, settings, self._models if models is None else models, line
+            value, settings, self._axis if models is None else models, line
         )
 
     def _in_cooldown(self, state: dict) -> bool:
         """Time-gate a rapid re-switch.
 
         A model-headroom-based exemption lived here briefly:
-        exempt a WALLED active (``h <= 0`` on ``self._models``) from the
+        exempt a WALLED active (``h <= 0`` on ``self._axis``) from the
         full ``cooldown_seconds``. Reverted — `h <= 0` on that axis is the
         same predicate that already classifies `at-limit`
         (`_classify_dynamic_trigger`), and `at-limit` is not in
@@ -8255,12 +8305,12 @@ class AutoSwitchEngine:
             capped = weekly_capped(cap, value) is not None
             blocked = [
                 resets_at
-                for _, pct, resets_at in oauth.relevant_windows(value, self._models)
+                for _, pct, resets_at in oauth.relevant_windows(value, self._axis)
                 if pct >= 100.0
             ]
             if not blocked and not capped:
                 continue  # not exhausted — doesn't gate the blocked state
-            usable_at = _limiting_reset_ts(value, self._models)
+            usable_at = _limiting_reset_ts(value, self._axis)
             if capped:
                 lifts = [
                     _parse_reset_ts(resets_at)

@@ -54,6 +54,8 @@ By default only the account-wide 5h/7d windows drive switching. If you work on o
 
 A setup-token account (`cswap add-token`) has a Fable row only with `usage.fableProbe` on, next to `usage.headerProbe`. Without it, `--model Fable` leaves that account's reading shown but not used for switching.
 
+**Model blackout.** Under `dynamic`, a check reads the 5h and 7d windows alone, as with no `--model`, when the model windows leave nobody to work on: with them counted, the active account is at 97% used or more (its own `cswap threshold` replaces 97) and every account a switch may land on is at 94% or more (3 points under its own threshold), and at least one of these accounts has more room without the model windows. An active account that must be left anyway (disabled, or past its weekly cap) is not asked. In a blackout the 5h and 7d windows hold an account from the same levels as with no model set: the active account is left at 97% used, the primary at 99%.
+
 ## Accounts with no 5-hour window
 
 When the usage API reports no `five_hour` window for an account (verified Ultra accounts have no 5-hour limit), cswap judges it on its 7-day window and any `--model` window alone and shows no 5h row. A setup-token read through the rate-limit headers (`usage.headerProbe`) is judged the same way when its response carries no 5-hour headers at all; a 5-hour header without a usable utilization fails the reading instead.
