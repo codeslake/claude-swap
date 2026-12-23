@@ -16943,7 +16943,7 @@ def _bar_blind(h: EngineHarness) -> None:
     store = h.switcher._store
     real_read = store._read_account_credentials
 
-    def unreadable(account_num, email, failed=None, cached=False):
+    def unreadable(account_num, email, failed=None, cached=False, **_kw):  # the build's reader takes more
         if account_num == "2":
             if failed is not None:
                 failed.append(True)

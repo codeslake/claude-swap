@@ -10277,7 +10277,7 @@ class TestAddAccountSlot:
             data = switcher._get_sequence_data()
             data["accounts"].setdefault(changed, {})[field] = value
             switcher._write_json(switcher.sequence_file, data)
-            edited.update(data)
+            edited.update(switcher._get_sequence_data())  # as the list stores it
             return "y"
 
         with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
@@ -10942,8 +10942,9 @@ class TestAddAfterTheListIsWritten:
         self, temp_home, capsys, failing
     ):
         switcher = _move_onto(temp_home, "another-email")
+        # The mark of the account that moves: it goes where the account goes.
         switcher._usage_store.record(
-            {"2": FetchRecord(error="invalid_grant")}, {"2": ("a@x.com", "")}
+            {"1": FetchRecord(error="invalid_grant")}, {"1": ("a@x.com", "")}
         )
         owner = switcher if failing == "_prune_mappings" else switcher._usage_store
 
@@ -11278,7 +11279,7 @@ class TestOtherWritersOfTheAccountList:
             switcher._write_json(switcher.sequence_file, listed)
         first_run.join(10)
 
-        assert switcher._get_sequence_data() == listed
+        assert switcher._get_sequence_data() == listed | {"highestAccountNumber": 1}
 
     def test_add_updates_the_live_file_once_the_list_names_the_slot(
         self, temp_home

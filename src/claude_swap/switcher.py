@@ -847,6 +847,7 @@ class ClaudeAccountSwitcher:
         # aborts construction. No-op on fresh installs / once recorded.
         from claude_swap.migrations import run_migrations
 
+        self.read_only = read_only
         if not read_only:
             run_migrations(self)
         # Set by `AutoSwitchEngine` (never
@@ -8478,6 +8479,19 @@ class ClaudeAccountSwitcher:
                     listed=(row or {}).get("email") == email,
                 )
             raise
+
+        # Usage rows are keyed by slot. The one that moved takes its row
+        # along, and the displaced account's goes.
+        if migrate_from:
+            self._move_usage_row(migrate_from, num)
+        if leaving:
+            try:
+                keep = set(data["accounts"])
+                if not migrate_from:
+                    keep.discard(num)
+                self._usage_store.prune(keep)
+            except Exception as e:
+                self._logger.warning(f"Usage row prune skipped: {e}")
 
         # The roster no longer names what left, so a file that stays behind is
         # a stale one, never a wrong read.

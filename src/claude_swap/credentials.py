@@ -2439,7 +2439,8 @@ class CredentialStore:
             return value
         if current and _credential_generation(current) >= _credential_generation(value):
             return current
-        if self._in_attribution_read:
+        # A read-only command leaves here too: it saves nothing.
+        if self._in_attribution_read or getattr(self._host, "read_only", False):
             # This read was taken to verify a slot's lineage, not to serve a
             # caller — the converge write below would re-enter the write
             # path that asked for the read. See `_in_attribution_read`.
@@ -2529,24 +2530,6 @@ class CredentialStore:
                     f"Removed account {removed_num}, but could not retire its "
                     f"config record under slot {n}: {e}"
                 )
-
-    def _read_account_credentials_direct(
-        self,
-        account_num: str,
-        email: str,
-        failed: list | None = None,
-        *,
-        cached: bool = False,
-    ) -> str:
-        """Read account credentials from backup. ``""`` when missing.
-
-        Forwards to ``_read_account_credentials_direct``: this name is the
-        one a caller that wants "this slot's own key, and nothing found
-        under any other slot" reaches for.
-        """
-        return self._read_account_credentials_direct(
-            account_num, email, failed, cached=cached
-        )
 
     def _read_account_credentials_direct(
         self,
