@@ -26758,3 +26758,35 @@ class TestADryRunWritesNoLogin:
             h.switcher.usage_entries_by_account()
 
         assert len(posted) == 1
+
+
+class TestTheIdleHoldEndsForTheCollectorToo:
+    """The active's token stays expired. While it is held no peer is polled; once
+    the hold is over the failover needs readings, so the due peers are polled again."""
+
+    def test_the_failover_after_the_hold_has_a_reading_to_land_on(self, temp_home, monkeypatch):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy="dynamic", interval_seconds=360)
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        fetched: list[tuple[float, str]] = []
+
+        def fetch(info, rejected_fp=None, last_usage=None):
+            num = str(info[0])
+            fetched.append((h.clock.now, num))
+            if num == "1":
+                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return FetchRecord(usage=_usage7(5.0, 10.0, _iso_at(h.clock.now + 5 * 86400)))
+
+        monkeypatch.setattr(h.switcher, "_fetch_account_usage", fetch)
+        h.switcher.usage_entries_by_account()   # every peer read just before the hold
+        fetched.clear()
+        start = h.clock.now
+        for _ in range(12):
+            h.engine.tick()
+            if h.active_number() != 1:
+                break
+            h.clock.advance(360)
+        assert h.active_number() != 1
+        assert [n for at, n in fetched if n != "1" and at - start <= IDLE_HOLD_MAX_S] == []

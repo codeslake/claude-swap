@@ -7565,7 +7565,8 @@ class AutoSwitchEngine:
         so the loop and cron-driven ``--once`` runs schedule identically.
         Backoff (``backoffUntil``) is enforced by the collector even for the
         active account — a Retry-After must never be defeated — and during an
-        idle-hold no candidate is polled at all (slow crawl for everything).
+        idle-hold, for up to ``IDLE_HOLD_MAX_S``, no candidate is polled at all
+        (slow crawl for everything).
         Adapted cadences are persisted by the collector itself after each
         fetch (shared with every other surface), not by the engine.
 
@@ -7666,7 +7667,10 @@ class AutoSwitchEngine:
             )
         ):
             plan.add(current)
-        if self._idle_hold_since is None:
+        if (
+            self._idle_hold_since is None
+            or now - self._idle_hold_since > IDLE_HOLD_MAX_S  # the hold is over: failover needs readings
+        ):
             due = due_candidates(candidates, pre, now)
             if not due:
                 # Disabled accounts are never ranked; one is polled per tick,
