@@ -36,7 +36,7 @@ from claude_swap.json_output import (
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.poll_policy import SERVE_TTL_S
 from claude_swap.settings import AutoSwitchSettings
-from claude_swap.switcher import ClaudeAccountSwitcher, _usage_age_head
+from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 # Loads Textual at collection, so no single case pays for it inside its timing.
 from claude_swap.tui.autoview import AutoScreen
@@ -541,7 +541,6 @@ class TestFormatting:
         assert list(last_good_usage_fields(
             entry.last_good, entry.fetched_at, entry.age_s
         )) == ["lastGoodUsage"]
-        assert _usage_age_head(entry, True) == (None, None)
         sentinel = dataclasses.replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
         assert tui_data.last_seen_note(sentinel) == "last seen 53% used"
 

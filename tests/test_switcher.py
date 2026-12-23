@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import errno
 import json
 import logging
@@ -20,11 +21,14 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from claude_swap import list_view
 from claude_swap import macos_keychain
 from claude_swap import oauth
 from claude_swap import poll_policy
+from claude_swap import printer
 from claude_swap import switcher as switcher_module
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.usage_bars import Palette
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ConfigError,
@@ -16967,6 +16971,32 @@ class TestUsageEntryLinesAge:
     def test_fresh_reading_has_no_age(self):
         lines = _usage_entry_lines(self._entry(30))
         assert len(lines) == 3 and not any("ago" in line for line in lines)
+
+    @pytest.mark.parametrize("bars", [False, True], ids=["plain", "bars"])
+    @pytest.mark.parametrize(
+        ("last_error", "head"),
+        [
+            ("timeout", "last read at an unknown time (timeout)"),
+            (None, "last read at an unknown time"),
+        ],
+        ids=["failed", "no-error"],
+    )
+    def test_reading_with_an_unknown_time_is_headed_as_such(
+        self, monkeypatch, last_error, head, bars
+    ):
+        monkeypatch.setattr(printer, "_colors_enabled", False)
+        # 0 is what the store reads for a time written by a clock since set back,
+        # which makes the age the whole clock.
+        entry = dataclasses.replace(
+            self._entry(30), fetched_at=0.0, age_s=time.time(), last_error=last_error
+        )
+        layout = list_view.BarLayout(
+            palette=Palette.DARK, columns=110, indent=5, threshold=90.0,
+            weekly_threshold=None, label_width=5, tail_width=38,
+        ) if bars else None
+        lines = _usage_entry_lines(entry, layout=layout)
+        assert lines[0] == head
+        assert len(lines) == 4 and not any("ago" in line for line in lines)
 
 
 def _read_safety_copy(switcher, entry_id: str) -> str:

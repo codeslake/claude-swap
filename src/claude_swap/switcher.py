@@ -422,7 +422,8 @@ def _usage_entry_lines(
     waiting for its next scheduled poll carries the age on its last row. One
     whose latest fetch failed, or that is too old to drive a switch decision
     (``UsageEntry.decision_value``), is headed by it instead, with the
-    failure, so no row below reads as current::
+    failure, so no row below reads as current (a reading time of 0 reads as
+    "at an unknown time")::
 
         last read 1d ago (http-429)
         ├ 5h:    ?   reset  Nov 26 03:20
@@ -482,15 +483,20 @@ def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str 
     """``(head, suffix)`` for a measurement old enough to show its age
     (``_usage_entry_lines``): a "last read" head when the reading failed or
     is too old to drive a decision, else an age suffix for the last row.
-    Both None while the reading is current."""
+    Both None while the reading is current. A reading time of 0 is unknown,
+    which is not current, and is worded so."""
     if (
         not has_rows
         or entry.age_s is None
         or entry.age_s <= _USAGE_AGE_NOTE_S
-        or not entry.fetched_at  # None, or 0 for an unknown time
+        or entry.fetched_at is None
     ):
         return None, None
-    age = format_age(int(entry.fetched_at * 1000))
+    age = (
+        format_age(int(entry.fetched_at * 1000))
+        if entry.fetched_at
+        else "at an unknown time"
+    )
     if entry.last_error:
         note = ERROR_NOTES.get(entry.last_error, entry.last_error)
         return f"last read {age} ({note})", None
