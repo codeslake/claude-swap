@@ -16974,21 +16974,23 @@ class TestUsageEntryLinesAge:
 
     @pytest.mark.parametrize("bars", [False, True], ids=["plain", "bars"])
     @pytest.mark.parametrize(
-        ("last_error", "head"),
+        ("fields", "head"),
         [
-            ("timeout", "last read at an unknown time (timeout)"),
-            (None, "last read at an unknown time"),
+            ({"last_error": "timeout"}, "last read at an unknown time (timeout)"),
+            ({}, "last read at an unknown time"),
+            # An account marked at its limit is trusted to decide on at any age.
+            ({"walled": True}, "last read at an unknown time"),
         ],
-        ids=["failed", "no-error"],
+        ids=["failed", "no-error", "walled"],
     )
     def test_reading_with_an_unknown_time_is_headed_as_such(
-        self, monkeypatch, last_error, head, bars
+        self, monkeypatch, fields, head, bars
     ):
         monkeypatch.setattr(printer, "_colors_enabled", False)
         # 0 is what the store reads for a time written by a clock since set back,
         # which makes the age the whole clock.
         entry = dataclasses.replace(
-            self._entry(30), fetched_at=0.0, age_s=time.time(), last_error=last_error
+            self._entry(30), fetched_at=0.0, age_s=time.time(), **fields
         )
         layout = list_view.BarLayout(
             palette=Palette.DARK, columns=110, indent=5, threshold=90.0,
