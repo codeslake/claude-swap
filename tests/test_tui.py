@@ -10179,6 +10179,30 @@ def test_dynamic_panel_lists_first_where_an_escape_lands(temp_home, trigger):
     assert (shown, ordered[0], h.active_number()) == (trigger, "3", 3)
 
 
+def test_dynamic_panel_prices_the_primary_over_those_an_escape_admits(temp_home):
+    """1 is at its limit and every peer has 3 points. 2 resets first and comes back
+    no sooner than 1, so no escape lands there: 3 is the primary that leads, not 4,
+    which comes back before it and resets days later."""
+    from tests.test_autoswitch import _xw, _xw_harness, _xw_stamp
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    _xw_stamp(h, **{"2": 60.0})
+
+    def five_h_in(seconds, value):
+        value["five_hour"]["resets_at"] = _iso_in(seconds)
+        return value
+
+    fleet = {
+        "1": five_h_in(3 * 3600, _xw(h, 100.0, 60.0, 6 * 86400)),
+        "2": five_h_in(4 * 3600, _xw(h, 97.0, 10.0, 3600)),
+        "3": five_h_in(3600, _xw(h, 0.0, 97.0, 2 * 3600)),
+        "4": five_h_in(1800, _xw(h, 97.0, 10.0, 5 * 86400)),
+    }
+    ordered, _key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (trigger, ordered[0], h.active_number()) == ("at-limit", "3", 3)
+
 
 def _next_best_entry(five, seven, days=5, five_h=3, scoped=None, **kw):
     """A reading of ``five`` % on 5h (resetting in ``five_h`` hours) and ``seven`` %

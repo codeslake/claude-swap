@@ -584,7 +584,10 @@ def rank_switch_candidates(
             ordered, escape_axis = dynamic_escape_order(
                 trigger, ordered, headroom, usage, entries, bars, last, settings, now,
                 current=active_number,
-                expiring=[n for n, _, _ in _walk(rest, _headroom_by_account(rest, models))],
+                expiring=[n for n, _, _ in _walk(
+                    [n for n in healthy_peers if n in ordered],
+                    rest, _headroom_by_account(rest, models),
+                )],
             )
             rank_axis = escape_axis or rank_axis
         return ordered, rank_axis
@@ -612,13 +615,13 @@ def rank_switch_candidates(
         model_headroom = _headroom_by_account(usage, ())
     by_hand = _newest_switch(state, now) == (active_number, "manual")
 
-    def _walk(values: dict, headroom: dict) -> list:
+    def _walk(peers: list[str], values: dict, headroom: dict) -> list:
         return dynamic_expiring_walk(
-            active_number, healthy_peers, values, headroom, bars, policies,
+            active_number, peers, values, headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,
         )
 
-    walk = _walk(usage, model_headroom) if settings.strategy == "dynamic" else []
+    walk = _walk(healthy_peers, usage, model_headroom) if settings.strategy == "dynamic" else []
     expiring = [n for n, _, _ in walk]
     active_headroom = _dynamic_active_headroom(
         settings, models, usage, active_number, model_headroom.get(active_number),

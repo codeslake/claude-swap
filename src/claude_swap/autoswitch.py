@@ -5873,13 +5873,15 @@ class AutoSwitchEngine:
                 thresholds=thresholds,
             )
             if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS:
-                # The primary of the accounts that stay: the active is being left.
+                # The primary of those it admitted: one it may not land on would
+                # hide the next, and the active is being left.
                 rest = {n: value for n, value in usage.items() if n != current}
                 ordered, _ = dynamic_escape_order(
                     trigger, ordered, headroom, usage, entries, self._bars, last_active_at,
                     settings, decided_now, current=current,
                     expiring=[n for n, _, _ in _walk_on(
-                        entries, rest, healthy_peers, decided_now, self._axis
+                        entries, rest, [n for n in healthy_peers if n in ordered],
+                        decided_now, self._axis,
                     )],
                 )
 

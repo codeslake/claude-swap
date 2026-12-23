@@ -24838,6 +24838,21 @@ def _xw_spent(h) -> dict:
     return _xw(h, 100.0, 100.0, 6.9 * _D)
 
 
+def test_a_failover_takes_the_next_primary_past_one_it_may_not_land_on(temp_home):
+    """2 resets first but is at a failover's line. 3 resets next and takes the
+    move, not 4, warm and nearly unused."""
+    h = _xw_harness(temp_home, unhealthy_ticks=1)
+    _xw_stamp(h, **{"4": 60.0})
+    usage = {
+        "1": None,
+        "2": _xw(h, 0.0, 97.0, 1 * _D),
+        "3": _xw(h, 10.0, 40.0, 2 * _D),
+        "4": _xw(h, 0.0, 10.0, 5 * _D),
+    }
+    assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+    assert (h.active_number(), _xw_switch(h).trigger) == (3, "failover")
+
+
 class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
     """1 is active and resets in 6 days. An account that resets sooner is the primary
     only when the fleet's measured burn, halved, could not spend what must go by its
