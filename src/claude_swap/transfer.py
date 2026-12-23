@@ -539,7 +539,10 @@ def import_accounts(
                     == row.struck_fingerprint
                 )
             elif (
-                switcher._slot_token_dead(existing_slot, entry["email"])
+                switcher._slot_token_dead(
+                    existing_slot, entry["email"],
+                    is_active=existing_slot == active_now,
+                )
                 and not refresh_token_spent(entry["creds_text"])
             ):
                 # Narrow auto-heal (issue #136): a plain import replaces a
@@ -688,6 +691,8 @@ def import_accounts(
             _eprint(f"Imported {entry['email']} → slot {target_num}")
             imported += 1
 
+    # Asked before the lock: under a pin it can ask the server.
+    active_now = switcher.current_account_number()
     for entry in normalized:
         with FileLock(switcher.lock_file):
             import_entry(entry)

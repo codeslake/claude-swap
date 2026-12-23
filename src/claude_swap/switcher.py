@@ -680,6 +680,8 @@ def _half_written(live: str) -> bool:
         return not isinstance(json.loads(live), dict)
     except ValueError:
         return True
+
+
 #: How long a switch may spend asking the policy question.
 #:
 #: The one caller is `_perform_switch`, AFTER its body has released the locks,
@@ -1868,9 +1870,11 @@ class ClaudeAccountSwitcher:
         )
 
     def _config_naming_slot(
-        self, config: str, account_num: str, email: str
+        self, config: str, account_num: str, email: str,
+        record: dict | None = None,
     ) -> str:
         """`config` with its `oauthAccount` set to the slot's own identity.
+        ``record`` is the row of a slot the list on disk does not name yet.
 
         The inverse of the pin splice, for the moment a live config is
         archived as a slot's backup. Returns the input unchanged on any
@@ -1887,7 +1891,8 @@ class ClaudeAccountSwitcher:
             # and changed nothing. The roster is the index of which slot is
             # whose; the stored config is only a fallback for a slot the
             # roster has not caught up with.
-            row = (self._get_sequence_data() or {}).get(
+            # ``record`` first: the list may not name the slot yet.
+            row = record or (self._get_sequence_data() or {}).get(
                 "accounts", {}).get(str(account_num)) or {}
             slot_email = row.get("email")
             here = data["oauthAccount"]
@@ -4181,7 +4186,7 @@ class ClaudeAccountSwitcher:
                 try:
                     # For the raise alone: an unreadable config defers even
                     # where the ids decide.
-                    self._get_current_account(strict=True)
+                    self._live_identity_matches(email, org_uuid, strict=True)
                     live_is_this_account = (
                         not signed_out
                         and self._live_login_is_slots(
@@ -6468,7 +6473,9 @@ class ClaudeAccountSwitcher:
     def _login_owner_unknown(self, login: str) -> bool:
         """Whether nothing says whose ``login`` is: a grant that carries no
         account ids and that no slot's backup holds."""
-        if oauth.login_account_ids(self._store._without_stripped_ids(login)) or not (
+        if self._login_ids_without_pin_stamp(
+            self._store._without_stripped_ids(login)
+        ) or not (
             oauth.extract_oauth_data(login) or {}
         ).get("refreshToken"):
             return False
@@ -7352,10 +7359,15 @@ class ClaudeAccountSwitcher:
             raise ConfigError("Claude config file not found")
 
         with FileLock(self.lock_file):
-            self._add_account_locked(
+            displaced = self._add_account_locked(
                 slot, alias, identity, current_creds, current_config,
                 config_data.get("oauthAccount", {}), asked, shown,
+                spliced=spliced,
             )
+        # Outside the lock: the pin's clear can ask the server and waits on
+        # the config locks.
+        if displaced:
+            self._clear_pin_if_removed(*displaced)
 
     def _add_account_locked(
         self,
@@ -7367,15 +7379,19 @@ class ClaudeAccountSwitcher:
         oauth_data: dict,
         asked: dict | None,
         shown: dict | None,
-    ) -> None:
+        *,
+        spliced: bool = False,
+    ) -> tuple[str, str] | None:
         """Rest of :meth:`add_account`; the caller holds ``self.lock_file``.
 
         ``identity``, ``current_creds``, ``current_config`` and ``oauth_data``
         are the live login as verified. ``asked`` is the account list the
         ``--slot`` question was asked from; without ``--slot`` it is None and
-        the slot is chosen here.
+        the slot is chosen here. ``spliced`` says that ``identity`` came from
+        the server, the config naming the pin. Returns the (email,
+        organizationUuid) of the account that lost its slot to this one.
         """
-        current_email, current_org_uuid, _ = identity
+        current_email, current_org_uuid, current_account_uuid = identity
 
         # AFTER the reads, because they license those bytes, and under the
         # lock, because a switch can land before it is taken.
@@ -7387,7 +7403,9 @@ class ClaudeAccountSwitcher:
         # a fresh read, never match, and refuse every time instead of only
         # on a race.
         self._reject_credential_drift_since_verify(current_creds)
-        self._reject_identity_drift_since_verify(identity)
+        # Under a splice the config names the pin: nothing to compare with.
+        if not spliced:
+            self._reject_identity_drift_since_verify(identity)
 
         data = self._sequence_data_still_there()
         if slot is not None and shown is not None:
@@ -7421,7 +7439,11 @@ class ClaudeAccountSwitcher:
             self._store._sync_active_credentials_file_to_adopted_login(
                 current_creds, slot=account_num, email=current_email,
             )
-            self._write_account_config(account_num, current_email, current_config)
+            self._write_account_config(
+                account_num, current_email,
+                self._config_naming_slot(
+                    current_config, account_num, current_email),
+            )
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (current_email, current_org_uuid)}
             )
@@ -7531,6 +7553,7 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
+        return displace_slot[1:] if displace_slot else None
 
     def add_account_from_token(
         self,
@@ -7662,9 +7685,12 @@ class ClaudeAccountSwitcher:
                         return
 
         with FileLock(self.lock_file):
-            self._add_token_locked(
+            displaced = self._add_token_locked(
                 credentials, email, slot, is_api_key, asked, shown
             )
+        # Outside the lock, as in ``add_account``.
+        if displaced:
+            self._clear_pin_if_removed(*displaced)
 
     @staticmethod
     def _placeholder_email(slot: int, is_api_key: bool) -> str:
@@ -7679,8 +7705,10 @@ class ClaudeAccountSwitcher:
         is_api_key: bool,
         asked: dict | None,
         shown: dict | None,
-    ) -> None:
-        """Rest of :meth:`add_account_from_token`; the caller holds
+    ) -> tuple[str, str] | None:
+        """Names the account whose slot it took.
+
+        Rest of :meth:`add_account_from_token`; the caller holds
         ``self.lock_file``.
 
         ``asked`` is the account list read for ``--slot``, before any
@@ -7819,6 +7847,8 @@ class ClaudeAccountSwitcher:
             f"{accent('Added')} Account {account_num}: {email} "
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
+        # The token took this account's slot: its pin goes after the lock.
+        return displace_slot[1:] if displace_slot else None
 
     def _store_slot(
         self,
@@ -7877,7 +7907,12 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
         publishing = False
         try:
-            self._write_account_credentials(num, email, credentials)
+            # attributed=True: both callers proved the login's owner (the
+            # capture's check, or a token the user gave this slot). A key
+            # another account held says nothing about this login's tier.
+            tier = {"keep_tier": False} if shared_key else {}
+            self._write_account_credentials(
+                num, email, credentials, attributed=True, **tier)
             self._write_account_config(num, email, config)
             publishing = True
             self._write_json(self.sequence_file, data)
@@ -7950,7 +7985,10 @@ class ClaudeAccountSwitcher:
         except Exception as e:
             self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
             try:
-                marked = self._slot_token_dead(num, email)
+                # ``is_active`` given: working it out can ask the server, and
+                # the lock is held.
+                marked = self._slot_token_dead(
+                    num, email, is_active=adopted_live)
             except Exception:
                 marked = False
             if marked:
@@ -7975,7 +8013,11 @@ class ClaudeAccountSwitcher:
         try:
             if not unreadable and self._read_account_credentials(num, email) != credentials:
                 if credentials:
-                    self._write_account_credentials(num, email, credentials)
+                    # What this key held before the add.
+                    self._write_account_credentials(
+                        num, email, credentials, attributed=True,
+                        keep_tier=False,
+                    )
                     # The write kept the failed add's login as the previous one.
                     self._store.delete_previous_backup(num, email)
                 else:
@@ -8533,12 +8575,17 @@ class ClaudeAccountSwitcher:
                 return
 
         with FileLock(self.lock_file):
-            self._remove_account_locked(account_num, asked, desktop_dir, shown)
+            left = self._remove_account_locked(account_num, asked, desktop_dir, shown)
+        # AFTER the roster write, which the pin's own clear reads, and outside
+        # the lock: it can ask the server and waits on the config locks.
+        self._clear_pin_if_removed(*left)
 
     def _remove_account_locked(
         self, account_num: str, asked: dict, desktop_dir: Path, shown: dict | None
-    ) -> None:
-        """Rest of :meth:`remove_account`; the caller holds ``self.lock_file``.
+    ) -> tuple[str, str]:
+        """Names who left.
+
+        Rest of :meth:`remove_account`; the caller holds ``self.lock_file``.
 
         ``asked`` is the account list the question was asked from, ``shown``
         the row a caller's own question showed. The slot must still hold that
@@ -8578,10 +8625,7 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
-        # AFTER the roster write, not before: the pin's own clear re-reads the
-        # roster, and clearing first would have it resolve a slot that is still
-        # there.
-        self._clear_pin_if_removed(email, account_info.get("organizationUuid", ""))
+        return email, account_info.get("organizationUuid", "")
 
     def _desktop_dir(self, account: dict) -> Path:
         """The data folder of this account's Claude Desktop window
@@ -10524,7 +10568,10 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         if roster_active is None:
             return LoginRestoreOutcome.NONE
         a_num = str(roster_active)
-        identity = self._get_current_account()
+        # A PIN NAMES ITSELF HERE, NOT N: read the live login past it,
+        # the same ambiguity ten other call sites already resolve this
+        # way (see the pin-preserving write below).
+        identity = self._live_login_identity()
         if identity is None:
             return LoginRestoreOutcome.NONE
         d_email, d_org = identity
@@ -10682,6 +10729,15 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         target_oauth = target_config_data.get("oauthAccount")
                         if not target_oauth:
                             return _left("no oauthAccount in the stored config")
+                        # THE IDENTITY FILE NAMES THE PIN WHILE ONE IS SET, the
+                        # same reason switch()'s own splice keeps it there: a
+                        # pinned host's Remote Control bridge is keyed on this
+                        # field, and writing A's raw identity over it here would
+                        # tear that bridge down the way a bare switch used to
+                        # before that splice existed (Rule 0).
+                        from claude_swap import pin as _pin
+
+                        pin_oauth = _pin.identity_for_config(self)
                         config_path = self._get_claude_config_path()
                         rollback_config_text = (
                             config_path.read_text(encoding="utf-8")
@@ -10713,7 +10769,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                             )
                             creds_written = True
                             self._write_oauth_account_to_live_config(
-                                config_path, target_oauth, target_config_data,
+                                config_path, pin_oauth or target_oauth,
+                                dict(target_config_data, oauthAccount=pin_oauth)
+                                if pin_oauth else target_config_data,
                                 emit_output=False, warnings_out=[],
                             )
                         except Exception:
@@ -10737,6 +10795,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                                         f"config: {e}"
                                     )
                             raise
+                        # CARRIES AFTER THE ROLLBACK BLOCK, reached only on
+                        # a successful write -- exactly as switch() does.
+                        _pin.carry_live_pointers(self)
                 finally:
                     consume_lock.release()
         except LockError:
@@ -12892,7 +12953,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
     def _build_status_payload(self, *, read_only: bool = False) -> dict:
         """Build the ``--status --json`` payload (no active / unmanaged / managed)."""
         # THE LIVE LOGIN — this payload reports who is active.
-        identity = self._live_login_identity()
+        # A read-only payload asks the server nothing either.
+        identity = self._live_login_identity(ask_server=not read_only)
         if identity is None:
             return {"schemaVersion": SCHEMA_VERSION, "active": None}
         current_email = identity[0]
@@ -12967,7 +13029,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
 
         # THE LIVE LOGIN — this prints who is active, and the identity file
         # names the PIN after a rotation. See `_live_login_identity`.
-        identity = self._live_login_identity()
+        # Read-only, the server is not asked.
+        identity = self._live_login_identity(ask_server=not read_only)
         if identity is None:
             print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
             return None
@@ -16108,12 +16171,20 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         than ``live``: a token pair with a later access expiry, ``live`` not
         being a later sign-in (``_live_is_a_newer_login``). Never for a backup
         its ids or a verdict give to another account: a date does not order
-        two accounts' logins."""
+        two accounts' logins. Under a pin, a backup of ``live``'s own sign-in
+        (both carry a ``refreshTokenExpiresAt``, within
+        ``_LINEAGE_STAMP_JITTER_MS``) is read without the pinned account's
+        ids: there they are the pin's stamp, not an owner."""
         backup = self._read_account_credentials(account_num, email)
         if not self._has_oauth_token_pair(backup):
             return False
         accounts = (self._get_sequence_data() or {}).get("accounts", {})
-        ids = oauth.login_account_ids(self._store._without_stripped_ids(backup))
+        stripped = self._store._without_stripped_ids(backup)
+        at, own = _refresh_expiry(backup), _refresh_expiry(live)
+        if at and own and abs(at - own) <= _LINEAGE_STAMP_JITTER_MS:
+            ids = self._login_ids_without_pin_stamp(stripped)
+        else:
+            ids = oauth.login_account_ids(stripped)
         if ids and self._login_ids_fit_slot(
             accounts.get(str(account_num), {}), *ids
         ) is False:

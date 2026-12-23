@@ -441,8 +441,10 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
     ("switcher.py", "_consume_backup_grant_locked"): 2,
     ("switcher.py", "_adopt_stashed_successor"): 1,
     ("switcher.py", "_adopt_session_credential_locked"): 1,
-    ("switcher.py", "add_account"): 2,
-    ("switcher.py", "add_account_from_token"): 2,
+    ("switcher.py", "_add_account_locked"): 1,
+    ("switcher.py", "_add_token_locked"): 1,
+    ("switcher.py", "_store_slot"): 1,
+    ("switcher.py", "_restore_slot_key"): 1,
     ("switcher.py", "_fetch_active_usage"): 2,
     ("switcher.py", "_resync_rotated_backup"): 1,
     ("switcher.py", "_perform_switch_locked"): 1,
@@ -451,7 +453,7 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
     # `_reject_foreign_credential_capture` on the sign-in's own credential,
     # attributed=True like `add_account`'s.
     ("switcher.py", "_store_sign_in"): 2,
-    ("transfer.py", "import_accounts"): 1,
+    ("transfer.py", "import_entry"): 1,  # one entry at a time, under the lock
 }
 
 # The chokepoint's own forwarding bodies: present in the AST but not
@@ -483,6 +485,8 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
     ("switcher.py", "_adopt_login_into_owner"): 1,
     ("switcher.py", "_adopt_stashed_login_for_slot"): 1,
     ("switcher.py", "_adopt_into_dead_slot"): 1,
+    # #199's tier fill, a same-lineage CAS write, unattributed.
+    ("switcher.py", "_fill_slot_tier"): 1,
 }
 
 # A SECOND call reviewed ahead of the code, in a function the roster above DOES list
@@ -493,6 +497,11 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
 # an override could silently absorb an unreviewed second write; addition cannot.
 CROSS_PR_WRITE_SITE_DELTAS: dict[tuple[str, str], int] = {
     ("switcher.py", "_fetch_active_usage"): 1,
+    # the in-memory `_unpersisted` fast path, a second write
+    # inside the same function EXPECTED_WRITE_SITE_ROSTER already
+    # reviews once (the on-disk stash scan) -- keyed here, not
+    # there, so the count above stays #210's own branch exactly.
+    ("switcher.py", "_adopt_stashed_successor"): 1,
 }
 
 # The union below (`{**EXPECTED_WRITE_SITE_ROSTER, **CROSS_PR_WRITE_SITES}`) lets a

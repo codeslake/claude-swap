@@ -929,6 +929,7 @@ def run(switcher) -> int:
                             current[0] if current else None)
                         if not email or email == self.snapshot.get("active_email"):
                             return
+                        self._snapshot_source.invalidate()  # no stamp covers the identity file
                     snap, store_only = _take_worker_snapshot(
                         self._snapshot_source,
                         full=full,

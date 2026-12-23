@@ -16995,9 +16995,13 @@ class TestQuarantineRecordedBlind:
             harness.switcher.switch_to("3", json_output=True)
 
         assert harness.active_number() == 3, "premise: switched"
-        assert harness.switcher._read_account_credentials(
-            "2", "b@example.com"
-        ) == live, "premise: stored"
+        stored = harness.switcher._read_account_credentials("2", "b@example.com")
+        if path == "unresolved" and new_login:
+            aside = harness.switcher._store._read_unclaimed_credential
+            kept = [aside(entry)[0] for entry in harness.switcher.list_unclaimed_credentials()]
+            assert stored != live and live in kept, "premise: set aside"
+        else:
+            assert stored == live, "premise: stored"
         lifted = new_login and path != "unresolved"
         assert ("2" not in _release_pass(harness)) is lifted
 
@@ -17185,7 +17189,7 @@ class TestQuarantineRecordedBlind:
             if by == "run":
                 assert harness.switcher._adopt_session_credential(
                     "2", "b@example.com", ""
-                )
+                ) is None
             else:
                 assert harness.switcher._adopt_stashed_login_for_slot(
                     "2", "b@example.com"
@@ -17193,7 +17197,7 @@ class TestQuarantineRecordedBlind:
 
         assert harness.switcher._read_account_credentials(
             "2", "b@example.com"
-        ) == rotated, "premise: adopted"
+        ) == (rotated if by == "stash" else _dated_creds("old")), "premise: adopted, or left"
         assert added() == before
         assert "2" in _release_pass(harness)
 

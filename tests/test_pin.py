@@ -9002,7 +9002,8 @@ class TestAddAccountWillNotRecordASplicedIdentity:
 
         from claude_swap import switcher as _sw
 
-        src = inspect.getsource(_sw.ClaudeAccountSwitcher.add_account)
+        src = inspect.getsource(_sw.ClaudeAccountSwitcher.add_account) + inspect.getsource(
+            _sw.ClaudeAccountSwitcher._add_account_locked)
         cap = src.find('oauth_data.get("accountUuid"')
         assert cap != -1, "the identity capture moved; this guard is blind"
         guard = src[:cap]
@@ -9546,6 +9547,14 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # the server's memo instead: the resolver's recorded-slot fallback
             # is a guess, and `is_live` rewrites the live credential.
             "switcher.py:_store_sign_in",
+            # THE STRICT-MODE RAISE INSIDE `_live_identity_matches`
+            # the resolver's own merge literal combines
+            # #199's `strict=` fail-closed check with #210's
+            # `_live_login_identity` in one method -- the raise-only
+            # call is a TOCTOU-style config read, the same reason
+            # `_reject_identity_drift_since_verify` above is exempt,
+            # and neither PR branch alone defines this call site.
+            "switcher.py:_live_identity_matches",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12190,7 +12199,7 @@ class TestAddAccountRefusesASplicedIdentity:
         def _boom(*_a, **_k):
             raise _Past
 
-        sw._account_exists = _boom
+        sw._read_capture_credentials = _boom  # the step after the guard
         return _Past
 
     def test_a_spliced_config_is_refused_before_anything_is_written(self):
@@ -12284,11 +12293,11 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         class _Past(Exception):
             pass
 
-        def _exists(email, org):
+        def _exists(_creds, email, org, _uuid):
             seen.append((email, org))
             raise _Past
 
-        sw._account_exists = _exists
+        sw._reject_foreign_credential_capture = _exists
         return sw, seen, _Past, oracle
 
     def test_the_login_is_the_account_the_server_names(self):
@@ -13684,6 +13693,11 @@ class TestPinStampDoesNotNameTheActiveSlot:
         assert num == "1"
         assert {n: s._read_account_credentials(n, e) for n, e in
                 (("2", self.TWO[0]), ("3", self.LIVE[0]))} == before
+
+    def test_a_stamped_login_no_backup_holds_has_an_unknown_owner(self, temp_home):
+        # A lineage no slot has: only the stamp could name an owner.
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]), lineage=99)
+        assert s._login_owner_unknown(live) is True
 
     def test_a_sibling_slot_of_the_pinned_uuid_keeps_its_own_ids(self, temp_home):
         from claude_swap import pin

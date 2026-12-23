@@ -1713,7 +1713,7 @@ class SessionManager:
         # entry from an earlier profile at this path would shadow the seed.
         delete_macos_keychain_entry(session_dir)
         creds_path = session_dir / ".credentials.json"
-        atomic_write_text(creds_path, creds)
+        atomic_write_text(creds_path, without_identity_ids(creds))
 
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True
