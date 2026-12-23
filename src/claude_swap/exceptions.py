@@ -64,6 +64,11 @@ class TargetCredentialUnconfirmed(TargetCredentialDead):
     pass
 
 
+class TargetSlotError(SwitchError):
+    """A fact about the target slot alone, found before anything was written to
+    the live login: auto-switch passes over the slot and tries the next."""
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

@@ -13940,6 +13940,31 @@ class TestUsageAwareSwitch:
             assert ("past its weekly cap (7d 92% >= 90%)" in err) is (strategy is None)
             assert ("Skipping Account-2 (at weekly cap)" in out) is (strategy is not None)
 
+    def test_a_weekly_cap_is_read_and_written_with_the_lock_held(self, temp_home: Path):
+        from claude_swap.locking import FileLock
+
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        held = []
+
+        def probed(call):
+            def run(*args):
+                lock = FileLock(s.lock_file)
+                free = lock.acquire(timeout=0)
+                if free:
+                    lock.release()
+                held.append(not free)
+                return call(*args)
+
+            return run
+
+        with patch.object(
+            s, "_resolve_for_policy_write", probed(s._resolve_for_policy_write)
+        ), patch.object(s, "_write_json", probed(s._write_json)):
+            s.set_account_weekly_cap("1", 90)
+
+        assert held == [True, True]
+
     @staticmethod
     def _model_usage(five_h: float, fable: float) -> dict:
         return {
@@ -33099,6 +33124,76 @@ class TestCurrentAtLimitOverridesTheFrozenPct:
         assert result["switched"] is False
         assert result["reason"] == "candidates-exhausted"
         assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+
+class TestBestSelectionNeverEntersAnOwnThresholdPeer:
+    """The pin's wall-429 switch (and manual `best`) vetoes a peer at or over its
+    OWN threshold, as the engine does (`over_own_threshold`), beside the weekly
+    cap. A peer without an own threshold reads as before."""
+
+    @pytest.mark.parametrize("strategy", ["consume-first", "dynamic"])
+    @pytest.mark.parametrize(
+        "pct2, own2, pct3, own3, at_limit, expected",
+        [
+            # every peer at or over its own line: all vetoed
+            (100, 90, 53, 50, True, (None, "capped")),
+            # the walled peer has no own line, so only #3 is vetoed
+            (100, None, 53, 50, True, (None, "exhausted")),
+            (100, None, 53, 50, False, (None, "stay")),
+            # under its own line (or without one) a peer wins as before
+            (100, None, 53, 60, True, ("3", "")),
+            (100, None, 53, None, True, ("3", "")),
+        ],
+    )
+    def test_the_veto_at_selection(
+        self, temp_home, strategy, pct2, own2, pct3, own3, at_limit, expected
+    ):
+        from claude_swap.settings import set_setting
+
+        helper = TestCurrentAtLimitOverridesTheFrozenPct()
+        s = helper._setup(temp_home)
+        for num in (1, 2, 3):
+            helper._seed(s, num, f"{num}@example.com")
+        set_setting(s.backup_dir, "autoswitch.strategy", strategy)
+        for num, own in (("2", own2), ("3", own3)):
+            if own is not None:
+                s.set_account_threshold(num, own)
+        usage = {
+            "1": helper._usage(95.0),
+            "2": helper._usage(pct2),
+            "3": helper._usage(pct3),
+        }
+
+        assert s._select_best_switchable(
+            "1", usage=usage, current_at_limit=at_limit
+        ) == expected
+
+    @pytest.mark.parametrize("models", [(), ("all",)])
+    def test_a_peer_over_its_own_line_on_a_model_window_is_vetoed(
+        self, temp_home, models
+    ):
+        # No models named: the veto reads `autoswitch.model`, as the engine does.
+        # The pin's seam passes `models=("all",)`: every per-model window, whatever
+        # the setting (here none).
+        from claude_swap.settings import set_setting
+
+        helper = TestCurrentAtLimitOverridesTheFrozenPct()
+        s = helper._setup(temp_home)
+        for num in (1, 2, 3):
+            helper._seed(s, num, f"{num}@example.com")
+        if not models:
+            set_setting(s.backup_dir, "autoswitch.model", "Fable")
+        s.set_account_threshold("3", 50)
+        usage = {
+            "1": helper._usage(95.0),
+            "2": helper._usage(100.0),
+            "3": {**helper._usage(10.0), "scoped": [{"name": "Fable", "pct": 60.0}]},
+        }
+
+        assert s._select_best_switchable(
+            "1", models, usage=usage, current_at_limit=True
+        ) == (None, "exhausted")
 
 
 class TestFailedReadingLosesToAFresherWorseReading:

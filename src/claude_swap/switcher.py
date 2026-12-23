@@ -33,6 +33,7 @@ from claude_swap.exceptions import (
     SwitchError,
     TargetCredentialDead,
     TargetCredentialUnconfirmed,
+    TargetSlotError,
     ValidationError,
 )
 from claude_swap import oauth, subscription
@@ -13068,7 +13069,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
           its limit (switching would not help) → stay
         - ``(None, "none")`` — no other switchable account exists
         - ``(None, "capped")``: every other switchable account is at its
-          weekly cap, so stay
+          weekly cap or at or over its own threshold (a vetoed peer counts
+          with the capped ones), so stay
 
         Ties (including current-vs-other) resolve in favour of staying put.
         Never raises on network failure.
@@ -13096,9 +13098,25 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 self._policy_from_data(data, n).weekly_cap, usage.get(n)
             )
         ]
-        if not uncapped:
+        # Nor is a peer at or over its OWN threshold (the engine's veto), by the
+        # engine's settings and the caller's model set (the pin's seam passes
+        # `models=("all",)`, every per-model window; else `autoswitch.model`); an
+        # account without one reads as before.
+        from claude_swap.autoswitch import over_own_threshold
+
+        settings = load_settings(self.backup_dir)
+        own = {
+            n: t for n in uncapped
+            if (t := self._policy_from_data(data, n).threshold) is not None
+        }
+        others = [
+            n for n in uncapped
+            if not over_own_threshold(
+                n, usage, settings, models or parse_model_names(settings.model), own
+            )
+        ]
+        if not others:
             return None, "capped"
-        others = uncapped
         current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
         if current_at_limit:
             # The caller measured the limit somewhere the poll cannot see (the
@@ -14317,8 +14335,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 return None
             if note == "capped":
                 msg = (
-                    f"Every other account is at its weekly cap; staying on "
-                    f"Account-{current_num}."
+                    f"Every other account is at its weekly cap or its own "
+                    f"threshold; staying on Account-{current_num}."
                 )
                 if json_output:
                     return self._switch_noop(
@@ -15780,7 +15798,10 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         ``oauthAccount``, every field of which lives in the sequence record,
         so a working login is not thrown away over a missing copy of it.
         """
-        config = self._read_account_config(account_num, email)
+        try:
+            config = self._read_account_config(account_num, email)
+        except OSError as exc:
+            raise TargetSlotError(f"Cannot read backup config: {exc}")
         if config:
             return config
         if self._keychain_blind():
@@ -15798,6 +15819,19 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 "organizationName": rec.get("organizationName") or None,
             }
         })
+
+    def _parsed_target_config(
+        self, data: dict, account_num: str, email: str
+    ) -> tuple[dict, dict]:
+        """``_target_config`` parsed, and its ``oauthAccount``."""
+        try:
+            config = json.loads(self._target_config(data, account_num, email))
+        except ValueError as exc:
+            raise TargetSlotError(f"Invalid backup config: {exc}")
+        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
+        if not oauth_section:
+            raise TargetSlotError("Invalid oauthAccount in backup")
+        return config, oauth_section
 
     def _keychain_blind(self) -> bool:
         """macOS cannot read the Keychain right now (locked / no GUI session).
@@ -16247,7 +16281,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         if pids
                         else f"{unreadable} session record(s) that could not be read"
                     )
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has {who}, and "
                         "its session profile's credential has rotated past the "
                         "stored backup: the backup is a consumed generation, and "
@@ -16279,7 +16313,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                     # scan above). Either way the backup is a consumed
                     # generation, and proceeding would activate it silently
                     # -- the very landmine adoption exists to defuse.
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has a session "
                         "profile whose credential has rotated past the stored "
                         "backup, and it could not be adopted into the backup: "
@@ -16446,6 +16480,15 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 raise AccountNotFoundError(
                     f"Account-{current_account} does not exist"
                 ) from None
+
+            # A torn or unreadable stored config refuses here, before Step 1 backs
+            # anything up.
+            # An empty slot needs no config and stays reachable.
+            try:
+                self._parsed_target_config(data, target_account, target_email)
+            except SwitchError:
+                if self._read_target_credentials(target_account, target_email):
+                    raise
 
             # Create transaction for rollback capability
             try:
@@ -16805,7 +16848,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         target_account, target_email, from_ref, to_ref, data,
                         emit_output, warnings_out,
                     )
-                target_config = self._target_config(
+                # Parsed before the live login is written: a torn one costs no
+                # write and no rollback.
+                target_config_data, oauth_section = self._parsed_target_config(
                     data, target_account, target_email
                 )
 
@@ -16819,12 +16864,6 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 self._logger.info("Wrote target credentials")
 
                 # Step 4: Update config with target oauthAccount
-                target_config_data = json.loads(target_config)
-                oauth_section = target_config_data.get("oauthAccount")
-
-                if not oauth_section:
-                    raise SwitchError("Invalid oauthAccount in backup")
-
                 # `is not None`, not truthiness — same conflation the direct-
                 # activation branch above (:6148-6165) already guards
                 # against. A torn ~/.claude.json reads as None here too;
@@ -17012,16 +17051,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 target_account, target_email, from_ref, to_ref, data,
                 emit_output, warnings_out,
             )
-        target_config = self._target_config(
+        target_config_data, target_oauth = self._parsed_target_config(
             data, target_account, target_email
         )
-        try:
-            target_config_data = json.loads(target_config)
-        except json.JSONDecodeError as exc:
-            raise SwitchError(f"Invalid backup config: {exc}")
-        target_oauth = target_config_data.get("oauthAccount")
-        if not target_oauth:
-            raise SwitchError("Invalid oauthAccount in backup")
         # THE IDENTITY FILE NAMES THE PIN WHILE ONE IS SET, and that
         # is what keeps Remote Control alive across this switch.
         # Claude Code takes a live bridge's OWNER from this field at
