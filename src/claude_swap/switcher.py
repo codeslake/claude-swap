@@ -8093,16 +8093,8 @@ class ClaudeAccountSwitcher:
             account_uuid, organization_uuid = current_account_uuid, current_org_uuid
             organization_name = ""
 
-        # Capture the settings the user put on the slot before the
-        # destructive cleanup below deletes the old record (same account
-        # moving slots, or refreshing in place). The alias, the disabled
-        # flag and the per-account threshold and priority belong to the
-        # account, not to the login being refreshed, so losing them here
-        # would silently return a parked account to automatic rotation or
-        # drop it back onto the global policy. Only a record belonging to
-        # the SAME account is read: a displaced occupant's lineage ends with
-        # it, and the newcomer must not inherit its state.
         carried: dict = {}
+        existing_org_name = ""
         if slot is not None:
             # A move reads the old slot's login here, before it is emptied.
             holder = migrate_from or account_num
@@ -8112,10 +8104,12 @@ class ClaudeAccountSwitcher:
                 and prior.get("organizationUuid", "") == current_org_uuid
             ):
                 carried = self._carried_settings(prior)
+                existing_org_name = prior.get("organizationName") or ""
                 if prior.get("added") and not self._is_new_login(
                     holder, current_email, current_creds
                 ):
                     carried["added"] = prior["added"]
+
 
         record = {
             "email": current_email,
