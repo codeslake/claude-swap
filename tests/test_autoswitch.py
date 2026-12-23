@@ -50,7 +50,7 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
-from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError, ConfigError
 from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
