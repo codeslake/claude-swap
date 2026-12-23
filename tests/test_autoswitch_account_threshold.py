@@ -820,8 +820,8 @@ class TestPollEventCarriesTheActiveThreshold:
 
 
 class TestPollEventLabelsEachCandidateOnItsOwnLine:
-    """`(X full)` for a candidate is judged against that candidate's own line,
-    not the active account's (`PollEvent.threshold`)."""
+    """`(X full)` for a candidate names a window at 100: no line, the active's
+    (`PollEvent.threshold`) or its own, makes a window full."""
 
     def test_a_plain_candidate_is_not_judged_on_the_actives_override(
         self, temp_home
@@ -833,15 +833,16 @@ class TestPollEventLabelsEachCandidateOnItsOwnLine:
         h.tick_with_usage({"1": _usage(40.0), "2": _usage(75.0), "3": _usage(10.0)})
         assert "full" not in _polls(h)[0]._describe("2")
 
-    def test_an_override_candidate_is_judged_on_its_own_line(self, temp_home):
-        """2 at 92% under its own 95 line is open; 3 at 92% on the 90 is full."""
+    def test_a_candidate_past_its_line_but_under_100_is_not_called_full(self, temp_home):
+        """2 at 92% is under its own 95 line, 3 at 92% is past the 90: neither
+        window is full."""
         h = _fleet(temp_home)
         h.switcher.set_account_threshold("2", 95.0)
         h.engine = h._make_engine()
         h.tick_with_usage({"1": _usage(40.0), "2": _usage(92.0), "3": _usage(92.0)})
         poll = _polls(h)[0]
         assert "full" not in poll._describe("2")
-        assert "(5h full)" in poll._describe("3")
+        assert "full" not in poll._describe("3")
 
 
 class TestDepartureGateDetailString:
