@@ -5057,10 +5057,9 @@ class AutoSwitchEngine:
                 and active_entry.sentinel is None  # a sentinel is the account's own state
                 and active_entry.last_error == "network"
             ):
-                # No server answered: that says nothing about this account, and no
-                # peer can be checked either. Counted from the first tick, not
-                # renewed by each failure; past the cap the peers are polled again
-                # and the failure counts as usual.
+                # No server answered, so that says nothing about this account.
+                # Counted from the first tick, not renewed by each failure; past
+                # the cap the failure counts as usual.
                 now = self.clock()
                 if self._idle_hold_since is None:
                     self._idle_hold_since = now
