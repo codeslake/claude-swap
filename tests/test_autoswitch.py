@@ -8010,8 +8010,10 @@ class TestAModelWindowIsNotABlackout:
             },
         )
         text = event.human()
-        assert "#1: 5h 34% · 7d 69% · Fable 91% (Fable-walled)" in text, text
-        assert "#2: 5h 92% · 7d 10% · Fable 20% (5h full)" in text, text
+        # over the line is not full: only a window at 100 is named
+        assert "#1: 5h 34% · 7d 69% · Fable 91%," in text, text
+        assert "#2: 5h 92% · 7d 10% · Fable 20%," in text, text
+        assert "full" not in text and "walled" not in text, text
         assert "#3: 5h 5% · 7d 5% · Fable 5%" in text, text
         assert "#3: 5h 5% · 7d 5% · Fable 5% (" not in text, text
 
@@ -8241,7 +8243,7 @@ class TestALiveSpecimenNeverLandsOnAnAccountThatIsItselfWalled:
             [("5h", 5.0), ("7d", 5.0), ("Fable", 96.0)], 85.0, 95.0
         ) == ("model", "Fable")
 
-    def test_the_decision_log_does_not_call_a_window_under_its_line_full(self):
+    def test_the_decision_log_does_not_call_a_window_under_100_full(self):
         def line(weekly):
             return PollEvent(
                 active={"number": 1, "email": "a@example.com"},
@@ -8251,10 +8253,8 @@ class TestALiveSpecimenNeverLandsOnAnAccountThatIsItselfWalled:
                 weekly_threshold=weekly,
             ).human()
 
-        assert "#2: 5h 5% · 7d 93% (7d full)" in line(None)
-        under_line = line(97.0)
-        assert "#2: 5h 5% · 7d 93%" in under_line
-        assert "(7d full)" not in under_line, under_line
+        for text in (line(None), line(97.0)):
+            assert "#2: 5h 5% · 7d 93%" in text and "full" not in text, text
 
 
 class TestTheRetryAdmitsOnlyAnImprovement:
@@ -22463,16 +22463,16 @@ class TestPerAccountSwitchThreshold:
         assert "#2: 5h 5% · 7d 95%" in poll.human()
         assert "full" not in poll.human()
 
-    def test_a_peer_with_its_own_line_is_labelled_full_past_it(self, temp_home):
-        """The engine refuses to land on peer 2 past its own 70, so the log
-        says why, rather than reading it at the strategy's 98."""
+    def test_a_peer_past_its_own_line_is_not_called_full(self, temp_home):
+        """The engine refuses to land on peer 2 past its own 70; at 75 its
+        window is not full."""
         h = self._harness(temp_home, "best")
         self._set(h, 2, 70.0)
         h.tick_with_usage({
             "1": self._use(h, 60), "2": self._seven(75.0), "3": self._use(h, 50),
         })
         poll = next(e for e in h.events if isinstance(e, PollEvent))
-        assert "#2: 5h 5% · 7d 75% (7d full)" in poll.human()
+        assert "#2: 5h 5% · 7d 75%" in poll.human() and "full" not in poll.human()
 
 
     # -- composing with the weekly line (autoswitch.weeklyThreshold) ----------

@@ -815,13 +815,15 @@ class AccountsPanel(Static):
         ))
         blocks: list[Text] = []
         by_number = {acc.number: acc for acc in snap.accounts}
-        order = data.ordered_accounts(snap, app.auto_settings, now, state=state)
+        plan: dict = {}
+        order = data.ordered_accounts(snap, app.auto_settings, now, state=state, hold_out=plan)
         for number in order:
             acc = by_number[number]
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=app.threshold_pct,
+                        acc, width, panel_width,
+                        threshold=app.threshold_pct and plan.get("switch_bar", app.threshold_pct),
                         weekly_threshold=app.weekly_threshold_pct, now=now,
                         palette=palette, cloud_pinned=is_pinned(acc),
                         show_tag=app.tag_shown(acc),

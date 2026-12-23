@@ -1691,10 +1691,6 @@ class PollEvent(AutoSwitchEvent):
     # it has one, else `proactive_switch_bar_pct`. Additive field: absent
     # (None) callers fall back to `threshold` below.
     switch_bar: float | None = None
-    # account number → the used-% a candidate is refused at (its own switch
-    # threshold, else the strategy's bar), for `_describe`. Not serialized;
-    # a number it lacks falls back to `switch_bar`.
-    landing_bars: dict[str, float] = field(default_factory=dict)
     # The tick's strategy, for `human()`: under `dynamic` the active leaves on
     # raw headroom against its own bar, so the weekly line is not the line it
     # is quoted against. Not serialized.
@@ -1753,26 +1749,13 @@ class PollEvent(AutoSwitchEvent):
         wins = self.windows.get(num)
         if wins:
             text = " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
-            # WHAT actually blocks this candidate — a full 5h/7d block, or
-            # only its pinned model's window (which the engine's fallback in
-            # `_rank_candidates` can rank around; see `classify_candidate_block`).
-            # This candidate's own landing bar, else the same fallback
-            # as `human()` below: `switch_bar`, never the raw `threshold`
-            # alone under `dynamic`.
-            kind, model = classify_candidate_block(
-                wins.items(),
-                self.landing_bars.get(
-                    num,
-                    self.switch_bar if self.switch_bar is not None else self.threshold,
-                ),
-                self.weekly_threshold,
-            )
             if num in self.excluded:
                 return text  # one reason per row, and the exclusion wins
-            if kind == "full":
-                text += f" ({model} full)"
-            elif kind == "model":
-                text += f" ({model_block_label(model)})"
+            full = full_window(wins.items())
+            if full in _ACCOUNT_WINDOWS:
+                text += f" ({full} full)"
+            elif full is not None:
+                text += f" ({model_block_label(full)})"
             return text
         h = self.headroom.get(num)
         if h is not None:
@@ -2475,6 +2458,21 @@ def _dynamic_active_headroom(
     return active_headroom
 
 
+# The windows that stop an account whatever model it runs.
+_ACCOUNT_WINDOWS = (oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL)
+
+
+def full_window(windows: Iterable[tuple[str, float]]) -> str | None:
+    """The label of the ``(label, pct)`` window that is used up, for the screens
+    and the log: a 5h or 7d window or a refused probe ahead of a model's, else
+    None. A window over its switch line but under 100% is not full."""
+    full = [label for label, pct in windows if pct >= 100.0]
+    return next(
+        (label for label in full if label in _ACCOUNT_WINDOWS),
+        full[0] if full else None,
+    )
+
+
 def classify_candidate_block(
     windows: Iterable[tuple[str, float]],
     threshold: float,
@@ -2498,10 +2496,8 @@ def classify_candidate_block(
     first in `windows` order, i.e. 5h before 7d when both block), or
     ``"model"`` (every blocking window is a scoped model window, naming
     the first — dropping that model from the criteria set is what escapes
-    it, not moving accounts). This is a report, not a
-    decision: the engine's own model-window fallback in ``_rank_candidates``
-    already acts on the same distinction, so the panel and the decision log
-    read it here instead of re-deriving it and risking a different answer.
+    it, not moving accounts). What `_model_window_binds_everywhere` reads; the
+    screens name only a used-up window (`full_window`).
     """
     blocking = [
         (label, pct)
@@ -2513,8 +2509,7 @@ def classify_candidate_block(
     # 5h/7d before models in `relevant_windows` order, so the first
     # matching entry in `blocking` is deterministically 5h over 7d. A refused
     # probe's `rejected` window is the account at its limit: full, not a model.
-    full_labels = ("5h", "7d", oauth.REJECTED_LABEL)
-    full = next((label for label, _ in blocking if label in full_labels), None)
+    full = next((label for label, _ in blocking if label in _ACCOUNT_WINDOWS), None)
     if full is not None:
         return "full", full
     return "model", blocking[0][0]
@@ -3033,6 +3028,494 @@ def report_reply(
         marks = (entry.walled_until if entry.walled else None, entry.refused_until)
         until = max((t for t in marks if t is not None), default=None)
     return {"moved": moved, "until": until}
+
+
+def no_return_account(
+    models: Sequence[str],
+    trigger: str,
+    state: dict,
+    headroom: dict[str, float | None],
+    active_headroom: float | None,
+    recovered: bool,
+    settings: AutoSwitchSettings,
+    current: str | None = None,
+    *,
+    usage: dict[str, dict | str | None],
+    # Optional so a caller with no per-account context (and every
+    # pre-existing test that exercises this helper directly) keeps
+    # today's exact semantics: one global line for every account. The
+    # engine's own tick always passes the resolved map explicitly.
+    thresholds: Mapping[str, float] | None = None,
+) -> str | None:
+    """The account this engine most recently left, while it is still barred.
+
+    NEVER UNDO THE PREVIOUS MOVE. Each anti-flap margin is measured against
+    the ACTIVE, and burn changes the active, so a burning pair can clear the
+    margin in both directions. Measured, only the active burning:
+    `[1, 2, 1, 2]` where one move was due.
+
+    SCOPED like every sibling gate — `at-limit` and `failover` skip the
+    anti-flap gates by design. Unscoped this stranded a 2-account fleet on
+    an exhausted active with the peer at 0%.
+
+    AND SCOPED TO THE ENGINE'S OWN LANDING (`lastSwitchTo == current`).
+    The bar refuses to undo THIS ENGINE'S last move; once the user
+    switches by hand the engine is no longer sitting where it put itself
+    and that move is already undone, so the bar protects nothing and
+    merely withholds the fleet's best account. Reproduced: engine 1 -> 2,
+    user 2 -> 3 by hand, account 1 on 4 pts still barred against an
+    active on 2, every reset far out, no release leg reachable — the
+    `not recovered` return below fires before the ratio leg is read, and
+    `recovered` is False because account 1 was 4 pts at departure too.
+    The engine then holds the worse account until the at-limit escape.
+    Both sides are `str`-normalised: `lastSwitchTo` is a `str` from
+    `_perform` and `lastSwitchFrom` an `int` from `account_ref`. A state
+    record written before `lastSwitchTo` existed has no such key and
+    cannot prove the engine moved away, so it KEEPS the bar — the same
+    conservative reading this module gives every other missing field, and
+    the only one that does not silently drop the anti-flap bound for an
+    upgrade cycle.
+
+    RELEASED when the account we left now beats us by the margin the
+    all-above ranking uses (`_all_above_margin_met`): that is not the flip
+    this bars, it is a move the outbound leg would have made on its own
+    merits — BUT ONLY IF IT HAS ACTUALLY RECOVERED. The ratio compares
+    against the ACTIVE, and the active burns, so ungated it comes true on
+    a target that has done nothing. Measured on the cited walk, the barred
+    account held 4.0 pts at departure and 4.0 pts at every return; the
+    ratio fired purely because the active fell to 2.0, which is the flap
+    arriving through the release instead of through the ranking.
+    `recovered` is that gate, computed once per snapshot by
+    `_left_account_recovered` and shared with the leaves-nothing retry in
+    `_rank` so the two cannot disagree.
+
+    THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
+    rewritten twice for the same reason both times: this function cannot
+    see the gates that decide. `lastSwitchFrom` is rewritten only by a
+    successful switch — the one thing the bar prevents — so a bar that
+    empties the ranking is permanent, and each attempt to predict emptiness
+    landed one gate short of the ranking loop:
+
+        all(n == barred ...)              "does another account EXIST"
+        (headroom.get(n) or 0.0) > 0.0    "is another account not at its limit"
+
+    The loop also applies each candidate's own lines and the all-above
+    margin (`_all_above_margin_met`). A third account on ONE point clears
+    both predicates above and neither of those, so the n=2 stall came back
+    at n>=3.
+
+    `_rank` now ASKS the ranking instead: it ranks with the bar, and
+    re-ranks without it when the result is empty. That is exact by
+    construction, and cannot be one gate behind because it is not a
+    separate copy of the gates.
+
+    EMPTINESS ALONE IS NOT THE RELEASE, though — see `_rank`. At n=2 the
+    barred ranking is always empty, so an emptiness-only retry is a no-op
+    at exactly the fleet size the flap was reported on. Both the retry and
+    the ratio above are gated on `recovered`, which is the one question the
+    ranking cannot answer: is this a different account from the one we
+    left, or only a different active?
+    """
+    if thresholds is None:
+        thresholds = ThresholdMap({}, settings.threshold)
+    came_from = state.get("lastSwitchFrom")
+    if trigger not in ("proactive", *CONSUME_FIRST_STRATEGIES) or came_from is None:
+        return None
+    # Only while we are still standing where that switch put us. A manual
+    # switch away already undid the move, so there is nothing left to
+    # refuse to undo. `str` on both sides: `lastSwitchTo` is written from
+    # `_perform`'s `number: str`, `lastSwitchFrom` from `account_ref`'s
+    # `number: int`, and an int/str mismatch here would disarm the bar
+    # everywhere rather than only after a hand switch.
+    landed_on = state.get("lastSwitchTo")
+    if landed_on is not None and current is not None:
+        if str(landed_on) != str(current):
+            return None
+    # No membership check on `oauth_candidates`: the loop compares
+    # `num == no_return` while iterating that same list, so naming an
+    # account that is not in it bars nothing. The check was a no-op and
+    # nothing killed it under mutation.
+    barred = str(came_from)
+    if not recovered:
+        return barred        # the ratio below burns true on its own; see above
+    left_headroom = headroom.get(barred)
+    if left_headroom is not None:
+        if active_headroom is not None:
+            if _all_above_margin_met(left_headroom, active_headroom):
+                return None               # beats us outright; not a flip
+        elif settings is not None:
+            # An unreadable active must not be silently scored as "the
+            # peer does not beat it" -- same landing-eligible fallback
+            # `_left_account_recovered` uses when it, too, has no active
+            # to compare against: would the ranking accept the peer as a
+            # landing spot, i.e. is it under every one of its own lines?
+            left = _binding_at(usage.get(barred), settings, models, thresholds[barred])
+            if left is not None and not left.over:
+                return None
+    return barred
+
+
+def left_account_recovered(
+    models: Sequence[str],
+    state: dict,
+    usage: dict[str, dict | str | None],
+    headroom: dict[str, float | None],
+    active_headroom: float | None,
+    settings: AutoSwitchSettings,
+    now: float,
+    current: str | None = None,
+    *,
+    # Optional so a caller with no per-account context (and every
+    # pre-existing test that exercises this helper directly) keeps
+    # today's exact semantics: one global line for every account. The
+    # engine's own tick always passes the resolved map explicitly.
+    thresholds: Mapping[str, float] | None = None,
+    # The tick's entries, for the one departure that is judged on more
+    # than a decision value (`active-stale`, below).
+    entries: Mapping[str, UsageEntry] | None = None,
+) -> bool:
+    """Is the account we left a better proposition than when we left it?
+
+    This is the release the bar needs and the ranking cannot supply. A bar
+    that leaves nothing is a stall, but "leaves nothing" is also what every
+    flap looks like on two accounts, so lifting on emptiness alone lifts
+    always. The distinction is not in the present state — it is between the
+    present and the moment of departure, which is why `_perform` records
+    that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
+    `lastSwitchFrom`.
+
+    Measured on the walk this guard exists for, the barred account was
+    IDENTICAL at every return — same headroom, same reset — and only the
+    active had changed. That is the flap: the ranking flipped underneath a
+    target that did nothing.
+
+    FAILOVER FIRST, before any leg reads the active — checked ahead of
+    dominance, because dominance-first starves this branch:
+    `test_a_failover_departure_does_not_disarm_the_bar` broke on its
+    FIRST tick the instant the active fell far enough for `4.0 > active
+    x 2` to go true (measured at active=1.8, one fifth of a point past
+    the boundary this branch's own sibling test already sits on).
+    A `(None, None)` snapshot means severity was genuinely unmeasured at
+    departure — there is no `leftHeadroom` to diff against and never was
+    — so the two signals that do not depend on the active's LIVE state
+    are (1) whether the peer, right now, would itself be a healthy place
+    to land: under every one of its own switch lines (`not binding.over`)
+    -- the complement of `_every_account_above_threshold` for a peer with
+    no switch threshold of its own (deliberately judged at the raw
+    `settings.threshold` and the weekly line, so a peer's own line
+    does not move it), not `_rank_candidates`'s own landing gate, which
+    under `dynamic` reads the wider `proactive_switch_bar_pct` bar
+    instead; the two agree for every OTHER strategy, where `bar`
+    hands `threshold` straight back; and (2), when the landing floor
+    cannot answer, whether the peer's own binding reset is meaningfully
+    sooner than the active's. The landing floor is UNSATISFIABLE
+    whenever the fleet is all-spent — the recovery leg is what keeps
+    the hold from becoming unconditional in exactly that regime. Neither
+    leg can tell "genuinely recovered" from "was already this good" —
+    there is
+    nothing recorded to tell them apart. Measured which side the landing
+    floor should land on: sweeping mutations of this same leg for the
+    ordinary path showed an absolute floor is silently reintroducible
+    with a green suite, so this is not free of that risk either — the
+    difference is this constant is the user's own switch lines (the
+    peer's effective threshold — its per-account override, else
+    `settings.threshold` — and `settings.weekly_threshold`), not a
+    hardcoded number, so a
+    user's OWN policy decides how conservative the hold is, and it moves
+    when they change it (pinned directly, below). Deliberately MORE
+    conservative than the ordinary path below: a peer sitting at 4 points
+    held through the whole walk that broke a bare dominance leg, with no
+    upper bound short of the peer crossing the threshold itself OR its
+    binding reset pulling meaningfully ahead of the active's. Bounded,
+    not permanent — at-limit still escapes untouched
+    (`_no_return_account` scopes this trigger out entirely), and the
+    recovery leg means the bound is no longer just "the active reaches
+    its own hard limit": a peer that resets first releases the hold on
+    its own schedule, without the active ever needing to burn down to it.
+
+    THE ORDINARY PATH HAS A REAL BASELINE (`leftHeadroom` is a number,
+    not null), so it gets three legs, checked in this order, each with
+    the margin its axis already uses. Burn cannot manufacture any of
+    them: headroom rises only when a window rolls over, the ratio needs
+    the active to lose more than half its remaining headroom AND clear
+    an extra `SPENT_HEADROOM_PCT` on top, and the binding reset moves
+    nearer only when a nearer window starts binding.
+
+      dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
+                  against the ACTIVE. A peer moved AWAY from for a reason
+                  other than headroom (e.g. consume-first's reset
+                  ordering) can dominate the active from the moment it
+                  was left, and self-improvement against its own
+                  departure baseline never fires for an account that had
+                  nothing to improve on. The `+SPENT_HEADROOM_PCT` on top
+                  of the bare ratio is what the bare ratio misses:
+                  measured on a live rotation (peer frozen
+                  4.0 pts, active burning 98.0% -> 98.4%), it flips
+                  true at active=1.8 pts purely because the active kept
+                  burning; the same walk with the margin added stays
+                  false through active=1.6 and only opens once the active
+                  is down to a genuine sliver (`x < 0.5`), which is the
+                  at-limit escape's territory, not a return worth calling
+                  anti-flap. `test_a_burn_walk_never_returns_to_what_it_
+                  left` still settles with the margin in place — it makes
+                  the boundary harder to cross, not impossible.
+      headroom    `+SPENT_HEADROOM_PCT` against the DEPARTURE baseline
+                  — below that an edge is under two poll intervals.
+      recovery    `-RECOVERY_HYSTERESIS_S` against the DEPARTURE
+                  baseline — longer than one poll cycle, so jitter on a
+                  reset timestamp is not a recovery.
+
+    AN ACTIVE AT ITS OWN LINE RELEASES a peer with `hysteresis_pct` of room
+    under all of its own, ahead of those legs: that crossing is a change in
+    the active that a ranking flip never produces, so returning is forced,
+    not a flap.
+
+    NO SNAPSHOT MEANS RELEASE. State written before this field existed, or
+    by a switch that never recorded one, carries no evidence either way —
+    and of the two failure modes the permanent proactive lockout is the
+    worse one, because it is persisted and survives a restart and a week of
+    wall clock. Absence of evidence releases. This only gates the
+    proactive/consume-first return; `_no_return_account` scopes at-limit
+    and failover out of the bar by design, so either trigger still
+    escapes the account untouched, and the next successful switch
+    overwrites the snapshot outright.
+    """
+    if thresholds is None:
+        thresholds = ThresholdMap({}, settings.threshold)
+    came_from = state.get("lastSwitchFrom")
+    if came_from is None:
+        # `no_return_account` returns `None` at its own `came_from is None`
+        # check before `recovered` is ever read, so `True` here carries no
+        # decision: no evidence, release.
+        return True
+    barred = str(came_from)
+    if "leftHeadroom" not in state:
+        return True          # pre-upgrade record: genuinely no evidence
+    if state.get("leftTrigger") in ("disabled-active", "overloaded"):
+        # Re-enabling the slot is what makes it a candidate again, so the
+        # departure reason is already gone and the bar has nothing to
+        # protect against. It also cannot answer honestly below: such a
+        # departure off an unreadable active writes (None, None), and
+        # `is_failover_snapshot` keys on "failover", so the record would
+        # run the ordinary legs against a baseline that does not exist.
+        # See `test_an_overloaded_departure_releases_without_improving_
+        # on_a_healthy_baseline` for why `overloaded` gets the same
+        # exemption.
+        #
+        # DECLARED CEILING: this exemption reads `leftTrigger`, PERSISTED
+        # in state.json, but the bar actually protecting an `overloaded`
+        # departure is `_overload_backoff` -- engine-lifetime only, never
+        # persisted (see `_message_trace_key`'s comment in
+        # `__init__` for the same split). An engine restart inside the
+        # 900s window loses that in-memory bar and finds this exemption
+        # still in force, `leftTrigger` having survived the restart --
+        # so nothing bars an immediate flap back onto the account just
+        # left. Bounded by OVERLOAD_BACKOFF_S and overwritten by the
+        # next real departure; not fixed here.
+        return True
+    h = headroom.get(barred)
+    left_headroom = state.get("leftHeadroom")
+    left_recovery = state.get("leftRecoveryAt")
+    # A `consume-first` departure can ALSO write (None, None) -- the
+    # same shape a real failover writes -- whenever the phase-2 refetch's
+    # active row is unmeasurable for headroom but still has a known
+    # weekly reset (the split shape `oauth.
+    # build_usage_result` emits for `utilization: null` plus a
+    # `resets_at`). Inferring "failover" from the two nulls then ran the
+    # more permissive failover legs (landing floor + recovery-only) on
+    # what was really an ordinary departure -- reachable on 32%+ of
+    # swept fleets, both directions. `leftTrigger` records the actual
+    # trigger so this never has to guess again; a record written before
+    # this field existed has no such key, so fall back to the old
+    # two-null inference for it (unchanged behaviour for pre-upgrade
+    # state).
+    left_trigger = state.get("leftTrigger")
+    # Left because a 429 kept it from being read. Until a refresh of it
+    # succeeds, the number it shows is the one that was not trusted,
+    # however good it looks beside the active's.
+    if entries is not None and _left_blind_unread(state, entries, current):
+        return False
+    is_failover_snapshot = (
+        # `active-stale` left with no baseline it trusted, like failover.
+        left_trigger in ("failover", "active-stale")
+        if left_trigger is not None
+        else (left_headroom is None and left_recovery is None)
+    )
+    if is_failover_snapshot:
+        # Failover: real departure, severity unmeasured at the time --
+        # not absence of evidence, and there is no baseline to diff
+        # against (that is exactly what "unmeasured" means), so this
+        # cannot use the active's HEADROOM at all -- see docstring for
+        # why reading the active's headroom here is wrong, and the walk
+        # that proved it. Two legs, both read-only against CURRENT state
+        # (no departure baseline exists to diff against):
+        #
+        #   landing   `not peer.over` -- under every one of its own
+        #             lines, the complement of
+        #             `_every_account_above_threshold` for a peer with
+        #             no switch threshold of its own (kept on the raw
+        #             `settings.threshold` and the weekly line; a
+        #             peer's own line is not read), NOT
+        #             `_rank_candidates`'s own landing gate, which
+        #             reads the wider dynamic bar under `dynamic`.
+        #   recovery  the peer's binding reset is meaningfully sooner
+        #             than the ACTIVE's binding reset. Needed because
+        #             `landing` is unsatisfiable by construction whenever
+        #             the fleet is all-spent, so without this leg the bar
+        #             would hold until the active hit its limit. Releasing
+        #             the bar does not choose the peer; the room ranking
+        #             and its margin still decide.
+        #
+        # Burn cannot fake the recovery leg: a reset moves nearer only
+        # when a nearer window starts binding, never as a side effect
+        # of the active spending down -- the failure mode a bare
+        # dominance leg has, guarded directly in the mutation table.
+        peer = _binding_at(usage.get(barred), settings, models, thresholds[barred])
+        if peer is not None and not peer.over:
+            return True
+        peer_recovery_ts = _binding_recovery_ts(
+            usage.get(barred),
+            models,
+            now,
+            threshold=thresholds[barred],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        active_recovery_ts = _binding_recovery_ts(
+            usage.get(current),
+            models,
+            now,
+            threshold=thresholds[current],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        # The active's recovery must be a REAL measurement, not merely
+        # "larger". `_binding_recovery_ts` returns `inf` in exactly THREE
+        # states, and they do not mean the same thing: no relevant window
+        # at all, no tied window naming a parseable `resets_at`, or every
+        # tied reset already elapsed. Reading `inf` as "never" made
+        # `peer < inf - HYST` true for ANY finite peer reset, releasing
+        # onto a peer arbitrarily far out on no evidence. `math.isfinite`
+        # requires the active to have a genuine, known reset before the
+        # comparison even runs -- unknown holds, exactly like unreadable
+        # already does on the headroom axis.
+        #
+        # But two of those three are ordinary shapes for an active that is
+        # plainly alive and burning -- a `pct` with no `resets_at`, or one
+        # already elapsed -- not unknowns. Reading all three as "unknown,
+        # hold" pins the engine on a near-spent active for up to a full
+        # window even when the peer is back within `RECOVERY_HORIZON_S`.
+        # Requiring EITHER a known
+        # active reset OR a peer inside that horizon keeps `isfinite`'s
+        # intended release (a known active vs. an arbitrarily-far peer
+        # still needs `isfinite`) while letting a near peer through
+        # regardless of why the active's own reset reads `inf`.
+        return (
+            (
+                math.isfinite(active_recovery_ts)
+                or peer_recovery_ts - now <= RECOVERY_HORIZON_S
+            )
+            and peer_recovery_ts < active_recovery_ts - RECOVERY_HYSTERESIS_S
+        )
+    # Dominance over the ACTIVE, only reached once a real baseline is
+    # confirmed to exist above -- a peer that was already miles ahead of
+    # the active at departure (moved for a DIFFERENT reason -- e.g.
+    # consume-first's reset ordering, not headroom) never "improves" on
+    # its own baseline and would stall on self-improvement alone despite
+    # dominating throughout.
+    #
+    # `active_headroom is None` means "we could not read the active this
+    # tick" -- reachable through the consume-first two-phase commit,
+    # which reassigns `active_headroom` from a fresh
+    # refetch without re-classifying the trigger. That is a DIFFERENT
+    # state from "readable, but does not dominate" and must not answer
+    # the same way: fall back to the landing-eligible test the failover
+    # branch above uses when IT has no baseline to compare against
+    # either, rather than silently treating "unreadable" as "no
+    # dominance".
+    #
+    # DEFENSIVE, not currently outcome-changing: measured exhaustively,
+    # `active_headroom=None` on this path closes
+    # BOTH of `_rank_candidates`'s gates before this leg is ever asked
+    # (`_every_account_above_threshold` is False on a None active, and
+    # the consume-first `active_reset_ts` gate is None too), so no
+    # fleet shape has been found where this branch changes a `tick()`
+    # outcome. Kept because the call IS reachable (confirmed via the
+    # phase-2 refetch) and a future change to those gates could make it
+    # live without anyone revisiting this function -- silently reading
+    # None as "no dominance" would then be exactly the bug the
+    # unreadable-active fallback was added for.
+    # FLEET CHURN, dynamic only: a departure recorded with `leftTrigger`
+    # in `CONSUME_FIRST_STRATEGIES` left for RESET ordering, not because
+    # the barred account ran low — so it can dominate the account we
+    # landed on from the moment we left (the docstring's own case), and
+    # re-testing that same dominance here is not evidence of anything
+    # having improved. Measured: a consume-first-style departure to a
+    # sooner-resetting peer, then every following tick re-admitted the
+    # barred account through this leg alone (its headroom never moved)
+    # and the reset-ordering key sent the engine straight back,
+    # ping-ponging on two accounts neither of which ever changed.
+    # Skipped only for that recorded shape — an ordinary (headroom- or
+    # at-limit-driven) departure keeps the leg, exactly as `best` and
+    # `consume-first` still do; those are untouched by this gate.
+    #
+    # BUT the ping-pong this guards against is two accounts flapping on
+    # a VOLUNTARY reset-ordering return, neither of which ever needed to
+    # move. It is not evidence that a FORCED return is wrong: once the
+    # active itself has burned down to the switch threshold, the engine
+    # must land on whatever the strategy would actually pick, same as an
+    # ordinary departure — hiding the best candidate here just delays
+    # the correct switch by a tick or two of cooldown. `active_headroom`
+    # and the active's line `thresholds[current]` are already in hand; no
+    # new state.
+    left_for_reset = (
+        settings.strategy == "dynamic"
+        and state.get("leftTrigger") in (*CONSUME_FIRST_STRATEGIES, "probe")
+    )
+    active_at_threshold = (
+        active_headroom is not None
+        and active_headroom <= 100.0 - thresholds[current]
+    )
+    if active_at_threshold:
+        room = _room_at(
+            usage.get(barred), settings, models, thresholds[barred]
+        )
+        if room is not None and room >= settings.hysteresis_pct:
+            return True
+    if h is not None:
+        if active_headroom is not None:
+            if (
+                (not left_for_reset or active_at_threshold)
+                and h > active_headroom * HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT
+            ):
+                return True
+        elif not left_for_reset:
+            peer = _binding_at(
+                usage.get(barred), settings, models, thresholds[barred]
+            )
+            if peer is not None and not peer.over:
+                return True
+    if (
+        isinstance(left_headroom, (int, float))
+        and h is not None
+        and h >= min(left_headroom + SPENT_HEADROOM_PCT, 100.0)
+    ):
+        return True
+    # `None` is the JSON-safe spelling of "unknown or already past", which
+    # `_binding_recovery_ts` returns as `inf`: an account nobody can
+    # schedule around. Moving off it onto a real reset IS the improvement.
+    was = left_recovery if isinstance(left_recovery, (int, float)) else float("inf")
+    return (
+        _binding_recovery_ts(
+            usage.get(barred),
+            models,
+            now,
+            threshold=thresholds[barred],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        < was - RECOVERY_HYSTERESIS_S
+    )
 
 
 class AutoSwitchEngine:
@@ -4289,7 +4772,6 @@ class AutoSwitchEngine:
                 threshold=thresholds[current],
                 switch_bar=100.0 - self._active_wall if current in expiring
                 else self._bars.get(current, bar),
-                landing_bars={num: self._bars.get(num, bar) for num in headroom},
                 strategy=settings.strategy,
                 weekly_threshold=settings.weekly_threshold,
                 excluded={
@@ -5908,493 +6390,13 @@ class AutoSwitchEngine:
         )
         return TickOutcome.BLOCKED
 
-    def _no_return_account(
-        self,
-        trigger: str,
-        state: dict,
-        headroom: dict[str, float | None],
-        active_headroom: float | None,
-        recovered: bool,
-        settings: AutoSwitchSettings,
-        current: str | None = None,
-        *,
-        usage: dict[str, dict | str | None],
-        # Optional so a caller with no per-account context (and every
-        # pre-existing test that exercises this helper directly) keeps
-        # today's exact semantics: one global line for every account. The
-        # engine's own tick always passes the resolved map explicitly.
-        thresholds: Mapping[str, float] | None = None,
-    ) -> str | None:
-        """The account this engine most recently left, while it is still barred.
+    def _no_return_account(self, *args, **kw):
+        """`no_return_account` on the tick's model windows."""
+        return no_return_account(self._axis, *args, **kw)
 
-        NEVER UNDO THE PREVIOUS MOVE. Each anti-flap margin is measured against
-        the ACTIVE, and burn changes the active, so a burning pair can clear the
-        margin in both directions. Measured, only the active burning:
-        `[1, 2, 1, 2]` where one move was due.
-
-        SCOPED like every sibling gate — `at-limit` and `failover` skip the
-        anti-flap gates by design. Unscoped this stranded a 2-account fleet on
-        an exhausted active with the peer at 0%.
-
-        AND SCOPED TO THE ENGINE'S OWN LANDING (`lastSwitchTo == current`).
-        The bar refuses to undo THIS ENGINE'S last move; once the user
-        switches by hand the engine is no longer sitting where it put itself
-        and that move is already undone, so the bar protects nothing and
-        merely withholds the fleet's best account. Reproduced: engine 1 -> 2,
-        user 2 -> 3 by hand, account 1 on 4 pts still barred against an
-        active on 2, every reset far out, no release leg reachable — the
-        `not recovered` return below fires before the ratio leg is read, and
-        `recovered` is False because account 1 was 4 pts at departure too.
-        The engine then holds the worse account until the at-limit escape.
-        Both sides are `str`-normalised: `lastSwitchTo` is a `str` from
-        `_perform` and `lastSwitchFrom` an `int` from `account_ref`. A state
-        record written before `lastSwitchTo` existed has no such key and
-        cannot prove the engine moved away, so it KEEPS the bar — the same
-        conservative reading this module gives every other missing field, and
-        the only one that does not silently drop the anti-flap bound for an
-        upgrade cycle.
-
-        RELEASED when the account we left now beats us by the margin the
-        all-above ranking uses (`_all_above_margin_met`): that is not the flip
-        this bars, it is a move the outbound leg would have made on its own
-        merits — BUT ONLY IF IT HAS ACTUALLY RECOVERED. The ratio compares
-        against the ACTIVE, and the active burns, so ungated it comes true on
-        a target that has done nothing. Measured on the cited walk, the barred
-        account held 4.0 pts at departure and 4.0 pts at every return; the
-        ratio fired purely because the active fell to 2.0, which is the flap
-        arriving through the release instead of through the ranking.
-        `recovered` is that gate, computed once per snapshot by
-        `_left_account_recovered` and shared with the leaves-nothing retry in
-        `_rank` so the two cannot disagree.
-
-        THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
-        rewritten twice for the same reason both times: this function cannot
-        see the gates that decide. `lastSwitchFrom` is rewritten only by a
-        successful switch — the one thing the bar prevents — so a bar that
-        empties the ranking is permanent, and each attempt to predict emptiness
-        landed one gate short of the ranking loop:
-
-            all(n == barred ...)              "does another account EXIST"
-            (headroom.get(n) or 0.0) > 0.0    "is another account not at its limit"
-
-        The loop also applies each candidate's own lines and the all-above
-        margin (`_all_above_margin_met`). A third account on ONE point clears
-        both predicates above and neither of those, so the n=2 stall came back
-        at n>=3.
-
-        `_rank` now ASKS the ranking instead: it ranks with the bar, and
-        re-ranks without it when the result is empty. That is exact by
-        construction, and cannot be one gate behind because it is not a
-        separate copy of the gates.
-
-        EMPTINESS ALONE IS NOT THE RELEASE, though — see `_rank`. At n=2 the
-        barred ranking is always empty, so an emptiness-only retry is a no-op
-        at exactly the fleet size the flap was reported on. Both the retry and
-        the ratio above are gated on `recovered`, which is the one question the
-        ranking cannot answer: is this a different account from the one we
-        left, or only a different active?
-        """
-        if thresholds is None:
-            thresholds = ThresholdMap({}, settings.threshold)
-        came_from = state.get("lastSwitchFrom")
-        if trigger not in ("proactive", *CONSUME_FIRST_STRATEGIES) or came_from is None:
-            return None
-        # Only while we are still standing where that switch put us. A manual
-        # switch away already undid the move, so there is nothing left to
-        # refuse to undo. `str` on both sides: `lastSwitchTo` is written from
-        # `_perform`'s `number: str`, `lastSwitchFrom` from `account_ref`'s
-        # `number: int`, and an int/str mismatch here would disarm the bar
-        # everywhere rather than only after a hand switch.
-        landed_on = state.get("lastSwitchTo")
-        if landed_on is not None and current is not None:
-            if str(landed_on) != str(current):
-                return None
-        # No membership check on `oauth_candidates`: the loop compares
-        # `num == no_return` while iterating that same list, so naming an
-        # account that is not in it bars nothing. The check was a no-op and
-        # nothing killed it under mutation.
-        barred = str(came_from)
-        if not recovered:
-            return barred        # the ratio below burns true on its own; see above
-        left_headroom = headroom.get(barred)
-        if left_headroom is not None:
-            if active_headroom is not None:
-                if _all_above_margin_met(left_headroom, active_headroom):
-                    return None               # beats us outright; not a flip
-            elif settings is not None:
-                # An unreadable active must not be silently scored as "the
-                # peer does not beat it" -- same landing-eligible fallback
-                # `_left_account_recovered` uses when it, too, has no active
-                # to compare against: would the ranking accept the peer as a
-                # landing spot, i.e. is it under every one of its own lines?
-                left = self._binding(usage.get(barred), settings, thresholds[barred])
-                if left is not None and not left.over:
-                    return None
-        return barred
-
-    def _left_account_recovered(
-        self,
-        state: dict,
-        usage: dict[str, dict | str | None],
-        headroom: dict[str, float | None],
-        active_headroom: float | None,
-        settings: AutoSwitchSettings,
-        now: float,
-        current: str | None = None,
-        *,
-        # Optional so a caller with no per-account context (and every
-        # pre-existing test that exercises this helper directly) keeps
-        # today's exact semantics: one global line for every account. The
-        # engine's own tick always passes the resolved map explicitly.
-        thresholds: Mapping[str, float] | None = None,
-        # The tick's entries, for the one departure that is judged on more
-        # than a decision value (`active-stale`, below).
-        entries: Mapping[str, UsageEntry] | None = None,
-    ) -> bool:
-        """Is the account we left a better proposition than when we left it?
-
-        This is the release the bar needs and the ranking cannot supply. A bar
-        that leaves nothing is a stall, but "leaves nothing" is also what every
-        flap looks like on two accounts, so lifting on emptiness alone lifts
-        always. The distinction is not in the present state — it is between the
-        present and the moment of departure, which is why `_perform` records
-        that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
-        `lastSwitchFrom`.
-
-        Measured on the walk this guard exists for, the barred account was
-        IDENTICAL at every return — same headroom, same reset — and only the
-        active had changed. That is the flap: the ranking flipped underneath a
-        target that did nothing.
-
-        FAILOVER FIRST, before any leg reads the active — checked ahead of
-        dominance, because dominance-first starves this branch:
-        `test_a_failover_departure_does_not_disarm_the_bar` broke on its
-        FIRST tick the instant the active fell far enough for `4.0 > active
-        x 2` to go true (measured at active=1.8, one fifth of a point past
-        the boundary this branch's own sibling test already sits on).
-        A `(None, None)` snapshot means severity was genuinely unmeasured at
-        departure — there is no `leftHeadroom` to diff against and never was
-        — so the two signals that do not depend on the active's LIVE state
-        are (1) whether the peer, right now, would itself be a healthy place
-        to land: under every one of its own switch lines (`not binding.over`)
-        -- the complement of `_every_account_above_threshold` for a peer with
-        no switch threshold of its own (deliberately judged at the raw
-        `settings.threshold` and the weekly line, so a peer's own line
-        does not move it), not `_rank_candidates`'s own landing gate, which
-        under `dynamic` reads the wider `proactive_switch_bar_pct` bar
-        instead; the two agree for every OTHER strategy, where `bar`
-        hands `threshold` straight back; and (2), when the landing floor
-        cannot answer, whether the peer's own binding reset is meaningfully
-        sooner than the active's. The landing floor is UNSATISFIABLE
-        whenever the fleet is all-spent — the recovery leg is what keeps
-        the hold from becoming unconditional in exactly that regime. Neither
-        leg can tell "genuinely recovered" from "was already this good" —
-        there is
-        nothing recorded to tell them apart. Measured which side the landing
-        floor should land on: sweeping mutations of this same leg for the
-        ordinary path showed an absolute floor is silently reintroducible
-        with a green suite, so this is not free of that risk either — the
-        difference is this constant is the user's own switch lines (the
-        peer's effective threshold — its per-account override, else
-        `settings.threshold` — and `settings.weekly_threshold`), not a
-        hardcoded number, so a
-        user's OWN policy decides how conservative the hold is, and it moves
-        when they change it (pinned directly, below). Deliberately MORE
-        conservative than the ordinary path below: a peer sitting at 4 points
-        held through the whole walk that broke a bare dominance leg, with no
-        upper bound short of the peer crossing the threshold itself OR its
-        binding reset pulling meaningfully ahead of the active's. Bounded,
-        not permanent — at-limit still escapes untouched
-        (`_no_return_account` scopes this trigger out entirely), and the
-        recovery leg means the bound is no longer just "the active reaches
-        its own hard limit": a peer that resets first releases the hold on
-        its own schedule, without the active ever needing to burn down to it.
-
-        THE ORDINARY PATH HAS A REAL BASELINE (`leftHeadroom` is a number,
-        not null), so it gets three legs, checked in this order, each with
-        the margin its axis already uses. Burn cannot manufacture any of
-        them: headroom rises only when a window rolls over, the ratio needs
-        the active to lose more than half its remaining headroom AND clear
-        an extra `SPENT_HEADROOM_PCT` on top, and the binding reset moves
-        nearer only when a nearer window starts binding.
-
-          dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
-                      against the ACTIVE. A peer moved AWAY from for a reason
-                      other than headroom (e.g. consume-first's reset
-                      ordering) can dominate the active from the moment it
-                      was left, and self-improvement against its own
-                      departure baseline never fires for an account that had
-                      nothing to improve on. The `+SPENT_HEADROOM_PCT` on top
-                      of the bare ratio is what the bare ratio misses:
-                      measured on a live rotation (peer frozen
-                      4.0 pts, active burning 98.0% -> 98.4%), it flips
-                      true at active=1.8 pts purely because the active kept
-                      burning; the same walk with the margin added stays
-                      false through active=1.6 and only opens once the active
-                      is down to a genuine sliver (`x < 0.5`), which is the
-                      at-limit escape's territory, not a return worth calling
-                      anti-flap. `test_a_burn_walk_never_returns_to_what_it_
-                      left` still settles with the margin in place — it makes
-                      the boundary harder to cross, not impossible.
-          headroom    `+SPENT_HEADROOM_PCT` against the DEPARTURE baseline
-                      — below that an edge is under two poll intervals.
-          recovery    `-RECOVERY_HYSTERESIS_S` against the DEPARTURE
-                      baseline — longer than one poll cycle, so jitter on a
-                      reset timestamp is not a recovery.
-
-        AN ACTIVE AT ITS OWN LINE RELEASES a peer with `hysteresis_pct` of room
-        under all of its own, ahead of those legs: that crossing is a change in
-        the active that a ranking flip never produces, so returning is forced,
-        not a flap.
-
-        NO SNAPSHOT MEANS RELEASE. State written before this field existed, or
-        by a switch that never recorded one, carries no evidence either way —
-        and of the two failure modes the permanent proactive lockout is the
-        worse one, because it is persisted and survives a restart and a week of
-        wall clock. Absence of evidence releases. This only gates the
-        proactive/consume-first return; `_no_return_account` scopes at-limit
-        and failover out of the bar by design, so either trigger still
-        escapes the account untouched, and the next successful switch
-        overwrites the snapshot outright.
-        """
-        if thresholds is None:
-            thresholds = ThresholdMap({}, settings.threshold)
-        came_from = state.get("lastSwitchFrom")
-        if came_from is None:
-            # Unreachable through `_no_return_account`, the only caller: it
-            # returns `None` at its own `came_from is None` check before
-            # `recovered` is ever read. Kept `True` (not load-bearing) so a
-            # future direct caller gets "no evidence, release" rather than a
-            # silent hold.
-            return True
-        barred = str(came_from)
-        if "leftHeadroom" not in state:
-            return True          # pre-upgrade record: genuinely no evidence
-        if state.get("leftTrigger") in ("disabled-active", "overloaded"):
-            # Re-enabling the slot is what makes it a candidate again, so the
-            # departure reason is already gone and the bar has nothing to
-            # protect against. It also cannot answer honestly below: such a
-            # departure off an unreadable active writes (None, None), and
-            # `is_failover_snapshot` keys on "failover", so the record would
-            # run the ordinary legs against a baseline that does not exist.
-            # See `test_an_overloaded_departure_releases_without_improving_
-            # on_a_healthy_baseline` for why `overloaded` gets the same
-            # exemption.
-            #
-            # DECLARED CEILING: this exemption reads `leftTrigger`, PERSISTED
-            # in state.json, but the bar actually protecting an `overloaded`
-            # departure is `_overload_backoff` -- engine-lifetime only, never
-            # persisted (see `_message_trace_key`'s comment in
-            # `__init__` for the same split). An engine restart inside the
-            # 900s window loses that in-memory bar and finds this exemption
-            # still in force, `leftTrigger` having survived the restart --
-            # so nothing bars an immediate flap back onto the account just
-            # left. Bounded by OVERLOAD_BACKOFF_S and overwritten by the
-            # next real departure; not fixed here.
-            return True
-        h = headroom.get(barred)
-        left_headroom = state.get("leftHeadroom")
-        left_recovery = state.get("leftRecoveryAt")
-        # A `consume-first` departure can ALSO write (None, None) -- the
-        # same shape a real failover writes -- whenever the phase-2 refetch's
-        # active row is unmeasurable for headroom but still has a known
-        # weekly reset (the split shape `oauth.
-        # build_usage_result` emits for `utilization: null` plus a
-        # `resets_at`). Inferring "failover" from the two nulls then ran the
-        # more permissive failover legs (landing floor + recovery-only) on
-        # what was really an ordinary departure -- reachable on 32%+ of
-        # swept fleets, both directions. `leftTrigger` records the actual
-        # trigger so this never has to guess again; a record written before
-        # this field existed has no such key, so fall back to the old
-        # two-null inference for it (unchanged behaviour for pre-upgrade
-        # state).
-        left_trigger = state.get("leftTrigger")
-        # Left because a 429 kept it from being read. Until a refresh of it
-        # succeeds, the number it shows is the one that was not trusted,
-        # however good it looks beside the active's.
-        if entries is not None and _left_blind_unread(state, entries, current):
-            return False
-        is_failover_snapshot = (
-            # `active-stale` left with no baseline it trusted, like failover.
-            left_trigger in ("failover", "active-stale")
-            if left_trigger is not None
-            else (left_headroom is None and left_recovery is None)
-        )
-        if is_failover_snapshot:
-            # Failover: real departure, severity unmeasured at the time --
-            # not absence of evidence, and there is no baseline to diff
-            # against (that is exactly what "unmeasured" means), so this
-            # cannot use the active's HEADROOM at all -- see docstring for
-            # why reading the active's headroom here is wrong, and the walk
-            # that proved it. Two legs, both read-only against CURRENT state
-            # (no departure baseline exists to diff against):
-            #
-            #   landing   `not peer.over` -- under every one of its own
-            #             lines, the complement of
-            #             `_every_account_above_threshold` for a peer with
-            #             no switch threshold of its own (kept on the raw
-            #             `settings.threshold` and the weekly line; a
-            #             peer's own line is not read), NOT
-            #             `_rank_candidates`'s own landing gate, which
-            #             reads the wider dynamic bar under `dynamic`.
-            #   recovery  the peer's binding reset is meaningfully sooner
-            #             than the ACTIVE's binding reset. Needed because
-            #             `landing` is unsatisfiable by construction whenever
-            #             the fleet is all-spent, so without this leg the bar
-            #             would hold until the active hit its limit. Releasing
-            #             the bar does not choose the peer; the room ranking
-            #             and its margin still decide.
-            #
-            # Burn cannot fake the recovery leg: a reset moves nearer only
-            # when a nearer window starts binding, never as a side effect
-            # of the active spending down -- the failure mode a bare
-            # dominance leg has, guarded directly in the mutation table.
-            peer = self._binding(usage.get(barred), settings, thresholds[barred])
-            if peer is not None and not peer.over:
-                return True
-            peer_recovery_ts = _binding_recovery_ts(
-                usage.get(barred),
-                self._axis,
-                now,
-                threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            active_recovery_ts = _binding_recovery_ts(
-                usage.get(current),
-                self._axis,
-                now,
-                threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            # The active's recovery must be a REAL measurement, not merely
-            # "larger". `_binding_recovery_ts` returns `inf` in exactly THREE
-            # states, and they do not mean the same thing: no relevant window
-            # at all, no tied window naming a parseable `resets_at`, or every
-            # tied reset already elapsed. Reading `inf` as "never" made
-            # `peer < inf - HYST` true for ANY finite peer reset, releasing
-            # onto a peer arbitrarily far out on no evidence. `math.isfinite`
-            # requires the active to have a genuine, known reset before the
-            # comparison even runs -- unknown holds, exactly like unreadable
-            # already does on the headroom axis.
-            #
-            # But two of those three are ordinary shapes for an active that is
-            # plainly alive and burning -- a `pct` with no `resets_at`, or one
-            # already elapsed -- not unknowns. Reading all three as "unknown,
-            # hold" pins the engine on a near-spent active for up to a full
-            # window even when the peer is back within `RECOVERY_HORIZON_S`.
-            # Requiring EITHER a known
-            # active reset OR a peer inside that horizon keeps `isfinite`'s
-            # intended release (a known active vs. an arbitrarily-far peer
-            # still needs `isfinite`) while letting a near peer through
-            # regardless of why the active's own reset reads `inf`.
-            return (
-                (
-                    math.isfinite(active_recovery_ts)
-                    or peer_recovery_ts - now <= RECOVERY_HORIZON_S
-                )
-                and peer_recovery_ts < active_recovery_ts - RECOVERY_HYSTERESIS_S
-            )
-        # Dominance over the ACTIVE, only reached once a real baseline is
-        # confirmed to exist above -- a peer that was already miles ahead of
-        # the active at departure (moved for a DIFFERENT reason -- e.g.
-        # consume-first's reset ordering, not headroom) never "improves" on
-        # its own baseline and would stall on self-improvement alone despite
-        # dominating throughout.
-        #
-        # `active_headroom is None` means "we could not read the active this
-        # tick" -- reachable through the consume-first two-phase commit,
-        # which reassigns `active_headroom` from a fresh
-        # refetch without re-classifying the trigger. That is a DIFFERENT
-        # state from "readable, but does not dominate" and must not answer
-        # the same way: fall back to the landing-eligible test the failover
-        # branch above uses when IT has no baseline to compare against
-        # either, rather than silently treating "unreadable" as "no
-        # dominance".
-        #
-        # DEFENSIVE, not currently outcome-changing: measured exhaustively,
-        # `active_headroom=None` on this path closes
-        # BOTH of `_rank_candidates`'s gates before this leg is ever asked
-        # (`_every_account_above_threshold` is False on a None active, and
-        # the consume-first `active_reset_ts` gate is None too), so no
-        # fleet shape has been found where this branch changes a `tick()`
-        # outcome. Kept because the call IS reachable (confirmed via the
-        # phase-2 refetch) and a future change to those gates could make it
-        # live without anyone revisiting this function -- silently reading
-        # None as "no dominance" would then be exactly the bug the
-        # unreadable-active fallback was added for.
-        # FLEET CHURN, dynamic only: a departure recorded with `leftTrigger`
-        # in `CONSUME_FIRST_STRATEGIES` left for RESET ordering, not because
-        # the barred account ran low — so it can dominate the account we
-        # landed on from the moment we left (the docstring's own case), and
-        # re-testing that same dominance here is not evidence of anything
-        # having improved. Measured: a consume-first-style departure to a
-        # sooner-resetting peer, then every following tick re-admitted the
-        # barred account through this leg alone (its headroom never moved)
-        # and the reset-ordering key sent the engine straight back,
-        # ping-ponging on two accounts neither of which ever changed.
-        # Skipped only for that recorded shape — an ordinary (headroom- or
-        # at-limit-driven) departure keeps the leg, exactly as `best` and
-        # `consume-first` still do; those are untouched by this gate.
-        #
-        # BUT the ping-pong this guards against is two accounts flapping on
-        # a VOLUNTARY reset-ordering return, neither of which ever needed to
-        # move. It is not evidence that a FORCED return is wrong: once the
-        # active itself has burned down to the switch threshold, the engine
-        # must land on whatever the strategy would actually pick, same as an
-        # ordinary departure — hiding the best candidate here just delays
-        # the correct switch by a tick or two of cooldown. `active_headroom`
-        # and the active's line `thresholds[current]` are already in hand; no
-        # new state.
-        left_for_reset = (
-            settings.strategy == "dynamic"
-            and state.get("leftTrigger") in (*CONSUME_FIRST_STRATEGIES, "probe")
-        )
-        active_at_threshold = (
-            active_headroom is not None
-            and active_headroom <= 100.0 - thresholds[current]
-        )
-        if active_at_threshold:
-            room = _room_at(
-                usage.get(barred), settings, self._axis, thresholds[barred]
-            )
-            if room is not None and room >= settings.hysteresis_pct:
-                return True
-        if h is not None:
-            if active_headroom is not None:
-                if (
-                    (not left_for_reset or active_at_threshold)
-                    and h > active_headroom * HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT
-                ):
-                    return True
-            elif not left_for_reset:
-                peer = self._binding(
-                    usage.get(barred), settings, thresholds[barred]
-                )
-                if peer is not None and not peer.over:
-                    return True
-        if (
-            isinstance(left_headroom, (int, float))
-            and h is not None
-            and h >= min(left_headroom + SPENT_HEADROOM_PCT, 100.0)
-        ):
-            return True
-        # `None` is the JSON-safe spelling of "unknown or already past", which
-        # `_binding_recovery_ts` returns as `inf`: an account nobody can
-        # schedule around. Moving off it onto a real reset IS the improvement.
-        was = left_recovery if isinstance(left_recovery, (int, float)) else float("inf")
-        return (
-            _binding_recovery_ts(
-                usage.get(barred),
-                self._axis,
-                now,
-                threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            < was - RECOVERY_HYSTERESIS_S
-        )
+    def _left_account_recovered(self, *args, **kw):
+        """`left_account_recovered` on the tick's model windows."""
+        return left_account_recovered(self._axis, *args, **kw)
 
     @staticmethod
     def _priority_ready(
@@ -7064,6 +7066,7 @@ class AutoSwitchEngine:
                 reasons[num] = "just left"
                 continue  # the account we just left; see _no_return_account
             if now < ((overload_backoff or {}).get(num) or 0):
+                reasons[num] = "barred after an API refusal"
                 continue  # backed off after an `overloaded` departure; see _perform
             binding = _binding_at(usage.get(num), settings, models, cand_bar)
             # Policy headroom against the candidate's own lines, and whether

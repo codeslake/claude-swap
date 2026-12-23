@@ -347,7 +347,7 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             )
             assert ordered == []
             plain = app.screen.query_one("#candidates", Static).render().plain
-            assert "no candidate qualifies" in plain and plain.count("Fable limit reached") == 2, plain  # #323: the panel words a model block `<model> limit reached`, not `<model>-walled`
+            assert "no candidate qualifies" in plain and plain.count("limit 80% reached") == 2, plain  # over its own line, not full
 
     async def test_the_threshold_note_ends_the_row_and_moves_no_column(self):
         """The per-account threshold is the row's LAST cell, so it never sits
@@ -389,12 +389,12 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
         self, tmp_path
     ):
         # Dynamic, model Fable, global 90, so an account with no line of its own is
-        # judged on dynamic's bar, 97 (#321). Account 2 sits at Fable 98% under a 99%
+        # judged on dynamic's bar, 97. Account 2 sits at Fable 98% under a 99%
         # line of its own: open, so the engine's model-gated pass ranks on Fable and
         # account 2 beats account 3 (Fable 98% over the bar, blocked). Judged on the
         # bar instead, both read model-blocked, the panel drops Fable and orders on
-        # 5h (account 3's 95 points beat account 2's 50), and account 2 is labelled
-        # `Fable limit reached`.
+        # 5h (account 3's 95 points beat account 2's 50). Account 3 is left out for
+        # having no headroom; its window is not full, so it is not called that.
         (tmp_path / "settings.json").write_text(json.dumps({
             "schemaVersion": 1,
             "autoswitch": {
@@ -431,8 +431,8 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             snap = fake.accounts_snapshot()
             plain = str(v._candidates_text(snap, active_number=snap.active_number))
         assert plain.index("user2@example.com") < plain.index("user3@example.com")
-        assert "Fable limit reached" not in self._row(plain, "user2@example.com")
-        assert "Fable limit reached" in self._row(plain, "user3@example.com")
+        assert "no headroom" not in self._row(plain, "user2@example.com")
+        assert self._row(plain, "user3@example.com").endswith("no headroom left"), plain
 
 
 @pytest.mark.asyncio

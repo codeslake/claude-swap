@@ -41,13 +41,16 @@ from claude_swap.autoswitch import (
     _model_blackout,
     _model_window_binds_everywhere,
     _newest_switch,
+    _overload_bar_releases,
     _read_state_file,
     _seven_day_reset_ts,
     dynamic_candidate_order,
     dynamic_escape_order,
     dynamic_expiring_walk,
     empty_pass_refusal,
+    left_account_recovered,
     no_peer_refusal,
+    no_return_account,
     over_own_threshold,
     rank_candidates_pass,
     rank_priority_candidates,
@@ -388,6 +391,7 @@ def rank_switch_candidates(
     probe_cooldown: dict[str, float] | None = None,
     overloaded: bool = False,
     hold_out: dict | None = None,
+    backoff: dict[str, float] | None = None,
 ) -> tuple[list[str], str | None, str, bool]:
     """(ordered, rank_axis, trigger, unmodeled): mirrors the engine's own
     admission and order. THE shared computation -- ``ordered_accounts`` and
@@ -397,6 +401,7 @@ def rank_switch_candidates(
     burst (`AutoSwitchEngine.overloaded_account`, a trace no snapshot carries): the trigger is the tick's `overloaded`. ``hold_out``, when given,
     is filled with ``refusal``, the key of the refusal the tick emits when nobody is picked (``no_peer_refusal`` before the pass,
     ``empty_pass_refusal`` after it), for the pass-ranked strategies; absent under `dynamic`'s and the priority strategy's own passes.
+    It also gets ``switch_bar``, the used-% the active is left at. ``backoff`` is the engine's 5xx bars (`_overload_backoff`); the API's refusals are on the rows.
     """
     reasons = {} if reasons_out is None else reasons_out
     models = parse_model_names(settings.model)
@@ -489,7 +494,7 @@ def rank_switch_candidates(
         return "at-limit" if active_headroom <= 0 else "proactive"
 
     def _rank_dynamic_on(
-        axis: tuple[str, ...], trigger: str, dropped: bool
+        axis: tuple[str, ...], trigger: str, dropped: bool, no_return: str | None, bars_up: dict
     ) -> tuple[list[str], str | None]:
         """`dynamic`'s own healthy/proactive order, built by `dynamic_candidate_order`
         from the pieces the tick ranks by, never `rank_candidates_pass`: that pass's
@@ -509,8 +514,11 @@ def rank_switch_candidates(
         would take them in.
         """
         headroom = _headroom_by_account(usage, axis)
+        pool = healthy_peers
+        if trigger == "proactive":
+            pool = [n for n in oauth_candidates if n != no_return and now >= bars_up.get(n, 0.0)]
         ordered, rank_axis = dynamic_candidate_order(
-            oauth_candidates if trigger == "proactive" else healthy_peers,
+            pool,
             headroom, usage, entries, bars, last, settings, now,
             current=active_number,
             expiring=expiring,
@@ -522,13 +530,13 @@ def rank_switch_candidates(
     last_pass: dict = {}   # the readings of the last pass-ranked call, which the hold's refusal is worded from
 
     def _rank_on(
-        axis: tuple[str, ...], trigger: str, dropped: bool = False
+        axis: tuple[str, ...], trigger: str, dropped: bool, no_return: str | None, bars_up: dict
     ) -> tuple[list[str], str | None]:
         reasons.clear()  # a retried pass replaces the one before it
         if trigger in _UNMODELED_TRIGGERS:
             return [], None
         if settings.strategy == "dynamic" and trigger in ("proactive", "dynamic-healthy"):
-            return _rank_dynamic_on(axis, trigger, dropped)
+            return _rank_dynamic_on(axis, trigger, dropped, no_return, bars_up)
         headroom = _headroom_by_account(usage, axis)
         if settings.strategy == "priority-consume-first" and trigger != "weekly-capped":
             # The engine ranks every trigger through its priority pass alone,
@@ -547,6 +555,7 @@ def rank_switch_candidates(
                 thresholds=bars,
                 policies=policies,
                 models=axis,
+                overload_backoff=bars_up,
             )
             # The legend names `_rank_priority_candidates`'s own sort key.
             return ordered, ("highest tier, then soonest reset" if ordered else None)
@@ -555,7 +564,8 @@ def rank_switch_candidates(
             trigger=trigger,
             consume_first=consume_first,
             oauth_candidates=oauth_candidates,
-            no_return=None,
+            no_return=no_return,
+            overload_backoff=bars_up,
             usage=usage,
             headroom=headroom,
             current=active_number,
@@ -587,7 +597,10 @@ def rank_switch_candidates(
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
-    healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates, now)
+    barred = _barred_until(entries, backoff)
+    healthy_peers = _healthy_peers(
+        settings, state, entries, active_number, oauth_candidates, now, backoff
+    )
     active_disabled = next(
         (acc.disabled for acc in snap.accounts if acc.number == active_number), False
     )
@@ -615,25 +628,48 @@ def rank_switch_candidates(
     walled_reading = active_headroom if by_hand else model_headroom.get(active_number)
     trigger = _trigger_for(active_headroom, active_disabled)
     unmodeled = trigger in _UNMODELED_TRIGGERS
-    axis = models
-    ordered, rank_axis = _rank_on(axis, trigger)
-    if (
-        not ordered
-        and models
-        and settings.strategy == "dynamic"
-        and _model_window_binds_everywhere(
-            usage, models, settings.threshold, settings.weekly_threshold, bars
+    # The tick's `_rank`: the account just left and the barred ones out, then each back
+    # in where that leaves nobody and the tick lets it back.
+    recovered, no_return = False, None
+    if settings.strategy != "priority-consume-first" and active_number is not None:
+        recovered = left_account_recovered(
+            models, state, usage, model_headroom, active_headroom, settings, now,
+            active_number, thresholds=bars, entries=entries,
         )
-    ):
-        axis = ()
-        ordered, rank_axis = _rank_on(axis, trigger, dropped=True)
+        no_return = no_return_account(
+            models, trigger, state, model_headroom, active_headroom, recovered, settings,
+            active_number, thresholds=bars, usage=usage,
+        )
+    attempts = [(no_return, barred)]
+    if no_return is not None and recovered:
+        attempts.append((None, barred))
+    if barred and trigger != "proactive" and _overload_bar_releases(trigger):
+        attempts.append((no_return, {}))
+    retry = bool(models) and settings.strategy == "dynamic" and _model_window_binds_everywhere(
+        usage, models, settings.threshold, settings.weekly_threshold, bars
+    )
+    for left_out, bars_up in attempts:
+        ordered, rank_axis = _rank_on(models, trigger, False, left_out, bars_up)
+        if not ordered and retry:
+            ordered, rank_axis = _rank_on((), trigger, True, left_out, bars_up)
+        if ordered:
+            break
     if (
         not ordered
         and api_key_candidates
         and not unmodeled
         and trigger not in (*CONSUME_FIRST_STRATEGIES, "priority")
     ):
-        ordered, rank_axis = api_key_candidates, None
+        ordered, rank_axis = [n for n in api_key_candidates if now >= barred.get(n, 0.0)], None
+        if not ordered and _overload_bar_releases(trigger):
+            ordered = api_key_candidates
+    # The tick passes over a ranked account whose stored login is dead.
+    dead = [n for n in ordered if entries[n].token_dead()]
+    first = ordered[:1]
+    ordered = [n for n in ordered if n not in dead]
+    # The axis is the first account's; a priority list has one for all.
+    if not ordered or (settings.strategy != "priority-consume-first" and ordered[:1] != first):
+        rank_axis = None
     if hold_out is not None and not ordered and not unmodeled:
         # The refusal the tick emits when it picks nobody: before the pass when no OAuth peer exists (`no_peer_refusal`), else from the pass's own
         # readings (`empty_pass_refusal`, the model-gated headroom of the OAuth peers). A healthy hold (already consuming soonest, reset unknown,
@@ -651,15 +687,24 @@ def rank_switch_candidates(
             refusal = "no-qualifying-candidate"
         if refusal is not None:
             hold_out["refusal"] = refusal
+    if hold_out is not None:
+        hold_out["switch_bar"] = (
+            100.0 - _departure_wall(active_number, expiring, bars)
+            if settings.strategy == "dynamic"
+            else bars[active_number]
+        )
     reasons.update(dict.fromkeys(vetoed, "at or over its own threshold"))
-    barred = _barred_until(entries)
+    reasons.update(dict.fromkeys(quarantined, "quarantined"))
+    reasons.update(dict.fromkeys(dead, "its login is dead"))
     for num in oauth_candidates:
-        if num not in healthy_peers:
-            reasons.setdefault(
-                num,
-                "barred after an API refusal" if now < barred.get(num, 0.0)
-                else "left while its usage was unreadable, not read since",
-            )
+        if num in ordered or num in dead:
+            continue
+        if now < barred.get(num, 0.0):
+            reasons[num] = "barred after an API refusal"
+        elif num == no_return:
+            reasons[num] = "just left"
+        elif num not in healthy_peers:
+            reasons.setdefault(num, "left while its usage was unreadable, not read since")
     return ordered, rank_axis, trigger, unmodeled
 
 
@@ -685,6 +730,7 @@ def ordered_accounts(
     now: float,
     last_active_at: dict | None = None,
     state: dict | None = None,
+    hold_out: dict | None = None,
 ) -> list[str]:
     """Every account number, active first, then the rest as the engine's own
     pass would rank them: ranked-and-open, then every other switchable row
@@ -698,7 +744,7 @@ def ordered_accounts(
     active_number = snap.active_number
     others = [acc for acc in snap.accounts if acc.number != active_number]
     ordered, *_ = rank_switch_candidates(
-        snap, settings, now, active_number, last_active_at, state=state
+        snap, settings, now, active_number, last_active_at, state=state, hold_out=hold_out
     )
     ordered_rank = {num: i for i, num in enumerate(ordered)}
 

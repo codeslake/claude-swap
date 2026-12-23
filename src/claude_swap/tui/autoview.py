@@ -33,13 +33,14 @@ from claude_swap.autoswitch import (
     PollEvent,
     _binding_at,
     binding_pct,
-    classify_candidate_block,
+    _ACCOUNT_WINDOWS,
+    full_window,
     pct_label,
     proactive_switch_bar_pct,
 )
 from claude_swap import pin
 from claude_swap.json_output import USAGE_API_KEY, USAGE_NO_CREDENTIALS
-from claude_swap.lines import BindingWindow, weekly_capped, window_line
+from claude_swap.lines import BindingWindow, weekly_capped
 from claude_swap.models import AccountsSnapshot
 from claude_swap.settings import (
     SETTING_SPECS,
@@ -107,6 +108,9 @@ _REFUSAL_WORDS = {
     "at its limit": ("at its limit", "at limit"),
     "just left": ("just switched away", "just left"),
     "no headroom left": ("no headroom left", "no headroom"),
+    "quarantined": ("quarantined, its login needs a repair", "quarantined"),
+    "barred after an API refusal": ("barred after an API refusal", "barred"),
+    "its login is dead": ("its login is dead", "dead login"),
 }
 _UNREADABLE_OPENINGS = ("usage unreadable", "usage overdue", "last read ", "last fetch failed", "rate-limited until", "no poll before")
 
@@ -800,6 +804,7 @@ class AutoScreen(Screen):
             overloaded=engine is not None and active_number is not None
             and getattr(engine, "overloaded_account", None) == active_number,
             hold_out=hold,
+            backoff=getattr(engine, "_overload_backoff", None),
         )
         ordered_rank = {num: i for i, num in enumerate(ordered)}
         # Captured before the loop rebinds `now` below (per-row, for the
@@ -951,6 +956,10 @@ class AutoScreen(Screen):
                 if acc.disabled:
                     status["disabled"] = Text("auto-swap off", style=palette.muted)
                     short["disabled"] = Text("off", style=palette.muted)
+                elif acc.number not in ordered_rank and not unmodeled and reasons.get(acc.number):
+                    words, short_words = _refusal_words(reasons[acc.number])
+                    status["not-candidate"] = Text(words, style=palette.muted)
+                    short["not-candidate"] = Text(short_words, style=palette.muted)
                 # RANKED LAST, UNLESS THE API-KEY LAST RESORT NAMED IT:
                 # spend is not headroom, so folding it into the sort key
                 # would change which account the engine picks -- but when
@@ -975,9 +984,6 @@ class AutoScreen(Screen):
                     label: (wpct, label_text, pct_text, was_passed)
                     for label, wpct, label_text, pct_text, was_passed in chips
                 }
-                # The windows whose reset has passed (`_chip_parts`), for the block label below: a passed
-                # window's chip reads `?`, so the label says what the chip no longer shows.
-                passed = {label for label, _w, _t, _f, was_passed in chips if was_passed}
                 shown = False
                 for i, (label, (label_w, pct_w)) in enumerate(
                     chip_width.items() if windows else ()
@@ -1006,12 +1012,13 @@ class AutoScreen(Screen):
                         )
                         usage.append(pct_text, style=palette.severity(wpct))
                     shown = True
-                # A candidate whose LAST poll failed (an active backoff, a
-                # run of failures; a success clears both) must not present
-                # its cached figures as live. Not `fresh()`'s 180 s TTL: a
+                # A candidate whose LAST poll failed (a run of failures; a
+                # success clears it) must not present its cached figures as
+                # live. A refused probe backs off with no failure: its
+                # figures are current. Not `fresh()`'s 180 s TTL: a
                 # healthy row's `fetched_at` is older than that for most of
                 # every poll cycle, and the engine lands on it happily.
-                if acc.usage.in_backoff(now) or acc.usage.consecutive_failures:
+                if acc.usage.consecutive_failures:
                     # A lapsed plan is a permanent 403, not a poll gap: the
                     # no-plan marker below speaks for it, never "stale".
                     if not no_plan:
@@ -1020,54 +1027,16 @@ class AutoScreen(Screen):
                 if no_plan:
                     status["no-plan"] = Text(_NO_PLAN_TEXT, style=palette.sev_warn)
                     short["no-plan"] = Text("no plan", style=palette.sev_warn)
-                # WHAT blocks this candidate, not just the raw chips: a 5h/7d
-                # window (no model choice escapes it) reads differently from
-                # a model-only block (the engine's fallback ranks around it).
-                # The CLASSIFICATION (open/model/full) reads the same way
-                # here as in the decision log, same helper,
-                # `classify_candidate_block`, the same row bar the engine's
-                # own landing gate reads. It still does
-                # not fold in the engine's other, separate, stricter landing
-                # floor -- `cold_switch_cost_pct` in autoswitch.py -- a
-                # candidate clearing this label can still fail that one. The
-                # two print `kind == "full"` in different words on purpose
-                # (the elif below): the log always says "full", this panel
-                # reserves "full" for a window actually at or over 100 (or a
-                # passed one) and says nothing otherwise. A passed window's
-                # chip reads `?` but the label still classifies its stored
-                # figure, as the log does. Always on `models`, the full pinned
-                # set: this label explains why the row is not simply "open"
-                # on the criteria the user actually configured, independent
-                # of whether the pass above retried on the 5h/7d-only axis
-                # for ORDERING purposes.
-                kind, blocked_model = "open", None
-                if self._settings:
-                    # Over EVERY window, a passed one included: the engine and
-                    # the decision log read its stored pct, so only its chip
-                    # reads `5h ?`, never the label.
-                    kind, blocked_model = classify_candidate_block(
-                        ((label, p) for label, p, _ in windows), row_bar, weekly,
-                    )
-                    if kind == "model":
-                        status["walled"] = Text(f"{blocked_model} limit reached", style=palette.muted)
-                        short["walled"] = Text(f"{blocked_model} full", style=palette.muted)
-                    elif kind == "full":
-                        # A window at or over 100, or one whose reset has passed (its chip reads `?`, so the label is all the row says), is
-                        # `<w> limit reached` (short `<w> full`); a window at or over its switch line but under
-                        # 100 reads `limit <line>% reached` (short `<line>% reached`) when the pass above left the row out, the line the
-                        # window is judged against (the strategy's bar, or the weekly line). The line alone refuses on the proactive path:
-                        # at-limit, failover and a capped active skip the landing gate, and a fleet with every account over its line admits
-                        # them, so a picked row reads nothing. Never on an unmodeled pass, which ranked nobody.
-                        window_pct = next(
-                            p for label, p, _ in windows if label == blocked_model
-                        )
-                        if window_pct >= 100.0 or blocked_model in passed:
-                            status["block"] = Text(f"{blocked_model} limit reached", style=palette.muted)
-                            short["block"] = Text(f"{blocked_model} full", style=palette.muted)
-                        elif acc.number not in ordered_rank and not unmodeled:
-                            line_pct = pct_label(window_line(blocked_model, row_bar, weekly))
-                            status["at-line"] = Text(f"limit {line_pct}% reached", style=palette.muted)
-                            short["at-line"] = Text(f"{line_pct}% reached", style=palette.muted)
+                # A window at 100% is named, a 5h or 7d one (no model choice
+                # escapes it) ahead of a model's. Over EVERY window, a passed
+                # one included: the engine reads its stored pct. A window at
+                # its switch line but under 100% is not full: the engine's
+                # own reason says why such a row is left out, below.
+                full = full_window((label, p) for label, p, _ in windows)
+                if full:
+                    name = "block" if full in _ACCOUNT_WINDOWS else "walled"
+                    status[name] = Text(f"{full} limit reached", style=palette.muted)
+                    short[name] = Text(f"{full} full", style=palette.muted)
                 # Only when the binding window's chip was drawn above.
                 if binding.label in have:
                     pct = _line_note(binding, binding.label, noted(acc))
@@ -1080,20 +1049,18 @@ class AutoScreen(Screen):
                     short["disabled"] = Text("off", style=palette.muted)
                 elif (
                     acc.number not in ordered_rank
-                    and kind == "open"
-                    and not unmodeled
+                    and (not unmodeled or reasons.get(acc.number) == "quarantined")
                     and not capped
                 ):
-                    # "open": nothing per-window blocks it, yet the engine's
-                    # own pass still refused it -- a weekly reset later than
-                    # the active's own, losing the hysteresis margin to a
-                    # healthier peer, or ranking behind a sooner recovery.
-                    # Every other excluded row already has a reason above,
-                    # a capped one its "capped" label below.
-                    # Never when `unmodeled`: this pass never ran, so
-                    # "refused" is not a claim this row can support.
+                    # Why the engine's own pass left the row out: a later weekly
+                    # reset, the hysteresis margin, a bar, a quarantine. Never
+                    # when `unmodeled`, this pass never ran (a quarantine holds
+                    # without one), nor beside a capped row's label.
                     why = reasons.get(acc.number)
-                    if why == "over the switch threshold":
+                    at_line = why in ("over the switch threshold", "at or over its own threshold")
+                    if full and (at_line or why in (None, "at its limit")):
+                        pass  # the full window's own label says it
+                    elif at_line:
                         # The engine's own words for a row over its line: the same piece, in the same words, as a window at its line above.
                         line_pct = pct_label(binding.line)
                         status["at-line"] = Text(f"limit {line_pct}% reached", style=palette.muted)
@@ -1109,7 +1076,7 @@ class AutoScreen(Screen):
                     # A veto, not a rank: the engine never lands here. A weekly cap vetoes the row, so it reads in the status as `limit <cap>% reached`
                     # (short `<cap>% reached`, the cap being the account's own `weekly_cap`), ONE reason: it takes the place of the threshold note and of
                     # the label that names the same window (a window block, the line, or a model wall: the stronger claim, not a second one beside it).
-                    for name in ("threshold", *(("block", "at-line", "walled") if blocked_model == capped[0] else ())):
+                    for name in ("threshold", *(("block", "walled") if full == capped[0] else ())):
                         status.pop(name, None)
                         short.pop(name, None)
                     cap_pct = pct_label(acc.policy.weekly_cap)
