@@ -7568,7 +7568,8 @@ class AutoSwitchEngine:
         served from the usage store. Phase B refetches ALL candidates and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
-        switch line, or active usage unknown (failover must not run on stale
+        switch line (under ``dynamic`` a weekly or model window:
+        ``SPENT_HEADROOM_PCT`` short of its wall or weekly cap), or active usage unknown (failover must not run on stale
         candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave. Under ``dynamic`` the
@@ -7754,8 +7755,20 @@ class AutoSwitchEngine:
                 active_value if isinstance(active_value, dict) else None, self._models
             )
         )
+        # `dynamic` spends a week to its wall, for days above the ordinary band: the
+        # weekly windows open it ``SPENT_HEADROOM_PCT`` short of the wall or the cap.
+        weekly_line = (
+            min(100.0 - self._active_wall, 100.0 if weekly_cap is None else weekly_cap)
+            - SPENT_HEADROOM_PCT
+            if self.settings.strategy == "dynamic"
+            else None
+        )
         near_a_line = any(
-            pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+            pct >= (
+                window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+                if weekly_line is None or label == oauth.FIVE_HOUR_LABEL
+                else weekly_line
+            )
             for label, pct, _ in active_windows
         )
         # A blind active below its lines is waiting out its count, on a

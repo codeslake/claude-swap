@@ -26879,3 +26879,52 @@ class TestAStateStampFromAClockSetBack:
         harness.clock.advance(IDLE_HOLD_MAX_S + 1)
         harness.tick_with_usage(held)
         assert harness.engine._unhealthy_ticks == 1
+
+
+class TestADynamicWeekEscalatesNearItsWall:
+    """`dynamic` spends a week to 3 points under 100 or under its cap, for days above
+    the ordinary band. The weekly windows refresh every peer from 3 points under that;
+    the 5h window keeps the band."""
+
+    @staticmethod
+    def _peers_refreshed(h, five: float, seven: float) -> bool:
+        # The active resets first, so it is the primary: no move re-reads the peers.
+        now = h.clock.now
+        later = _iso_at(now + 6 * 86400)
+        entries = {
+            "1": _entry_for(_usage7(five, seven, _iso_at(now + 2 * 86400)), now),
+            "2": _entry_for(_usage7(10.0, 10.0, later), now),
+            "3": _entry_for(_usage7(10.0, 10.0, later), now),
+        }
+        asked: list[set] = []
+
+        def read(fetch=None, **_kw):
+            asked.append(set(fetch or ()))
+            return entries
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            h.engine.tick()
+        # The escalation asks for everyone at once; a peer's own due poll names no active.
+        return {"1", "2", "3"} in asked
+
+    @staticmethod
+    def _fleet(temp_home) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="dynamic")
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @pytest.mark.parametrize(("cap", "five", "seven", "refreshed"), [
+        (None, 5.0, 80.0, False),
+        (None, 5.0, 93.0, False),
+        (None, 5.0, 94.0, True),
+        (None, 75.0, 10.0, True),
+        (60, 5.0, 56.0, False),
+        (60, 5.0, 57.0, True),
+    ])
+    def test_the_level_that_refreshes_every_peer(self, temp_home, cap, five, seven, refreshed):
+        h = self._fleet(temp_home)
+        if cap is not None:
+            h.switcher.set_account_weekly_cap("1", cap)
+        assert self._peers_refreshed(h, five, seven) is refreshed
