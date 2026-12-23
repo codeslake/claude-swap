@@ -26790,3 +26790,63 @@ class TestTheIdleHoldEndsForTheCollectorToo:
             h.clock.advance(360)
         assert h.active_number() != 1
         assert [n for at, n in fetched if n != "1" and at - start <= IDLE_HOLD_MAX_S] == []
+
+
+class TestANetworkOutageIsNoVerdictOnTheActive:
+    """`network` says no server answered, so nothing was learned about the active
+    and no peer can be checked. The hold is counted once, up to the idle-hold cap;
+    an account's own failure still counts to failover at once."""
+
+    @staticmethod
+    def _entries(h, **active):
+        return {
+            "1": UsageEntry(consecutive_failures=3, **active),
+            "2": _entry_for(_usage(10), h.clock.now),
+            "3": _entry_for(_usage(20), h.clock.now),
+        }
+
+    def test_an_outage_moves_nobody(self, temp_home, monkeypatch):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setattr(poll_policy, "JITTER_FRAC", 0.1)   # the suite turns it off
+        random.seed(0)
+        h = EngineHarness(temp_home, strategy="dynamic", interval_seconds=360)
+        for n in range(1, 7):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        offline = [False]
+
+        def fetch(info, rejected_fp=None, last_usage=None):
+            if offline[0]:
+                return FetchRecord(error="network")
+            n = int(info[0])
+            return FetchRecord(usage=_usage7(20.0 + n, 30.0, _iso_at(h.clock.now + n * 86400)))
+
+        monkeypatch.setattr(h.switcher, "_fetch_account_usage", fetch)
+        cut = h.clock.now + 3600 + 1200 * random.random()
+        while h.clock.now < cut + IDLE_HOLD_MAX_S:
+            offline[0] = h.clock.now >= cut
+            before = h.active_number()
+            outcome = h.engine.tick()
+            assert not offline[0] or h.active_number() == before
+            h.clock.advance(h.engine._next_delay(outcome))
+
+    def test_the_hold_is_bounded_from_its_first_tick(self, harness):
+        start = harness.clock.now
+        while harness.clock.now - start <= IDLE_HOLD_MAX_S:
+            assert harness.tick_with_entries(self._entries(harness, last_error="network")) is TickOutcome.NO_ACTION
+            assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(360)
+        for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
+            assert harness.tick_with_entries(self._entries(harness, last_error="network")) is expected
+            harness.clock.advance(360)
+
+    @pytest.mark.parametrize("own", [
+        {"last_error": "timeout"},
+        {"last_error": "http-500"},
+        # A sentinel is the account's own state, whatever failure was recorded before it.
+        {"last_error": "network", "sentinel": USAGE_FOREIGN_CREDENTIAL},
+    ], ids=["timeout", "http-500", "sentinel"])
+    def test_the_accounts_own_failure_still_counts(self, harness, own):
+        for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
+            assert harness.tick_with_entries(self._entries(harness, **own)) is expected
+            harness.clock.advance(60)

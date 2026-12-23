@@ -5043,6 +5043,27 @@ class AutoSwitchEngine:
                     "resuming unhealthy counting (dead refresh token?)",
                     IDLE_HOLD_MAX_S / 60,
                 )
+            elif (
+                active_entry is not None
+                and active_entry.sentinel is None  # a sentinel is the account's own state
+                and active_entry.last_error == "network"
+            ):
+                # No server answered: that says nothing about this account, and no
+                # peer can be checked either. Counted from the first tick, not
+                # renewed by each failure; past the cap the peers are polled again
+                # and the failure counts as usual.
+                now = self.clock()
+                if self._idle_hold_since is None:
+                    self._idle_hold_since = now
+                if now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
+                    self._unhealthy_ticks = 0
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="active-usage-unknown",
+                            detail="the network cannot be reached; holding until it returns",
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
             else:
                 self._idle_hold_since = None
             self._unhealthy_ticks += 1
