@@ -10136,6 +10136,28 @@ async def test_the_engine_log_says_why_a_hand_switch_holds(temp_home, tmp_path, 
         assert "pts to 99%" in shown, shown
 
 
+def test_dynamic_panel_releases_the_no_return_bar_before_it_drops_the_model(temp_home):
+    """2 is at its wall. 1, just left, holds the only model room and is barred on
+    it; on 5h and 7d it is far ahead of 2, so the tick takes it there."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness, _xw_state
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    h.make_live("acct2@example.invalid", 2)
+    fleet = _blackout_fleet(h, **{
+        "1": _xw_fable(h, 10.0, 32.0, 10 * 3600, fable=93.0),
+        "2": _xw_fable(h, 97.0, 60.0, 40 * 3600, fable=95.0),
+    })
+    _xw_state(
+        h, lastSwitchFrom=1, lastSwitchTo="2", leftTrigger="proactive",
+        leftHeadroom=7.0,
+    )
+    ordered, _key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet), active="2")
+    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+    assert (trigger, h.active_number(), ordered[0]) == ("proactive", 1, "1")
+
+
 @pytest.mark.parametrize("trigger", ["at-limit", "disabled-active"])
 def test_dynamic_panel_lists_first_where_an_escape_lands(temp_home, trigger):
     """1 is left by force: 2 resets first with 4 points of 5h room, 3 resets next

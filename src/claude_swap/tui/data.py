@@ -629,29 +629,49 @@ def rank_switch_candidates(
     trigger = _trigger_for(active_headroom, active_disabled)
     unmodeled = trigger in _UNMODELED_TRIGGERS
     # The tick's `_rank`: the account just left and the barred ones out, then each back
-    # in where that leaves nobody and the tick lets it back.
-    recovered, no_return = False, None
-    if settings.strategy != "priority-consume-first" and active_number is not None:
+    # in where that leaves nobody and the tick lets it back; each on the models, then on
+    # 5h/7d. `dynamic`'s `proactive` (`_dynamic_rank`) asks its bar anew on each of the
+    # two and releases it there before it drops the models.
+    def _left(headroom: dict, active_room: float | None) -> tuple[bool, str | None]:
+        if settings.strategy == "priority-consume-first" or active_number is None:
+            return False, None
         recovered = left_account_recovered(
-            models, state, usage, model_headroom, active_headroom, settings, now,
+            models, state, usage, headroom, active_room, settings, now,
             active_number, thresholds=bars, entries=entries,
         )
-        no_return = no_return_account(
-            models, trigger, state, model_headroom, active_headroom, recovered, settings,
+        return recovered, no_return_account(
+            models, trigger, state, headroom, active_room, recovered, settings,
             active_number, thresholds=bars, usage=usage,
         )
-    attempts = [(no_return, barred)]
-    if no_return is not None and recovered:
-        attempts.append((None, barred))
-    if barred and trigger != "proactive" and _overload_bar_releases(trigger):
-        attempts.append((no_return, {}))
-    retry = bool(models) and settings.strategy == "dynamic" and _model_window_binds_everywhere(
+
+    axes = [(models, False, model_headroom, active_headroom)]
+    if models and settings.strategy == "dynamic" and _model_window_binds_everywhere(
         usage, models, settings.threshold, settings.weekly_threshold, bars
-    )
-    for left_out, bars_up in attempts:
-        ordered, rank_axis = _rank_on(models, trigger, False, left_out, bars_up)
-        if not ordered and retry:
-            ordered, rank_axis = _rank_on((), trigger, True, left_out, bars_up)
+    ):
+        unmodeled_room = _headroom_by_account(usage, ())
+        axes.append(((), True, unmodeled_room, unmodeled_room.get(active_number)))
+    # (axis, dropped, barred from this pass, bars up, the account "just left" names)
+    if settings.strategy == "dynamic" and trigger == "proactive":
+        attempts = []
+        for axis, dropped, headroom, active_room in axes:
+            recovered, left = _left(headroom, active_room)
+            attempts.append((axis, dropped, left, barred, left))
+            if left is not None and recovered:
+                attempts.append((axis, dropped, None, barred, None))
+    else:
+        recovered, left = _left(model_headroom, active_headroom)
+        releases = [(left, barred)]
+        if left is not None and recovered:
+            releases.append((None, barred))
+        if barred and trigger != "proactive" and _overload_bar_releases(trigger):
+            releases.append((left, {}))
+        attempts = [
+            (axis, dropped, left_out, bars_up, left)
+            for left_out, bars_up in releases
+            for axis, dropped, *_ in axes
+        ]
+    for axis, dropped, left_out, bars_up, no_return in attempts:
+        ordered, rank_axis = _rank_on(axis, trigger, dropped, left_out, bars_up)
         if ordered:
             break
     if (
