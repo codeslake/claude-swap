@@ -1193,6 +1193,8 @@ class ClaudeAccountSwitcher:
                     (acc.get("uuid") or "",
                      (acc.get("organizationUuid") or "").strip())
                     for acc in (roster.get("accounts") or {}).values()
+                    # A row that is no record names no account.
+                    if isinstance(acc, dict)
                 }
 
             added = accounts(data) - accounts(self._read_json(path) or {})
@@ -9714,12 +9716,18 @@ class ClaudeAccountSwitcher:
             self._resync_rotated_backup(account_num, email, org_uuid, creds)
         else:
             self._log_ignored_degraded_login(account_num, email, creds)
-        if self._probe_verdicts and self._probe_verdicts.get(
-            self._lineage_key(
-                account_num, email,
-                oauth.credential_fingerprint(creds) or "",
-            )
-        ) is False:
+        # `_lineage_key` raises on a torn account list: no verdict, never an
+        # error out of the usage pass.
+        try:
+            foreign = bool(self._probe_verdicts) and self._probe_verdicts.get(
+                self._lineage_key(
+                    account_num, email,
+                    oauth.credential_fingerprint(creds) or "",
+                )
+            ) is False
+        except Exception:
+            foreign = False
+        if foreign:
             # The probe just proved the served credential is another
             # account's: its quota is not this slot's, and recording it would
             # poison history and switch decisions (#117's mis-keying shape).
@@ -12484,8 +12492,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         continue
                 # Ids inside the login outrank a stamp that fits, and a uuid
                 # match that names no organization. Ids the strip removed from
-                # it before, or that the row's lookup disproves, are not its own.
-                ids = oauth.login_account_ids(
+                # it before, or that the row's lookup disproves, are not its own,
+                # nor is the pinned account's stamp under a pin.
+                ids = self._login_ids_without_pin_stamp(
                     self._store._without_stripped_ids(creds))
                 if ids and self._login_ids_fit_slot(record, *ids) is False:
                     continue
@@ -16152,19 +16161,6 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             "warnings": [*(warnings_out or []), note],
         }
 
-    def _parsed_target_config(
-        self, data: dict, account_num: str, email: str
-    ) -> tuple[dict, dict]:
-        """``_target_config`` parsed, and its ``oauthAccount``."""
-        try:
-            config = json.loads(self._target_config(data, account_num, email))
-        except ValueError as exc:
-            raise SwitchError(f"Invalid backup config: {exc}")
-        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
-        if not oauth_section:
-            raise SwitchError("Invalid oauthAccount in backup")
-        return config, oauth_section
-
     def _target_config(self, data: dict, account_num: str, email: str) -> str:
         """The switch target's config backup, rebuilt from the roster if absent.
 
@@ -16864,11 +16860,15 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
 
             # A torn or unreadable stored config refuses here, before Step 1 backs
             # anything up.
-            # An empty slot needs no config and stays reachable.
+            # An empty slot needs no config and stays reachable. A switch to the
+            # current slot is checked after the live login is classified: for
+            # some logins step 1 rewrites its config.
             try:
                 self._parsed_target_config(data, target_account, target_email)
             except SwitchError:
-                if self._read_target_credentials(target_account, target_email):
+                if target_account != current_account and self._read_target_credentials(
+                    target_account, target_email
+                ):
                     raise
 
             # Create transaction for rollback capability
@@ -16919,8 +16919,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
 
             try:
                 # A torn target config is refused before the outgoing login is
-                # handled, or that login's stash row stays behind. Not on a
-                # switch to the current slot: step 1 rewrites its config.
+                # handled, or that login's stash row stays behind. A switch to
+                # the current slot is checked once that login is classified.
                 if (
                     target_account != current_account
                     and self._read_account_credentials(target_account, target_email)
@@ -16946,6 +16946,26 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                     provenance.get("resolved")
                     if provenance.get("live") == original_creds else None
                 )
+                # These logins leave the current slot's config as it is (an
+                # unresolved one unless the stored login is ahead), so step 1
+                # would not repair a torn one: refused before anything is
+                # stashed.
+                if target_account == current_account and (
+                    kind in ("foreign", "alien", "known-foreign", "foreign-synced")
+                    or kind == "unresolved" and not self._backup_is_ahead(
+                        current_account, current_email, original_creds
+                    )
+                ):
+                    try:
+                        self._parsed_target_config(
+                            data, target_account, target_email
+                        )
+                    except SwitchError:
+                        # An empty slot stays reachable.
+                        if self._read_target_credentials(
+                            target_account, target_email
+                        ):
+                            raise
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.

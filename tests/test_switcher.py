@@ -6366,10 +6366,11 @@ class TestActiveAccountRefresh:
         assert result.sentinel is None      # absence of evidence -> served, not refused
         assert result.usage == {"five_hour": {"pct": 7}}
 
-    def test_login_whose_ids_name_no_slot_is_not_registered(
+    def test_login_whose_ids_name_no_slot_gets_its_own(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        """Since #642 ids outrank the config label: an unmanaged login is left alone."""
+        """Ids outrank the config label: an unmanaged login is written into no
+        managed slot, and gets one of its own."""
         switcher = self._switcher(sample_sequence_data)
         switcher.platform = Platform.LINUX
         for num, email in (("1", "test@example.com"), ("2", "account2@example.com")):
@@ -6393,8 +6394,14 @@ class TestActiveAccountRefresh:
             switcher._collect_usage_entries(info)
 
         assert not any(row[4] for row in info), "a row is marked active"
-        assert switcher._get_sequence_data() == roster
-        assert not switcher._read_account_credentials("3", "other@example.com")
+        data = switcher._get_sequence_data()
+        assert data["accounts"]["3"]["uuid"] == "uuid-foreign"
+        assert data["activeAccountNumber"] == roster["activeAccountNumber"]
+        for num, record in roster["accounts"].items():
+            assert data["accounts"][num] == record
+            assert switcher._read_account_credentials(
+                num, record["email"]
+            ) == self._REFRESHED
 
     def test_fresh_probe_failure_skips_resync_and_retries_next_pass(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -8673,7 +8680,9 @@ class TestActiveAccountRefresh:
         refresh.assert_not_called()
         assert switcher._read_account_credentials("1", email) == self._OTHERS
         assert switcher._store._read_previous_backup("1", email) == previous
-        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-c"
+        # The live store is written for the roster's active slot only, here
+        # slot 2: the later login stays, and it is not the successor.
+        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-later"
 
     @pytest.mark.parametrize("stashed", [True, False], ids=["row", "memory"])
     def test_a_set_aside_successor_follows_its_account_to_the_new_slot(
@@ -12777,7 +12786,7 @@ class TestSwitchSkipsBrokenSlots:
                 "accessToken": "sk-1-stored", "refreshToken": "rt-1-stored",
                 "expiresAt": 80_000_000_000_000,
             },
-        }))
+        }), attributed=True)  # over the login the slot was seeded with
         get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
             "expiresAt": 70_000_000_000_000,
@@ -12810,6 +12819,79 @@ class TestSwitchSkipsBrokenSlots:
         s._perform_switch("1", emit_output=False)
 
         assert json.loads(s._read_account_config("1", "a@example.com"))
+
+    @pytest.mark.parametrize(
+        "kind",
+        ["foreign", "alien", "known-foreign", "foreign-synced", "unresolved",
+         "unresolved-behind"],
+    )
+    def test_a_torn_current_config_no_switch_rewrites_refuses_first(
+        self, temp_home: Path, kind: str,
+    ):
+        """A switch onto the current slot repairs its torn config only for a
+        login whose backup step rewrites it. Any other login is refused before
+        it is stashed or written anywhere."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        # Newer than any stored login, so another slot's backup could take it.
+        raw = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 70_000_000_000_000,
+        }})
+        if kind == "foreign-synced":
+            raw = s._read_account_credentials("2", "b@example.com")
+        if kind == "unresolved-behind":
+            # The control: the stored login is ahead, and the config is rewritten.
+            s._write_account_credentials("1", "a@example.com", json.dumps({
+                "claudeAiOauth": {
+                    "accessToken": "sk-1-stored", "refreshToken": "rt-1-stored",
+                    "expiresAt": 80_000_000_000_000,
+                },
+            }), attributed=True)
+        get_credentials_path().write_text(raw)
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("1", "a@example.com", "{torn")
+        if kind == "known-foreign":
+            s._probe_verdicts[s._lineage_key(
+                "1", "a@example.com", oauth.credential_fingerprint(raw),
+            )] = False
+        profile = {
+            "foreign": {
+                "uuid": "uuid-2", "email": "b@example.com",
+                "organizationUuid": "",
+            },
+            "alien": {
+                "uuid": "uuid-z", "email": "z@example.com",
+                "organizationUuid": "org-z",
+            },
+        }.get(kind)
+
+        def state():
+            return (
+                get_credentials_path().read_bytes(),
+                get_global_config_path().read_bytes(),
+                s.sequence_file.read_bytes(),
+                s._read_account_credentials("1", "a@example.com"),
+                s._read_account_credentials("2", "b@example.com"),
+                s._read_account_config("2", "b@example.com"),
+            )
+
+        before = state()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ):
+            if kind == "unresolved-behind":
+                s._perform_switch("1", emit_output=False)
+                assert json.loads(s._read_account_config("1", "a@example.com"))
+                return
+            with pytest.raises(SwitchError, match="Invalid backup config"):
+                s._perform_switch("1", emit_output=False)
+
+        assert s._store._list_unclaimed_credentials() == {}
+        assert state() == before
 
     def test_account_is_switchable_helper(self, temp_home: Path):
         """The CREDENTIAL is the axis; the config is rebuildable.

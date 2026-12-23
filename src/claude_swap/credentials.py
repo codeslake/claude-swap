@@ -2467,8 +2467,16 @@ class CredentialStore:
             return value
         if current and _credential_generation(current) >= _credential_generation(value):
             return current
-        # A read-only command leaves here too: it saves nothing.
-        if self._in_attribution_read or getattr(self._host, "read_only", False):
+        # A read-only command leaves here too, and so does a thread that may
+        # write no login (a dry run that renews nothing). A pass that only
+        # renews does save: it renews the login it finds here, so the login
+        # and its config record have to follow to the slot's own number.
+        writes = getattr(self._host, "_login_writes", None)
+        if (
+            self._in_attribution_read
+            or getattr(self._host, "read_only", False)
+            or getattr(writes, "value", None) == "none"
+        ):
             # This read was taken to verify a slot's lineage, not to serve a
             # caller — the converge write below would re-enter the write
             # path that asked for the read. See `_in_attribution_read`.

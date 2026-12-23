@@ -20379,8 +20379,10 @@ class TestSettleWiring:
         assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
             active_backup
         ), "the second settle call (after the collect) never restored A"
+        # The tick also says why it stood down.
         assert [e.reason for e in h.events if e.kind == "no-switch"] == [
-            "login-restored"
+            "login-restored",
+            *(["active-changed"] if restored_by == "the-collect" else []),
         ]
 
     def test_a_restore_a_refresh_made_is_not_announced_by_a_later_tick(
@@ -20407,11 +20409,14 @@ class TestSettleWiring:
         h.switcher._write_account_credentials(
             "2", "b@example.com",
             h.switcher._read_account_credentials("3", "c@example.com"),
+            attributed=True,  # slot 3 holds this grant too
         )
         h.make_live("a@example.com", 1)
 
         def _restore_then_switch_by_hand(current, *args, **kwargs):
-            h.switcher._write_account_credentials("2", "b@example.com", login)
+            h.switcher._write_account_credentials(
+                "2", "b@example.com", login, attributed=True
+            )
             h.switcher._write_credentials(login)
             (h.temp_home / ".claude.json").write_text(json.dumps({
                 "oauthAccount": {"emailAddress": "b@example.com",
@@ -20432,7 +20437,11 @@ class TestSettleWiring:
         outcome = h.engine.tick()
 
         assert outcome is TickOutcome.NO_ACTION
-        assert [e.reason for e in h.events if e.kind == "no-switch"] == []
+        # The stand-down has its own reason, and no restore is announced over
+        # the hand switch.
+        assert [e.reason for e in h.events if e.kind == "no-switch"] == [
+            "active-changed"
+        ]
 
     def test_tick_never_performs_while_a_consume_lock_is_held(
         self, temp_home: Path,
@@ -24195,8 +24204,8 @@ class TestQuarantineRecordedBlind:
         self, harness, by
     ):
         """The check before the adopt read the backup, the read beside the
-        store does not. A session profile's login is stored undated; a
-        set-aside one is left where it is."""
+        store does not. Neither a session profile's login nor a set-aside
+        one is written over it."""
         def added() -> str:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
@@ -25956,6 +25965,98 @@ class TestLapsedLoginHeldOutOfRotation:
             "No accounts remain in rotation. Re-enable one with: "
             "cswap enable <num|email>"
         )
+
+
+class TestLoginWriteRulesTogether:
+    """Removal records, the config parse, a torn list and old numbers."""
+
+    def test_a_dropped_removal_record_stays_dropped(self, harness):
+        sw = harness.switcher
+        data = sw._get_sequence_data()
+        row = data["accounts"].pop("2")
+        data["removedAccounts"] = [
+            {"uuid": row["uuid"], "organizationUuid": ""}
+        ]
+        sw._write_json(sw.sequence_file, data)
+        data["accounts"]["2"] = row
+
+        sw._write_json(sw.sequence_file, data)
+        sw._write_json(sw.sequence_file, data)  # the caller's dict again
+
+        assert sw._get_sequence_data()["removedAccounts"] == []
+
+    def test_one_method_parses_the_target_config(self):
+        import inspect
+
+        source = inspect.getsource(ClaudeAccountSwitcher)
+        assert source.count("def _parsed_target_config(") == 1
+
+    def test_a_torn_account_list_is_no_verdict_on_the_live_usage(
+        self, harness
+    ):
+        from claude_swap.exceptions import ConfigError
+
+        sw = harness.switcher
+        sw._probe_verdicts[("other",)] = False
+        record = FetchRecord(usage={"five_hour": {"pct": 1.0}})
+        with patch.object(sw, "_resync_rotated_backup"), patch.object(
+            sw, "_lineage_key", side_effect=ConfigError("torn")
+        ) as asked:
+            assert sw._own_usage_only(
+                "1", "a@example.com", "", _oauth_creds("live"), record
+            ) is record
+        asked.assert_called_once()
+
+    @pytest.mark.parametrize("writes", ["all", "renewals", "none"])
+    def test_a_backup_under_an_old_number_is_saved_only_by_a_writer(
+        self, harness, writes
+    ):
+        sw = harness.switcher
+        held = sw._read_account_credentials("2", "b@example.com")
+        sw._delete_account_credentials("2", "b@example.com")
+        sw._write_account_credentials("4", "b@example.com", held)
+        sw._write_account_config("4", "b@example.com", "{}")
+        data = sw._get_sequence_data()
+        data["highestAccountNumber"] = 4
+        sw._write_json(sw.sequence_file, data)
+        sw._login_writes = type(sw._login_writes)(writes)
+
+        assert sw._read_account_credentials("2", "b@example.com") == held
+
+        saved = sw._store._read_account_credentials_direct("2", "b@example.com")
+        assert saved == (held if writes != "none" else "")
+
+    def test_a_login_renewed_under_an_old_number_survives_a_second_renumber(
+        self, harness
+    ):
+        """A pass that only renews spends the grant it finds under an old
+        number, so the login and its config record follow to the slot's own
+        number, where a later renumber finds the successor."""
+        sw = harness.switcher
+        held = sw._read_account_credentials("2", "b@example.com")
+        sw._delete_account_credentials("2", "b@example.com")
+        sw._store._config_record("2", "b@example.com").unlink()
+        sw._write_account_credentials("4", "b@example.com", held)
+        sw._write_account_config("4", "b@example.com", "{}")
+        data = sw._get_sequence_data()
+        data["highestAccountNumber"] = 4
+        sw._write_json(sw.sequence_file, data)
+        sw._login_writes = type(sw._login_writes)("renewals")
+        successor = _oauth_creds("successor")
+
+        snapshot = sw._read_account_credentials("2", "b@example.com")
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(successor, None),
+        ) as post:
+            sw.consume_backup_grant("2", "b@example.com", snapshot)
+        assert post.call_args.args[0] == held
+        data = sw._get_sequence_data()
+        data["accounts"]["5"] = data["accounts"].pop("2")
+        data["sequence"] = [1, 3, 5]
+        sw._write_json(sw.sequence_file, data)
+
+        assert sw._read_account_credentials("5", "b@example.com") == successor
 
 
 class TestADryRunWritesNoLogin:

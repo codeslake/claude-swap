@@ -1247,6 +1247,27 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         assert (entry_id in switcher._store._list_unclaimed_credentials()) \
             is not stripped_already
 
+    def test_the_pins_stamp_does_not_refuse_the_slots_own_login(
+            self, switcher, monkeypatch):
+        """Under a pin Claude Code stamps the pinned account's ids on whatever
+        login is live, so a set-aside login of this slot can carry them."""
+        from claude_swap import pin
+
+        g1 = self._g1()
+        switcher._write_account_credentials("2", "owner@example.com", g1)
+        _strike(switcher, creds=g1)
+        blob = json.loads(self._g2())
+        blob["claudeAiOauth"]["accountUuid"] = "uuid-1"
+        entry_id = self._stash_unresolved(switcher, json.dumps(blob))
+        pinned = switcher.account_identity("1")
+        monkeypatch.setattr(
+            pin, "pinned_identity",
+            lambda _s: (pinned["email"], pinned["organizationUuid"]))
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is True
+        assert entry_id not in switcher._store._list_unclaimed_credentials()
+
     def test_a_different_lineage_stamp_is_refused(self, switcher):
         """CONTROL (a): 8s past the 5s jitter is a DIFFERENT login, not a
         rotation of G1 -- the stash row is not proven to be this slot's."""
@@ -1665,7 +1686,7 @@ class TestWhatAnAdoptRefuses:
                 switcher._write_json(switcher.sequence_file, data)
             else:
                 switcher._write_account_credentials(
-                    "2", "owner@example.com", written)
+                    "2", "owner@example.com", written, attributed=True)  # a new login
             yield
 
         monkeypatch.setattr(
