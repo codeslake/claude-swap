@@ -851,7 +851,7 @@ class TestBootstrap:
     ):
         """A /login inside the session moved it to another account. Seeding the
         profile again would replace that login under the running claude. A
-        profile with no login has nothing to lose, and is seeded."""
+        running profile is not seeded, with a login in it or without."""
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -885,22 +885,21 @@ class TestBootstrap:
 
         monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
 
-        if login:
-            with pytest.raises(SessionError) as raised:
-                manager.setup_session("2", share=False)
-            said = str(raised.value)
-            assert "running in this profile" in said
-            # Nothing was checked when claude did not start.
-            assert "did not check out" not in said
-            # What running again does after a /login to another account, and
+        with pytest.raises(SessionError) as raised:
+            manager.setup_session("2", share=False)
+        said = str(raised.value)
+        if claude == "does-not-start":
+            assert "could not be verified" in said
+        else:
+            assert "is live against it" in said
+            # What running again may do after a /login to another account, and
             # how to store that account first.
-            assert f"signs the profile in as Account-{ACCOUNT_NUM} over" in said
+            assert f"may sign the profile in as Account-{ACCOUNT_NUM} over" in said
             assert "cswap login" in said
+        if login:
             assert profile.read_text() == other
         else:
-            manager.setup_session("2", share=False)
-            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
-            assert profile.exists()
+            assert not profile.exists()
 
     @pytest.mark.parametrize("early", [
         "consume-busy", "transient", "no-refresh-token",
@@ -1218,6 +1217,7 @@ class TestBootstrap:
             ACCOUNT_NUM, ACCOUNT_EMAIL,
             json.dumps({"claudeAiOauth": {"accessToken": "sk-new",
                                           "refreshToken": "rt-new"}}),
+            attributed=True,  # the test seeds this slot itself; #210 refuses an unattested new lineage
         )
 
         assert (session_dir / ".credentials.json").exists(), (

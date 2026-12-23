@@ -385,6 +385,34 @@ ERROR_NOTES = {
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
+    "identity-unreadable": (
+        "the session's identity file could not be read — the slot is not "
+        "refreshed until it is readable"
+    ),
+    "profile-unreadable": (
+        "the session profile's Keychain item cannot be read; unlock the "
+        "keychain or retry from a GUI terminal"
+    ),
+    "lineage-condemned": (
+        "the slot's stored lineage was condemned as another account's — "
+        "`cswap add` re-adopts the live login"
+    ),
+    "live-store-unreadable": (
+        "the live credential store could not be read — unlock the keychain "
+        "or fix the file, then retry"
+    ),
+    "live-store-current": (
+        "the live credential store already holds this slot's lineage — "
+        "refreshes once another account is switched to"
+    ),
+    "foreign-lineage": (
+        "this slot's stored grant is confirmed another account's — a switch "
+        "restores the slot's own backup"
+    ),
+    "stash-write-failed": (
+        "this slot's saved successor could not be written back: fix "
+        "the storage failure, then retry"
+    ),
     "live-login": (
         "the live login is this account's, so Claude Code renews it — "
         "switch to this account to realign"

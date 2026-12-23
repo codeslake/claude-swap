@@ -1593,7 +1593,11 @@ class SessionManager:
                         f"Claude instance is live against it (PID "
                         f"{', '.join(str(s.pid) for s in _live)}), so it "
                         f"was left in place rather than re-seeded under a "
-                        f"running instance. Exit it, then retry."
+                        f"running instance. Exit it, then retry. That may "
+                        f"sign the profile in as Account-{account_num} over a "
+                        f"login it may hold for another account (a /login in "
+                        f"the session): store that account first with cswap "
+                        f"login."
                     )
             if verdict in ("unknown", "unreachable"):
                 raise SessionError(
