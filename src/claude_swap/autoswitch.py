@@ -94,6 +94,7 @@ from claude_swap.switcher import (
     LoginWrites,
 )
 from claude_swap.usage_store import (
+    CLOCK_SLACK_S,
     STALE_OK_S,
     WALL_FALLBACK_S,
     UsageEntry,
@@ -206,6 +207,21 @@ PRIMARY_WALL_PCT = 1.0
 # Waiting on the active is safe only while what must be spent by a sooner reset fits
 # in this share of the fleet's burn until then, so demand that halves lapses nothing.
 LAPSE_MARGIN = 0.5
+
+# With a pin that keeps each live conversation on its account, the primary drains once
+# this long at the burn is left to its wall: new work goes on to the next one.
+DRAIN_S = 30 * 60.0
+
+# An account not in use drains within this many DRAIN_S: it returns only once the burn
+# has halved, or its rest could lapse.
+DRAIN_AWAY = 2
+
+# A draining account whose room is over this share of what the burn spends by its reset
+# could lapse it: it is taken back, and does not drain again before that reset.
+DRAIN_BACK = 0.2
+
+# A latched reset is a row's own window within this: ``resets_at`` jitters.
+_SAME_WINDOW_S = 3600.0
 
 # The burn is read from the 7d rises of this long, over at least BURN_MIN_SPAN_S.
 BURN_WINDOW_S = 3 * 3600.0
@@ -370,9 +386,11 @@ def _departure_wall(
     current: str | None, expiring: Sequence[str], bars: Mapping[str, float]
 ) -> float:
     """The headroom the active leaves at: its own bar's, else ``PRIMARY_WALL_PCT`` when
-    it is the primary (``expiring``, the walk's account), else ``SPENT_HEADROOM_PCT``."""
+    it is the primary (``expiring``, the walk's account) or only drains (`_DrainTo`),
+    else ``SPENT_HEADROOM_PCT``."""
+    primary = current in expiring or any(isinstance(n, _DrainTo) for n in expiring)
     return _wall_headroom(
-        bars.get(current), PRIMARY_WALL_PCT if current in expiring else SPENT_HEADROOM_PCT
+        bars.get(current), PRIMARY_WALL_PCT if primary else SPENT_HEADROOM_PCT
     )
 
 
@@ -505,7 +523,7 @@ def _unreadable_reason(entries: dict | None, num: str, now: float) -> str:
             why = f"{why}, retry at {clock}"
         else:  # a successful fetch whose probe rejection set a Retry-After
             why = f"no poll before {clock}"
-    if entry.age_s is None:
+    if not entry.fetched_at:  # None, or 0 for an unknown time
         return why
     h, m = divmod(max(int(entry.age_s), 0) // 60, 60)
     age = f"{h}h {m}m" if h else f"{m}m" if m else "<1m"
@@ -593,6 +611,19 @@ def expiring_order(
 _WalkRows = list[tuple[str, float, float]]  # (account, room, reset) rows
 
 
+class _DrainTo(str):
+    """A primary only the drain calls for. The tick logs the switch to it ``drain``, and
+    the active, still the lapse rule's primary, keeps that wall (`_departure_wall`)."""
+
+
+def _drain_latch(saved: object) -> dict[str, float]:
+    """The saved ``drain`` latch, account -> the reset it was taken back for. A
+    malformed value reads as empty."""
+    if not isinstance(saved, dict):
+        return {}
+    return {n: reset for n, reset in saved.items() if _is_number(reset)}
+
+
 def _expiring_walk(
     accounts: Sequence[str],
     usage: Mapping[str, dict | str | None],
@@ -605,6 +636,7 @@ def _expiring_walk(
     burn: float,
     switch_cost: float = 0.0,
     by_hand: bool = False,
+    taken_back: dict[str, float] | None = None,
 ) -> _WalkRows:
     """The primary's ``(account, room, reset)`` row, ``room`` its Ultra points to its
     wall, or no row when no account qualifies.
@@ -625,6 +657,16 @@ def _expiring_walk(
     ``by_hand``, the user switched to the active: while it serves, only the sooner
     accounts' own room counts in that test (every row is sooner than an active with no
     known reset, which then has no row and names nobody), and ``burn`` 0 moves nobody.
+
+    ``taken_back``, the drain latch (account -> reset), arms draining; None is off. The
+    active's row drains when ``burn`` spends its room within ``DRAIN_S`` (30 minutes),
+    any other within ``DRAIN_AWAY`` times that (an hour), unless that room is over
+    ``DRAIN_BACK`` of what ``burn`` spends by its reset: then it is added to
+    ``taken_back``, in place, and drains no more in that window. A draining account other
+    than the active takes nothing over and adds no room, unless no other row is left.
+    While the active drains and nothing takes over, the primary is the first other row
+    over ``switch_cost``, marked `_DrainTo`; with none the active stays. An active the
+    user switched to does not drain.
     """
     seen: dict[str, tuple[float, float]] = {}
     for n, value in usage.items():
@@ -654,21 +696,40 @@ def _expiring_walk(
     if not rows:
         return []
     current = accounts[0]
+    draining: set[str] = set()
+    if taken_back is not None:
+        for n, room, reset in rows:
+            latched = abs(taken_back.get(n, -math.inf) - reset) < _SAME_WINDOW_S
+            if latched or room > (1 if n == current else DRAIN_AWAY) * DRAIN_S * burn:
+                continue
+            if room > DRAIN_BACK * burn * (reset - now):
+                taken_back[n] = reset
+            else:
+                draining.add(n)
+        if by_hand:
+            draining.discard(current)
+        rows = [r for r in rows if r[0] == current or r[0] not in draining] or rows
     first = next((r for r in rows if r[0] == current or r[1] > switch_cost), rows[0])
     active = next((r for r in rows if r[0] == current), None)
     # An active with no row because it was never measured still serves; one at its wall does not.
     serves = (headroom.get(current) or 0.0) > _wall_headroom(bars.get(current))
     stands = by_hand and (active is not None or (current not in seen and serves))
-    if first is active or (active is None and not stands):
+    if active is None and not stands:
         return [first]
-    if burn or not stands:
+    if first is not active and (burn or not stands):
         must_spend = 0.0 if stands else active[1]
         sooner = rows if active is None else rows[: rows.index(active)]
         for _, room, reset in (r for r in sooner if r[1] > switch_cost):
             must_spend += room
             if must_spend > LAPSE_MARGIN * burn * (reset - now):
                 return [first]
-    return [] if active is None else [active]
+    if active is None:
+        return []
+    if current in draining:
+        for n, room, reset in rows:
+            if n != current and room > switch_cost:
+                return [(_DrainTo(n), room, reset)]
+    return [active]
 
 
 def _is_number(value: object) -> bool:
@@ -916,6 +977,7 @@ def dynamic_expiring_walk(
     now: float,
     burn: float,
     by_hand: bool,
+    taken_back: dict[str, float] | None = None,
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
     panel both call it, so one fleet names one primary. An active the user switched
@@ -939,7 +1001,7 @@ def dynamic_expiring_walk(
         [current, *oauth_candidates], usage, headroom, bars,
         {n: p.weekly_cap for n, p in policies.items()},
         {n: getattr(e, "plan", None) for n, e in entries.items()},
-        landing_cost, now, burn, settings.switch_cost_pct, by_hand,
+        landing_cost, now, burn, settings.switch_cost_pct, by_hand, taken_back,
     )
 
 
@@ -1154,6 +1216,41 @@ def dynamic_candidate_order(
     front = front if not proactive else [n for n in front if n in pool]
     ordered = [*front, *(n for n in ordered if n not in front)]
     return ordered, (f"expiring window, then {axis}" if front else axis)
+
+
+# The triggers that leave the active whatever a ranking of it would say.
+_ESCAPE_TRIGGERS = (
+    "at-limit", "failover", "weekly-capped", "overloaded", "disabled-active", "active-stale",
+)
+
+
+def dynamic_escape_order(
+    trigger: str,
+    ordered: Sequence[str],
+    headroom: dict[str, float | None],
+    usage: dict[str, dict | str | None],
+    entries: Mapping[str, UsageEntry],
+    bars: dict[str, float],
+    last_active_at: dict,
+    settings: AutoSwitchSettings,
+    now: float,
+    *,
+    current: str | None,
+    expiring: list[str],
+) -> tuple[list[str], str | None]:
+    """The accounts an escape admitted (``ordered``) in the order a `proactive` move
+    takes them (`dynamic_candidate_order`), those it would not take last, in the order
+    given; with what that sorted on. ``expiring`` is the walk over the accounts that
+    stay. `at-limit` keeps its own order (the window that blocked, who returns first)
+    behind the primary, which the next tick would move to anyway, and names no axis."""
+    if trigger == "at-limit":
+        front = [n for n in expiring if n in ordered]
+        return [*front, *(n for n in ordered if n not in front)], None
+    front, axis = dynamic_candidate_order(
+        ordered, headroom, usage, entries, bars, last_active_at, settings, now,
+        current=current, expiring=expiring,
+    )
+    return [*front, *(n for n in ordered if n not in front)], axis
 
 
 def _blackout_retry_admission_bar(
@@ -1556,6 +1653,19 @@ def _read_state_file(path: Path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _pin_holds_conversations(backup_dir: Path) -> bool:
+    """Whether an installed cswap-pin keeps each live conversation on its account
+    across a switch, and has that armed: only then does draining the primary pay."""
+    try:
+        pin = importlib.import_module("cswap_pin.proxy")
+        return (
+            pin.HOLDS_CONVERSATIONS is True
+            and pin.session_affinity_config(Path(backup_dir) / "pin-proxy") is not None
+        )
+    except Exception:  # noqa: BLE001 -- an optional package must not break a tick
+        return False
+
+
 def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     """The newest switch on record as (target slot, trigger): the engine's
     (``lastSwitchTrigger``, else ``leftTrigger``), a hand's (``manual``) or the
@@ -1563,11 +1673,12 @@ def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     cswap-pin's session-affinity keep reads it and yields its keep to
     ``expiring-window`` and ``manual``. A missing or malformed field drops that
     entry; ``None`` when neither is left. No lock: the writers are atomic."""
-    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME))
+    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME), time.time())
 
 
-def _newest_switch(state: Mapping) -> tuple[str, str] | None:
-    """``last_engine_switch`` on an already read state file."""
+def _newest_switch(state: Mapping, now: float) -> tuple[str, str] | None:
+    """``last_engine_switch`` on an already read state file. A stamp ahead of
+    ``now`` (a clock set back since) would hide every later switch."""
     engine_trigger = state.get("lastSwitchTrigger") or state.get("leftTrigger")
     limit_trigger = state.get("lastLimitSwitchTrigger") or "at-limit"
     entries = []
@@ -1579,6 +1690,7 @@ def _newest_switch(state: Mapping) -> tuple[str, str] | None:
         when, slot = state.get(at), state.get(to)
         if (
             isinstance(when, (int, float))
+            and when <= now + CLOCK_SLACK_S
             and isinstance(slot, (str, int))
             and isinstance(trigger, str)
         ):
@@ -1656,10 +1768,6 @@ class PollEvent(AutoSwitchEvent):
     # it has one, else `proactive_switch_bar_pct`. Additive field: absent
     # (None) callers fall back to `threshold` below.
     switch_bar: float | None = None
-    # account number → the used-% a candidate is refused at (its own switch
-    # threshold, else the strategy's bar), for `_describe`. Not serialized;
-    # a number it lacks falls back to `switch_bar`.
-    landing_bars: dict[str, float] = field(default_factory=dict)
     # The tick's strategy, for `human()`: under `dynamic` the active leaves on
     # raw headroom against its own bar, so the weekly line is not the line it
     # is quoted against. Not serialized.
@@ -1718,26 +1826,13 @@ class PollEvent(AutoSwitchEvent):
         wins = self.windows.get(num)
         if wins:
             text = " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
-            # WHAT actually blocks this candidate — a full 5h/7d block, or
-            # only its pinned model's window (which the engine's fallback in
-            # `_rank_candidates` can rank around; see `classify_candidate_block`).
-            # This candidate's own landing bar, else the same fallback
-            # as `human()` below: `switch_bar`, never the raw `threshold`
-            # alone under `dynamic`.
-            kind, model = classify_candidate_block(
-                wins.items(),
-                self.landing_bars.get(
-                    num,
-                    self.switch_bar if self.switch_bar is not None else self.threshold,
-                ),
-                self.weekly_threshold,
-            )
             if num in self.excluded:
                 return text  # one reason per row, and the exclusion wins
-            if kind == "full":
-                text += f" ({model} full)"
-            elif kind == "model":
-                text += f" ({model_block_label(model)})"
+            full = full_window(wins.items())
+            if full in _ACCOUNT_WINDOWS:
+                text += f" ({full} full)"
+            elif full is not None:
+                text += f" ({model_block_label(full)})"
             return text
         h = self.headroom.get(num)
         if h is not None:
@@ -1793,7 +1888,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # proactive | at-limit | failover | consume-first | priority | alternation
-    # | expiring-window | disabled-active | overloaded | weekly-capped | probe | active-stale
+    # | expiring-window | drain | disabled-active | overloaded | weekly-capped | probe | active-stale
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -2440,6 +2535,21 @@ def _dynamic_active_headroom(
     return active_headroom
 
 
+# The windows that stop an account whatever model it runs.
+_ACCOUNT_WINDOWS = (oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL)
+
+
+def full_window(windows: Iterable[tuple[str, float]]) -> str | None:
+    """The label of the ``(label, pct)`` window that is used up, for the screens
+    and the log: a 5h or 7d window or a refused probe ahead of a model's, else
+    None. A window over its switch line but under 100% is not full."""
+    full = [label for label, pct in windows if pct >= 100.0]
+    return next(
+        (label for label in full if label in _ACCOUNT_WINDOWS),
+        full[0] if full else None,
+    )
+
+
 def classify_candidate_block(
     windows: Iterable[tuple[str, float]],
     threshold: float,
@@ -2463,10 +2573,8 @@ def classify_candidate_block(
     first in `windows` order, i.e. 5h before 7d when both block), or
     ``"model"`` (every blocking window is a scoped model window, naming
     the first — dropping that model from the criteria set is what escapes
-    it, not moving accounts). This is a report, not a
-    decision: the engine's own model-window fallback in ``_rank_candidates``
-    already acts on the same distinction, so the panel and the decision log
-    read it here instead of re-deriving it and risking a different answer.
+    it, not moving accounts). What `_model_window_binds_everywhere` reads; the
+    screens name only a used-up window (`full_window`).
     """
     blocking = [
         (label, pct)
@@ -2478,8 +2586,7 @@ def classify_candidate_block(
     # 5h/7d before models in `relevant_windows` order, so the first
     # matching entry in `blocking` is deterministically 5h over 7d. A refused
     # probe's `rejected` window is the account at its limit: full, not a model.
-    full_labels = ("5h", "7d", oauth.REJECTED_LABEL)
-    full = next((label for label, _ in blocking if label in full_labels), None)
+    full = next((label for label, _ in blocking if label in _ACCOUNT_WINDOWS), None)
     if full is not None:
         return "full", full
     return "model", blocking[0][0]
@@ -2555,6 +2662,34 @@ def _model_window_binds_everywhere(
         if outcome == "model":
             saw_model_only_wall = True
     return saw_model_only_wall
+
+
+def _model_blackout(
+    usage: Mapping[str, dict | str | None],
+    current: str | None,
+    peers: Sequence[str],
+    models: tuple[str, ...],
+    bars: Mapping[str, float],
+) -> bool:
+    """Whether the ``models`` windows leave `dynamic` nobody to work on, so that the
+    tick decides as if no model were set.
+
+    ``peers`` are the accounts a switch may land on now (`_healthy_peers`), ``current``
+    is None for an active that must be left (disabled, over its weekly cap). None has
+    more room than its own wall with the models counted, a peer by more than
+    ``SPENT_HEADROOM_PCT``: a reading dips by a point, and a peer that just left its
+    wall must not end this. No reading is no room. Somebody must also have more room
+    without the models, or the full windows are the 5h or 7d ones."""
+    if not models:
+        return False
+    gated = _headroom_by_account(
+        {n: usage.get(n) for n in (current, *peers) if n is not None}, models
+    )
+    plain = _headroom_by_account({n: usage.get(n) for n in gated}, ())
+    return all(
+        (room or 0.0) <= _wall_headroom(bars.get(n)) + (n != current) * SPENT_HEADROOM_PCT
+        for n, room in gated.items()
+    ) and any((plain[n] or 0.0) > (room or 0.0) for n, room in gated.items())
 
 
 def record_manual_switch(
@@ -2730,23 +2865,40 @@ def _healthy_peers(
     entries: Mapping[str, UsageEntry],
     current: str | None,
     oauth_candidates: Sequence[str],
+    now: float | None = None,
+    backoff: Mapping[str, float] | None = None,
 ) -> list[str]:
-    """``oauth_candidates`` less the account left under ``active-stale`` and not
-    read since (`_left_blind_unread`, `dynamic` only): the peers a healthy active's
-    own moves (the primary's walk, the rotation, the walled escape) may name. The
-    tick and the "Next best" panel both read it, so one fleet names one primary."""
-    unread = (
-        _left_blind_unread(state, entries, current)
-        if settings.strategy == "dynamic"
-        else None
-    )
-    return [n for n in oauth_candidates if n != unread]
+    """``oauth_candidates`` less, `dynamic` only, the account left under
+    ``active-stale`` and not read since (`_left_blind_unread`) and those barred
+    past ``now`` (`_barred_until`): the peers a healthy active's own moves (the
+    primary's walk, the rotation, the walled escape) may name. The tick and the
+    "Next best" panel both read it, so one fleet names one primary."""
+    if settings.strategy != "dynamic":
+        return list(oauth_candidates)
+    unread = _left_blind_unread(state, entries, current)
+    barred = _barred_until(entries, backoff)
+    return [
+        n for n in oauth_candidates
+        if n != unread and not (now or 0.0) < barred.get(n, 0.0)
+    ]
+
+
+def _barred_until(
+    entries: Mapping[str, UsageEntry], backoff: Mapping[str, float] | None = None
+) -> dict[str, float]:
+    """Until when each account is no landing spot: the API refused a model request on
+    it (``refused_until``), or the engine left it for a 5xx burst (``backoff``)."""
+    until = dict(backoff or {})
+    for n, entry in entries.items():
+        if entry.refused_until:
+            until[n] = max(until.get(n, 0.0), entry.refused_until)
+    return until
 
 
 def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> str:
     """What the engine last knew of an active account that is
     ``_active_reading_blind``, for the events that explain a hold or a move."""
-    if binding is None or entry is None or entry.age_s is None:
+    if binding is None or entry is None or not entry.fetched_at:  # 0: unknown
         return "no current reading, usage refresh rate-limited"
     return (
         f"{binding.label} {pct_label(binding.pct)}% read "
@@ -2913,6 +3065,494 @@ def report_reply(
     return {"moved": moved, "until": until}
 
 
+def no_return_account(
+    models: Sequence[str],
+    trigger: str,
+    state: dict,
+    headroom: dict[str, float | None],
+    active_headroom: float | None,
+    recovered: bool,
+    settings: AutoSwitchSettings,
+    current: str | None = None,
+    *,
+    usage: dict[str, dict | str | None],
+    # Optional so a caller with no per-account context (and every
+    # pre-existing test that exercises this helper directly) keeps
+    # today's exact semantics: one global line for every account. The
+    # engine's own tick always passes the resolved map explicitly.
+    thresholds: Mapping[str, float] | None = None,
+) -> str | None:
+    """The account this engine most recently left, while it is still barred.
+
+    NEVER UNDO THE PREVIOUS MOVE. Each anti-flap margin is measured against
+    the ACTIVE, and burn changes the active, so a burning pair can clear the
+    margin in both directions. Measured, only the active burning:
+    `[1, 2, 1, 2]` where one move was due.
+
+    SCOPED like every sibling gate — `at-limit` and `failover` skip the
+    anti-flap gates by design. Unscoped this stranded a 2-account fleet on
+    an exhausted active with the peer at 0%.
+
+    AND SCOPED TO THE ENGINE'S OWN LANDING (`lastSwitchTo == current`).
+    The bar refuses to undo THIS ENGINE'S last move; once the user
+    switches by hand the engine is no longer sitting where it put itself
+    and that move is already undone, so the bar protects nothing and
+    merely withholds the fleet's best account. Reproduced: engine 1 -> 2,
+    user 2 -> 3 by hand, account 1 on 4 pts still barred against an
+    active on 2, every reset far out, no release leg reachable — the
+    `not recovered` return below fires before the ratio leg is read, and
+    `recovered` is False because account 1 was 4 pts at departure too.
+    The engine then holds the worse account until the at-limit escape.
+    Both sides are `str`-normalised: `lastSwitchTo` is a `str` from
+    `_perform` and `lastSwitchFrom` an `int` from `account_ref`. A state
+    record written before `lastSwitchTo` existed has no such key and
+    cannot prove the engine moved away, so it KEEPS the bar — the same
+    conservative reading this module gives every other missing field, and
+    the only one that does not silently drop the anti-flap bound for an
+    upgrade cycle.
+
+    RELEASED when the account we left now beats us by the margin the
+    all-above ranking uses (`_all_above_margin_met`): that is not the flip
+    this bars, it is a move the outbound leg would have made on its own
+    merits — BUT ONLY IF IT HAS ACTUALLY RECOVERED. The ratio compares
+    against the ACTIVE, and the active burns, so ungated it comes true on
+    a target that has done nothing. Measured on the cited walk, the barred
+    account held 4.0 pts at departure and 4.0 pts at every return; the
+    ratio fired purely because the active fell to 2.0, which is the flap
+    arriving through the release instead of through the ranking.
+    `recovered` is that gate, computed once per snapshot by
+    `_left_account_recovered` and shared with the leaves-nothing retry in
+    `_rank` so the two cannot disagree.
+
+    THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
+    rewritten twice for the same reason both times: this function cannot
+    see the gates that decide. `lastSwitchFrom` is rewritten only by a
+    successful switch — the one thing the bar prevents — so a bar that
+    empties the ranking is permanent, and each attempt to predict emptiness
+    landed one gate short of the ranking loop:
+
+        all(n == barred ...)              "does another account EXIST"
+        (headroom.get(n) or 0.0) > 0.0    "is another account not at its limit"
+
+    The loop also applies each candidate's own lines and the all-above
+    margin (`_all_above_margin_met`). A third account on ONE point clears
+    both predicates above and neither of those, so the n=2 stall came back
+    at n>=3.
+
+    `_rank` now ASKS the ranking instead: it ranks with the bar, and
+    re-ranks without it when the result is empty. That is exact by
+    construction, and cannot be one gate behind because it is not a
+    separate copy of the gates.
+
+    EMPTINESS ALONE IS NOT THE RELEASE, though — see `_rank`. At n=2 the
+    barred ranking is always empty, so an emptiness-only retry is a no-op
+    at exactly the fleet size the flap was reported on. Both the retry and
+    the ratio above are gated on `recovered`, which is the one question the
+    ranking cannot answer: is this a different account from the one we
+    left, or only a different active?
+    """
+    if thresholds is None:
+        thresholds = ThresholdMap({}, settings.threshold)
+    came_from = state.get("lastSwitchFrom")
+    if trigger not in ("proactive", *CONSUME_FIRST_STRATEGIES) or came_from is None:
+        return None
+    # Only while we are still standing where that switch put us. A manual
+    # switch away already undid the move, so there is nothing left to
+    # refuse to undo. `str` on both sides: `lastSwitchTo` is written from
+    # `_perform`'s `number: str`, `lastSwitchFrom` from `account_ref`'s
+    # `number: int`, and an int/str mismatch here would disarm the bar
+    # everywhere rather than only after a hand switch.
+    landed_on = state.get("lastSwitchTo")
+    if landed_on is not None and current is not None:
+        if str(landed_on) != str(current):
+            return None
+    # No membership check on `oauth_candidates`: the loop compares
+    # `num == no_return` while iterating that same list, so naming an
+    # account that is not in it bars nothing. The check was a no-op and
+    # nothing killed it under mutation.
+    barred = str(came_from)
+    if not recovered:
+        return barred        # the ratio below burns true on its own; see above
+    left_headroom = headroom.get(barred)
+    if left_headroom is not None:
+        if active_headroom is not None:
+            if _all_above_margin_met(left_headroom, active_headroom):
+                return None               # beats us outright; not a flip
+        elif settings is not None:
+            # An unreadable active must not be silently scored as "the
+            # peer does not beat it" -- same landing-eligible fallback
+            # `_left_account_recovered` uses when it, too, has no active
+            # to compare against: would the ranking accept the peer as a
+            # landing spot, i.e. is it under every one of its own lines?
+            left = _binding_at(usage.get(barred), settings, models, thresholds[barred])
+            if left is not None and not left.over:
+                return None
+    return barred
+
+
+def left_account_recovered(
+    models: Sequence[str],
+    state: dict,
+    usage: dict[str, dict | str | None],
+    headroom: dict[str, float | None],
+    active_headroom: float | None,
+    settings: AutoSwitchSettings,
+    now: float,
+    current: str | None = None,
+    *,
+    # Optional so a caller with no per-account context (and every
+    # pre-existing test that exercises this helper directly) keeps
+    # today's exact semantics: one global line for every account. The
+    # engine's own tick always passes the resolved map explicitly.
+    thresholds: Mapping[str, float] | None = None,
+    # The tick's entries, for the one departure that is judged on more
+    # than a decision value (`active-stale`, below).
+    entries: Mapping[str, UsageEntry] | None = None,
+) -> bool:
+    """Is the account we left a better proposition than when we left it?
+
+    This is the release the bar needs and the ranking cannot supply. A bar
+    that leaves nothing is a stall, but "leaves nothing" is also what every
+    flap looks like on two accounts, so lifting on emptiness alone lifts
+    always. The distinction is not in the present state — it is between the
+    present and the moment of departure, which is why `_perform` records
+    that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
+    `lastSwitchFrom`.
+
+    Measured on the walk this guard exists for, the barred account was
+    IDENTICAL at every return — same headroom, same reset — and only the
+    active had changed. That is the flap: the ranking flipped underneath a
+    target that did nothing.
+
+    FAILOVER FIRST, before any leg reads the active — checked ahead of
+    dominance, because dominance-first starves this branch:
+    `test_a_failover_departure_does_not_disarm_the_bar` broke on its
+    FIRST tick the instant the active fell far enough for `4.0 > active
+    x 2` to go true (measured at active=1.8, one fifth of a point past
+    the boundary this branch's own sibling test already sits on).
+    A `(None, None)` snapshot means severity was genuinely unmeasured at
+    departure — there is no `leftHeadroom` to diff against and never was
+    — so the two signals that do not depend on the active's LIVE state
+    are (1) whether the peer, right now, would itself be a healthy place
+    to land: under every one of its own switch lines (`not binding.over`)
+    -- the complement of `_every_account_above_threshold` for a peer with
+    no switch threshold of its own (deliberately judged at the raw
+    `settings.threshold` and the weekly line, so a peer's own line
+    does not move it), not `_rank_candidates`'s own landing gate, which
+    under `dynamic` reads the wider `proactive_switch_bar_pct` bar
+    instead; the two agree for every OTHER strategy, where `bar`
+    hands `threshold` straight back; and (2), when the landing floor
+    cannot answer, whether the peer's own binding reset is meaningfully
+    sooner than the active's. The landing floor is UNSATISFIABLE
+    whenever the fleet is all-spent — the recovery leg is what keeps
+    the hold from becoming unconditional in exactly that regime. Neither
+    leg can tell "genuinely recovered" from "was already this good" —
+    there is
+    nothing recorded to tell them apart. Measured which side the landing
+    floor should land on: sweeping mutations of this same leg for the
+    ordinary path showed an absolute floor is silently reintroducible
+    with a green suite, so this is not free of that risk either — the
+    difference is this constant is the user's own switch lines (the
+    peer's effective threshold — its per-account override, else
+    `settings.threshold` — and `settings.weekly_threshold`), not a
+    hardcoded number, so a
+    user's OWN policy decides how conservative the hold is, and it moves
+    when they change it (pinned directly, below). Deliberately MORE
+    conservative than the ordinary path below: a peer sitting at 4 points
+    held through the whole walk that broke a bare dominance leg, with no
+    upper bound short of the peer crossing the threshold itself OR its
+    binding reset pulling meaningfully ahead of the active's. Bounded,
+    not permanent — at-limit still escapes untouched
+    (`_no_return_account` scopes this trigger out entirely), and the
+    recovery leg means the bound is no longer just "the active reaches
+    its own hard limit": a peer that resets first releases the hold on
+    its own schedule, without the active ever needing to burn down to it.
+
+    THE ORDINARY PATH HAS A REAL BASELINE (`leftHeadroom` is a number,
+    not null), so it gets three legs, checked in this order, each with
+    the margin its axis already uses. Burn cannot manufacture any of
+    them: headroom rises only when a window rolls over, the ratio needs
+    the active to lose more than half its remaining headroom AND clear
+    an extra `SPENT_HEADROOM_PCT` on top, and the binding reset moves
+    nearer only when a nearer window starts binding.
+
+      dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
+                  against the ACTIVE. A peer moved AWAY from for a reason
+                  other than headroom (e.g. consume-first's reset
+                  ordering) can dominate the active from the moment it
+                  was left, and self-improvement against its own
+                  departure baseline never fires for an account that had
+                  nothing to improve on. The `+SPENT_HEADROOM_PCT` on top
+                  of the bare ratio is what the bare ratio misses:
+                  measured on a live rotation (peer frozen
+                  4.0 pts, active burning 98.0% -> 98.4%), it flips
+                  true at active=1.8 pts purely because the active kept
+                  burning; the same walk with the margin added stays
+                  false through active=1.6 and only opens once the active
+                  is down to a genuine sliver (`x < 0.5`), which is the
+                  at-limit escape's territory, not a return worth calling
+                  anti-flap. `test_a_burn_walk_never_returns_to_what_it_
+                  left` still settles with the margin in place — it makes
+                  the boundary harder to cross, not impossible.
+      headroom    `+SPENT_HEADROOM_PCT` against the DEPARTURE baseline
+                  — below that an edge is under two poll intervals.
+      recovery    `-RECOVERY_HYSTERESIS_S` against the DEPARTURE
+                  baseline — longer than one poll cycle, so jitter on a
+                  reset timestamp is not a recovery.
+
+    AN ACTIVE AT ITS OWN LINE RELEASES a peer with `hysteresis_pct` of room
+    under all of its own, ahead of those legs: that crossing is a change in
+    the active that a ranking flip never produces, so returning is forced,
+    not a flap.
+
+    NO SNAPSHOT MEANS RELEASE. State written before this field existed, or
+    by a switch that never recorded one, carries no evidence either way —
+    and of the two failure modes the permanent proactive lockout is the
+    worse one, because it is persisted and survives a restart and a week of
+    wall clock. Absence of evidence releases. This only gates the
+    proactive/consume-first return; `_no_return_account` scopes at-limit
+    and failover out of the bar by design, so either trigger still
+    escapes the account untouched, and the next successful switch
+    overwrites the snapshot outright.
+    """
+    if thresholds is None:
+        thresholds = ThresholdMap({}, settings.threshold)
+    came_from = state.get("lastSwitchFrom")
+    if came_from is None:
+        # `no_return_account` returns `None` at its own `came_from is None`
+        # check before `recovered` is ever read, so `True` here carries no
+        # decision: no evidence, release.
+        return True
+    barred = str(came_from)
+    if "leftHeadroom" not in state:
+        return True          # pre-upgrade record: genuinely no evidence
+    if state.get("leftTrigger") in ("disabled-active", "overloaded"):
+        # Re-enabling the slot is what makes it a candidate again, so the
+        # departure reason is already gone and the bar has nothing to
+        # protect against. It also cannot answer honestly below: such a
+        # departure off an unreadable active writes (None, None), and
+        # `is_failover_snapshot` keys on "failover", so the record would
+        # run the ordinary legs against a baseline that does not exist.
+        # See `test_an_overloaded_departure_releases_without_improving_
+        # on_a_healthy_baseline` for why `overloaded` gets the same
+        # exemption.
+        #
+        # DECLARED CEILING: this exemption reads `leftTrigger`, PERSISTED
+        # in state.json, but the bar actually protecting an `overloaded`
+        # departure is `_overload_backoff` -- engine-lifetime only, never
+        # persisted (see `_message_trace_key`'s comment in
+        # `__init__` for the same split). An engine restart inside the
+        # 900s window loses that in-memory bar and finds this exemption
+        # still in force, `leftTrigger` having survived the restart --
+        # so nothing bars an immediate flap back onto the account just
+        # left. Bounded by OVERLOAD_BACKOFF_S and overwritten by the
+        # next real departure; not fixed here.
+        return True
+    h = headroom.get(barred)
+    left_headroom = state.get("leftHeadroom")
+    left_recovery = state.get("leftRecoveryAt")
+    # A `consume-first` departure can ALSO write (None, None) -- the
+    # same shape a real failover writes -- whenever the phase-2 refetch's
+    # active row is unmeasurable for headroom but still has a known
+    # weekly reset (the split shape `oauth.
+    # build_usage_result` emits for `utilization: null` plus a
+    # `resets_at`). Inferring "failover" from the two nulls then ran the
+    # more permissive failover legs (landing floor + recovery-only) on
+    # what was really an ordinary departure -- reachable on 32%+ of
+    # swept fleets, both directions. `leftTrigger` records the actual
+    # trigger so this never has to guess again; a record written before
+    # this field existed has no such key, so fall back to the old
+    # two-null inference for it (unchanged behaviour for pre-upgrade
+    # state).
+    left_trigger = state.get("leftTrigger")
+    # Left because a 429 kept it from being read. Until a refresh of it
+    # succeeds, the number it shows is the one that was not trusted,
+    # however good it looks beside the active's.
+    if entries is not None and _left_blind_unread(state, entries, current):
+        return False
+    is_failover_snapshot = (
+        # `active-stale` left with no baseline it trusted, like failover.
+        left_trigger in ("failover", "active-stale")
+        if left_trigger is not None
+        else (left_headroom is None and left_recovery is None)
+    )
+    if is_failover_snapshot:
+        # Failover: real departure, severity unmeasured at the time --
+        # not absence of evidence, and there is no baseline to diff
+        # against (that is exactly what "unmeasured" means), so this
+        # cannot use the active's HEADROOM at all -- see docstring for
+        # why reading the active's headroom here is wrong, and the walk
+        # that proved it. Two legs, both read-only against CURRENT state
+        # (no departure baseline exists to diff against):
+        #
+        #   landing   `not peer.over` -- under every one of its own
+        #             lines, the complement of
+        #             `_every_account_above_threshold` for a peer with
+        #             no switch threshold of its own (kept on the raw
+        #             `settings.threshold` and the weekly line; a
+        #             peer's own line is not read), NOT
+        #             `_rank_candidates`'s own landing gate, which
+        #             reads the wider dynamic bar under `dynamic`.
+        #   recovery  the peer's binding reset is meaningfully sooner
+        #             than the ACTIVE's binding reset. Needed because
+        #             `landing` is unsatisfiable by construction whenever
+        #             the fleet is all-spent, so without this leg the bar
+        #             would hold until the active hit its limit. Releasing
+        #             the bar does not choose the peer; the room ranking
+        #             and its margin still decide.
+        #
+        # Burn cannot fake the recovery leg: a reset moves nearer only
+        # when a nearer window starts binding, never as a side effect
+        # of the active spending down -- the failure mode a bare
+        # dominance leg has, guarded directly in the mutation table.
+        peer = _binding_at(usage.get(barred), settings, models, thresholds[barred])
+        if peer is not None and not peer.over:
+            return True
+        peer_recovery_ts = _binding_recovery_ts(
+            usage.get(barred),
+            models,
+            now,
+            threshold=thresholds[barred],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        active_recovery_ts = _binding_recovery_ts(
+            usage.get(current),
+            models,
+            now,
+            threshold=thresholds[current],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        # The active's recovery must be a REAL measurement, not merely
+        # "larger". `_binding_recovery_ts` returns `inf` in exactly THREE
+        # states, and they do not mean the same thing: no relevant window
+        # at all, no tied window naming a parseable `resets_at`, or every
+        # tied reset already elapsed. Reading `inf` as "never" made
+        # `peer < inf - HYST` true for ANY finite peer reset, releasing
+        # onto a peer arbitrarily far out on no evidence. `math.isfinite`
+        # requires the active to have a genuine, known reset before the
+        # comparison even runs -- unknown holds, exactly like unreadable
+        # already does on the headroom axis.
+        #
+        # But two of those three are ordinary shapes for an active that is
+        # plainly alive and burning -- a `pct` with no `resets_at`, or one
+        # already elapsed -- not unknowns. Reading all three as "unknown,
+        # hold" pins the engine on a near-spent active for up to a full
+        # window even when the peer is back within `RECOVERY_HORIZON_S`.
+        # Requiring EITHER a known
+        # active reset OR a peer inside that horizon keeps `isfinite`'s
+        # intended release (a known active vs. an arbitrarily-far peer
+        # still needs `isfinite`) while letting a near peer through
+        # regardless of why the active's own reset reads `inf`.
+        return (
+            (
+                math.isfinite(active_recovery_ts)
+                or peer_recovery_ts - now <= RECOVERY_HORIZON_S
+            )
+            and peer_recovery_ts < active_recovery_ts - RECOVERY_HYSTERESIS_S
+        )
+    # Dominance over the ACTIVE, only reached once a real baseline is
+    # confirmed to exist above -- a peer that was already miles ahead of
+    # the active at departure (moved for a DIFFERENT reason -- e.g.
+    # consume-first's reset ordering, not headroom) never "improves" on
+    # its own baseline and would stall on self-improvement alone despite
+    # dominating throughout.
+    #
+    # `active_headroom is None` means "we could not read the active this
+    # tick" -- reachable through the consume-first two-phase commit,
+    # which reassigns `active_headroom` from a fresh
+    # refetch without re-classifying the trigger. That is a DIFFERENT
+    # state from "readable, but does not dominate" and must not answer
+    # the same way: fall back to the landing-eligible test the failover
+    # branch above uses when IT has no baseline to compare against
+    # either, rather than silently treating "unreadable" as "no
+    # dominance".
+    #
+    # DEFENSIVE, not currently outcome-changing: measured exhaustively,
+    # `active_headroom=None` on this path closes
+    # BOTH of `_rank_candidates`'s gates before this leg is ever asked
+    # (`_every_account_above_threshold` is False on a None active, and
+    # the consume-first `active_reset_ts` gate is None too), so no
+    # fleet shape has been found where this branch changes a `tick()`
+    # outcome. Kept because the call IS reachable (confirmed via the
+    # phase-2 refetch) and a future change to those gates could make it
+    # live without anyone revisiting this function -- silently reading
+    # None as "no dominance" would then be exactly the bug the
+    # unreadable-active fallback was added for.
+    # FLEET CHURN, dynamic only: a departure recorded with `leftTrigger`
+    # in `CONSUME_FIRST_STRATEGIES` left for RESET ordering, not because
+    # the barred account ran low — so it can dominate the account we
+    # landed on from the moment we left (the docstring's own case), and
+    # re-testing that same dominance here is not evidence of anything
+    # having improved. Measured: a consume-first-style departure to a
+    # sooner-resetting peer, then every following tick re-admitted the
+    # barred account through this leg alone (its headroom never moved)
+    # and the reset-ordering key sent the engine straight back,
+    # ping-ponging on two accounts neither of which ever changed.
+    # Skipped only for that recorded shape — an ordinary (headroom- or
+    # at-limit-driven) departure keeps the leg, exactly as `best` and
+    # `consume-first` still do; those are untouched by this gate.
+    #
+    # BUT the ping-pong this guards against is two accounts flapping on
+    # a VOLUNTARY reset-ordering return, neither of which ever needed to
+    # move. It is not evidence that a FORCED return is wrong: once the
+    # active itself has burned down to the switch threshold, the engine
+    # must land on whatever the strategy would actually pick, same as an
+    # ordinary departure — hiding the best candidate here just delays
+    # the correct switch by a tick or two of cooldown. `active_headroom`
+    # and the active's line `thresholds[current]` are already in hand; no
+    # new state.
+    left_for_reset = (
+        settings.strategy == "dynamic"
+        and state.get("leftTrigger") in (*CONSUME_FIRST_STRATEGIES, "probe")
+    )
+    active_at_threshold = (
+        active_headroom is not None
+        and active_headroom <= 100.0 - thresholds[current]
+    )
+    if active_at_threshold:
+        room = _room_at(
+            usage.get(barred), settings, models, thresholds[barred]
+        )
+        if room is not None and room >= settings.hysteresis_pct:
+            return True
+    if h is not None:
+        if active_headroom is not None:
+            if (
+                (not left_for_reset or active_at_threshold)
+                and h > active_headroom * HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT
+            ):
+                return True
+        elif not left_for_reset:
+            peer = _binding_at(
+                usage.get(barred), settings, models, thresholds[barred]
+            )
+            if peer is not None and not peer.over:
+                return True
+    if (
+        isinstance(left_headroom, (int, float))
+        and h is not None
+        and h >= min(left_headroom + SPENT_HEADROOM_PCT, 100.0)
+    ):
+        return True
+    # `None` is the JSON-safe spelling of "unknown or already past", which
+    # `_binding_recovery_ts` returns as `inf`: an account nobody can
+    # schedule around. Moving off it onto a real reset IS the improvement.
+    was = left_recovery if isinstance(left_recovery, (int, float)) else float("inf")
+    return (
+        _binding_recovery_ts(
+            usage.get(barred),
+            models,
+            now,
+            threshold=thresholds[barred],
+            weekly_threshold=settings.weekly_threshold,
+            scale=_ruler(settings),
+        )
+        < was - RECOVERY_HYSTERESIS_S
+    )
+
+
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
@@ -3062,6 +3702,9 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # The outage hold's own start, under the same cap: neither hold uses up
+        # the other's time.
+        self._network_hold_since: float | None = None
         # Byte offset into the pin's trace the last tick read up to. None
         # until the first successful read takes its baseline; see
         # `_message_error_burst`.
@@ -3148,6 +3791,13 @@ class AutoSwitchEngine:
         )
 
     # -- state file ---------------------------------------------------------
+
+    _blackout = False  # this tick's `_model_blackout`
+
+    @property
+    def _axis(self) -> tuple[str, ...]:
+        """The model windows this tick decides on: none in a model blackout."""
+        return () if self._blackout else self._models
 
     def _state_lock(self) -> FileLock:
         return FileLock(self.state_path.parent / STATE_LOCK_FILENAME)
@@ -3780,7 +4430,6 @@ class AutoSwitchEngine:
         between loop ticks keep their progress.
         """
         ticks = state.get("unhealthyTicks")
-        since = state.get("idleHoldSince")
         at = state.get("healthTickAt")
         fresh = (
             state.get("healthAccount") == current
@@ -3796,42 +4445,66 @@ class AutoSwitchEngine:
             and ticks > 0
             else 0
         )
-        self._idle_hold_since = (
+        self._idle_hold_since, self._network_hold_since = (
             float(since)
             if fresh
             and isinstance(since, (int, float))
             and not isinstance(since, bool)
             else None
+            for since in (state.get("idleHoldSince"), state.get("networkHoldSince"))
         )
 
     def _persist_health_counters(self, current: str | None) -> None:
         if self.dry_run:
             return
-        ticks, since = self._unhealthy_ticks, self._idle_hold_since
+        ticks = self._unhealthy_ticks
+        idle, network = self._idle_hold_since, self._network_hold_since
         now = self.clock()
+        counting = bool(ticks) or idle is not None or network is not None
 
         def store(state: dict) -> None:
-            if current is not None and (ticks or since is not None):
+            if current is not None and counting:
                 state["unhealthyTicks"] = ticks
-                state["idleHoldSince"] = since
+                state["idleHoldSince"] = idle
+                state["networkHoldSince"] = network
                 state["healthAccount"] = current
                 state["healthTickAt"] = now
             else:
                 for key in (
-                    "unhealthyTicks", "idleHoldSince", "healthAccount",
-                    "healthTickAt",
+                    "unhealthyTicks", "idleHoldSince", "networkHoldSince",
+                    "healthAccount", "healthTickAt",
                 ):
                     state.pop(key, None)
 
         stored = self._read_state()
-        if not (ticks or since is not None) and "healthAccount" not in stored:
+        if not counting and "healthAccount" not in stored:
             return
         self._mutate_state(store)
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
+        self._blackout = False
+        self._last_probe_num = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        # A start ahead of the clock was set by a clock since set back: that
+        # hold starts over.
+        if (
+            self._idle_hold_since is not None
+            and self._idle_hold_since > self.clock() + CLOCK_SLACK_S
+        ):
+            self._idle_hold_since = None
+        if (
+            self._network_hold_since is not None
+            and self._network_hold_since > self.clock() + CLOCK_SLACK_S
+        ):
+            self._network_hold_since = None
+        if self._overload_backoff:
+            # Further ahead than a bar runs: written before the clock was set back.
+            latest = self.clock() + OVERLOAD_BACKOFF_S + CLOCK_SLACK_S
+            self._overload_backoff = {
+                n: until for n, until in self._overload_backoff.items() if until <= latest
+            }
         self._settle_wait_until = None
         # A demoted engine is ``dry_run`` too. Covers the whole tick on this
         # thread, the collector's passes included.
@@ -4056,32 +4729,51 @@ class AutoSwitchEngine:
         # The burn the walk reads: the saved record, until a live tick has added this
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
-        by_hand = _newest_switch(state) == (current, "manual")
+        # Only a hand record can say "manual", and the tick's clock is read for no other.
+        by_hand = "lastManualSwitchAt" in state and _newest_switch(state, self.clock()) == (current, "manual")
+        # The drain latch the walks add to; None while no pin keeps live conversations.
+        taken_back = None
+        if settings.strategy == "dynamic" and _pin_holds_conversations(self.switcher.backup_dir):
+            taken_back = _drain_latch(state.get("drain"))
 
-        def _walk_on(entries, usage, peers, now):
+        def _walk_on(entries, usage, peers, now, models, latch):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
-                current, peers, usage, _headroom_by_account(usage, self._models),
+                current, peers, usage, _headroom_by_account(usage, models),
                 self._bars, policies, entries, last_active_at, settings, now,
-                _burn_rate(burn_record, now), by_hand,
+                _burn_rate(burn_record, now), by_hand, latch,
             )
 
-        def _plan_on(entries, usage, oauth_candidates, now):
-            """(healthy_peers, walk, wall): the peers a healthy active's own moves
-            may name (`_healthy_peers`: a rotation, an expiring window or the
+        def _plan_on(entries, usage, oauth_candidates, now, latch):
+            """(healthy_peers, blackout, walk, wall): the peers a healthy active's own
+            moves may name (`_healthy_peers`: a rotation, an expiring window or the
             walled escape does not return to the account left under `active-stale`
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
-            rule), the primary's walk over them, and the wall the active leaves at.
+            rule), whether the models leave nobody to work on (`_model_blackout`),
+            the primary's walk over them, and the wall the active leaves at.
             The primary (`_expiring_walk`) is spent to `PRIMARY_WALL_PCT` and the
-            wall is that while it is the active, so the classification below
-            leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
-            also feeds the poll cadence)."""
-            healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
-            walk: _WalkRows = []
+            wall is that while it is the active, a draining one included, so the
+            classification below leaves it at a 99% reading. `_bars` stays the
+            owner's thresholds (it also feeds the poll cadence)."""
+            healthy_peers = _healthy_peers(
+                settings, state, entries, current, oauth_candidates, now, self._overload_backoff
+            )
+            blackout, walk = False, []
             if settings.strategy == "dynamic":
-                walk = _walk_on(entries, usage, healthy_peers, now)
+                must_leave = (
+                    _capped(current, usage) is not None
+                    or self.switcher.is_account_disabled(current)
+                )
+                blackout = _model_blackout(
+                    usage, None if must_leave else current, healthy_peers,
+                    self._models, self._bars,
+                )
+                walk = _walk_on(
+                    entries, usage, healthy_peers, now,
+                    () if blackout else self._models, latch,
+                )
             wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
-            return healthy_peers, walk, wall
+            return healthy_peers, blackout, walk, wall
 
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
@@ -4097,9 +4789,11 @@ class AutoSwitchEngine:
             ),
             weekly_cap=active_cap,
             overloaded=is_overloaded,
+            # On a copy of the latch: what this first read takes back is not kept.
             departure_wall=lambda entries, usage, now: _plan_on(
-                entries, usage, _peers_on(usage)[3], now
-            )[2],
+                entries, usage, _peers_on(usage)[3], now,
+                None if taken_back is None else dict(taken_back),
+            )[3],
         )
         # The collect pass above can itself settle a login restore
         # (`_resync_rotated_backup`'s no-drift return) mid-pass -- if the
@@ -4132,10 +4826,14 @@ class AutoSwitchEngine:
         now = self.clock() if settings.strategy == "dynamic" else None
         if now is not None and not self.dry_run:
             burn_record = self._track_burn(burn_record, usage, entries, now)
-        healthy_peers, walk, self._active_wall = _plan_on(
-            entries, usage, oauth_candidates, now
+        healthy_peers, self._blackout, walk, self._active_wall = _plan_on(
+            entries, usage, oauth_candidates, now, taken_back
         )
         expiring = [n for n, _, _ in walk]
+        # Stored here for the early returns, and again if a later walk adds to it.
+        latched = None if taken_back is None else dict(taken_back)
+        if not self.dry_run:
+            self._store_drain(state.get("drain"), taken_back, now)
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
         unavailable = self._unavailable_peers(usage)
         self._emit(
@@ -4143,9 +4841,10 @@ class AutoSwitchEngine:
                 active=active_ref,
                 headroom=headroom,
                 threshold=thresholds[current],
-                switch_bar=100.0 - self._active_wall if current in expiring
-                else self._bars.get(current, bar),
-                landing_bars={num: self._bars.get(num, bar) for num in headroom},
+                switch_bar=self._bars.get(
+                    current,
+                    100.0 - self._active_wall if settings.strategy == "dynamic" else bar,
+                ),
                 strategy=settings.strategy,
                 weekly_threshold=settings.weekly_threshold,
                 excluded={
@@ -4196,6 +4895,8 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         active_capped = _capped(current, usage)
+        # From here on a model blackout reads as a fleet with no model set (`_axis`).
+        headroom = _headroom_by_account(usage, self._axis)
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         # THE ACTUAL (never-widened) MODEL-GATED READING, kept alongside the
@@ -4207,7 +4908,7 @@ class AutoSwitchEngine:
         # nothing wrong with sitting here", which is what the escape needs.
         raw_active_headroom = active_headroom
         # THE MODEL BASIS, RE-PICKED EACH TICK (dynamic only). `headroom` is
-        # always model-gated (folds `self._models` in), so a pinned model's
+        # model-gated (folds `self._axis` in), so a pinned model's
         # own window can read the ACTIVE as blocked while its 5h/7d have
         # real room — the mirror image of "a model window is not a
         # blackout" for candidates, applied to the account we are sitting
@@ -4221,7 +4922,7 @@ class AutoSwitchEngine:
         # below re-derives `active_headroom` from a fresh `headroom` too —
         # calling the same helper there is what keeps them on one axis.
         active_headroom = _dynamic_active_headroom(
-            settings, self._models, usage, current, active_headroom, thresholds
+            settings, self._axis, usage, current, active_headroom, thresholds
         )
         # Whether the active is at its wall, for a healthy tick's own moves and for
         # a blind active alike. One the user switched to is read widened: where the
@@ -4284,6 +4985,7 @@ class AutoSwitchEngine:
         if self.switcher.is_account_disabled(current):
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "disabled-active"
@@ -4292,6 +4994,7 @@ class AutoSwitchEngine:
             # honouring what it reports right now, whatever it says.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "overloaded"
@@ -4306,6 +5009,7 @@ class AutoSwitchEngine:
             # cooldown and freshness sets, so it leaves now.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "weekly-capped"
@@ -4332,6 +5036,7 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             self._network_outage_logged = False
             if settings.strategy == "dynamic":
                 trigger = _classify_dynamic_trigger(active_headroom, self._active_wall)
@@ -4417,6 +5122,26 @@ class AutoSwitchEngine:
                 )
             else:
                 self._idle_hold_since = None
+                if (
+                    active_entry is not None
+                    and active_entry.sentinel is None  # a sentinel is the account's own state
+                    and active_entry.last_error == "network"
+                ):
+                    # No server answered, so that says nothing about this
+                    # account: the count pauses. The cap runs from the first such
+                    # failure to the next healthy reading, whatever fails in
+                    # between; past it this one counts as usual.
+                    now = self.clock()
+                    if self._network_hold_since is None:
+                        self._network_hold_since = now
+                    if now - self._network_hold_since <= IDLE_HOLD_MAX_S:
+                        self._emit(
+                            NoSwitchEvent(
+                                reason="active-usage-unknown",
+                                detail="the network cannot be reached; holding until it returns",
+                            )
+                        )
+                        return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(
@@ -4435,7 +5160,7 @@ class AutoSwitchEngine:
             # spent on 5h/7d is left to the ranking's "at its limit" refusal, so an
             # exhausted fleet is still reported as one (read unmodeled: `dynamic`'s
             # model retry ranks on that axis). The veto reads both axes: a header probe
-            # with no window for the model is unknown on `self._models`, not on `()`.
+            # with no window for the model is unknown on `self._axis`, not on `()`.
             own_bars = {n: self._bars.get(n, bar) for n in eligible}
             spent = {
                 n for n, h in _headroom_by_account(usage, ()).items()
@@ -4469,13 +5194,8 @@ class AutoSwitchEngine:
         # `switch(current_refused=True)`, via the usage store) is barred like
         # one escaped for `overloaded`: same bar, same release, and the same
         # span (`REFUSAL_BAR_S`).
-        refusal_bar = {
-            n: e.refused_until for n, e in entries.items() if e.refused_until
-        }
-        overload_backoff = {
-            n: max(self._overload_backoff.get(n, 0.0), refusal_bar.get(n, 0.0))
-            for n in self._overload_backoff.keys() | refusal_bar.keys()
-        }
+        refusal_bar = _barred_until(entries)
+        overload_backoff = _barred_until(entries, self._overload_backoff)
         # The no-return bar itself lives in `_rank` below: it is a statement
         # about the CHOICE, so it belongs where the choice is made rather than
         # in this census of what exists. See `_no_return_account` for the
@@ -4565,13 +5285,15 @@ class AutoSwitchEngine:
                 bar_active = False
             return ordered, bar_active
 
-        # A healthy active's switch to the primary is logged `expiring-window`
-        # while every gate downstream keeps reading `alternation`.
+        # A healthy active's switch to the primary is logged `expiring-window`, or
+        # `drain` where only the drain calls for it (`_DrainTo`), while every gate
+        # downstream keeps reading `alternation`.
         logged_trigger: str | None = None
 
         # A healthy active that is not the primary yields to it. A `walled` one leaves
         # by the walled escape below, which prices the landing and breaks ties by
-        # warmth; a hand-chosen one is not walled by a model window full everywhere.
+        # warmth. In a model blackout (`_model_blackout`) no active is walled by a
+        # model window, nor is a hand-chosen one by a model window full everywhere.
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
         # The active is itself the primary: it is spent to its wall.
@@ -4588,9 +5310,9 @@ class AutoSwitchEngine:
             model_window_dropped = False
             if (
                 not dynamic_ordered
-                and self._models
+                and self._axis
                 and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
+                    usage, self._axis, settings.threshold,
                     settings.weekly_threshold, thresholds,
                 )
             ):
@@ -4682,7 +5404,9 @@ class AutoSwitchEngine:
                 dynamic_ordered += ahead
                 peers = [n for n in healthy_peers if n not in dynamic_ordered]
                 ahead = _expiring_ahead(
-                    [n for n, _, _ in _walk_on(entries, usage, peers, now)],
+                    [n for n, _, _ in _walk_on(
+                        entries, usage, peers, now, self._axis, taken_back,
+                    )],
                     current, walled,
                 )
         elif by_hand and healthy and not walled:
@@ -4699,15 +5423,6 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
         elif settings.strategy == "dynamic" and trigger == "dynamic-healthy":
             now = self.clock()
-            # The same bar on the alternation arm, which ranks `oauth_candidates` itself and never
-            # reaches `_dynamic_rank`. Rebound only in this arm: it returns, or falls through with
-            # `dynamic_ordered` drawn from this list, so the shared `no-candidates` check never reads it empty.
-            oauth_candidates = [
-                n for n in oauth_candidates if now >= (overload_backoff.get(n) or 0)
-            ]
-            healthy_peers = [
-                n for n in healthy_peers if now >= (overload_backoff.get(n) or 0)
-            ]
             # NOT `_dynamic_rank`: the no-return bar would permanently
             # block the deliberate, healthy alternation between two
             # unchanged accounts (never "recovered").
@@ -4720,9 +5435,9 @@ class AutoSwitchEngine:
             if (
                 not warm_ordered
                 and not cold_ordered
-                and self._models
+                and self._axis
                 and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
+                    usage, self._axis, settings.threshold,
                     settings.weekly_threshold, thresholds,
                 )
             ):
@@ -4813,7 +5528,7 @@ class AutoSwitchEngine:
             # Warm pays no re-write cost, so its floor stays the bare,
             # unchanged `>=`.
             cold_set = set(cold_ordered)
-            axis_models = () if model_window_dropped else self._models
+            axis_models = () if model_window_dropped else self._axis
 
             def _clears_the_landing_floor(n):
                 return _clears_landing_floor(
@@ -4869,7 +5584,7 @@ class AutoSwitchEngine:
                         warm_ordered, cold_ordered, floor_headroom, current, _cold_cost,
                         dropped=model_window_dropped,
                     ),
-                    usage, self._models, thresholds, settings, last_active_at, now,
+                    usage, self._axis, thresholds, settings, last_active_at, now,
                 )
             if escapees:
                 if self._in_cooldown(state):
@@ -4884,82 +5599,50 @@ class AutoSwitchEngine:
                 # same reason).
                 dynamic_ordered = escapees
             elif not alternation_admissible or not rotation_due:
-                # UNKNOWN-RESET PROBE, ONE LAST CHECK BEFORE GIVING UP: this
-                # arm's own warm/cold tiers have no notion of an unmeasured
-                # weekly reset at all, so a fleet-
-                # wide model wall (`_model_window_binds_everywhere`) that
-                # leaves a never-reported-reset candidate with real
-                # unmodeled headroom would otherwise dwell here forever,
-                # the same defect #325's own `_rank_candidates_pass` probe
-                # exists to close for `consume-first`. NOT gated on
-                # `model_window_dropped` (this arm's own retry flag): that
-                # only fires when BOTH tiers come back empty, but
-                # `_rank_dynamic_candidates` still places a barely-open
-                # model-walled candidate in `cold_ordered` with near-zero
-                # headroom, so the retry never runs and `model_window_
-                # dropped` stays False even though the model window binds
-                # everywhere -- the predicate is asked directly instead.
-                probe_target = (
-                    select_probe_target(
-                        usage, oauth_candidates, (), usage.get(current),
-                        _numeric_probe_cooldown(state.get("probeCooldown")), now,
-                        settings.threshold, settings.weekly_threshold, thresholds,
-                    )
-                    if self._models
-                    and _model_window_binds_everywhere(
-                        usage, self._models, settings.threshold,
-                        settings.weekly_threshold, thresholds,
-                    )
-                    else None
+                # One label per story: a warm partner not yet
+                # dwelt on, or a cold one below the floor.
+                # `partner is not None` (a perishing candidate, or
+                # a cold one the floor alone already admits) reads
+                # the same as a warm partner here -- held by dwell, not by
+                # the floor -- or `below-floor` would blame a bar that
+                # already admitted it. Nothing can clear
+                # `_clears_the_landing_floor` while `partner is None`
+                # (no giveback ceiling lets a floor-clearing
+                # candidate fall through here as `cold`),
+                # so `below-floor` alone covers every cold candidate left
+                # in this branch.
+                #
+                # In step mode a tick the step does not yet call for
+                # returns no partner at all, so the chain above would blame the
+                # floor for what the step holds: `below-threshold`, the
+                # watcher's quiet label for a hold by design.
+                step_holds = (
+                    settings.alternation_chunk_pct > 0 and not rotation_due
+                    and not spend_first
                 )
-                if probe_target is not None:
-                    self._last_probe_num = probe_target
-                    dynamic_ordered = [probe_target]
+                if spend_first or warm_ordered or partner is not None or step_holds:
+                    reason = "below-threshold"
+                elif cold_ordered:
+                    reason = "below-floor"
                 else:
-                    # One label per story: a warm partner not yet
-                    # dwelt on, or a cold one below the floor.
-                    # `partner is not None` (a perishing candidate, or
-                    # a cold one the floor alone already admits) reads
-                    # the same as a warm partner here -- held by dwell, not by
-                    # the floor -- or `below-floor` would blame a bar that
-                    # already admitted it. Nothing can clear
-                    # `_clears_the_landing_floor` while `partner is None`
-                    # (no giveback ceiling lets a floor-clearing
-                    # candidate fall through here as `cold`),
-                    # so `below-floor` alone covers every cold candidate left
-                    # in this branch.
-                    #
-                    # In step mode a tick the step does not yet call for
-                    # returns no partner at all, so the chain above would blame the
-                    # floor for what the step holds: `below-threshold`, the
-                    # watcher's quiet label for a hold by design.
-                    step_holds = (
-                        settings.alternation_chunk_pct > 0 and not rotation_due
-                        and not spend_first
+                    reason = "below-threshold"
+                # The active is healthy (not about to wall) here on
+                # EITHER side of `settings.threshold` -- no `< threshold`
+                # comparison, which can print a false "95% < 90%".
+                healthy = (
+                    f"active account is healthy ({pct_label(active_headroom)}"
+                    "% headroom, not about to wall)"
+                )
+                # The hold says the plan (`_plan_note`) after the cause that holds.
+                detail = healthy + (
+                    "; the alternation step is not reached" if step_holds else ""
+                )
+                if spend_first or not expiring:
+                    detail += "; " + _plan_note(
+                        _burn_rate(burn_record, now), walk, now, self._bars
                     )
-                    if spend_first or warm_ordered or partner is not None or step_holds:
-                        reason = "below-threshold"
-                    elif cold_ordered:
-                        reason = "below-floor"
-                    else:
-                        reason = "below-threshold"
-                    # The active is healthy (not about to wall) here on
-                    # EITHER side of `settings.threshold` -- no `< threshold`
-                    # comparison, which can print a false "95% < 90%".
-                    healthy = (
-                        f"active account is healthy ({pct_label(active_headroom)}"
-                        "% headroom, not about to wall)"
-                    )
-                    # The hold says the plan (`_plan_note`) after the cause that holds.
-                    detail = healthy + (
-                        "; the alternation step is not reached" if step_holds else ""
-                    )
-                    if spend_first or not expiring:
-                        detail += "; " + _plan_note(
-                            _burn_rate(burn_record, now), walk, now, self._bars
-                        )
-                    self._emit(NoSwitchEvent(reason=reason, detail=detail))
-                    return TickOutcome.NO_ACTION
+                self._emit(NoSwitchEvent(reason=reason, detail=detail))
+                return TickOutcome.NO_ACTION
             else:
                 if self._in_cooldown(state):
                     self._emit(NoSwitchEvent(reason="cooldown"))
@@ -5102,7 +5785,7 @@ class AutoSwitchEngine:
                 )
                 # `dynamic` only, as in `_rank_candidates`: the blind active
                 # is judged on 5h/7d, so a model window is no blackout here.
-                if not landings and self._models and settings.strategy == "dynamic":
+                if not landings and self._axis and settings.strategy == "dynamic":
                     landings = self._rank_verified_landings(
                         headroom=_headroom_by_account(kw["usage"], ()),
                         models=(), **landing,
@@ -5126,7 +5809,7 @@ class AutoSwitchEngine:
                         current=current, active_enabled=active_in_rotation,
                         settings=settings, now=kw["now"], thresholds=thresholds,
                         policies=policies, overload_backoff=backoff,
-                        models=self._models,
+                        models=self._axis,
                     )
 
                 ranked = rank_priority(overload_backoff)
@@ -5195,7 +5878,7 @@ class AutoSwitchEngine:
                     n for n in oauth_candidates
                     if not _parked_exhausted(
                         entries.get(n), usage.get(n),
-                        () if settings.strategy == "dynamic" else self._models,
+                        () if settings.strategy == "dynamic" else self._axis,
                         self.clock(),
                     )
                 }
@@ -5216,9 +5899,15 @@ class AutoSwitchEngine:
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
             }
-            headroom = _headroom_by_account(usage, self._models)
-            active_headroom = headroom.get(current)
             oauth_candidates = _after_refetch(oauth_candidates, usage)
+            if settings.strategy == "dynamic":
+                # The fresh read can end a blackout or start one. `_active_wall`
+                # stays: the locked recheck asks the cooldown on the gate's wall.
+                healthy_peers, self._blackout, *_ = _plan_on(
+                    entries, usage, oauth_candidates, self.clock(), taken_back
+                )
+            headroom = _headroom_by_account(usage, self._axis)
+            active_headroom = headroom.get(current)
 
         # The engine's own state, not a fresh read: two-phase commit re-ranks
         # on later usage but the same tick's cooldown record, so a probe
@@ -5257,6 +5946,21 @@ class AutoSwitchEngine:
                 entries=entries,
                 thresholds=thresholds,
             )
+            if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS:
+                # The primary of those it admitted: one it may not land on would
+                # hide the next, and the active is being left.
+                rest = {n: value for n, value in usage.items() if n != current}
+                ordered, _ = dynamic_escape_order(
+                    trigger, ordered, headroom, usage, entries, self._bars, last_active_at,
+                    settings, decided_now, current=current,
+                    expiring=[n for n, _, _ in _walk_on(
+                        entries, rest, [n for n in healthy_peers if n in ordered],
+                        decided_now, self._axis, taken_back,
+                    )],
+                )
+
+        if not self.dry_run and taken_back != latched:
+            self._store_drain(latched, taken_back, decided_now)
 
         if trigger == "active-stale" and not ordered:
             # Every peer spent: wait for the earliest reset as an exhausted
@@ -5296,9 +6000,9 @@ class AutoSwitchEngine:
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
             }
-            headroom = _headroom_by_account(usage, self._models)
+            headroom = _headroom_by_account(usage, self._axis)
             active_headroom = _dynamic_active_headroom(
-                settings, self._models, usage, current, headroom.get(current),
+                settings, self._axis, usage, current, headroom.get(current),
                 thresholds,
             )
             decided_now = self.clock()
@@ -5323,7 +6027,7 @@ class AutoSwitchEngine:
             and active_in_rotation
             and self._priority_ready(
                 usage.get(current), headroom.get(current), settings,
-                thresholds[current], self._models,
+                thresholds[current], self._axis,
             )
         )
         if (
@@ -5566,7 +6270,7 @@ class AutoSwitchEngine:
             active_headroom,
             _binding_recovery_ts(
                 usage.get(current),
-                self._models,
+                self._axis,
                 decided_now,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
@@ -5689,12 +6393,13 @@ class AutoSwitchEngine:
                         )
                     )
                     continue
+            label = "drain" if isinstance(num, _DrainTo) else logged_trigger
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform(
                     num, email, call_trigger, left_snapshot,
-                    switch_detail=overload_detail, logged_trigger=logged_trigger,
+                    switch_detail=overload_detail, logged_trigger=label,
                     decided_on=current,
                 )
             status = self._freshen_target(num, email)
@@ -5739,7 +6444,7 @@ class AutoSwitchEngine:
             try:
                 return self._perform(
                     num, email, call_trigger, left_snapshot,
-                    switch_detail=overload_detail, logged_trigger=logged_trigger,
+                    switch_detail=overload_detail, logged_trigger=label,
                     decided_on=current,
                 )
             except TargetSlotError as e:
@@ -5764,22 +6469,17 @@ class AutoSwitchEngine:
                     )
                 continue
 
-        if logged_trigger or spend_first:
-            # A discretionary pull, or the primary's unknown-reset probe, never blocks or
-            # fails a healthy active.
+        if logged_trigger:
+            # A discretionary pull never blocks or fails a healthy active.
             self._emit(
                 NoSwitchEvent(
                     reason="below-threshold",
                     detail=(
                         f"active account is healthy ({pct_label(active_headroom)}% headroom, "
                         f"not about to wall); {len(ordered)} "
-                        f"{'expiring' if logged_trigger else 'probe'} account(s) "
+                        "account(s) "
                         "could not be landed on"
                         + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
-                        + (
-                            "; " + _plan_note(_burn_rate(burn_record, now), walk, now, self._bars)
-                            if spend_first else ""
-                        )
                     ),
                 )
             )
@@ -5802,493 +6502,13 @@ class AutoSwitchEngine:
         )
         return TickOutcome.BLOCKED
 
-    def _no_return_account(
-        self,
-        trigger: str,
-        state: dict,
-        headroom: dict[str, float | None],
-        active_headroom: float | None,
-        recovered: bool,
-        settings: AutoSwitchSettings,
-        current: str | None = None,
-        *,
-        usage: dict[str, dict | str | None],
-        # Optional so a caller with no per-account context (and every
-        # pre-existing test that exercises this helper directly) keeps
-        # today's exact semantics: one global line for every account. The
-        # engine's own tick always passes the resolved map explicitly.
-        thresholds: Mapping[str, float] | None = None,
-    ) -> str | None:
-        """The account this engine most recently left, while it is still barred.
+    def _no_return_account(self, *args, **kw):
+        """`no_return_account` on the tick's model windows."""
+        return no_return_account(self._axis, *args, **kw)
 
-        NEVER UNDO THE PREVIOUS MOVE. Each anti-flap margin is measured against
-        the ACTIVE, and burn changes the active, so a burning pair can clear the
-        margin in both directions. Measured, only the active burning:
-        `[1, 2, 1, 2]` where one move was due.
-
-        SCOPED like every sibling gate — `at-limit` and `failover` skip the
-        anti-flap gates by design. Unscoped this stranded a 2-account fleet on
-        an exhausted active with the peer at 0%.
-
-        AND SCOPED TO THE ENGINE'S OWN LANDING (`lastSwitchTo == current`).
-        The bar refuses to undo THIS ENGINE'S last move; once the user
-        switches by hand the engine is no longer sitting where it put itself
-        and that move is already undone, so the bar protects nothing and
-        merely withholds the fleet's best account. Reproduced: engine 1 -> 2,
-        user 2 -> 3 by hand, account 1 on 4 pts still barred against an
-        active on 2, every reset far out, no release leg reachable — the
-        `not recovered` return below fires before the ratio leg is read, and
-        `recovered` is False because account 1 was 4 pts at departure too.
-        The engine then holds the worse account until the at-limit escape.
-        Both sides are `str`-normalised: `lastSwitchTo` is a `str` from
-        `_perform` and `lastSwitchFrom` an `int` from `account_ref`. A state
-        record written before `lastSwitchTo` existed has no such key and
-        cannot prove the engine moved away, so it KEEPS the bar — the same
-        conservative reading this module gives every other missing field, and
-        the only one that does not silently drop the anti-flap bound for an
-        upgrade cycle.
-
-        RELEASED when the account we left now beats us by the margin the
-        all-above ranking uses (`_all_above_margin_met`): that is not the flip
-        this bars, it is a move the outbound leg would have made on its own
-        merits — BUT ONLY IF IT HAS ACTUALLY RECOVERED. The ratio compares
-        against the ACTIVE, and the active burns, so ungated it comes true on
-        a target that has done nothing. Measured on the cited walk, the barred
-        account held 4.0 pts at departure and 4.0 pts at every return; the
-        ratio fired purely because the active fell to 2.0, which is the flap
-        arriving through the release instead of through the ranking.
-        `recovered` is that gate, computed once per snapshot by
-        `_left_account_recovered` and shared with the leaves-nothing retry in
-        `_rank` so the two cannot disagree.
-
-        THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
-        rewritten twice for the same reason both times: this function cannot
-        see the gates that decide. `lastSwitchFrom` is rewritten only by a
-        successful switch — the one thing the bar prevents — so a bar that
-        empties the ranking is permanent, and each attempt to predict emptiness
-        landed one gate short of the ranking loop:
-
-            all(n == barred ...)              "does another account EXIST"
-            (headroom.get(n) or 0.0) > 0.0    "is another account not at its limit"
-
-        The loop also applies each candidate's own lines and the all-above
-        margin (`_all_above_margin_met`). A third account on ONE point clears
-        both predicates above and neither of those, so the n=2 stall came back
-        at n>=3.
-
-        `_rank` now ASKS the ranking instead: it ranks with the bar, and
-        re-ranks without it when the result is empty. That is exact by
-        construction, and cannot be one gate behind because it is not a
-        separate copy of the gates.
-
-        EMPTINESS ALONE IS NOT THE RELEASE, though — see `_rank`. At n=2 the
-        barred ranking is always empty, so an emptiness-only retry is a no-op
-        at exactly the fleet size the flap was reported on. Both the retry and
-        the ratio above are gated on `recovered`, which is the one question the
-        ranking cannot answer: is this a different account from the one we
-        left, or only a different active?
-        """
-        if thresholds is None:
-            thresholds = ThresholdMap({}, settings.threshold)
-        came_from = state.get("lastSwitchFrom")
-        if trigger not in ("proactive", *CONSUME_FIRST_STRATEGIES) or came_from is None:
-            return None
-        # Only while we are still standing where that switch put us. A manual
-        # switch away already undid the move, so there is nothing left to
-        # refuse to undo. `str` on both sides: `lastSwitchTo` is written from
-        # `_perform`'s `number: str`, `lastSwitchFrom` from `account_ref`'s
-        # `number: int`, and an int/str mismatch here would disarm the bar
-        # everywhere rather than only after a hand switch.
-        landed_on = state.get("lastSwitchTo")
-        if landed_on is not None and current is not None:
-            if str(landed_on) != str(current):
-                return None
-        # No membership check on `oauth_candidates`: the loop compares
-        # `num == no_return` while iterating that same list, so naming an
-        # account that is not in it bars nothing. The check was a no-op and
-        # nothing killed it under mutation.
-        barred = str(came_from)
-        if not recovered:
-            return barred        # the ratio below burns true on its own; see above
-        left_headroom = headroom.get(barred)
-        if left_headroom is not None:
-            if active_headroom is not None:
-                if _all_above_margin_met(left_headroom, active_headroom):
-                    return None               # beats us outright; not a flip
-            elif settings is not None:
-                # An unreadable active must not be silently scored as "the
-                # peer does not beat it" -- same landing-eligible fallback
-                # `_left_account_recovered` uses when it, too, has no active
-                # to compare against: would the ranking accept the peer as a
-                # landing spot, i.e. is it under every one of its own lines?
-                left = self._binding(usage.get(barred), settings, thresholds[barred])
-                if left is not None and not left.over:
-                    return None
-        return barred
-
-    def _left_account_recovered(
-        self,
-        state: dict,
-        usage: dict[str, dict | str | None],
-        headroom: dict[str, float | None],
-        active_headroom: float | None,
-        settings: AutoSwitchSettings,
-        now: float,
-        current: str | None = None,
-        *,
-        # Optional so a caller with no per-account context (and every
-        # pre-existing test that exercises this helper directly) keeps
-        # today's exact semantics: one global line for every account. The
-        # engine's own tick always passes the resolved map explicitly.
-        thresholds: Mapping[str, float] | None = None,
-        # The tick's entries, for the one departure that is judged on more
-        # than a decision value (`active-stale`, below).
-        entries: Mapping[str, UsageEntry] | None = None,
-    ) -> bool:
-        """Is the account we left a better proposition than when we left it?
-
-        This is the release the bar needs and the ranking cannot supply. A bar
-        that leaves nothing is a stall, but "leaves nothing" is also what every
-        flap looks like on two accounts, so lifting on emptiness alone lifts
-        always. The distinction is not in the present state — it is between the
-        present and the moment of departure, which is why `_perform` records
-        that moment (`leftHeadroom` / `leftRecoveryAt`) alongside
-        `lastSwitchFrom`.
-
-        Measured on the walk this guard exists for, the barred account was
-        IDENTICAL at every return — same headroom, same reset — and only the
-        active had changed. That is the flap: the ranking flipped underneath a
-        target that did nothing.
-
-        FAILOVER FIRST, before any leg reads the active — checked ahead of
-        dominance, because dominance-first starves this branch:
-        `test_a_failover_departure_does_not_disarm_the_bar` broke on its
-        FIRST tick the instant the active fell far enough for `4.0 > active
-        x 2` to go true (measured at active=1.8, one fifth of a point past
-        the boundary this branch's own sibling test already sits on).
-        A `(None, None)` snapshot means severity was genuinely unmeasured at
-        departure — there is no `leftHeadroom` to diff against and never was
-        — so the two signals that do not depend on the active's LIVE state
-        are (1) whether the peer, right now, would itself be a healthy place
-        to land: under every one of its own switch lines (`not binding.over`)
-        -- the complement of `_every_account_above_threshold` for a peer with
-        no switch threshold of its own (deliberately judged at the raw
-        `settings.threshold` and the weekly line, so a peer's own line
-        does not move it), not `_rank_candidates`'s own landing gate, which
-        under `dynamic` reads the wider `proactive_switch_bar_pct` bar
-        instead; the two agree for every OTHER strategy, where `bar`
-        hands `threshold` straight back; and (2), when the landing floor
-        cannot answer, whether the peer's own binding reset is meaningfully
-        sooner than the active's. The landing floor is UNSATISFIABLE
-        whenever the fleet is all-spent — the recovery leg is what keeps
-        the hold from becoming unconditional in exactly that regime. Neither
-        leg can tell "genuinely recovered" from "was already this good" —
-        there is
-        nothing recorded to tell them apart. Measured which side the landing
-        floor should land on: sweeping mutations of this same leg for the
-        ordinary path showed an absolute floor is silently reintroducible
-        with a green suite, so this is not free of that risk either — the
-        difference is this constant is the user's own switch lines (the
-        peer's effective threshold — its per-account override, else
-        `settings.threshold` — and `settings.weekly_threshold`), not a
-        hardcoded number, so a
-        user's OWN policy decides how conservative the hold is, and it moves
-        when they change it (pinned directly, below). Deliberately MORE
-        conservative than the ordinary path below: a peer sitting at 4 points
-        held through the whole walk that broke a bare dominance leg, with no
-        upper bound short of the peer crossing the threshold itself OR its
-        binding reset pulling meaningfully ahead of the active's. Bounded,
-        not permanent — at-limit still escapes untouched
-        (`_no_return_account` scopes this trigger out entirely), and the
-        recovery leg means the bound is no longer just "the active reaches
-        its own hard limit": a peer that resets first releases the hold on
-        its own schedule, without the active ever needing to burn down to it.
-
-        THE ORDINARY PATH HAS A REAL BASELINE (`leftHeadroom` is a number,
-        not null), so it gets three legs, checked in this order, each with
-        the margin its axis already uses. Burn cannot manufacture any of
-        them: headroom rises only when a window rolls over, the ratio needs
-        the active to lose more than half its remaining headroom AND clear
-        an extra `SPENT_HEADROOM_PCT` on top, and the binding reset moves
-        nearer only when a nearer window starts binding.
-
-          dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
-                      against the ACTIVE. A peer moved AWAY from for a reason
-                      other than headroom (e.g. consume-first's reset
-                      ordering) can dominate the active from the moment it
-                      was left, and self-improvement against its own
-                      departure baseline never fires for an account that had
-                      nothing to improve on. The `+SPENT_HEADROOM_PCT` on top
-                      of the bare ratio is what the bare ratio misses:
-                      measured on a live rotation (peer frozen
-                      4.0 pts, active burning 98.0% -> 98.4%), it flips
-                      true at active=1.8 pts purely because the active kept
-                      burning; the same walk with the margin added stays
-                      false through active=1.6 and only opens once the active
-                      is down to a genuine sliver (`x < 0.5`), which is the
-                      at-limit escape's territory, not a return worth calling
-                      anti-flap. `test_a_burn_walk_never_returns_to_what_it_
-                      left` still settles with the margin in place — it makes
-                      the boundary harder to cross, not impossible.
-          headroom    `+SPENT_HEADROOM_PCT` against the DEPARTURE baseline
-                      — below that an edge is under two poll intervals.
-          recovery    `-RECOVERY_HYSTERESIS_S` against the DEPARTURE
-                      baseline — longer than one poll cycle, so jitter on a
-                      reset timestamp is not a recovery.
-
-        AN ACTIVE AT ITS OWN LINE RELEASES a peer with `hysteresis_pct` of room
-        under all of its own, ahead of those legs: that crossing is a change in
-        the active that a ranking flip never produces, so returning is forced,
-        not a flap.
-
-        NO SNAPSHOT MEANS RELEASE. State written before this field existed, or
-        by a switch that never recorded one, carries no evidence either way —
-        and of the two failure modes the permanent proactive lockout is the
-        worse one, because it is persisted and survives a restart and a week of
-        wall clock. Absence of evidence releases. This only gates the
-        proactive/consume-first return; `_no_return_account` scopes at-limit
-        and failover out of the bar by design, so either trigger still
-        escapes the account untouched, and the next successful switch
-        overwrites the snapshot outright.
-        """
-        if thresholds is None:
-            thresholds = ThresholdMap({}, settings.threshold)
-        came_from = state.get("lastSwitchFrom")
-        if came_from is None:
-            # Unreachable through `_no_return_account`, the only caller: it
-            # returns `None` at its own `came_from is None` check before
-            # `recovered` is ever read. Kept `True` (not load-bearing) so a
-            # future direct caller gets "no evidence, release" rather than a
-            # silent hold.
-            return True
-        barred = str(came_from)
-        if "leftHeadroom" not in state:
-            return True          # pre-upgrade record: genuinely no evidence
-        if state.get("leftTrigger") in ("disabled-active", "overloaded"):
-            # Re-enabling the slot is what makes it a candidate again, so the
-            # departure reason is already gone and the bar has nothing to
-            # protect against. It also cannot answer honestly below: such a
-            # departure off an unreadable active writes (None, None), and
-            # `is_failover_snapshot` keys on "failover", so the record would
-            # run the ordinary legs against a baseline that does not exist.
-            # See `test_an_overloaded_departure_releases_without_improving_
-            # on_a_healthy_baseline` for why `overloaded` gets the same
-            # exemption.
-            #
-            # DECLARED CEILING: this exemption reads `leftTrigger`, PERSISTED
-            # in state.json, but the bar actually protecting an `overloaded`
-            # departure is `_overload_backoff` -- engine-lifetime only, never
-            # persisted (see `_message_trace_key`'s comment in
-            # `__init__` for the same split). An engine restart inside the
-            # 900s window loses that in-memory bar and finds this exemption
-            # still in force, `leftTrigger` having survived the restart --
-            # so nothing bars an immediate flap back onto the account just
-            # left. Bounded by OVERLOAD_BACKOFF_S and overwritten by the
-            # next real departure; not fixed here.
-            return True
-        h = headroom.get(barred)
-        left_headroom = state.get("leftHeadroom")
-        left_recovery = state.get("leftRecoveryAt")
-        # A `consume-first` departure can ALSO write (None, None) -- the
-        # same shape a real failover writes -- whenever the phase-2 refetch's
-        # active row is unmeasurable for headroom but still has a known
-        # weekly reset (the split shape `oauth.
-        # build_usage_result` emits for `utilization: null` plus a
-        # `resets_at`). Inferring "failover" from the two nulls then ran the
-        # more permissive failover legs (landing floor + recovery-only) on
-        # what was really an ordinary departure -- reachable on 32%+ of
-        # swept fleets, both directions. `leftTrigger` records the actual
-        # trigger so this never has to guess again; a record written before
-        # this field existed has no such key, so fall back to the old
-        # two-null inference for it (unchanged behaviour for pre-upgrade
-        # state).
-        left_trigger = state.get("leftTrigger")
-        # Left because a 429 kept it from being read. Until a refresh of it
-        # succeeds, the number it shows is the one that was not trusted,
-        # however good it looks beside the active's.
-        if entries is not None and _left_blind_unread(state, entries, current):
-            return False
-        is_failover_snapshot = (
-            # `active-stale` left with no baseline it trusted, like failover.
-            left_trigger in ("failover", "active-stale")
-            if left_trigger is not None
-            else (left_headroom is None and left_recovery is None)
-        )
-        if is_failover_snapshot:
-            # Failover: real departure, severity unmeasured at the time --
-            # not absence of evidence, and there is no baseline to diff
-            # against (that is exactly what "unmeasured" means), so this
-            # cannot use the active's HEADROOM at all -- see docstring for
-            # why reading the active's headroom here is wrong, and the walk
-            # that proved it. Two legs, both read-only against CURRENT state
-            # (no departure baseline exists to diff against):
-            #
-            #   landing   `not peer.over` -- under every one of its own
-            #             lines, the complement of
-            #             `_every_account_above_threshold` for a peer with
-            #             no switch threshold of its own (kept on the raw
-            #             `settings.threshold` and the weekly line; a
-            #             peer's own line is not read), NOT
-            #             `_rank_candidates`'s own landing gate, which
-            #             reads the wider dynamic bar under `dynamic`.
-            #   recovery  the peer's binding reset is meaningfully sooner
-            #             than the ACTIVE's binding reset. Needed because
-            #             `landing` is unsatisfiable by construction whenever
-            #             the fleet is all-spent, so without this leg the bar
-            #             would hold until the active hit its limit. Releasing
-            #             the bar does not choose the peer; the room ranking
-            #             and its margin still decide.
-            #
-            # Burn cannot fake the recovery leg: a reset moves nearer only
-            # when a nearer window starts binding, never as a side effect
-            # of the active spending down -- the failure mode a bare
-            # dominance leg has, guarded directly in the mutation table.
-            peer = self._binding(usage.get(barred), settings, thresholds[barred])
-            if peer is not None and not peer.over:
-                return True
-            peer_recovery_ts = _binding_recovery_ts(
-                usage.get(barred),
-                self._models,
-                now,
-                threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            active_recovery_ts = _binding_recovery_ts(
-                usage.get(current),
-                self._models,
-                now,
-                threshold=thresholds[current],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            # The active's recovery must be a REAL measurement, not merely
-            # "larger". `_binding_recovery_ts` returns `inf` in exactly THREE
-            # states, and they do not mean the same thing: no relevant window
-            # at all, no tied window naming a parseable `resets_at`, or every
-            # tied reset already elapsed. Reading `inf` as "never" made
-            # `peer < inf - HYST` true for ANY finite peer reset, releasing
-            # onto a peer arbitrarily far out on no evidence. `math.isfinite`
-            # requires the active to have a genuine, known reset before the
-            # comparison even runs -- unknown holds, exactly like unreadable
-            # already does on the headroom axis.
-            #
-            # But two of those three are ordinary shapes for an active that is
-            # plainly alive and burning -- a `pct` with no `resets_at`, or one
-            # already elapsed -- not unknowns. Reading all three as "unknown,
-            # hold" pins the engine on a near-spent active for up to a full
-            # window even when the peer is back within `RECOVERY_HORIZON_S`.
-            # Requiring EITHER a known
-            # active reset OR a peer inside that horizon keeps `isfinite`'s
-            # intended release (a known active vs. an arbitrarily-far peer
-            # still needs `isfinite`) while letting a near peer through
-            # regardless of why the active's own reset reads `inf`.
-            return (
-                (
-                    math.isfinite(active_recovery_ts)
-                    or peer_recovery_ts - now <= RECOVERY_HORIZON_S
-                )
-                and peer_recovery_ts < active_recovery_ts - RECOVERY_HYSTERESIS_S
-            )
-        # Dominance over the ACTIVE, only reached once a real baseline is
-        # confirmed to exist above -- a peer that was already miles ahead of
-        # the active at departure (moved for a DIFFERENT reason -- e.g.
-        # consume-first's reset ordering, not headroom) never "improves" on
-        # its own baseline and would stall on self-improvement alone despite
-        # dominating throughout.
-        #
-        # `active_headroom is None` means "we could not read the active this
-        # tick" -- reachable through the consume-first two-phase commit,
-        # which reassigns `active_headroom` from a fresh
-        # refetch without re-classifying the trigger. That is a DIFFERENT
-        # state from "readable, but does not dominate" and must not answer
-        # the same way: fall back to the landing-eligible test the failover
-        # branch above uses when IT has no baseline to compare against
-        # either, rather than silently treating "unreadable" as "no
-        # dominance".
-        #
-        # DEFENSIVE, not currently outcome-changing: measured exhaustively,
-        # `active_headroom=None` on this path closes
-        # BOTH of `_rank_candidates`'s gates before this leg is ever asked
-        # (`_every_account_above_threshold` is False on a None active, and
-        # the consume-first `active_reset_ts` gate is None too), so no
-        # fleet shape has been found where this branch changes a `tick()`
-        # outcome. Kept because the call IS reachable (confirmed via the
-        # phase-2 refetch) and a future change to those gates could make it
-        # live without anyone revisiting this function -- silently reading
-        # None as "no dominance" would then be exactly the bug the
-        # unreadable-active fallback was added for.
-        # FLEET CHURN, dynamic only: a departure recorded with `leftTrigger`
-        # in `CONSUME_FIRST_STRATEGIES` left for RESET ordering, not because
-        # the barred account ran low — so it can dominate the account we
-        # landed on from the moment we left (the docstring's own case), and
-        # re-testing that same dominance here is not evidence of anything
-        # having improved. Measured: a consume-first-style departure to a
-        # sooner-resetting peer, then every following tick re-admitted the
-        # barred account through this leg alone (its headroom never moved)
-        # and the reset-ordering key sent the engine straight back,
-        # ping-ponging on two accounts neither of which ever changed.
-        # Skipped only for that recorded shape — an ordinary (headroom- or
-        # at-limit-driven) departure keeps the leg, exactly as `best` and
-        # `consume-first` still do; those are untouched by this gate.
-        #
-        # BUT the ping-pong this guards against is two accounts flapping on
-        # a VOLUNTARY reset-ordering return, neither of which ever needed to
-        # move. It is not evidence that a FORCED return is wrong: once the
-        # active itself has burned down to the switch threshold, the engine
-        # must land on whatever the strategy would actually pick, same as an
-        # ordinary departure — hiding the best candidate here just delays
-        # the correct switch by a tick or two of cooldown. `active_headroom`
-        # and the active's line `thresholds[current]` are already in hand; no
-        # new state.
-        left_for_reset = (
-            settings.strategy == "dynamic"
-            and state.get("leftTrigger") in (*CONSUME_FIRST_STRATEGIES, "probe")
-        )
-        active_at_threshold = (
-            active_headroom is not None
-            and active_headroom <= 100.0 - thresholds[current]
-        )
-        if active_at_threshold:
-            room = _room_at(
-                usage.get(barred), settings, self._models, thresholds[barred]
-            )
-            if room is not None and room >= settings.hysteresis_pct:
-                return True
-        if h is not None:
-            if active_headroom is not None:
-                if (
-                    (not left_for_reset or active_at_threshold)
-                    and h > active_headroom * HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT
-                ):
-                    return True
-            elif not left_for_reset:
-                peer = self._binding(
-                    usage.get(barred), settings, thresholds[barred]
-                )
-                if peer is not None and not peer.over:
-                    return True
-        if (
-            isinstance(left_headroom, (int, float))
-            and h is not None
-            and h >= min(left_headroom + SPENT_HEADROOM_PCT, 100.0)
-        ):
-            return True
-        # `None` is the JSON-safe spelling of "unknown or already past", which
-        # `_binding_recovery_ts` returns as `inf`: an account nobody can
-        # schedule around. Moving off it onto a real reset IS the improvement.
-        was = left_recovery if isinstance(left_recovery, (int, float)) else float("inf")
-        return (
-            _binding_recovery_ts(
-                usage.get(barred),
-                self._models,
-                now,
-                threshold=thresholds[barred],
-                weekly_threshold=settings.weekly_threshold,
-                scale=_ruler(settings),
-            )
-            < was - RECOVERY_HYSTERESIS_S
-        )
+    def _left_account_recovered(self, *args, **kw):
+        """`left_account_recovered` on the tick's model windows."""
+        return left_account_recovered(self._axis, *args, **kw)
 
     @staticmethod
     def _priority_ready(
@@ -6502,7 +6722,7 @@ class AutoSwitchEngine:
         "probe" for the decision log; nobody else needs it.
 
         A MODEL WINDOW IS NOT A BLACKOUT — ONLY where it binds everywhere.
-        ``self._models`` folds a pinned model's scoped window into every
+        ``self._axis`` folds a pinned model's scoped window into every
         headroom read, so a candidate whose ONLY over-bar window is that
         model is dropped as an unhealthy landing exactly like one that is
         genuinely spent on 5h/7d. When every candidate AND the active
@@ -6550,7 +6770,7 @@ class AutoSwitchEngine:
         # `dynamic`'s primary pass.
         probe_out: dict = {}
         ordered, any_known, active_reset_ts, waiting, _axis = self._rank_candidates_pass(
-            models=self._models, headroom=headroom, active_headroom=headroom.get(current),
+            models=self._axis, headroom=headroom, active_headroom=headroom.get(current),
             probe_out=probe_out, **kw
         )
         probe_num = probe_out.get("probe_num")
@@ -6558,16 +6778,16 @@ class AutoSwitchEngine:
             self._last_probe_num = probe_num
             return ordered, any_known, active_reset_ts, waiting
         result = (ordered, any_known, active_reset_ts, waiting)
-        # `dynamic` ONLY. Any strategy with `self._models` set whose
+        # `dynamic` ONLY. Any strategy with `self._axis` set whose
         # model-gated pass empties re-ranked on 5h/7d alone and could move
         # there — including `best`/`consume-first`, which must never
         # re-target off a plain model-gated exhaustion the owner has not
         # asked either of them to look past.
         if (
             not ordered
-            and self._models
+            and self._axis
             and _model_window_binds_everywhere(
-                usage, self._models, settings.threshold,
+                usage, self._axis, settings.threshold,
                 settings.weekly_threshold, thresholds,
             )
         ):
@@ -6958,6 +7178,7 @@ class AutoSwitchEngine:
                 reasons[num] = "just left"
                 continue  # the account we just left; see _no_return_account
             if now < ((overload_backoff or {}).get(num) or 0):
+                reasons[num] = "barred after an API refusal"
                 continue  # backed off after an `overloaded` departure; see _perform
             binding = _binding_at(usage.get(num), settings, models, cand_bar)
             # Policy headroom against the candidate's own lines, and whether
@@ -7429,7 +7650,8 @@ class AutoSwitchEngine:
         served from the usage store. Phase B refetches ALL candidates and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
-        switch line, or active usage unknown (failover must not run on stale
+        switch line (under ``dynamic`` a weekly or model window:
+        ``SPENT_HEADROOM_PCT`` short of its wall or weekly cap), or active usage unknown (failover must not run on stale
         candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave. Under ``dynamic`` the
@@ -7456,7 +7678,8 @@ class AutoSwitchEngine:
         so the loop and cron-driven ``--once`` runs schedule identically.
         Backoff (``backoffUntil``) is enforced by the collector even for the
         active account — a Retry-After must never be defeated — and during an
-        idle-hold no candidate is polled at all (slow crawl for everything).
+        idle-hold, for up to ``IDLE_HOLD_MAX_S``, no candidate is polled at all
+        (slow crawl for everything).
         Adapted cadences are persisted by the collector itself after each
         fetch (shared with every other surface), not by the engine.
 
@@ -7557,7 +7780,10 @@ class AutoSwitchEngine:
             )
         ):
             plan.add(current)
-        if self._idle_hold_since is None:
+        if (
+            self._idle_hold_since is None
+            or now - self._idle_hold_since > IDLE_HOLD_MAX_S  # the hold is over: failover needs readings
+        ):
             due = due_candidates(candidates, pre, now)
             if not due:
                 # Disabled accounts are never ranked; one is polled per tick,
@@ -7611,8 +7837,20 @@ class AutoSwitchEngine:
                 active_value if isinstance(active_value, dict) else None, self._models
             )
         )
+        # `dynamic` spends a week to its wall, for days above the ordinary band: the
+        # weekly windows open it ``SPENT_HEADROOM_PCT`` short of the wall or the cap.
+        weekly_line = (
+            min(100.0 - self._active_wall, 100.0 if weekly_cap is None else weekly_cap)
+            - SPENT_HEADROOM_PCT
+            if self.settings.strategy == "dynamic"
+            else None
+        )
         near_a_line = any(
-            pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+            pct >= (
+                window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+                if weekly_line is None or label == oauth.FIVE_HOUR_LABEL
+                else weekly_line
+            )
             for label, pct, _ in active_windows
         )
         # A blind active below its lines is waiting out its count, on a
@@ -7947,7 +8185,7 @@ class AutoSwitchEngine:
     ) -> BindingWindow | None:
         """The window binding this account under the tick's lines (see
         ``_binding_at``), or None when it reports no window. Reads
-        ``models`` (default ``self._models``) and the ``settings`` it is
+        ``models`` (default ``self._axis``) and the ``settings`` it is
         handed, never ``self.settings``: a tick snapshots its settings once,
         and the ranking helpers are exercised directly on bare engines. A
         caller ranking on another window set (dynamic's 5h/7d retry) passes
@@ -7959,7 +8197,7 @@ class AutoSwitchEngine:
         return _binding_at(
             value,
             settings,
-            self._models if models is None else models,
+            self._axis if models is None else models,
             settings.threshold if threshold is None else threshold,
         )
 
@@ -7987,14 +8225,14 @@ class AutoSwitchEngine:
         lines (see ``lines.line_room``), or None when it reports no window.
         Same inputs as ``_binding``."""
         return _room_at(
-            value, settings, self._models if models is None else models, line
+            value, settings, self._axis if models is None else models, line
         )
 
     def _in_cooldown(self, state: dict) -> bool:
         """Time-gate a rapid re-switch.
 
         A model-headroom-based exemption lived here briefly:
-        exempt a WALLED active (``h <= 0`` on ``self._models``) from the
+        exempt a WALLED active (``h <= 0`` on ``self._axis``) from the
         full ``cooldown_seconds``. Reverted — `h <= 0` on that axis is the
         same predicate that already classifies `at-limit`
         (`_classify_dynamic_trigger`), and `at-limit` is not in
@@ -8014,7 +8252,8 @@ class AutoSwitchEngine:
         last = state.get("lastSwitchAt")
         if not isinstance(last, (int, float)):
             return False
-        return (self.clock() - last) < self.settings.cooldown_seconds
+        # A stamp ahead of the clock was written by a clock that has been set back.
+        return -CLOCK_SLACK_S <= self.clock() - last < self.settings.cooldown_seconds
 
     def _track_burn(
         self,
@@ -8043,6 +8282,28 @@ class AutoSwitchEngine:
         except (OSError, LockError):
             _logger.warning("could not store the burn record", exc_info=True)
         return record
+
+    def _store_drain(
+        self, saved: object, taken_back: dict[str, float] | None, now: float | None
+    ) -> None:
+        """Keep the drain latch for the next tick and the "Next best" panel, without
+        the windows that have reset; the key is there only while draining is armed.
+        Written on a change only, and a failed write is logged."""
+        if taken_back is not None:
+            taken_back = {n: reset for n, reset in taken_back.items() if reset > now}
+        if taken_back == saved:
+            return
+
+        def store(state: dict) -> None:
+            if taken_back is None:
+                state.pop("drain", None)
+            else:
+                state["drain"] = taken_back
+
+        try:
+            self._mutate_state(store)
+        except (OSError, LockError):
+            _logger.warning("could not store the drain latch", exc_info=True)
 
     def _step_alternation(
         self,
@@ -8208,12 +8469,12 @@ class AutoSwitchEngine:
             capped = weekly_capped(cap, value) is not None
             blocked = [
                 resets_at
-                for _, pct, resets_at in oauth.relevant_windows(value, self._models)
+                for _, pct, resets_at in oauth.relevant_windows(value, self._axis)
                 if pct >= 100.0
             ]
             if not blocked and not capped:
                 continue  # not exhausted — doesn't gate the blocked state
-            usable_at = _limiting_reset_ts(value, self._models)
+            usable_at = _limiting_reset_ts(value, self._axis)
             if capped:
                 lifts = [
                     _parse_reset_ts(resets_at)
@@ -8554,7 +8815,7 @@ class AutoSwitchEngine:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
 
         Takes the min over every row the planner could fetch, plus the
-        active account unconditionally: a candidate's reset-driven wake
+        active account's plan: a candidate's reset-driven wake
         (``plan_after_fetch`` pins its ``next_poll_at`` to its own reset)
         must cut the sleep too, or a reset that makes a candidate
         immediately due waits for the active row's cadence instead.
@@ -8576,14 +8837,17 @@ class AutoSwitchEngine:
           even though it passed the structural test — same reason, a
           different mechanism recording it.
 
-        The active row is exempt from the store-level test (it always votes
-        when eligible at all), matching every other call site that reads its
-        usage unconditionally; a sentinelled OR backed-off active (e.g. an
-        hour-scale post-429 backoff, where ``last_good`` stays decision-
-        trusted so the tick reads healthy) can still pin a sleep at a past
-        deadline for as long as that state lasts — bounded only by the
-        backoff's own expiry, not by anything in this function or in
-        ``tick()``.
+        A row held for another machine's reading votes no earlier than the end
+        of its hold, which bars its fetch until then, the active's included.
+
+        The active row is exempt from the store-level test (its plan always
+        counts, and a row with no plan casts no vote), matching every other
+        call site that reads its usage unconditionally; a sentinelled OR
+        backed-off active (e.g. an hour-scale post-429 backoff, where
+        ``last_good`` stays decision-trusted so the tick reads healthy) can
+        still pin a sleep at a past deadline for as long as that state lasts,
+        bounded only by the backoff's own expiry, not by anything in this
+        function or in ``tick()``.
 
         The planner tightens the active row to URGENT_INTERVAL_S while it
         burns toward the threshold, but the loop always slept
@@ -8626,7 +8890,7 @@ class AutoSwitchEngine:
             votable.add(current)
             entries = self.switcher.usage_entries_by_account(fetch=set())
             due_ats = [
-                entry.next_poll_at
+                max(entry.next_poll_at, entry.held_until or 0.0)
                 for num, entry in entries.items()
                 if entry.next_poll_at is not None
                 and num in votable

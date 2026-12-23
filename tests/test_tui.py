@@ -30,6 +30,8 @@ from claude_swap.json_output import (
     USAGE_NO_CREDENTIALS,
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
+    last_good_usage_fields,
+    usage_freshness_fields,
 )
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.poll_policy import SERVE_TTL_S
@@ -529,6 +531,18 @@ class TestFormatting:
             80,
         ).plain
         assert "last seen" not in api_key
+
+    def test_a_reading_with_a_time_of_zero_shows_no_age_or_date(self):
+        # 0 is what the store reads for a time written by a clock since set back.
+        entry = UsageEntry(
+            last_good={"five_hour": {"pct": 53.0}}, fetched_at=0.0, age_s=time.time()
+        )
+        assert usage_freshness_fields(entry.fetched_at, entry.age_s) == {}
+        assert list(last_good_usage_fields(
+            entry.last_good, entry.fetched_at, entry.age_s
+        )) == ["lastGoodUsage"]
+        sentinel = dataclasses.replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        assert tui_data.last_seen_note(sentinel) == "last seen 53% used"
 
     def test_account_card_uses_light_palette_when_passed(self):
         from claude_swap.tui.theme import ACCENT_LIGHT, CSWAP_LIGHT, Palette
@@ -2090,6 +2104,64 @@ class TestDashboard:
             cards = " ".join(c.render().plain for c in app.screen.query(AccountCard))
             assert tags(cards) == {"orgA", "orgB"}
 
+    async def test_a_reading_with_a_time_of_zero_shows_no_age_on_the_card(
+        self, tmp_path
+    ):
+        # 0 is what the store reads for a time written by a clock since set back.
+        entry = dataclasses.replace(
+            make_entry(53.0, 90.0), fetched_at=0.0, age_s=time.time()
+        )
+        stuck = dataclasses.replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry),
+                make_account(2, entry=stuck),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountCard
+
+            app.screen.action_open_switch()
+            await pilot.pause()
+            cards = " ".join(c.render().plain for c in app.screen.query(AccountCard))
+        assert "53%" in cards  # the reading still shows
+        assert "last seen 90% used" in cards
+        assert "ago" not in cards
+
+    async def test_a_reading_with_a_time_of_zero_shows_no_age_or_pace_on_the_panel(
+        self, tmp_path
+    ):
+        # The dashboard's full active card and its one-line rows. Counted from
+        # 1970, this weekly reset is four days into its week, so 90% would be
+        # marked ahead of pace.
+        reset = datetime.fromtimestamp(
+            (time.time() // 604800 + 2) * 604800 + 3 * 86400, tz=timezone.utc
+        ).isoformat()
+        entry = UsageEntry(
+            last_good={"seven_day": {"pct": 90.0, "resets_at": reset}},
+            fetched_at=0.0,
+            age_s=time.time(),
+        )
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry),
+                make_account(2, entry=entry),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+        assert panel.count("90%") == 2  # the card and the row
+        assert "ago" not in panel
+        assert "ahead" not in panel
+
     async def test_back_menu_entry_pops_submenu(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
@@ -3318,7 +3390,7 @@ class TestPanelOrderIsTheEnginesOrder:
 
     @staticmethod
     def _tick_and_panel(
-        temp_home, fleet, *, tiers=None, caps=None, now=None, state=None, **kw
+        temp_home, fleet, *, tiers=None, caps=None, now=None, state=None, moved=True, **kw
     ):
         """Tick the real engine on ``fleet`` (account 1 active); return the
         account it switched to, the panel's ordered list and its rendered text
@@ -3326,7 +3398,7 @@ class TestPanelOrderIsTheEnginesOrder:
         moves the engine's clock off its fake epoch, for a fleet whose resets
         are read against the wall clock. ``state`` is the engine's state file as
         the tick reads it (``lastActiveAt``, the stay tracker); the panel reads
-        the same ``lastActiveAt``."""
+        the same ``lastActiveAt``. ``moved=False``: the tick holds account 1."""
         from claude_swap.autoswitch import TickOutcome
         from tests.test_autoswitch import EngineHarness
 
@@ -3346,7 +3418,9 @@ class TestPanelOrderIsTheEnginesOrder:
                 json.dumps({"schemaVersion": 1, **state})
             )
         last_active_at = (state or {}).get("lastActiveAt")
-        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.tick_with_usage(fleet) is (
+            TickOutcome.SWITCHED if moved else TickOutcome.NO_ACTION
+        )
         snap = AccountsSnapshot(
             accounts=[
                 make_account(
@@ -3830,11 +3904,9 @@ class TestPanelOrderIsTheEnginesOrder:
         assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
     def test_a_walled_active_lists_the_accounts_in_the_order_it_escapes_by(self, temp_home):
-        """Active 1 is walled on Fable (100%) while its 5h/7d read healthy, and
-        every peer is Fable-walled too. The walled escape takes whichever
-        recovers soonest (3, back in 1h) over the roomier 2 (back in 5h), which
-        the step's most-room key would list first; and an expiring window does
-        not pull the list, as it does not pull the tick."""
+        """Every account is full on Fable, so the tick and the list read 5h/7d:
+        1 has 5 points left and is worked on, and the list is the rotation's,
+        most room first (2), not the walled escape's soonest recovery (3)."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 0.0},
@@ -3845,18 +3917,17 @@ class TestPanelOrderIsTheEnginesOrder:
         engine_pick, ordered, rendered = self._tick_and_panel(
             temp_home, {"1": u(95.0, 4 * 3600), "2": u(40.0, 5 * 3600), "3": u(70.0, 3600)},
             strategy="dynamic", threshold=90.0, model="Fable", cooldown_seconds=0.0,
-            now=time.time(),
+            now=time.time(), moved=False,
         )
-        assert engine_pick == "3"
-        assert ordered == ["3", "2"], ordered
-        assert f"Next best ({ESCAPE_KEY})" in rendered, rendered
+        assert engine_pick == "1"
+        assert ordered == ["2", "3"], ordered
+        assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
     def test_a_walled_active_with_no_escape_lists_the_rotation_order(self, temp_home):
-        """Active 1 is walled on Fable but its own 5h/7d room (80) clears the
-        cold cost, so there is no blackout to escape: the escape admits nobody
-        and the tick rotates by the step, most room first. 3 (80 room, back in
-        5h) goes ahead of 2 (60, back in 1h), which the escape would list first;
-        the header is the rotation's."""
+        """Every account is full on Fable, so 1, with 80 points on 5h/7d, is a
+        healthy active like any other: no escape, and no rotation before the
+        step. The list is the rotation's, most room first: 3 (90, back in 5h)
+        goes ahead of 2 (60, back in 1h), which the escape would list first."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 20.0},
@@ -3875,8 +3946,9 @@ class TestPanelOrderIsTheEnginesOrder:
                     "ran": True,
                 },
             },
+            moved=False,
         )
-        assert engine_pick == "3"
+        assert engine_pick == "1"
         assert ordered == ["3", "2"], ordered
         assert f"Next best ({ROOM_KEY})" in rendered, rendered
 
@@ -5163,6 +5235,50 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    @pytest.mark.parametrize(
+        ("latch", "first"), [({"drain": {}}, "2"), ({}, "3")], ids=["drain", "no-key"]
+    )
+    async def test_candidates_lead_with_the_primary_behind_a_draining_active(
+        self, tmp_path, fake_engine, latch, first
+    ):
+        """1 is at 97.5% of its 7d and drains, so 2, the next to reset, goes ahead of
+        3, which has the most room. Without the ``drain`` key nothing drains."""
+        now = time.time()
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": "dynamic"},
+        }))
+        burn = {
+            "since": now - 3 * 3600, "at": now, "levels": {}, "rises": [[now, 18.0]],
+        }
+        (tmp_path / "autoswitch_state.json").write_text(
+            json.dumps({"schemaVersion": 1, "burn": burn, **latch})
+        )
+
+        def week(pct: float, days: int) -> UsageEntry:
+            usage = {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": pct, "resets_at": _iso_in(days * 86400)},
+            }
+            return UsageEntry(last_good=usage, fetched_at=now, age_s=0.0)
+
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=week(97.5, 2)),
+                make_account(2, entry=week(40.0, 5)),
+                make_account(3, entry=week(10.0, 6)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            shown = sorted("23", key=lambda n: plain.index(f"user{n}@example.com"))
+            assert shown[0] == first, plain
+
     async def test_candidates_rank_by_policy_headroom_under_a_weekly_line(
         self, tmp_path, fake_engine
     ):
@@ -5405,16 +5521,15 @@ class TestAutoScreen:
         )
 
     async def test_a_model_wall_and_a_cap_on_a_model_window_read_one_reason_each(self, monkeypatch):
-        """The merged tree: a model window at its line reads `Fable limit reached` (short `Fable full`), and a weekly cap
-        on that same window reads `limit 90% reached` (short `90% reached`) ALONE: the wall is the same cause and its piece
-        goes with the threshold's, never `limit 90% reached · Fable limit reached`. Long at 200 columns; at 81 the email is cut; at 76 the words are short and the email is still cut."""
+        """A model window at its line but under 100 is not full: the row gives the engine's reason. A weekly cap
+        on that same window reads `limit 90% reached` (short `90% reached`) ALONE. Long at 200 columns; at 81 the email is cut; at 76 the words are short and the email is still cut."""
         wall = make_entry(25.0, None, scoped=[("Fable", 95.0)])
         accounts = [
             make_account(1, active=True, entry=make_entry(92.0, 20.0)),
             make_account(2, entry=wall),
             make_account(3, entry=wall, policy=AccountPolicy(weekly_cap=90.0)),
         ]
-        long, short = {"2": "Fable limit reached", "3": "limit 90% reached"}, {"2": "Fable full", "3": "90% reached"}
+        long, short = {"2": "too little headroom", "3": "limit 90% reached"}, {"2": "low headroom", "3": "90% reached"}
         self._read_notes(
             monkeypatch, accounts, [(200, False, long), (81, True, long), (76, True, short)],
             pcts={"2": [25, 95], "3": [25, 95]}, model="Fable",
@@ -5528,11 +5643,10 @@ class TestAutoScreen:
         """The regression this gate exists to stop: both candidates blocked
         ONLY by the pinned model (their 5h/7d are open; only the Fable
         window is over the bar), but `strategy: "best"` — the engine's own
-        retry never drops the model set for `best`/`consume-first`
-        (autoswitch.py:2400), so the panel must not either: both rows stay
-        labelled "Fable limit reached", the model-gated block reason, never a
-        5h-based ranking (which `dynamic`, not exercised by this fleet,
-        would take instead).
+        retry never drops the model set for `best`/`consume-first`, so the
+        panel must not either: both rows carry the model-gated pass's own
+        reason, never a 5h-based ranking (which `dynamic`, not exercised by
+        this fleet, would take instead). Neither window is full.
 
         With the active also above the threshold (91% 5h) every account here
         is at/over the bar, so `_rank_candidates_pass`'s `all_above` recovery
@@ -5564,7 +5678,7 @@ class TestAutoScreen:
 
             plain = app.screen.query_one("#candidates", Static).render().plain
             assert "no candidate qualifies" in plain, plain
-            assert plain.count("Fable limit reached") == 2, (  # a model wall, the owner's words
+            assert plain.count("too little headroom") == 2 and "limit reached" not in plain, (
                 f"both rows must stay model-gated, never re-ranked on the "
                 f"5h axis `best` never uses: {plain!r}"
             )
@@ -7238,15 +7352,20 @@ class TestUnswitchableRowsAreListed:
             self._acct("4", "cccc@x.com", switchable=True, last_good={
                 "five_hour": {"pct": 1.0}, "seven_day": {"pct": 1.0},
             }),
+            self._acct("5", "dddd@x.com", switchable=True, last_good={
+                "five_hour": {"pct": 10.0}, "seven_day": {"pct": 5.0},
+                "scoped": [{"name": "Fable", "pct": 100.0}],
+            }),
         ), active="9", settings=settings)
         rows = {l.split()[1]: l for l in out.split("\n") if "@x.com" in l}  # by email: rows sort by headroom
-        assert len(rows) == 3, rows
+        assert len(rows) == 4, rows
         starts = {
             e: m.start(1) if (m := re.search(r"\s{2}(\S+ limit reached)$", line)) else None
             for e, line in rows.items()
         }
-        assert starts["aaaa@x.com"] is not None, rows
-        assert starts["aaaa@x.com"] == starts["bbbb@x.com"], f"{starts} in {rows!r}"
+        assert starts["aaaa@x.com"] is None, rows  # Fable 95 is over its line, not full
+        assert starts["dddd@x.com"] is not None, rows
+        assert starts["dddd@x.com"] == starts["bbbb@x.com"], f"{starts} in {rows!r}"
         assert starts["cccc@x.com"] is None and rows["cccc@x.com"] == rows["cccc@x.com"].rstrip(), rows
 
     def test_the_threshold_note_starts_in_the_status_column_on_every_row(self):
@@ -7326,16 +7445,9 @@ class TestUnswitchableRowsAreListed:
             )
 
     def test_the_panel_labels_a_model_only_block_and_a_full_block(self):
-        """`classify_candidate_block`'s two blocked outcomes must both reach
-        the panel, not just `model` — the decision log already appends
-        `(<window> full)` for `full` (`_describe`), and the chip colour
-        alone does not say which window blocked: it is driven by the fixed
-        WARN/CRIT constants in `theme.py`, not by `settings.threshold`, so
-        at an off-default threshold the colour and the block classification
-        can disagree. `full` is reserved for actual exhaustion (100%,
-        `test_the_full_tag_reads_the_dynamic_switch_bar_not_the_threshold`)
-        so the full-block fixture here must genuinely exhaust its window,
-        not merely sit at/over the bar."""
+        """A used-up window is named on the row, a model's as much as a 5h
+        one: `limit reached` is for 100%, never for a window merely at or over
+        its switch line."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="Fable", threshold=90.0)
@@ -7355,15 +7467,20 @@ class TestUnswitchableRowsAreListed:
                 "five_hour": {"pct": 100.0}, "seven_day": {"pct": 5.0},
                 "scoped": [{"name": "Fable", "pct": 10.0}],
             }),
+            self._acct("4", "model-full@x.com", switchable=True, last_good={
+                "five_hour": {"pct": 10.0}, "seven_day": {"pct": 5.0},
+                "scoped": [{"name": "Fable", "pct": 100.0}],
+            }),
         ), active="1", settings=settings)
-        assert "Fable limit reached" in out, out
-        assert "  5h limit reached" in out, out
+        rows = {l.split()[1]: l for l in out.split("\n") if "@x.com" in l}
+        assert "limit reached" not in rows["model-only@x.com"], out
+        assert rows["c@x.com"].endswith("  5h limit reached"), out
+        assert rows["model-full@x.com"].endswith("  Fable limit reached"), out
 
     def test_the_block_label_judges_an_account_on_its_own_line(self):
         """Fable 50% is under the global 90 but over this account's own 40, and the engine's landing
-        gate reads it as walled: so must the label. (#323 asserted `5h limit reached` on a 5h 50% window; a
-        WINDOW is at its limit only at or over 100 (#321, the owner, 2026-09-17), so the same judgement is
-        witnessed on the model window, whose label is not reserved.)"""
+        gate reads it as walled. No window is full (that is 100), so the row quotes the account's own line
+        instead."""
         from claude_swap.models import AccountPolicy
         from claude_swap.settings import AutoSwitchSettings
 
@@ -7375,7 +7492,8 @@ class TestUnswitchableRowsAreListed:
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True), own,
         ), active="1", settings=AutoSwitchSettings(model="Fable", threshold=90.0))
-        assert "Fable limit reached" in out, out
+        row = next(l for l in out.split("\n") if "own@x.com" in l)
+        assert row.endswith("limit 40%") and "limit reached" not in row, out
 
     def test_a_passed_window_reads_the_same_on_the_panel_and_the_dashboard(self):
         """One account must not read two ways on two screens. Upstream #625
@@ -7459,10 +7577,9 @@ class TestUnswitchableRowsAreListed:
 
     @pytest.mark.parametrize("active_pct", [95.0, 20.0], ids=["engine-ran", "engine-not-run"])
     @pytest.mark.parametrize("window", ["5h", "7d"])
-    def test_a_passed_window_over_its_line_but_under_100_still_reads_full(self, active_pct, window):
+    def test_a_passed_window_over_its_line_but_under_100_is_not_full(self, active_pct, window):
         """A passed window stored at 95% against a line of 90 reads `?` on its
-        chip, so the chip shows no figure: the decision log's `(5h full)` must
-        print on the row too, or the row has no figure, label or reason."""
+        chip. It was never full, so the row does not call it that."""
         from claude_swap.settings import AutoSwitchSettings
 
         stored = {"pct": 95.0, "resets_at": _iso_in(-60)}
@@ -7477,7 +7594,7 @@ class TestUnswitchableRowsAreListed:
             }),
         ), active="1", settings=AutoSwitchSettings(
             threshold=90.0, weekly_threshold=90.0, strategy="best"))
-        assert f"{window} ?" in out and f"{window} limit reached" in out, out  # a passed window counts as blocked (#371), so one stored under 100 reads `limit reached` too
+        assert f"{window} ?" in out and f"{window} limit reached" not in out, out
         assert "95%" not in out and "not a candidate" not in out, out
 
     def test_a_passed_model_window_alone_still_reads_walled_as_the_log_does(self):
@@ -7902,14 +8019,11 @@ class TestUnswitchableRowsAreListed:
         assert "5h limit reached" in out and "5h(⟳" in out, out  # #323's words, a window at 100 reads `limit reached`
 
     def test_the_panel_chips_include_the_window_its_label_names(self):
-        """A row's chips and its label must read the SAME window set — a
-        `model`-blocked row whose chips are a literal 5h/7d pair names the
-        scoped window in its label and never prints
-        it. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
-        threshold 90, model Fable: the label reads `Fable limit reached`, so
-        the chips must show `Fable:91%` alongside `5h:28%`/`7d:70%` (none
-        of the three windows carry a reset here, so each chip reads its
-        explicit unknown-reset marker rather than the bare label)."""
+        """A row's chips carry every window the decision reads, the scoped one
+        included. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
+        threshold 90, model Fable (none of the three windows carry a reset
+        here, so each chip reads its explicit unknown-reset marker rather than
+        the bare label)."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="Fable", threshold=90.0)
@@ -7920,7 +8034,7 @@ class TestUnswitchableRowsAreListed:
                 "scoped": [{"name": "Fable", "pct": 91.0}],
             }),
         ), active="1", settings=settings)
-        assert "Fable limit reached" in out, out
+        assert "Fable limit reached" not in out, out  # over its line, not full
         assert "Fable(⟳?):91%" in out, out
 
     def test_an_unknown_reset_on_the_binding_window_keeps_its_line_note(self):
@@ -9890,6 +10004,96 @@ def _entries(h, fleet) -> dict:
     }
 
 
+@pytest.mark.parametrize("case", [
+    "full", "a-peer-at-98", "the-active-at-98", "a-peer-at-96", "a-peer-at-93",
+    "disabled", "capped", "quarantined",
+])
+def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
+    temp_home, case
+):
+    """The panel prices the primary as the tick does, and still lists the rest
+    behind it. A peer ends a blackout with over six points of room on the model; an
+    account no switch may land on ends none, however open its model window."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    lands, over = 2, {}
+    if case == "a-peer-at-98":
+        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=98.0)}
+    elif case == "the-active-at-98":
+        over = {"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=98.0)}
+    elif case == "a-peer-at-96":
+        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)}
+    elif case == "a-peer-at-93":
+        lands, over = 3, {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=93.0)}
+    elif case != "full":
+        over = {"4": _xw_fable(h, 10.0, 60.0, 4 * 86400, fable=5.0)}
+    if case == "disabled":
+        h.switcher.set_account_disabled("4", True)
+    elif case == "capped":
+        h.switcher.set_account_weekly_cap("4", 50)
+    elif case == "quarantined":
+        h.engine._quarantine("4", "acct4@example.invalid", "invalid_grant")
+    fleet = _blackout_fleet(h, **over)
+    ordered, key, *_ = _panel_of(h, _entries(h, fleet))
+    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+    assert h.active_number() == lands
+    assert ordered[0] == str(lands)
+    assert key.startswith("expiring window, then ") is (lands == 2)
+
+
+def test_dynamic_panel_drops_a_model_window_that_has_just_reset(temp_home):
+    """3's model window has reset since its reading, so the fleet is in no
+    blackout and the panel leads with 3, as the tick lands."""
+    from tests.test_autoswitch import _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    fleet = _blackout_fleet(h)
+    fleet["3"]["scoped"][0]["resets_at"] = _iso_in(-60)
+    ordered, *_ = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (h.active_number(), ordered[0]) == (3, "3")
+
+
+def test_dynamic_panel_reads_the_active_on_5h_and_7d_through_a_dip(temp_home):
+    """2, full on the model, is active and 1 reads 96 under a line of 97: still a
+    blackout, so the panel's trigger is the tick's healthy one, not `at-limit`."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable", threshold=97.0)
+    h.clock.now = time.time()
+    h.make_live("acct2@example.invalid", 2)
+    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=96.0)})
+    fleet["3"] = fleet["4"]
+    _ordered, _key, trigger, unmodeled = _panel_of(h, _entries(h, fleet), active="2")
+    assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+    assert (trigger, unmodeled) == ("dynamic-healthy", False)
+
+
+def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_home):
+    from tests.test_autoswitch import (
+        TestActiveStaleLanding, _left_blind_state, _xw_fable, _xw_harness,
+    )
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    _left_blind_state(h, left=2, landed_on=1)
+    fleet = _blackout_fleet(h, **{
+        "2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=50.0),
+        "3": _xw_fable(h, 10.0, 10.0, 3 * 86400),
+    })
+    entries = _entries(h, fleet)
+    entries["2"] = TestActiveStaleLanding._blind(fleet["2"], h.clock.now)
+    ordered, key, *_ = _panel_of(h, entries)
+    h.tick_with_entries(entries)
+    assert (h.active_number(), ordered[0]) == (3, "3")
+    assert key.startswith("expiring window, then ")
+
+
 def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):
     """3, chosen by hand, is judged on its frozen 95% on 7d, not the full model window."""
     from tests.test_autoswitch import TestActiveStaleLanding, _xw_fable, _xw_harness
@@ -9926,6 +10130,36 @@ def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackou
     assert trigger == "dynamic-healthy"
     assert ordered
     assert key == "7d reset within 24h, then most room"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_engine):
+    """Fable is full or nearly so everywhere (3 has 4 points): the screen lists the
+    account resetting first, 2, under the expiring-window header."""
+    import json
+    from types import SimpleNamespace
+
+    from textual.widgets import Static
+
+    from tests.test_autoswitch import _xw_fable
+
+    h = SimpleNamespace(clock=SimpleNamespace(now=time.time()))
+    fleet = _blackout_fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)})
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1, "autoswitch": {"model": "Fable", "strategy": "dynamic"},
+    }))
+    accounts = [
+        make_account(int(n), active=n == "1", entry=e)
+        for n, e in _entries(h, fleet).items()
+    ]
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        header, first, *_ = app.screen.query_one("#candidates", Static).render().plain.split("\n")
+    assert header.startswith("Next best (expiring window, then "), header
+    assert "user2@example.com" in first, first
 
 
 @pytest.mark.asyncio
@@ -10030,3 +10264,289 @@ async def test_the_engine_log_says_why_a_hand_switch_holds(temp_home, tmp_path, 
         )
         assert "you switched here by hand" in shown, shown
         assert "pts to 99%" in shown, shown
+
+
+def test_dynamic_panel_releases_the_no_return_bar_before_it_drops_the_model(temp_home):
+    """2 is at its wall. 1, just left, holds the only model room and is barred on
+    it; on 5h and 7d it is far ahead of 2, so the tick takes it there."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness, _xw_state
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    h.make_live("acct2@example.invalid", 2)
+    fleet = _blackout_fleet(h, **{
+        "1": _xw_fable(h, 10.0, 32.0, 10 * 3600, fable=93.0),
+        "2": _xw_fable(h, 97.0, 60.0, 40 * 3600, fable=95.0),
+    })
+    _xw_state(
+        h, lastSwitchFrom=1, lastSwitchTo="2", leftTrigger="proactive",
+        leftHeadroom=7.0,
+    )
+    ordered, _key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet), active="2")
+    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+    assert (trigger, h.active_number(), ordered[0]) == ("proactive", 1, "1")
+
+
+@pytest.mark.parametrize("trigger", ["at-limit", "disabled-active"])
+def test_dynamic_panel_lists_first_where_an_escape_lands(temp_home, trigger):
+    """1 is left by force: 2 resets first with 4 points of 5h room, 3 resets next
+    and is nearly unused. The panel leads with 3, as the tick lands."""
+    from tests.test_autoswitch import _xw, _xw_harness
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    if trigger == "disabled-active":
+        h.switcher.set_account_disabled("1", True)
+    fleet = {
+        "1": _xw(h, 100.0 if trigger == "at-limit" else 20.0, 60.0, 6 * 86400),
+        "2": _xw(h, 96.0, 40.0, 3 * 86400),
+        "3": _xw(h, 5.0, 10.0, 5 * 86400),
+        "4": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+    }
+    ordered, _key, shown, _unmodeled = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (shown, ordered[0], h.active_number()) == (trigger, "3", 3)
+
+
+def test_dynamic_panel_prices_the_primary_over_those_an_escape_admits(temp_home):
+    """1 is at its limit and every peer has 3 points. 2 resets first and comes back
+    no sooner than 1, so no escape lands there: 3 is the primary that leads, not 4,
+    which comes back before it and resets days later."""
+    from tests.test_autoswitch import _xw, _xw_harness, _xw_stamp
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    _xw_stamp(h, **{"2": 60.0})
+
+    def five_h_in(seconds, value):
+        value["five_hour"]["resets_at"] = _iso_in(seconds)
+        return value
+
+    fleet = {
+        "1": five_h_in(3 * 3600, _xw(h, 100.0, 60.0, 6 * 86400)),
+        "2": five_h_in(4 * 3600, _xw(h, 97.0, 10.0, 3600)),
+        "3": five_h_in(3600, _xw(h, 0.0, 97.0, 2 * 3600)),
+        "4": five_h_in(1800, _xw(h, 97.0, 10.0, 5 * 86400)),
+    }
+    ordered, _key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet))
+    h.tick_with_usage(fleet)
+    assert (trigger, ordered[0], h.active_number()) == ("at-limit", "3", 3)
+
+
+def _next_best_entry(five, seven, days=5, five_h=3, scoped=None, **kw):
+    """A reading of ``five`` % on 5h (resetting in ``five_h`` hours) and ``seven`` %
+    on 7d (in ``days`` days); ``kw`` are `UsageEntry` fields."""
+    usage = {
+        "five_hour": {"pct": five, "resets_at": _iso_in(five_h * 3600)},
+        "seven_day": {"pct": seven, "resets_at": _iso_in(days * 86400)},
+    }
+    if scoped is not None:
+        usage["scoped"] = [{"name": "Fable", "pct": scoped, "resets_at": _iso_in(days * 86400)}]
+    return UsageEntry(last_good=usage, fetched_at=time.time(), age_s=0.0, **kw)
+
+
+def _next_best_snap(rows, policies=None):
+    """Account 1 active; ``rows``: number -> `UsageEntry`."""
+    return AccountsSnapshot(
+        accounts=tuple(
+            make_account(n, active=n == "1", entry=e, policy=(policies or {}).get(n, AccountPolicy()))
+            for n, e in rows.items()
+        ),
+        active_number="1", taken_at=0.0,
+    )
+
+
+def _row_of(text: str, number: str) -> str:
+    return next(line for line in text.splitlines() if f"user{number}@example.com" in line)
+
+
+def _left_out_fleet(case):
+    """(rows, state, words): 2 resets before 3 and is left out for ``case``."""
+    rows = {
+        "1": _next_best_entry(98.0, 30.0, days=6),
+        "2": _next_best_entry(5.0, 10.0, days=4),
+        "3": _next_best_entry(30.0, 40.0, days=5),
+    }
+    if case == "refused":
+        rows["2"] = _next_best_entry(5.0, 10.0, days=4, refused_until=time.time() + 800)
+        return rows, {}, "barred after an API refusal"
+    if case == "quarantined":
+        state = {"quarantine": {"2": {"email": "user2@example.com", "reason": "identity-conflict"}}}
+        return rows, state, "quarantined, its login needs a repair"
+    if case == "dead-login":
+        rows["2"] = _next_best_entry(5.0, 10.0, days=4, auth_dead_strikes=2)
+        return rows, {}, "its login is dead"
+    if case == "spend-only":
+        spend = {"pct": 10.0, "used": 1.0, "limit": 10.0, "currency": "USD"}
+        rows["2"] = UsageEntry(
+            last_good={"spend": spend}, fetched_at=time.time(), age_s=0.0,
+            refused_until=time.time() + 800,
+        )
+        return rows, {}, "barred after an API refusal"
+    rows["2"] = _next_best_entry(94.0, 10.0, days=4)
+    state = {
+        "lastSwitchFrom": 2, "lastSwitchTo": "1", "leftTrigger": "proactive",
+        "leftHeadroom": 6.0, "leftRecoveryAt": time.time() + 3 * 3600,
+    }
+    return rows, state, "just switched away"
+
+
+async def _next_best_shown(tmp_path, rows, strategy="dynamic", state={}):
+    """The "Next best" panel as the auto screen draws it."""
+    from textual.widgets import Static
+
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"schemaVersion": 1, "autoswitch": {"strategy": strategy}}
+    ))
+    (tmp_path / "autoswitch_state.json").write_text(json.dumps({"schemaVersion": 1, **state}))
+    app = make_app(FakeSwitcher(list(_next_best_snap(rows).accounts), tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        return app.screen.query_one("#candidates", Static).render().plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(
+    "case", ["refused", "quarantined", "just-left", "dead-login", "spend-only"]
+)
+async def test_next_best_leaves_out_what_the_tick_leaves_out(tmp_path, fake_engine, case):
+    rows, state, words = _left_out_fleet(case)
+    shown = await _next_best_shown(tmp_path, rows, state=state)
+    first = shown.split("\n")[1]
+    assert "user3@example.com" in first, shown
+    assert words in _row_of(shown, "2"), shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(("failures", "stale"), [(0, False), (1, True)])
+async def test_next_best_calls_usage_out_of_date_only_after_a_failed_poll(
+    tmp_path, fake_engine, failures, stale
+):
+    """A refused probe just read backs off with no failure: its figures are current."""
+    rows = {
+        "1": _next_best_entry(95.0, 30.0),
+        "2": _next_best_entry(
+            10.0, 10.0, backoff_until=time.time() + 600, consecutive_failures=failures
+        ),
+    }
+    shown = await _next_best_shown(tmp_path, rows, strategy="best")
+    assert ("usage out of date" in _row_of(shown, "2")) is stale, shown
+
+
+def test_next_best_leaves_out_an_account_the_engine_holds_for_a_5xx_burst():
+    rows, _state, words = _left_out_fleet("refused")
+    rows["2"] = _next_best_entry(5.0, 10.0, days=4)
+    engine = SimpleNamespace(
+        _overload_backoff={"2": time.time() + 900}, _last_probe_cooldown=None,
+        overloaded_account=None,
+    )
+    settings = AutoSwitchSettings(strategy="dynamic")
+    shown = _next_best_text(_next_best_snap(rows), "1", settings, engine=engine)
+    assert words in _row_of(shown, "2"), shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(
+    ("active_days", "own", "bar"), [(2, None, 99.0), (6, None, 97.0), (2, 80.0, 80.0)],
+    ids=["primary", "not-primary", "own-line"],
+)
+async def test_the_active_card_ticks_where_the_tick_leaves_it(
+    tmp_path, fake_engine, monkeypatch, active_days, own, bar
+):
+    """1 holds its reset ahead of 2's (the primary, left at 99) or behind it (97), or
+    has a line of its own."""
+    from claude_swap.tui import widgets
+    from claude_swap.usage_bars import BAR_TICK
+
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"schemaVersion": 1, "autoswitch": {"strategy": "dynamic"}}
+    ))
+    rows = {
+        "1": _next_best_entry(50.0, 30.0, days=active_days),
+        "2": _next_best_entry(10.0, 40.0, days=4),
+    }
+    snap = _next_best_snap(rows, {"1": AccountPolicy(threshold=own)} if own else None)
+    drawn: list[tuple[float, int, int]] = []
+    real = widgets.fitted_card_text
+
+    def spy(acc, width, budget, **kw):
+        text = real(acc, width, budget, **kw)
+        row = next(ln for ln in text.plain.splitlines() if ln.strip().startswith("5h"))
+        expected = real(acc, width, budget, **{**kw, "threshold": bar}).plain
+        drawn.append((
+            kw["threshold"], row.index(BAR_TICK),
+            next(ln for ln in expected.splitlines() if ln.strip().startswith("5h")).index(BAR_TICK),
+        ))
+        return text
+
+    monkeypatch.setattr(widgets, "fitted_card_text", spy)
+    app = make_app(FakeSwitcher(list(snap.accounts), tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+    threshold, column, expected_column = drawn[-1]
+    assert (threshold, column) == (bar, expected_column), drawn
+
+
+@pytest.mark.parametrize(
+    ("two", "says", "never"),
+    [
+        (dict(five=10.0, seven=10.0, scoped=92.0), "limit 90% reached", "Fable limit reached"),
+        (dict(five=92.0, seven=100.0), "7d limit reached", "5h limit reached"),
+        (dict(five=10.0, seven=10.0, scoped=100.0), "Fable limit reached", "limit 90% reached"),
+    ],
+    ids=["model-over-its-line", "the-full-window-is-named", "model-full"],
+)
+def test_next_best_calls_a_window_full_only_at_100(two, says, never):
+    settings = AutoSwitchSettings(strategy="best", model="Fable")
+    snap = _next_best_snap({
+        "1": _next_best_entry(95.0, 30.0, scoped=10.0),
+        "2": _next_best_entry(**two),
+        "3": _next_best_entry(10.0, 10.0, scoped=10.0),
+    })
+    row = _row_of(_next_best_text(snap, "1", settings), "2")
+    assert says in row and never not in row, row
+
+
+@pytest.mark.parametrize(
+    ("windows", "note"),
+    [({"5h": 92.0, "7d": 10.0}, ""), ({"5h": 92.0, "7d": 100.0}, "(7d full)"),
+     ({"Fable": 92.0}, ""), ({"Fable": 100.0}, "(Fable-walled)")],
+)
+def test_the_poll_line_calls_a_window_full_only_at_100(windows, note):
+    from claude_swap.autoswitch import PollEvent
+
+    line = PollEvent(
+        active={"number": 1, "email": "user1@example.com"}, headroom={"1": 50.0, "2": 0.0},
+        threshold=90.0, windows={"2": windows},
+    ).human()
+    assert line.endswith(note or f"{list(windows.values())[-1]:.0f}%"), line
+
+
+@pytest.mark.parametrize("strategy", ["best", "dynamic"])
+def test_next_best_passes_over_a_dead_login_as_the_tick_does(temp_home, strategy):
+    """2 would lead on its room, and its stored login is dead."""
+    from tests.test_autoswitch import EngineHarness
+
+    h = EngineHarness(temp_home, strategy=strategy)
+    for n in (1, 2, 3):
+        h.seed(n, f"user{n}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.clock.now = time.time()
+    rows = {
+        "1": _next_best_entry(99.0, 30.0),
+        "2": _next_best_entry(5.0, 5.0, days=2, auth_dead_strikes=2),
+        "3": _next_best_entry(40.0, 40.0),
+    }
+    reasons: dict[str, str] = {}
+    ordered, *_ = tui_data.rank_switch_candidates(
+        _next_best_snap(rows), h.settings, h.clock.now, "1", reasons_out=reasons
+    )
+    h.tick_with_entries(rows)
+    assert (ordered, h.active_number()) == (["3"], 3)
+    assert reasons["2"] == "its login is dead"

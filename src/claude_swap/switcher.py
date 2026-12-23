@@ -351,10 +351,10 @@ def last_seen_note(entry: UsageEntry) -> str | None:
     headroom = oauth.account_headroom(entry.last_good)
     if headroom is None:
         return None
-    return (
-        f"last seen {100 - headroom:.0f}% used · "
-        f"{format_age(int(entry.fetched_at * 1000))}"
-    )
+    note = f"last seen {100 - headroom:.0f}% used"
+    if not entry.fetched_at:  # 0: an unknown time
+        return note
+    return f"{note} · {format_age(int(entry.fetched_at * 1000))}"
 
 
 def _plan_marker(record: dict | None, now: float) -> str:
@@ -420,9 +420,10 @@ def _usage_entry_lines(
     line when an older measurement exists. Measurements render as usual, with
     their age once older than ``_USAGE_AGE_NOTE_S``. A reading that is only
     waiting for its next scheduled poll carries the age on its last row. One
-    whose latest fetch failed, or that is too old to drive a switch decision
-    (``UsageEntry.decision_value``), is headed by it instead, with the
-    failure, so no row below reads as current::
+    whose latest fetch failed, that is too old to drive a switch decision
+    (``UsageEntry.decision_value``), or whose time is unknown (0, worded
+    "at an unknown time") is headed by it instead, with any failure, so no
+    row below reads as current::
 
         last read 1d ago (http-429)
         ├ 5h:    ?   reset  Nov 26 03:20
@@ -480,9 +481,9 @@ def _usage_entry_lines(
 
 def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str | None]:
     """``(head, suffix)`` for a measurement old enough to show its age
-    (``_usage_entry_lines``): a "last read" head when the reading failed or
-    is too old to drive a decision, else an age suffix for the last row.
-    Both None while the reading is current."""
+    (``_usage_entry_lines``): a "last read" head when the reading failed, is
+    too old to drive a decision or has an unknown time (0, worded so), else
+    an age suffix for the last row. Both None while the reading is current."""
     if (
         not has_rows
         or entry.age_s is None
@@ -490,11 +491,15 @@ def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str 
         or entry.fetched_at is None
     ):
         return None, None
-    age = format_age(int(entry.fetched_at * 1000))
+    age = (
+        format_age(int(entry.fetched_at * 1000))
+        if entry.fetched_at
+        else "at an unknown time"
+    )
     if entry.last_error:
         note = ERROR_NOTES.get(entry.last_error, entry.last_error)
         return f"last read {age} ({note})", None
-    if entry.decision_value() is None:
+    if not entry.fetched_at or entry.decision_value() is None:
         return f"last read {age}", None
     return None, f" · {age}"
 

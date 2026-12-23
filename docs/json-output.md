@@ -25,7 +25,7 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 | Field | Present when | Meaning |
 |---|---|---|
 | `usageFetchedAt`, `usageAgeSeconds` | the row has decision-trusted usage | How old the measurement is. |
-| `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage` is null but a last-known measurement exists: data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` | Preserves the human display without making the account actionable. |
+| `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage` is null but a last-known measurement exists: data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` | Preserves the human display without making the account actionable. The two date fields are absent when the reading's time is unknown (it was written by a clock since set back). |
 | `usageError` | `usage` is null and nothing else explains it (`usageStatus` is `unavailable`) | The last fetch failure by kind (e.g. `http-429`, `timeout`). |
 | `usageRetryAt` | the cache is backing off from that failure | The time of the next attempt. |
 | `disabled` | the account is held out of rotation with `cswap disable` | `true`; absent otherwise. |
@@ -40,7 +40,7 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 
 ## Pace fields on weekly windows
 
-Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) additively carry pace fields once the week is about a day old.
+Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) additively carry pace fields once the week is about a day old. They are absent when the reading's time is unknown.
 
 | Field | Meaning |
 |---|---|

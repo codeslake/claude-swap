@@ -18,6 +18,7 @@ from claude_swap.json_output import (
     USAGE_TOKEN_EXPIRED,
     account_row,
     error_envelope,
+    last_good_usage_fields,
     usage_fields,
     usage_to_json,
 )
@@ -132,6 +133,17 @@ class TestJsonHelpers:
                                 (datetime.now(timezone.utc) + timedelta(days=6)).isoformat()}}
         out = usage_to_json(usage)
         assert "aheadOfPace" not in out["sevenDay"]
+
+    def test_usage_to_json_no_pace_fields_for_an_unknown_time(self):
+        # Counted from 1970, this reset is four days into its week.
+        reset = datetime.fromtimestamp(3000 * 604800 + 3 * 86400, tz=timezone.utc)
+        usage = {"seven_day": {"pct": 90.0, "resets_at": reset.isoformat()}}
+        for out in (
+            usage_to_json(usage, 0.0),
+            last_good_usage_fields(usage, 0.0, 60.0)["lastGoodUsage"],
+        ):
+            assert "expectedPct" not in out["sevenDay"]
+            assert "aheadOfPace" not in out["sevenDay"]
 
     def test_usage_to_json_no_pace_fields_within_suppression_window(self):
         now = 1_700_000_000.0
@@ -439,6 +451,43 @@ class TestListJson:
             # The failed refetch is why the row is unavailable, so it says so.
             assert row["usageError"] == "timeout"
             assert row["usageRetryAt"].endswith("Z")
+
+
+    def test_a_reading_from_a_clock_since_set_back_is_skipped_by_an_import(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Its time is read as 0, so the row carries no age. ``import-usage``
+        refuses a whole document for an "ok" row without one, so it must not
+        be "ok"."""
+        from claude_swap.usage_store import FetchRecord, UsageStore
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        UsageStore(
+            switcher.backup_dir / "cache", clock=lambda: time.time() + 6 * 3600
+        ).record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 25.0}})},
+            {"1": ("test@example.com", "")},
+        )
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=""), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None, error="timeout")):
+            payload = switcher.list_accounts(json_output=True)
+
+        row = next(a for a in payload["accounts"] if a["number"] == 1)
+        assert row["usageStatus"] == "unavailable"
+        assert row["usage"] is None
+        assert row["lastGoodUsage"]["fiveHour"]["pct"] == 25.0
+        assert "lastGoodFetchedAt" not in row
+        assert "lastGoodAgeSeconds" not in row
 
 
 def _iso_in(seconds: float) -> str:

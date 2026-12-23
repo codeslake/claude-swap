@@ -685,10 +685,9 @@ class TestFailoverNeverLandsOverTheLine:
         assert any(isinstance(e, AllExhaustedEvent) for e in h.events)
 
     def test_a_spent_peer_returning_sooner_is_never_a_failover_target(self, temp_home):
-        # `dynamic`'s 5h/7d retry reads a header-probe active (no Fable window, so
-        # unread under the model) on the unmodeled axis, where it is spent with a
-        # reset: the margin that admits a spent peer returning sooner opens there.
-        # A failover never has a provable return for an active it cannot read.
+        # Every account is full on the model or (1, a header probe with no Fable
+        # window) says nothing of it, so the tick reads 5h/7d: 1 is spent, an
+        # `at-limit` and no failover, and the landing is 2, never the spent 3.
         h = _fleet(temp_home, 3, strategy="dynamic", threshold=90.0, model="Fable")
         usage = {
             "1": _header_usage(
@@ -698,7 +697,8 @@ class TestFailoverNeverLandsOverTheLine:
             "2": _fable(10, 50, 100, _R_LATER),
             "3": _usage7(100, 100, _R_SOON),
         }
-        _held_in_place(h, _fail_over(h, usage), "Account-2 (line 97%)")
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert _switches(h) == [("at-limit", 2)]
 
     @pytest.mark.parametrize(
         "strategy, line", [("dynamic", 97.0), ("best", 90.0), ("consume-first", 90.0)]

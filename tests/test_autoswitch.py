@@ -20,6 +20,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -56,7 +57,7 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError, Co
 from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
-from claude_swap.models import Platform
+from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.transfer import FORMAT_VERSION, import_accounts
 from claude_swap.switcher import (
@@ -5065,19 +5066,26 @@ class TestActiveStaleLanding:
         assert (outcome is TickOutcome.NO_ACTION) is waits
 
     @pytest.mark.parametrize(
-        "trusted, known",
-        [(True, "5h 70% read 15m ago"), (False, "no current reading")],
+        "timed, trusted, known",
+        [
+            (True, True, "5h 70% read 15m ago"),
+            (True, False, "no current reading"),
+            (False, True, "no current reading"),
+        ],
+        ids=["trusted", "lapsed", "unknown-time"],
     )
     def test_a_blind_account_with_no_peer_says_why_it_stays(
-        self, temp_home, trusted, known
+        self, temp_home, timed, trusted, known
     ):
         # Nowhere to go: "nothing to do" (exit code 2), never a "blocked" a
         # cron wrapper would act on, and not a bare "below-threshold" on a
         # reading that cannot show it. The same before and after the
         # reading's window resets inside the backoff.
         h = self._harness(temp_home, accounts=1)
+        # A time the store reads as 0 makes the age the whole clock.
+        age = 900.0 if timed else h.clock.now
         outcome = h.tick_with_entries(
-            {"1": self._blind(_usage(70), h.clock.now, trusted=trusted)}
+            {"1": self._blind(_usage(70), h.clock.now, age, trusted=trusted)}
         )
         assert outcome is TickOutcome.NO_ACTION
         hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -8010,8 +8018,10 @@ class TestAModelWindowIsNotABlackout:
             },
         )
         text = event.human()
-        assert "#1: 5h 34% · 7d 69% · Fable 91% (Fable-walled)" in text, text
-        assert "#2: 5h 92% · 7d 10% · Fable 20% (5h full)" in text, text
+        # over the line is not full: only a window at 100 is named
+        assert "#1: 5h 34% · 7d 69% · Fable 91%," in text, text
+        assert "#2: 5h 92% · 7d 10% · Fable 20%," in text, text
+        assert "full" not in text and "walled" not in text, text
         assert "#3: 5h 5% · 7d 5% · Fable 5%" in text, text
         assert "#3: 5h 5% · 7d 5% · Fable 5% (" not in text, text
 
@@ -8241,7 +8251,7 @@ class TestALiveSpecimenNeverLandsOnAnAccountThatIsItselfWalled:
             [("5h", 5.0), ("7d", 5.0), ("Fable", 96.0)], 85.0, 95.0
         ) == ("model", "Fable")
 
-    def test_the_decision_log_does_not_call_a_window_under_its_line_full(self):
+    def test_the_decision_log_does_not_call_a_window_under_100_full(self):
         def line(weekly):
             return PollEvent(
                 active={"number": 1, "email": "a@example.com"},
@@ -8251,10 +8261,8 @@ class TestALiveSpecimenNeverLandsOnAnAccountThatIsItselfWalled:
                 weekly_threshold=weekly,
             ).human()
 
-        assert "#2: 5h 5% · 7d 93% (7d full)" in line(None)
-        under_line = line(97.0)
-        assert "#2: 5h 5% · 7d 93%" in under_line
-        assert "(7d full)" not in under_line, under_line
+        for text in (line(None), line(97.0)):
+            assert "#2: 5h 5% · 7d 93%" in text and "full" not in text, text
 
 
 class TestTheRetryAdmitsOnlyAnImprovement:
@@ -10215,53 +10223,6 @@ class TestWarmthAndAlternation:
         assert log.read_text().count("no switch: already-active (manual: cli)") == 1
         h.switcher.switch_to("3", force=True, manual_source="cli")  # a rewrite, not that
         assert log.read_text().count("no switch: already-active (manual: cli)") == 1
-
-    def test_a_probe_admitted_only_by_the_models_dropped_fallback_pass_is_named_probe(
-        self, temp_home
-    ):
-        """`_rank_candidates`'s model-gated primary pass and its `models=()`
-        fallback pass each return their OWN probe pick (`_rank_candidates_pass`'s
-        5th tuple field) — `self._last_probe_num` must be whichever pass's
-        `ordered` the caller actually goes on to use, not always the
-        primary's. Both accounts here are blocked on their Fable window
-        (95%, over the 90 threshold), so the primary pass admits nothing at
-        all and `ordered` is empty; only the fallback, dropping the model
-        set, sees #2's real 5h/7d headroom and its never-reported weekly
-        reset, and probes it. Setting `self._last_probe_num` to the
-        PRIMARY pass's pick (`None`, since it admitted nothing) instead of
-        the fallback's would leave the switch that follows named with the
-        tick's raw trigger ("dynamic") rather than "probe" — recording NO
-        cooldown for the account, so the very next tick probes it again."""
-        h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
-        h.seed(1, "a@example.invalid")
-        h.seed(2, "b@example.invalid")
-        h.make_live("a@example.invalid", 1)
-
-        active = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {
-                "pct": 10.0, "resets_at": _iso_at(h.clock.now + 100 * 3600),
-            },
-            "scoped": [{"name": "Fable", "pct": 95.0}],
-        }
-        probe_candidate = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {"pct": 10.0},  # never-reported weekly reset
-            "scoped": [{"name": "Fable", "pct": 95.0}],
-        }
-        outcome = h.tick_with_usage({"1": active, "2": probe_candidate})
-        assert outcome is TickOutcome.SWITCHED, f"got {outcome}"
-        assert h.active_number() == 2
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe", (
-            f"got {sw.trigger!r} — a switch admitted only by the fallback "
-            "pass's probe pick must still be named \"probe\""
-        )
-        cooldown = h.state().get("probeCooldown", {})
-        assert cooldown.get("2") is not None and cooldown["2"] > h.clock.now, (
-            f"got {cooldown!r} — a probe switch must record a cooldown for "
-            "the account it landed on, same as any other probe"
-        )
 
 
 class TestConsumeFirstStrategy:
@@ -20763,6 +20724,87 @@ class TestTheDynamicArmsHonourTheOverloadAndRefusalBar:
         assert h.active_number() == (2 if bar is None else 1)
 
 
+class TestABarredAccountIsNoHealthyPeer:
+    """A refusal or a 5xx bar (`_barred_until`) keeps an account out of every
+    move a healthy `dynamic` active makes, not only out of the ranking."""
+
+    @staticmethod
+    def _tick(h, five: float, bars: dict[str, float]) -> TickOutcome:
+        now = h.clock.now
+        entries = {}
+        for n, pct, days in (("1", five, 5), ("2", 20.0, 2), ("3", 20.0, 6)):
+            usage = _usage7(pct, 30.0, _iso_at(now + days * 86400))
+            entries[n] = replace(
+                _entry_for(usage, now),
+                refused_until=bars[n] if bars.get(n, 0.0) > now else None,
+            )
+        h.events.clear()
+        return h.tick_with_entries(entries)
+
+    @staticmethod
+    def _fleet(temp_home) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="dynamic")
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @pytest.mark.parametrize("bar", ["refused", "backoff"])
+    def test_the_soonest_reset_is_not_taken_while_barred(self, temp_home, bar):
+        h = self._fleet(temp_home)
+        until = h.clock.now + OVERLOAD_BACKOFF_S
+        marks = {}
+        if bar == "refused":
+            marks = {"2": until}
+        else:
+            h.engine._overload_backoff["2"] = until
+        for _ in range(2):
+            assert self._tick(h, 20.0, marks) is TickOutcome.NO_ACTION
+            assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == ["below-threshold"]
+            assert h.active_number() == 1
+            h.clock.advance(OVERLOAD_BACKOFF_S / 3)
+        h.clock.advance(OVERLOAD_BACKOFF_S / 3 + 1)
+        assert self._tick(h, 20.0, marks) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize(
+        "five, outcome, landed",
+        [
+            (20.0, TickOutcome.NO_ACTION, 1),
+            (99.0, TickOutcome.BLOCKED, 1),
+            (100.0, TickOutcome.SWITCHED, 2),
+        ],
+        ids=["healthy-stays", "at-99-refused", "at-100-released"],
+    )
+    def test_every_peer_barred(self, temp_home, five, outcome, landed):
+        h = self._fleet(temp_home)
+        until = h.clock.now + OVERLOAD_BACKOFF_S
+        assert self._tick(h, five, {"2": until, "3": until}) is outcome
+        assert h.active_number() == landed
+
+    def test_the_panel_does_not_lead_with_a_refused_account(self, temp_home):
+        from claude_swap.tui import data as tui_data
+        from claude_swap.tui.data import AccountsSnapshot
+        from tests.test_tui import make_account
+
+        h = self._fleet(temp_home)
+        accounts = []
+        for n, days in ((1, 5), (2, 2), (3, 6)):
+            usage = _usage7(20.0, 30.0, _iso_at(h.clock.now + days * 86400))
+            entry = replace(
+                _entry_for(usage, h.clock.now),
+                refused_until=h.clock.now + 900.0 if n == 2 else None,
+            )
+            accounts.append(make_account(n, active=n == 1, entry=entry))
+        snap = AccountsSnapshot(accounts=tuple(accounts), active_number="1", taken_at=0.0)
+        reasons: dict[str, str] = {}
+        ordered, *_ = tui_data.rank_switch_candidates(
+            snap, h.settings, h.clock.now, "1", reasons_out=reasons
+        )
+        assert ordered == ["3"]
+        assert reasons["2"] == "barred after an API refusal"
+
+
 class TestARefusedAccountIsBarredFromTheEnginesPick:
     """The pin's refusal entry (`switch(current_refused=True)`) leaves the
     account the API refused and marks it for `REFUSAL_BAR_S`. The mark lives
@@ -21273,9 +21315,9 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "headroom candidate whose own binding window is days out (#3)"
         )
 
-    def test_warmth_breaks_an_exact_tie_between_admissible_escapees(self, temp_home):
-        """Two escapees with the IDENTICAL binding reset — warmth (never
-        touched) picks the warm one over the cold one."""
+    def test_an_active_full_on_the_model_like_everyone_is_not_escaped(self, temp_home):
+        """Both peers reset when the active does and are full on the model too: a
+        blackout, so the active is spent to its wall on 5h/7d."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in (
             (1, "active@example.invalid"),
@@ -21292,13 +21334,30 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "2": self._u(10, 10, 95, days_out=4, fable_resets=3600),  # cold, model-walled
             "3": self._u(10, 10, 95, days_out=4, fable_resets=3600),  # warm, same reset
         }
-        outcome = h.tick_with_usage(fleet)
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 3, (
-            f"landed on {h.active_number()} — an exact tie on binding "
-            "reset must go to the warm candidate (#3), never the cold "
-            "one (#2)"
+        assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_warmth_breaks_an_exact_tie_between_admissible_escapees(self, temp_home):
+        """Two escapees with model room and the IDENTICAL binding reset: warmth
+        picks the warm one over the cold one."""
+        h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
+        for num, email in (
+            (1, "active@example.invalid"),
+            (2, "cold@example.invalid"),
+            (3, "warm@example.invalid"),
+        ):
+            h.seed(num, email)
+        h.make_live("active@example.invalid", 1)
+        h.engine._mutate_state(
+            lambda s: s.update(lastActiveAt={"3": h.clock.now - 100.0})
         )
+        fleet = {
+            "1": self._u(18, 90, 100, days_out=4),
+            "2": self._u(10, 10, 90, days_out=4, fable_resets=3600),
+            "3": self._u(10, 10, 90, days_out=4, fable_resets=3600),
+        }
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
 
     def test_warmth_never_overrides_a_strictly_sooner_cold_candidate(
         self, temp_home
@@ -21404,73 +21463,23 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "admissible escapee by recovery time must be reached"
         )
 
-    def test_a_relative_margin_above_the_cold_floor_still_governs_admission(
-        self, temp_home
+    @pytest.mark.parametrize("seven", [79.5, 80.0])
+    def test_a_sooner_reset_in_a_blackout_is_taken_however_little_it_leads_by(
+        self, temp_home, seven
     ):
-        """A candidate at unmodeled 60 is
-        nowhere near the absolute `cold_switch_cost_pct`
-        (20) floor either bar can produce,
-        so such a fixture passes
-        whether or not `_blackout_retry_admission_bar`'s RELATIVE term
-        (`floor_headroom[current] + SPENT_HEADROOM_PCT`) is even applied
-        to a cold candidate at all: it cannot
-        fail for that subject. `max(relative,
-        cold_floor)`'s relative half only ever BINDS (exceeds the
-        absolute 20) when the active's own unmodeled headroom is in
-        `[17, 20)` -- below 17 the absolute 20 wins outright, at or above
-        20 `blackout_escape` itself disarms. Active at 18 puts the bar at
-        21 (relative, strictly above the absolute floor): #3 at 20.5
-        clears the absolute floor alone but not the actual (relative)
-        bar, and must still be refused -- proving the relative term, not
-        just the absolute 20, decides admission in this band. (A genuine
-        cold rescue clearing BOTH bars stays pinned by
-        ``test_f7_dynamic_healthy_arm_retries_a_true_fleet_wide_
-        blackout``.)
-        """
+        """Both are full on the model, so this is decided on 5h/7d: 3 holds about two
+        points more than the active's 18 and resets first, so it is the primary."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "a1@example.invalid"), (3, "a3@example.invalid")):
             h.seed(num, email)
         h.make_live("a1@example.invalid", 1)
         fleet = {
-            "1": self._u(0, 82, 100, days_out=4),    # active: unmodeled headroom 18
-            "3": self._u(0, 79.5, 100, days_out=3),  # cold: unmodeled headroom 20.5
+            "1": self._u(0, 82, 100, days_out=4),
+            "3": self._u(0, seven, 100, days_out=3),
         }
-        outcome = h.tick_with_usage(fleet)
-        assert outcome is not TickOutcome.SWITCHED, (
-            f"got {outcome!r} — #3's unmodeled headroom (20.5) clears "
-            "the absolute cold floor (20) but not the relative bar "
-            "(active 18 + SPENT_HEADROOM_PCT = 21); the relative term "
-            "must still govern admission in this band"
-        )
-        assert h.active_number() == 1
-
-    def test_a_peer_barely_above_the_active_is_still_not_an_escape(
-        self, temp_home
-    ):
-        """The churn case the relative bar protects against and a bare
-        absolute bar does not: a candidate merely level with,
-        or barely above, the active's own unmodeled reading is not a real
-        rescue and must not be taken — only a margin of at least
-        `SPENT_HEADROOM_PCT` counts. The candidate's 20 clears the bare
-        absolute `cold_switch_cost_pct` (20) floor, so judging on that
-        floor alone would wrongly ADMIT it —
-        the discriminating fixture against an absolute-only bar.
-        """
-        h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
-        for num, email in ((1, "a1@example.invalid"), (3, "a3@example.invalid")):
-            h.seed(num, email)
-        h.make_live("a1@example.invalid", 1)
-        fleet = {
-            "1": self._u(0, 82, 100, days_out=4),  # active: unmodeled headroom 18
-            "3": self._u(0, 80, 100, days_out=3),  # unmodeled headroom 20 -- barely above
-        }
-        outcome = h.tick_with_usage(fleet)
-        assert outcome is not TickOutcome.SWITCHED, (
-            f"got {outcome!r} — #3's unmodeled headroom (20) is only 2 "
-            "points above the active's own (18), well under the "
-            "SPENT_HEADROOM_PCT churn margin; it must not be taken"
-        )
-        assert h.active_number() == 1
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert _xw_switch(h).trigger == "expiring-window"
 
     def test_a_warm_rescue_is_not_invisible_to_the_blackout_escape(
         self, temp_home
@@ -21505,18 +21514,11 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         )
         assert h.active_number() == 3
 
-    def test_a_warm_partner_does_not_veto_an_immediate_walled_escape(
+    def test_a_blackout_active_with_room_on_5h_and_7d_does_not_leave_for_a_partner(
         self, temp_home
     ):
-        """A warm peer clearing the ordinary `cold_switch_cost_pct` (20) bar
-        does not suppress the walled escape: the escape is not gated on
-        `partner is None`, so with the active genuinely walled RIGHT NOW it
-        fires at once rather than falling to the plain partner/dwell path,
-        which would hold for a full `alternation_chunk_seconds` (600s) before
-        taking the very candidate the escape picks immediately. A partner's
-        existence is a ranking fact, never a veto on an urgent escape, so
-        the tick must switch to the warm partner (#2) now.
-        """
+        """1 has 5 points left on 7d and is full on the model like 2: it is spent to
+        its wall, whatever room the warm partner holds."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "b@example.invalid"), (2, "a@example.invalid")):
             h.seed(num, email)
@@ -21530,18 +21532,12 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "1": self._u(0, 95, 100, days_out=4),  # B, active: unmodeled headroom 5
             "2": self._u(0, 40, 100, days_out=4),  # A, warm: unmodeled headroom 60
         }
-        outcome = h.tick_with_usage(fleet)
-        assert outcome is TickOutcome.SWITCHED, (
-            f"got {outcome!r} — the active is walled right now (raw "
-            "headroom 0) and an admissible warm partner exists; the "
-            "escape must fire immediately, not wait out a 600s dwell"
-        )
-        assert h.active_number() == 2
+        assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
 
-    def test_a_blind_active_walled_on_its_model_window_escapes_at_once(self, temp_home):
-        """The fleet above with account 1's refresh refused: its frozen reading
-        is at the model wall (raw headroom 0), a line it is acted on at, however
-        much room its widened 5h/7d reading shows. It does not count first."""
+    def test_a_blind_active_in_a_blackout_counts_before_it_leaves(self, temp_home):
+        """The fleet above with account 1's refresh refused: its frozen reading is
+        judged on 5h/7d, short of the wall, so it is blind and counts first."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "b@example.invalid"), (2, "a@example.invalid")):
             h.seed(num, email)
@@ -21558,15 +21554,16 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "1": TestActiveStaleLanding._blind(fleet["1"], now),
             "2": _entry_for(fleet["2"], now),
         })
-        assert (outcome, h.active_number()) == (TickOutcome.SWITCHED, 2)
+        assert (outcome, h.active_number()) == (TickOutcome.NO_ACTION, 1)
+        assert _xw_hold(h).reason == "active-usage-stale"
 
     @pytest.mark.parametrize("read_since", [False, True])
     def test_the_walled_escape_does_not_return_to_the_account_left_blind(
         self, temp_home, read_since
     ):
         """The fleet above, but account 2 is the one the engine left under
-        `active-stale` and its refresh is still refused: its reading is the one
-        nobody trusted, so the escape waits until it is read."""
+        `active-stale`. Read since or not, a blackout active with 5 points left on
+        7d is not escaped to it."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "b@example.invalid"), (2, "a@example.invalid")):
             h.seed(num, email)
@@ -21584,24 +21581,14 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         if not read_since:
             entries["2"] = TestActiveStaleLanding._blind(fleet["2"], now)
         outcome = h.tick_with_entries(entries)
-        assert (outcome, h.active_number()) == (
-            (TickOutcome.SWITCHED, 2) if read_since else (TickOutcome.NO_ACTION, 1)
-        )
+        assert (outcome, h.active_number()) == (TickOutcome.NO_ACTION, 1)
 
     def test_the_blackout_bar_never_drops_below_the_real_switch_cost(
         self, temp_home
     ):
-        """`_blackout_retry_admission_bar` floors a COLD candidate's bar at
-        `cold_switch_cost_pct`, not only `floor_headroom[current] +
-        SPENT_HEADROOM_PCT`: a relative-only bar shrinks as the active's own
-        unmodeled reading gets smaller, while a cold landing genuinely costs
-        ~19 5h-points (settings.py's own `cold_switch_cost_pct`) whatever
-        the active reads. Active at unmodeled 5, #3 COLD at unmodeled 15
-        (7d 85%, still below the 90% threshold so it reads
-        model-only-walled, not exhausted) clears the relative margin (8)
-        for a nominal gain of 10 against a real cold-switch cost of ~19 --
-        a net loss the escape must refuse.
-        """
+        """Active at 5 points on 7d, 3 COLD at 15, both full on the model. Decided on
+        5h/7d, as with no model set, 3 is the primary for its sooner reset and is
+        taken: the cold-switch floor belongs to the walled escape, not to the walk."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "a1@example.invalid"), (3, "a3@example.invalid")):
             h.seed(num, email)
@@ -21610,14 +21597,9 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             "1": self._u(0, 95, 100, days_out=4),  # active: unmodeled headroom 5
             "3": self._u(0, 85, 100, days_out=3),  # cold: unmodeled headroom 15
         }
-        outcome = h.tick_with_usage(fleet)
-        assert outcome is not TickOutcome.SWITCHED, (
-            f"got {outcome!r} — #3's unmodeled headroom (15) clears the "
-            "relative-only margin (8) but not the real cold-switch cost "
-            "(~19-worth, `cold_switch_cost_pct`); a cold escapee must "
-            "clear both"
-        )
-        assert h.active_number() == 1
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        assert _xw_switch(h).trigger == "expiring-window"
 
     def test_the_non_blackout_escape_still_prices_a_cold_landing(
         self, temp_home
@@ -21759,8 +21741,8 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
     ):
         """Same roster, but #3's 7d is bumped to 100 too — no account is
         model-only-walled any more (every real account is "full", #8 is
-        spend-only). The predicate must correctly read False, and the
-        engine must not manufacture a landing that was never there."""
+        spend-only). The predicate must correctly read False. The tick is still
+        in a model blackout, so it lands where it would with no model set."""
         from claude_swap.autoswitch import _model_window_binds_everywhere
 
         usage = self._specimen_usage(account_3_seven_day=100)
@@ -21794,12 +21776,8 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
         ):
             h.seed(num, email)
         h.make_live("a2@example.invalid", 2)
-        outcome = h.tick_with_usage(usage)
-        assert outcome is not TickOutcome.SWITCHED, (
-            f"got {outcome!r} — with no genuine model-only wall left in "
-            "the roster the retry must not fire and the engine must not "
-            "invent a candidate"
-        )
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert h.active_number() == 4   # 7 points on 7d, the only 5h/7d room
 
 
 class TestDynamicNeverWalls:
@@ -22460,16 +22438,16 @@ class TestPerAccountSwitchThreshold:
         assert "#2: 5h 5% · 7d 95%" in poll.human()
         assert "full" not in poll.human()
 
-    def test_a_peer_with_its_own_line_is_labelled_full_past_it(self, temp_home):
-        """The engine refuses to land on peer 2 past its own 70, so the log
-        says why, rather than reading it at the strategy's 98."""
+    def test_a_peer_past_its_own_line_is_not_called_full(self, temp_home):
+        """The engine refuses to land on peer 2 past its own 70; at 75 its
+        window is not full."""
         h = self._harness(temp_home, "best")
         self._set(h, 2, 70.0)
         h.tick_with_usage({
             "1": self._use(h, 60), "2": self._seven(75.0), "3": self._use(h, 50),
         })
         poll = next(e for e in h.events if isinstance(e, PollEvent))
-        assert "#2: 5h 5% · 7d 75% (7d full)" in poll.human()
+        assert "#2: 5h 5% · 7d 75%" in poll.human() and "full" not in poll.human()
 
 
     # -- composing with the weekly line (autoswitch.weeklyThreshold) ----------
@@ -24579,7 +24557,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         # A systemic cause is named: the hold would otherwise read as nothing worth doing.
         assert _xw_hold(h).detail == (
             "active account is healthy (68% headroom, not about to wall); "
-            "2 expiring account(s) could not be landed on"
+            "2 account(s) could not be landed on"
             + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
         )
         assert not [e for e in h.events if isinstance(e, ErrorEvent)]
@@ -24750,9 +24728,37 @@ class TestThePrimaryIsSpentToItsWall:
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
         return fleet
 
+    @pytest.mark.parametrize("fable", [(92.0, 95.0), (95.0, 95.0)], ids=["active-roomier", "level"])
+    def test_a_healthy_dynamic_active_is_not_probed_away_from(self, temp_home, fable):
+        """The model window walls both and 2 has no known 7d reset. 1 is healthy on
+        its 5h and 7d: nothing moves it to measure 2's reset."""
+        h = _xw_harness(temp_home, model="Fable", threshold=90.0)
+        usage = {
+            "1": {**_xw(h, 10.0, 10.0, 4 * _D), "scoped": [{"name": "Fable", "pct": fable[0]}]},
+            "2": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0},
+                  "scoped": [{"name": "Fable", "pct": fable[1]}]},
+            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
+            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert _xw_hold(h).reason == "below-threshold"
+
+    def test_a_probe_pick_an_earlier_tick_left_does_not_name_a_dynamic_move(self, temp_home):
+        h = _xw_harness(temp_home)
+        h.engine._last_probe_num = "2"
+        usage = {
+            "1": _xw(h, 99.0, 10.0, 4 * _D),
+            "2": _xw(h, 10.0, 10.0, 2 * _D),
+            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
+            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+
     def test_a_probe_that_cannot_be_landed_on_holds_the_primary(self, temp_home):
-        """A `--model` window walls both accounts with room and 2 has no known 7d reset, so it is
-        probed from the primary's hold. It cannot be landed on: the healthy primary holds."""
+        """A `--model` window walls both accounts with room and 2 has no known 7d reset.
+        It cannot be landed on: the healthy primary holds."""
         h = _xw_harness(temp_home, model="Fable", threshold=90.0)
         fable = {"scoped": [{"name": "Fable", "pct": 95.0}]}
         usage = {
@@ -24765,7 +24771,7 @@ class TestThePrimaryIsSpentToItsWall:
             assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "1 probe account(s) could not be landed on; #1: " in _xw_hold(h).detail
+        assert "; #1: " in _xw_hold(h).detail
 
     def test_a_partner_at_97_leaves_for_the_primary_at_98_and_it_holds_there(self, temp_home):
         h = _xw_harness(temp_home, switch_cost_pct=0.0)  # the knob has its own tests
@@ -24803,6 +24809,21 @@ class TestThePrimaryIsSpentToItsWall:
 
 def _xw_spent(h) -> dict:
     return _xw(h, 100.0, 100.0, 6.9 * _D)
+
+
+def test_a_failover_takes_the_next_primary_past_one_it_may_not_land_on(temp_home):
+    """2 resets first but is at a failover's line. 3 resets next and takes the
+    move, not 4, warm and nearly unused."""
+    h = _xw_harness(temp_home, unhealthy_ticks=1)
+    _xw_stamp(h, **{"4": 60.0})
+    usage = {
+        "1": None,
+        "2": _xw(h, 0.0, 97.0, 1 * _D),
+        "3": _xw(h, 10.0, 40.0, 2 * _D),
+        "4": _xw(h, 0.0, 10.0, 5 * _D),
+    }
+    assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+    assert (h.active_number(), _xw_switch(h).trigger) == (3, "failover")
 
 
 class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
@@ -24957,6 +24978,403 @@ class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
             assert "#1: " in _xw_hold(h).detail and "warming" not in _xw_hold(h).detail
             h.clock.advance(700.0)
         assert h.active_number() == 1
+
+
+def _xw_pin(monkeypatch, **attrs) -> None:
+    """A cswap-pin that keeps live conversations, its session affinity on; ``attrs``
+    replace its members."""
+    pin = SimpleNamespace(**{
+        "HOLDS_CONVERSATIONS": True,
+        "session_affinity_config": lambda certdir: (3600.0, 90.0, "dynamic"),
+        **attrs,
+    })
+    monkeypatch.setitem(sys.modules, "cswap_pin.proxy", pin)
+
+
+class TestThePrimaryDrainsBeforeItsWall:
+    """With a pin that keeps each live conversation where it is, the primary hands new
+    work on 30 minutes of burn before its wall."""
+
+    @staticmethod
+    def _fleet(h, one: float, **over) -> dict:
+        """1 is the primary (soonest reset), at ``one``% of its 7d."""
+        usage = {
+            "1": _xw(h, 10.0, one, 2 * _D), "2": _xw(h, 10.0, 20.0, 6 * _D),
+            "3": _xw_spent(h), "4": _xw_spent(h),
+        }
+        usage.update(over)
+        return usage
+
+    @staticmethod
+    def _tick(h, usage, burn: float = 6.0) -> TickOutcome:
+        """One tick of an engine that has measured ``burn`` points an hour."""
+        _xw_burn(h, burn)
+        h.events.clear()
+        return _xw_tick(h, usage)
+
+    @pytest.mark.parametrize(
+        ("one", "active", "trigger"),
+        [
+            (95.9, 1, None),
+            (96.0, 2, "drain"),
+            (97.5, 2, "drain"),
+            (99.0, 2, "proactive"),
+        ],
+        ids=["31-min", "30-min", "inside-the-97-line", "at-the-wall"],
+    )
+    def test_it_drains_at_thirty_minutes_of_burn_left(
+        self, temp_home, monkeypatch, one, active, trigger
+    ):
+        """At 6 points an hour 30 minutes are 3 points: 96% of a 99% wall."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, one))
+        assert h.active_number() == active
+        if trigger:
+            assert _xw_switch(h).trigger == trigger
+            assert last_engine_switch(h.switcher.backup_dir) == ("2", trigger)
+        if trigger == "drain":  # a draining active keeps the primary's wall
+            assert next(e for e in h.events if isinstance(e, PollEvent)).switch_bar == 99.0
+
+    def test_with_no_burn_nothing_drains(self, temp_home, monkeypatch):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        assert self._tick(h, self._fleet(h, 98.0), burn=0.0) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        ("pin", "holds"),
+        [
+            (None, False),
+            ({}, False),
+            ({"HOLDS_CONVERSATIONS": False}, False),
+            ({"HOLDS_CONVERSATIONS": True}, True),
+            ({"HOLDS_CONVERSATIONS": True, "session_affinity_config": lambda d: None}, False),
+            ({"HOLDS_CONVERSATIONS": True, "session_affinity_config": lambda d: 1 / 0}, False),
+        ],
+        ids=["no-pin", "older-pin", "not-holding", "holding", "affinity-off", "raises"],
+    )
+    def test_the_pin_arms_it(self, tmp_path, monkeypatch, pin, holds):
+        from claude_swap.autoswitch import _pin_holds_conversations
+
+        asked = []
+        if pin is not None:
+            pin = SimpleNamespace(**{
+                "session_affinity_config": lambda d: asked.append(d) or (1.0, 1.0, "x"),
+                **pin,
+            })
+        monkeypatch.setitem(sys.modules, "cswap_pin.proxy", pin)
+        assert _pin_holds_conversations(tmp_path) is holds
+        assert asked == ([tmp_path / "pin-proxy"] if holds else [])
+
+    def test_a_pin_whose_import_raises_does_not_arm_it(self, tmp_path, monkeypatch):
+        from claude_swap import autoswitch
+
+        monkeypatch.setattr(autoswitch.importlib, "import_module", lambda name: 1 / 0)
+        assert autoswitch._pin_holds_conversations(tmp_path) is False
+
+    @pytest.mark.parametrize(
+        "pin",
+        [None, {"HOLDS_CONVERSATIONS": False}, {"session_affinity_config": lambda d: None}],
+        ids=["no-pin", "older-pin", "affinity-off"],
+    )
+    def test_unarmed_it_decides_as_before_and_keeps_no_latch(
+        self, temp_home, monkeypatch, pin
+    ):
+        if pin is None:
+            monkeypatch.setitem(sys.modules, "cswap_pin.proxy", None)
+        else:
+            _xw_pin(monkeypatch, **pin)
+        h = _xw_harness(temp_home)
+        assert self._tick(h, self._fleet(h, 96.0)) is TickOutcome.NO_ACTION
+        assert "drain" not in h.state()
+        _xw_state(h, drain={"2": h.clock.now + _D})  # armed once, not now
+        self._tick(h, self._fleet(h, 96.0))
+        assert h.active_number() == 1
+        assert "drain" not in h.state()
+
+    @pytest.mark.parametrize(
+        ("one", "active"), [(96.0, 1), (99.0, 2)], ids=["short-of-the-wall", "at-the-wall"]
+    )
+    def test_with_every_other_account_draining_the_active_stays(
+        self, temp_home, monkeypatch, one, active
+    ):
+        """At its wall the active has nothing to stay for: it leaves as ever."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, one, **{"2": _xw(h, 10.0, 97.0, 6 * _D)}))
+        assert h.active_number() == active
+        assert h.state()["drain"] == {}
+        if active == 2:
+            assert _xw_switch(h).trigger == "proactive"
+
+    @pytest.mark.parametrize(("three", "active"), [(84.0, 1), (82.0, 3)])
+    def test_a_draining_account_takes_nothing_over_and_adds_no_room(
+        self, temp_home, monkeypatch, three, active
+    ):
+        """2 resets first with 2.5 points, under 30 minutes and in no danger of
+        lapsing. 1's 20 and 3's room are more than the 36 that half the burn spends
+        in 12 h only from 82% on, and never counting 2's points."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, 79.0, **{
+            "1": _xw(h, 10.0, 79.0, 6 * _D),
+            "2": _xw(h, 10.0, 96.5, 10 * _H),
+            "3": _xw(h, 10.0, three, 12 * _H),
+        }))
+        assert h.active_number() == active
+        if active == 3:
+            assert _xw_switch(h).trigger == "expiring-window"
+
+    def test_taken_back_once_its_rest_could_lapse_and_then_spent(
+        self, temp_home, monkeypatch
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        one, two = h.clock.now + 6 * _D, h.clock.now + 10 * _H
+
+        def tick(seven: float, reset: float) -> TickOutcome:
+            return self._tick(h, self._fleet(h, 39.0, **{
+                "1": _xw(h, 10.0, 39.0, one - h.clock.now),
+                "2": _xw(h, 10.0, seven, reset - h.clock.now),
+            }))
+
+        assert tick(96.5, two) is TickOutcome.NO_ACTION  # 2 drains: no takeover
+        assert h.state()["drain"] == {}
+        h.clock.advance(8 * _H)  # over 0.2 of 12 points: 2.5 could lapse
+        assert tick(96.5, two) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert list(h.state()["drain"]) == ["2"]
+        h.clock.advance(600.0)
+        assert tick(98.5, two) is TickOutcome.NO_ACTION  # half a point: no second drain
+        h.clock.advance(600.0)
+        assert tick(98.5, two + 1) is TickOutcome.NO_ACTION  # a jittering reset
+        assert list(h.state()["drain"]) == ["2"]
+        h.clock.advance(3 * _H)
+        assert tick(96.5, two + 7 * _D) is TickOutcome.SWITCHED  # the next window
+        assert (h.active_number(), _xw_switch(h).trigger) == (1, "drain")
+        assert h.state()["drain"] == {}
+
+    def test_a_drained_account_returns_only_once_the_burn_has_halved(
+        self, temp_home, monkeypatch
+    ):
+        """2 drains with 3 points left, 30 minutes at 6 points an hour. At 5.67 they are
+        more than that, and 2 stays drained; at 2.9 they are over an hour, and 1's 80
+        with them could lapse by 2's reset."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        one, two = h.clock.now + 6 * _D, h.clock.now + 10 * _H
+
+        def tick(burn: float) -> TickOutcome:
+            return self._tick(h, self._fleet(h, 19.0, **{
+                "1": _xw(h, 10.0, 19.0, one - h.clock.now),
+                "2": _xw(h, 10.0, 96.0, two - h.clock.now),
+            }), burn=burn)
+
+        for burn in (6.0, 5.67):
+            assert tick(burn) is TickOutcome.NO_ACTION
+            assert h.state()["drain"] == {}
+            h.clock.advance(600.0)
+        assert tick(2.9) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize(
+        ("limit", "stays", "drains"),
+        [({"threshold": 95.0}, 91.9, 92.0), ({"weeklyCap": 90.0}, 86.9, 87.0)],
+        ids=["own-threshold", "weekly-cap"],
+    )
+    def test_the_thirty_minutes_are_counted_to_the_accounts_own_line(
+        self, temp_home, monkeypatch, limit, stays, drains
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"].update(limit)
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        assert self._tick(h, self._fleet(h, stays)) is TickOutcome.NO_ACTION
+        assert self._tick(h, self._fleet(h, drains)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "drain")
+
+    def test_a_takeover_while_the_active_drains_keeps_its_name(
+        self, temp_home, monkeypatch
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, 96.5, **{
+            "1": _xw(h, 10.0, 96.5, 6 * _D), "2": _xw(h, 10.0, 60.0, 10 * _H),
+        }))
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert h.state()["drain"] == {}
+
+    def test_the_drain_behind_a_takeover_that_cannot_land_is_a_drain(
+        self, temp_home, monkeypatch
+    ):
+        """3 is due to take over but a session holds it; what is left is the drain."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        usage = self._fleet(h, 96.5, **{
+            "1": _xw(h, 10.0, 96.5, 6 * _D), "2": _xw(h, 10.0, 10.0, 6.5 * _D),
+            "3": _xw(h, 10.0, 60.0, 10 * _H),
+        })
+        with _xw_live_session(h, "3"):
+            assert self._tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "drain")
+
+    @pytest.mark.parametrize("by_hand", [True, False], ids=["by-hand", "not-by-hand"])
+    def test_an_account_switched_to_by_hand_does_not_drain(
+        self, temp_home, monkeypatch, by_hand
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        h.switcher.switch_to(
+            "3", json_output=True, manual_source="cli" if by_hand else None
+        )
+        h.clock.advance(5.0)
+        self._tick(h, {
+            "1": _xw(h, 10.0, 20.0, 6 * _D), "2": _xw(h, 10.0, 20.0, 6.5 * _D),
+            "3": _xw(h, 10.0, 97.0, 2 * _D), "4": _xw_spent(h),
+        })
+        assert h.active_number() == (3 if by_hand else 1)
+        assert h.state()["drain"] == {}
+
+    @pytest.mark.parametrize(
+        ("latch", "first"),
+        [({}, "2"), ("torn", "2"), ({"1": "torn"}, "2"), ("latched", "3"), (None, "3")],
+        ids=["armed", "torn", "torn-entry", "taken-back", "unarmed"],
+    )
+    def test_the_panel_names_the_primary_the_tick_names(
+        self, temp_home, monkeypatch, latch, first
+    ):
+        """1 is at 97.5% and drains. The rotation alone lists 3, with the most room;
+        the primary 2 goes in front of it. The panel reads the latch, never the pin."""
+        from claude_swap.tui.data import rank_switch_candidates
+
+        h = _xw_harness(temp_home)
+        usage = self._fleet(h, 97.5, **{
+            "2": _xw(h, 10.0, 40.0, 5 * _D), "3": _xw(h, 10.0, 10.0, 6 * _D),
+        })
+        _xw_burn(h, 6.0)
+        if latch == "latched":
+            latch = {"1": h.clock.now + 2 * _D}
+        if latch is not None:
+            _xw_state(h, drain=latch)
+        snap = AccountsSnapshot(
+            active_number="1", taken_at=h.clock.now,
+            accounts=tuple(
+                AccountSnapshot(
+                    number=n, email=f"acct{n}@example.invalid", org_name="", org_uuid="",
+                    is_active=n == "1", kind="oauth", switchable=True,
+                    usage=_entry_for(value, h.clock.now),
+                )
+                for n, value in usage.items()
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "cswap_pin.proxy", None)
+        ordered, _axis, trigger, _unmodeled = rank_switch_candidates(
+            snap, h.settings, h.clock.now, "1", state=h.state()
+        )
+        assert (ordered[0], trigger) == (first, "dynamic-healthy")
+        if latch is not None:
+            _xw_pin(monkeypatch)
+            self._tick(h, usage)
+            assert h.active_number() == (int(first) if first == "2" else 1)
+
+    def test_a_dry_run_drains_and_writes_nothing(self, temp_home, monkeypatch):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine(dry_run=True)
+        h.tick_with_usage(self._fleet(h, 96.0))
+        assert _xw_switch(h).trigger == "drain"
+        assert "drain" not in h.state()
+
+    def test_a_latch_that_cannot_be_written_does_not_end_the_tick(
+        self, temp_home, monkeypatch, caplog
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine()
+        write = h.engine._mutate_state
+
+        def full_disk(mutator):
+            written: dict = {}
+            mutator(written)
+            if "drain" in written:
+                raise OSError("disk full")
+            return write(mutator)
+
+        with patch.object(h.engine, "_mutate_state", full_disk):
+            assert h.tick_with_usage(self._fleet(h, 96.0)) is TickOutcome.SWITCHED
+        assert _xw_switch(h).trigger == "drain"
+        assert "could not store the drain latch" in caplog.text
+
+    @staticmethod
+    def _blind_fleet(h, one: float, three: float) -> dict:
+        """1 is blind at ``one``% of its 7d; 3, at ``three``%, resets in an hour. At 96.5
+        its 2.5 points are over 0.2 of the 6 the burn spends by then: a walk latches it."""
+        now = h.clock.now
+        return {
+            "1": TestActiveStaleLanding._blind(_xw(h, 10.0, one, 6 * _D), now),
+            "2": _entry_for(_xw(h, 10.0, 20.0, 5 * _D), now),
+            "3": _entry_for(_xw(h, 10.0, three, 1 * _H), now),
+            "4": _entry_for(_xw_spent(h), now),
+        }
+
+    def _blind_tick(self, h, stored: dict, fresh: dict, dry_run=False) -> list:
+        """One tick whose two collect reads give ``stored`` and every later read
+        ``fresh``; returns the accounts in each drain latch written."""
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine(dry_run=dry_run)
+        write = h.engine._mutate_state
+        latches: list = []
+
+        def recording(mutator):
+            written: dict = {}
+            mutator(written)
+            if "drain" in written:
+                latches.append(list(written["drain"]))
+            return write(mutator)
+
+        with patch.object(h.engine, "_mutate_state", recording), patch.object(
+            h.switcher, "usage_entries_by_account",
+            side_effect=[stored, stored, *[fresh] * 5],
+        ):
+            h.engine.tick()
+        return latches
+
+    @pytest.mark.parametrize(
+        ("three", "dry_run", "written"),
+        [
+            (96.5, False, [[], ["3"]]),
+            (50.0, False, [[]]),
+            (96.5, True, []),
+        ],
+        ids=["latches", "adds-nothing", "dry-run"],
+    )
+    def test_the_fresh_replan_of_a_blind_active_keeps_its_latch(
+        self, temp_home, monkeypatch, three, dry_run, written
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home, unhealthy_ticks=1)
+        latches = self._blind_tick(
+            h, self._blind_fleet(h, 70.0, 50.0), self._blind_fleet(h, 70.0, three), dry_run
+        )
+        assert _xw_switch(h).trigger == "active-stale"
+        assert latches == written
+        assert list(h.state().get("drain", {})) == (written[-1] if written else [])
+
+    def test_the_wall_asked_of_a_blind_active_latches_nothing(
+        self, temp_home, monkeypatch
+    ):
+        """At its wall a blind active is read again with its peers: 3 is past the wall
+        by then, so only the stored reading would have latched it."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._blind_tick(
+            h, self._blind_fleet(h, 99.5, 96.5), self._blind_fleet(h, 99.5, 99.5)
+        )
+        assert h.state()["drain"] == {}
 
 
 class TestTheBurnIsMeasured:
@@ -25218,6 +25636,25 @@ def test_it_names_nothing_without_a_readable_reset_and_needs_no_burn_rate():
     assert order(_xw_unit(now, **{"1": (0.0, 6 * _D), "2": (0.0, 2 * _H)})) == ["2"]  # nothing spent
 
 
+@pytest.mark.parametrize(
+    ("left", "expect", "taken"), [(10 * _H, "1", False), (3 * _H, "2", True)],
+    ids=["its-rest-cannot-lapse", "its-rest-could-lapse"],
+)
+def test_an_account_not_in_use_counts_as_drained_within_an_hour(left, expect, taken):
+    """2 has 4.5 points: over 30 minutes at 6 points an hour, within an hour of them."""
+    from claude_swap.autoswitch import _expiring_walk
+
+    now = 1_000_000.0
+    usage = _xw_unit(now, **{"1": (19.0, 6 * _D), "2": (94.5, left)})
+    taken_back: dict[str, float] = {}
+    rows = _expiring_walk(
+        ["1", "2"], usage, {"1": 81.0, "2": 5.5}, {}, {}, {}, lambda n: 0.0, now,
+        6 / _H, taken_back=taken_back,
+    )
+    assert [n for n, _, _ in rows] == [expect]
+    assert list(taken_back) == (["2"] if taken else [])
+
+
 def _xw_note(usage: dict, headroom: dict, now: float, burn: float = 0.0) -> str:
     from claude_swap.autoswitch import _expiring_walk, _plan_note
 
@@ -25411,6 +25848,377 @@ class TestDynamicCandidateOrder:
 def _xw_fable(h, five: float, seven: float, left_s: float, fable: float = 100.0) -> dict:
     """`_xw` with the per-model window ``autoswitch.model`` names."""
     return {**_xw(h, five, seven, left_s), "scoped": [{"name": "Fable", "pct": fable}]}
+
+
+class TestThePrimaryInAFleetWideModelBlackout:
+    """The model window is full on every account: the engine works on 5h/7d alone,
+    and the primary's walk with it."""
+
+    @staticmethod
+    def _fleet(h, **over) -> dict:
+        usage = {
+            "1": _xw_fable(h, 10.0, 32.0, 6 * _D),
+            "2": _xw_fable(h, 10.0, 60.0, 40 * _H),
+            "3": _xw_fable(h, 10.0, 10.0, 6.5 * _D),
+            "4": _xw_fable(h, 100.0, 100.0, 6.9 * _D),
+        }
+        usage.update(over)
+        return usage
+
+    def test_a_sooner_reset_that_would_lapse_is_taken(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_the_active_primary_is_held_through_a_due_step_and_left_at_99(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+
+        def fleet(seven, gone=0.0):
+            return self._fleet(h, **{"1": _xw_fable(h, 10.0, seven, 20 * _H - gone)})
+
+        assert _xw_tick(h, fleet(40.0)) is TickOutcome.NO_ACTION
+        for seven, gone in ((65.0, 400.0), (98.0, 800.0)):  # a step due, then past 97%
+            h.events.clear()
+            h.clock.advance(400.0)
+            assert _xw_tick(h, fleet(seven, gone)) is TickOutcome.NO_ACTION
+            assert h.active_number() == 1
+            assert _xw_hold(h).reason == "below-threshold"
+            assert "#1: " in _xw_hold(h).detail
+        h.events.clear()
+        h.clock.advance(400.0)
+        assert _xw_tick(h, fleet(99.0, 1200.0)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+
+    def test_a_next_primary_that_cannot_be_entered_leaves_the_others_to_the_wall(
+        self, temp_home
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{"1": _xw_fable(h, 10.0, 99.0, 20 * _H)})
+        with _xw_live_session(h, "2"):
+            assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "proactive")
+
+    def test_one_account_with_the_model_open_keeps_the_walk_on_the_model(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=50.0)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "at-limit")
+
+    @pytest.mark.parametrize("model", ["Fable", None])
+    def test_with_no_primary_the_active_stays_as_with_no_model_set(self, temp_home, model):
+        h = _xw_harness(temp_home, model=model)
+
+        def unknown_reset(five):
+            return {
+                "five_hour": {"pct": five}, "seven_day": {"pct": 32.0},
+                "scoped": [{"name": "Fable", "pct": 100.0}],
+            }
+
+        usage = {
+            "1": unknown_reset(90.0), "2": unknown_reset(10.0), "3": unknown_reset(20.0),
+            "4": self._fleet(h)["4"],
+        }
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        usage["2"]["five_hour"]["pct"] = 60.0   # a few model points change nothing
+        usage["2"]["scoped"][0]["pct"] = 96.0
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        ("one", "three"), [(100.0, 98.0), (98.0, 100.0)],
+        ids=["a-peer-at-98", "the-active-at-98"],
+    )
+    def test_room_inside_the_landing_wall_is_no_room(self, temp_home, one, three):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=one),
+            "3": _xw_fable(h, 10.0, 60.0, 5 * _D, fable=three),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize(("fable", "lands"), [(96.0, 2), (94.0, 2), (93.0, 3)])
+    def test_a_peer_ends_the_blackout_only_with_room_worth_a_landing(
+        self, temp_home, fable, lands
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=fable)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert h.active_number() == lands
+
+    def test_the_active_with_four_points_on_the_model_is_worked_on(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=96.0)})
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_a_one_point_dip_in_the_left_accounts_model_reading_moves_nothing(
+        self, temp_home
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+
+        def fleet(one):
+            return self._fleet(h, **{
+                "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=one),
+                "3": self._fleet(h)["4"],
+            })
+
+        assert _xw_tick(h, fleet(97.0)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        h.clock.advance(1 * _H)
+        assert _xw_tick(h, fleet(96.0)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize(("settings", "own"), [
+        ({}, 97.0),
+        ({"threshold": 97.0}, None),
+        ({"threshold": 99.0}, None),
+        ({"weekly_threshold": 97.0}, None),
+    ], ids=["own-97", "global-97", "global-99", "weekly-97"])
+    def test_a_dip_under_a_line_over_the_wall_moves_nothing_back(
+        self, temp_home, settings, own
+    ):
+        """1's reading flips between 97 and 96, under a line that calls 96 open: it is
+        left once, and 2, full on the model, is worked on its 5h and 7d."""
+        h = _xw_harness(temp_home, model="Fable", **settings)
+        if own:
+            h.switcher.set_account_threshold("1", own)
+
+        def fleet(one):
+            return self._fleet(h, **{
+                "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=one),
+                "3": self._fleet(h)["4"],
+            })
+
+        assert _xw_tick(h, fleet(97.0)) is TickOutcome.SWITCHED
+        for one in (96.0, 97.0, 96.0):
+            h.clock.advance(360.0)
+            assert _xw_tick(h, fleet(one)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+
+    def test_a_walled_active_whose_only_model_room_is_barred_takes_5h_and_7d_room(
+        self, temp_home
+    ):
+        """2 is at its wall. 1, just left, holds the only model room and is barred on
+        it, so this is no blackout and the model pass is empty. The retry on 5h and 7d
+        takes 1, which there is far ahead of 2 and resets before 3."""
+        h = _xw_harness(temp_home, model="Fable")
+        h.make_live("acct2@example.invalid", 2)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 32.0, 10 * _H, fable=93.0),
+            "2": _xw_fable(h, 97.0, 60.0, 40 * _H, fable=95.0),
+        })
+        _xw_state(
+            h, lastSwitchFrom=1, lastSwitchTo="2", leftTrigger="proactive",
+            leftHeadroom=7.0,
+        )
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (1, "proactive")
+
+    @pytest.mark.parametrize("two", ["left-blind", "spent"])
+    def test_an_account_left_blind_and_unread_ends_no_blackout(self, temp_home, two):
+        """Its frozen reading shows room on the model; 3 resets first, so 3 is taken."""
+        h = _xw_harness(temp_home, model="Fable")
+        _left_blind_state(h, left=2, landed_on=1)
+        usage = self._fleet(h, **{
+            "2": _xw_fable(h, 10.0, 60.0, 40 * _H, fable=50.0),
+            "3": _xw_fable(h, 10.0, 10.0, 3 * _D),
+        })
+        if two == "spent":
+            usage["2"] = usage["4"]
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        if two == "left-blind":
+            entries["2"] = TestActiveStaleLanding._blind(usage["2"], h.clock.now)
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "expiring-window")
+
+    @pytest.mark.parametrize("how", ["disabled", "capped", "quarantined"])
+    def test_a_peer_no_switch_may_use_does_not_end_the_blackout(self, temp_home, how):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        if how == "disabled":
+            h.switcher.set_account_disabled("4", True)
+        elif how == "capped":
+            h.switcher.set_account_weekly_cap("4", 50)
+        else:
+            h.engine._quarantine("4", "acct4@example.invalid", "invalid_grant")
+        usage = self._fleet(h, **{"4": _xw_fable(h, 10.0, 60.0, 4 * _D, fable=5.0)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_blind_active_counts_and_leaves_as_active_stale(self, temp_home):
+        """Its frozen 95% on 7d is what it is judged on, not the full model window."""
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 95.0, 4 * _D),
+            "2": _xw_fable(h, 10.0, 40.0, 4 * _D),
+        })
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        entries["1"] = TestActiveStaleLanding._blind(usage["1"], h.clock.now)
+        for _ in range(h.settings.unhealthy_ticks - 1):
+            h.events.clear()
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+            assert _xw_hold(h).reason == "active-usage-stale"
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "active-stale")
+
+    def test_the_read_before_a_stale_move_can_end_the_blackout(self, temp_home):
+        """2 resets first. The read made to leave the blind 1 shows room on the
+        model on 3, so the move lands there and the next tick stays."""
+        h = _xw_harness(temp_home, model="Fable", unhealthy_ticks=1)
+        usage = self._fleet(h)
+        stale = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        stale["1"] = TestActiveStaleLanding._blind(usage["1"], h.clock.now)
+        room = _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=10.0)
+        fresh = {**stale, "3": _entry_for(room, h.clock.now)}
+
+        def read(fetch=None, **kw):
+            # Only the landing's own read asks for peers without the active.
+            return fresh if fetch and "1" not in fetch and "scheduled" not in kw else stale
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "active-stale")
+        h.clock.advance(360)
+        now = {**usage, "3": room}
+        entries = {n: _entry_for(v, h.clock.now) for n, v in now.items()}
+        assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
+    @pytest.mark.parametrize("read_since", [False, True])
+    def test_the_account_left_blind_is_no_primary_until_it_is_read(
+        self, temp_home, read_since
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+        _left_blind_state(h, left=2, landed_on=1)
+        usage = self._fleet(h)
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        if not read_since:
+            entries["2"] = TestActiveStaleLanding._blind(usage["2"], h.clock.now)
+        h.tick_with_entries(entries)
+        assert h.active_number() == (2 if read_since else 1)
+
+    def test_a_nearly_spent_active_yields_to_a_sooner_reset_with_little_room(
+        self, temp_home
+    ):
+        """Room under the cold switch cost is no test of a primary."""
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 0.0, 95.0, 4 * _D),
+            "2": _xw_fable(h, 0.0, 85.0, 3 * _D),
+            "3": _xw_fable(h, 100.0, 100.0, 6.9 * _D),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_fleet_full_on_the_model_moves_to_the_week_that_would_lapse(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        h.switcher.set_account_disabled("4", True)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 0.0, 20.0, 6 * _D),
+            "2": _xw_fable(h, 0.0, 50.0, 2 * _D),
+            "3": _xw_fable(h, 0.0, 20.0, 5 * _D),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_peer_under_a_weekly_line_of_97_is_worked_on(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable", weekly_threshold=97.0)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 92.0, 32.0, 5 * _D),
+            "2": _xw_fable(h, 10.0, 95.0, 3 * _H),
+            "3": _xw_fable(h, 100.0, 100.0, 4 * _D),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_every_week_past_the_threshold_still_goes_to_the_soonest(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 91.0, 5 * _D),
+            "2": _xw_fable(h, 10.0, 92.0, 1 * _D),
+            "3": _xw_fable(h, 10.0, 93.0, 4 * _D),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_hand_chosen_active_is_held_at_97_and_98_and_left_at_99(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        h.switcher.switch_to("3", json_output=True, manual_source="cli")
+
+        def fleet(seven):
+            return self._fleet(h, **{"3": _xw_fable(h, 10.0, seven, 5 * _D)})
+
+        for seven in (97.0, 98.0):
+            assert _xw_tick(h, fleet(seven)) is TickOutcome.NO_ACTION
+            assert h.active_number() == 3
+            h.clock.advance(400.0)
+        assert _xw_tick(h, fleet(99.0)) is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+
+class TestAnEscapeLandsWhereTheNextMoveWouldGo:
+    """1 is left by force. 2 resets first and has 4 points of 5h room, 3 is nearly
+    unused and resets next, 4 is untouched and reports no reset. `dynamic` lands
+    on 3, the primary of those that stay, not on 2 to move again."""
+
+    @staticmethod
+    def _leave(h, trigger: str) -> int:
+        entries = {
+            n: _entry_for(v, h.clock.now)
+            for n, v in {
+                "1": _xw(h, 100.0 if trigger == "at-limit" else 20.0, 60.0, 6 * _D),
+                "2": _xw(h, 96.0, 40.0, 3 * _D),
+                "3": _xw(h, 5.0, 10.0, 5 * _D),
+                "4": {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0}},
+            }.items()
+        }
+        if trigger == "weekly-capped":
+            h.switcher.set_account_weekly_cap("1", 60)
+        elif trigger == "disabled-active":
+            h.switcher.set_account_disabled("1", True)
+        elif trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(entries["1"].last_good, h.clock.now)
+            h.engine._unhealthy_ticks, h.engine._health_account = 5, "1"
+        elif trigger == "failover":
+            entries["1"] = UsageEntry(consecutive_failures=9, last_error="timeout")
+            h.engine._unhealthy_ticks, h.engine._health_account = 5, "1"
+        burst = None
+        if trigger == "overloaded":
+            h.engine._message_trace_key, h.engine._message_trace_offset = (None, "1"), 1
+            burst = (5, 5, 9)
+        with patch.object(autoswitch, "_trace_path", return_value=None), patch.object(
+            autoswitch, "_message_error_burst", return_value=burst
+        ):
+            assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert _xw_switch(h).trigger == trigger
+        return h.active_number()
+
+    @pytest.mark.parametrize("trigger", [
+        "at-limit", "failover", "weekly-capped", "overloaded", "disabled-active",
+        "active-stale",
+    ])
+    def test_dynamic_lands_on_the_primary_of_those_that_stay(self, temp_home, trigger):
+        h = _xw_harness(temp_home)
+        assert self._leave(h, trigger) == 3
+
+    @pytest.mark.parametrize(("strategy", "trigger", "lands"), [
+        ("best", "at-limit", 4), ("best", "failover", 4),
+        ("consume-first", "at-limit", 3), ("consume-first", "failover", 3),
+    ])
+    def test_the_other_strategies_keep_their_own_order(
+        self, temp_home, strategy, trigger, lands
+    ):
+        h = _xw_harness(temp_home)
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+        assert self._leave(h, trigger) == lands
 
 
 class TestATickDoesNotUndoASwitchMadeWhileItRan:
@@ -25628,7 +26436,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "1 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "1 account(s) could not be landed on" in _xw_hold(h).detail
 
     def test_all_of_them_skipped_is_the_hold(self, temp_home):
         h = _xw_harness(temp_home)
@@ -25636,7 +26444,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 3 * _H)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "2 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "2 account(s) could not be landed on" in _xw_hold(h).detail
 
 
 class TestAHandSwitchStands:
@@ -26379,3 +27187,309 @@ class TestADryRunWritesNoLogin:
             h.switcher.usage_entries_by_account()
 
         assert len(posted) == 1
+
+
+class TestTheIdleHoldEndsForTheCollectorToo:
+    """The active's token stays expired. While it is held no peer is polled; once
+    the hold is over the failover needs readings, so the due peers are polled again."""
+
+    def test_the_failover_after_the_hold_has_a_reading_to_land_on(self, temp_home, monkeypatch):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy="dynamic", interval_seconds=360)
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        fetched: list[tuple[float, str]] = []
+
+        def fetch(info, rejected_fp=None, last_usage=None):
+            num = str(info[0])
+            fetched.append((h.clock.now, num))
+            if num == "1":
+                return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return FetchRecord(usage=_usage7(5.0, 10.0, _iso_at(h.clock.now + 5 * 86400)))
+
+        monkeypatch.setattr(h.switcher, "_fetch_account_usage", fetch)
+        h.switcher.usage_entries_by_account()   # every peer read just before the hold
+        fetched.clear()
+        start = h.clock.now
+        for _ in range(12):
+            h.engine.tick()
+            if h.active_number() != 1:
+                break
+            h.clock.advance(360)
+        assert h.active_number() != 1
+        assert [n for at, n in fetched if n != "1" and at - start <= IDLE_HOLD_MAX_S] == []
+
+
+class TestANetworkOutageIsNoVerdictOnTheActive:
+    """`network` says no server answered, so nothing was learned about the active
+    and no peer can be checked. The hold is counted once, up to the idle-hold cap;
+    an account's own failure still counts to failover at once."""
+
+    @staticmethod
+    def _entries(h, **active):
+        return {
+            "1": UsageEntry(consecutive_failures=3, **active),
+            "2": _entry_for(_usage(10), h.clock.now),
+            "3": _entry_for(_usage(20), h.clock.now),
+        }
+
+    def test_an_outage_moves_nobody(self, temp_home, monkeypatch):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setattr(poll_policy, "JITTER_FRAC", 0.1)   # the suite turns it off
+        random.seed(0)
+        h = EngineHarness(temp_home, strategy="dynamic", interval_seconds=360)
+        for n in range(1, 7):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        offline = [False]
+
+        def fetch(info, rejected_fp=None, last_usage=None):
+            if offline[0]:
+                return FetchRecord(error="network")
+            n = int(info[0])
+            return FetchRecord(usage=_usage7(20.0 + n, 30.0, _iso_at(h.clock.now + n * 86400)))
+
+        monkeypatch.setattr(h.switcher, "_fetch_account_usage", fetch)
+        cut = h.clock.now + 3600 + 1200 * random.random()
+        while h.clock.now < cut + IDLE_HOLD_MAX_S:
+            offline[0] = h.clock.now >= cut
+            before = h.active_number()
+            outcome = h.engine.tick()
+            assert not offline[0] or h.active_number() == before
+            h.clock.advance(h.engine._next_delay(outcome))
+
+    def test_the_hold_is_bounded_from_its_first_tick(self, harness):
+        start = harness.clock.now
+        while harness.clock.now - start <= IDLE_HOLD_MAX_S:
+            assert harness.tick_with_entries(self._entries(harness, last_error="network")) is TickOutcome.NO_ACTION
+            assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(360)
+        for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
+            assert harness.tick_with_entries(self._entries(harness, last_error="network")) is expected
+            harness.clock.advance(360)
+
+    def test_an_outage_tick_pauses_the_count(self, harness):
+        for turn in range(6):
+            error = ("network", "timeout")[turn % 2]
+            outcome = harness.tick_with_entries(self._entries(harness, last_error=error))
+            assert outcome is (TickOutcome.SWITCHED if turn == 5 else TickOutcome.NO_ACTION), turn
+            assert harness.engine._unhealthy_ticks == (turn + 1) // 2
+            harness.clock.advance(360)
+
+    @pytest.mark.parametrize("between", ["timeout", "http-429"])
+    def test_another_failure_does_not_start_the_hold_over(self, harness, between):
+        start = harness.clock.now
+
+        def tick(error):
+            return harness.tick_with_entries(self._entries(harness, last_error=error))
+
+        tick("network")
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        tick(between)
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        assert tick("network") is TickOutcome.NO_ACTION   # the last held one
+        assert harness.engine._unhealthy_ticks == 1
+        harness.clock.advance(1)
+        assert harness.clock.now - start > IDLE_HOLD_MAX_S
+        assert tick("network") is TickOutcome.NO_ACTION
+        assert tick("network") is TickOutcome.SWITCHED
+
+    _EXPIRED = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+
+    @pytest.mark.parametrize("why", ["weekly-capped", "disabled-active"])
+    def test_a_forced_leave_ends_the_outage_hold(self, harness, why):
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        assert harness.engine._network_hold_since is not None, "PREMISE"
+        if why == "weekly-capped":
+            harness.switcher.set_account_weekly_cap("1", 60)
+        else:
+            harness.switcher.set_account_disabled("1", True)
+        week = _usage7(10.0, 70.0, _iso_at(harness.clock.now + 5 * 86400))
+        harness.tick_with_usage({"1": week, "2": _usage(10), "3": _usage(20)})
+        assert [e.trigger for e in harness.events if isinstance(e, SwitchEvent)] == [why]
+        assert harness.engine._network_hold_since is None
+        assert "networkHoldSince" not in harness.state()
+
+    def test_an_outage_does_not_use_up_a_later_idle_hold(self, harness):
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        for _ in range(3):
+            assert harness.tick_with_usage(self._EXPIRED) is TickOutcome.NO_ACTION
+            assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(360)
+
+    def test_an_idle_hold_does_not_use_up_a_later_outage_hold(self, harness):
+        harness.tick_with_usage(self._EXPIRED)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        assert harness.engine._unhealthy_ticks == 0
+
+    def test_the_hold_start_is_kept_across_engines_until_a_healthy_reading(self, harness):
+        def outage_tick():
+            harness.tick_with_entries(self._entries(harness, last_error="network"))
+            return harness.engine._unhealthy_ticks
+
+        outage_tick()
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.engine = harness._make_engine()
+        assert outage_tick() == 1
+        harness.tick_with_usage({"1": _usage(10), "2": _usage(10), "3": _usage(20)})
+        assert "networkHoldSince" not in harness.state()
+        assert outage_tick() == 0
+
+    @pytest.mark.parametrize("own", [
+        {"last_error": "timeout"},
+        {"last_error": "http-500"},
+        # A sentinel is the account's own state, whatever failure was recorded before it.
+        {"last_error": "network", "sentinel": USAGE_FOREIGN_CREDENTIAL},
+    ], ids=["timeout", "http-500", "sentinel"])
+    def test_the_accounts_own_failure_still_counts(self, harness, own):
+        for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
+            assert harness.tick_with_entries(self._entries(harness, **own)) is expected
+            harness.clock.advance(60)
+
+
+class TestAStateStampFromAClockSetBack:
+    """The engine's own times, written while the clock ran 6 h ahead."""
+
+    AHEAD_S = 6 * 3600.0
+
+    def test_the_cooldown_is_not_held(self, harness):
+        state = {"lastSwitchAt": harness.clock.now + self.AHEAD_S}
+        assert not harness.engine._in_cooldown(state)
+        assert harness.engine._in_cooldown({"lastSwitchAt": harness.clock.now + 30})
+
+    def test_it_hides_no_hand_switch(self, tmp_path):
+        now = time.time()
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "lastSwitchAt": now + self.AHEAD_S, "lastSwitchTo": "2", "leftTrigger": "proactive",
+            "lastManualSwitchAt": now - 60, "lastManualSwitchTo": "1",
+        }))
+        assert last_engine_switch(tmp_path) == ("1", "manual")
+
+    @pytest.mark.parametrize(("back", "lands"), [(3600.0, 2), (0.0, 3)])
+    def test_a_5xx_bar_further_ahead_than_its_span_is_dropped(self, harness, back, lands):
+        harness.engine._overload_backoff = {"2": harness.clock.now + OVERLOAD_BACKOFF_S}
+        harness.clock.advance(-back)
+        harness.tick_with_usage({"1": _usage(100), "2": _usage(10), "3": _usage(20)})
+        assert harness.active_number() == lands
+
+    def test_the_idle_hold_starts_over(self, harness):
+        held = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+        harness.clock.advance(self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(-self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_usage(held)
+        assert harness.engine._unhealthy_ticks == 1
+
+    def test_the_outage_hold_starts_over(self, harness):
+        down = TestANetworkOutageIsNoVerdictOnTheActive._entries
+
+        def outage_tick():
+            harness.tick_with_entries(down(harness, last_error="network"))
+
+        harness.clock.advance(self.AHEAD_S)
+        outage_tick()
+        harness.clock.advance(-self.AHEAD_S)
+        outage_tick()
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        outage_tick()
+        assert harness.engine._unhealthy_ticks == 1
+
+
+class TestADynamicWeekEscalatesNearItsWall:
+    """`dynamic` spends a week to 3 points under 100 or under its cap, for days above
+    the ordinary band. The weekly windows refresh every peer from 3 points under that;
+    the 5h window keeps the band."""
+
+    @staticmethod
+    def _peers_refreshed(h, five: float, seven: float) -> bool:
+        # The active resets first, so it is the primary: no move re-reads the peers.
+        now = h.clock.now
+        later = _iso_at(now + 6 * 86400)
+        entries = {
+            "1": _entry_for(_usage7(five, seven, _iso_at(now + 2 * 86400)), now),
+            "2": _entry_for(_usage7(10.0, 10.0, later), now),
+            "3": _entry_for(_usage7(10.0, 10.0, later), now),
+        }
+        asked: list[set] = []
+
+        def read(fetch=None, **_kw):
+            asked.append(set(fetch or ()))
+            return entries
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            h.engine.tick()
+        # The escalation asks for everyone at once; a peer's own due poll names no active.
+        return {"1", "2", "3"} in asked
+
+    @staticmethod
+    def _fleet(temp_home) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="dynamic")
+        for n in (1, 2, 3):
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @pytest.mark.parametrize(("cap", "five", "seven", "refreshed"), [
+        (None, 5.0, 80.0, False),
+        (None, 5.0, 93.0, False),
+        (None, 5.0, 94.0, True),
+        (None, 75.0, 10.0, True),
+        (60, 5.0, 56.0, False),
+        (60, 5.0, 57.0, True),
+    ])
+    def test_the_level_that_refreshes_every_peer(self, temp_home, cap, five, seven, refreshed):
+        h = self._fleet(temp_home)
+        if cap is not None:
+            h.switcher.set_account_weekly_cap("1", cap)
+        assert self._peers_refreshed(h, five, seven) is refreshed
+
+
+class TestAHeldRowWakesNobody:
+    """A reading handed over by another machine holds its row: no fetch is admitted
+    until the hold ends, so the row's passed poll time must not cut the sleep."""
+
+    @pytest.mark.parametrize("held", ["2", "1"], ids=["a peer", "the active"])
+    def test_the_sleep_is_the_configured_one(self, harness, held):
+        harness.engine.settings = replace(harness.engine.settings, interval_seconds=360.0)
+        store = harness.switcher._usage_store
+        identity = {held: (f"{'ab'[int(held) - 1]}@example.com", "")}
+        store.record({held: FetchRecord(usage=_usage(10.0))}, identity,
+                     plans={held: (harness.clock.now + 60, 60.0)})
+        store.adopt({held: (_usage(10.0), 0.0)}, identity, hold_s=3 * 3600)
+        harness.clock.advance(1800)
+        entry = store.entries(identity)[held]
+        assert entry.held(harness.clock.now) and entry.next_poll_at < harness.clock.now, "PREMISE"
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+        assert 0.9 * 360 <= delay <= 1.1 * 360
+
+    @pytest.mark.parametrize("num, email", [
+        ("1", "a@example.com"), ("2", "b@example.com"),
+    ], ids=["active", "peer"])
+    def test_a_hold_that_ends_inside_the_interval_wakes_then(self, harness, num, email):
+        harness.engine.settings = replace(harness.engine.settings, interval_seconds=360.0)
+        store = harness.switcher._usage_store
+        identity = {num: (email, "")}
+        store.record({num: FetchRecord(usage=_usage(10.0))}, identity,
+                     plans={num: (harness.clock.now + 60, 60.0)})
+        store.adopt({num: (_usage(10.0), 0.0)}, identity, hold_s=2000)
+        harness.clock.advance(1800)
+        assert store.entries(identity)[num].held(harness.clock.now), "PREMISE"
+        assert harness.engine._next_delay(TickOutcome.NO_ACTION) == 200
+
+
+@pytest.mark.parametrize(("fetched_at", "reason"), [
+    (1_000_000.0 - 7200, "last read 2h 0m ago, timeout"),
+    (0.0, "timeout"),  # written by a clock since set back: no time to count from
+], ids=["timed", "unknown-time"])
+def test_why_a_peer_is_unreadable_says_no_age_for_an_unknown_time(fetched_at, reason):
+    now = 1_000_000.0
+    entry = UsageEntry(
+        last_good=_usage(10), fetched_at=fetched_at, age_s=now - fetched_at,
+        consecutive_failures=1, last_error="timeout",
+    )
+    assert autoswitch._unreadable_reason({"2": entry}, "2", now) == reason

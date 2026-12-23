@@ -3408,3 +3408,71 @@ class TestSuspectDrop:
         store.record({"1": FetchRecord(usage=self._reading(clock, 0.0, 4.0, 4.0))}, IDENT)
         assert store.entries(IDENT)["1"].decision_value()["scoped"] == adopted["scoped"]
         assert self._stamp(store) is True
+
+
+AHEAD_S = 6 * 3600.0
+
+
+class TestAStampFromAClockSetBack:
+    """A clock ran ``AHEAD_S`` ahead and was corrected: what it wrote would stay
+    fresh, parked and barred until the clock is there again."""
+
+    @staticmethod
+    def _write_ahead(store, clock, write):
+        clock.advance(AHEAD_S)
+        write()
+        clock.advance(-AHEAD_S)
+
+    def test_a_reading_and_its_plan_are_taken_as_not_there(self, store, clock):
+        self._write_ahead(store, clock, lambda: store.record(
+            {"1": FetchRecord(usage=USAGE)}, IDENT,
+            plans={"1": (clock.now + 360, 360.0)}))
+        entry = store.entries(IDENT)["1"]
+        assert not entry.fresh(clock.now)
+        assert entry.decision_value() is None
+        assert entry.next_poll_at is None
+        assert store.reserve(["1"], IDENT, respect_plans=True)
+
+    @pytest.mark.parametrize("error", ["http-429", "timeout"])
+    def test_a_backoff_is_dropped(self, store, clock, error):
+        self._write_ahead(store, clock, lambda: store.record(
+            {"1": FetchRecord(error=error, retry_after_s=600)}, IDENT))
+        entry = store.entries(IDENT)["1"]
+        assert not entry.in_backoff(clock.now)
+        assert not entry.recent_429(clock.now)
+        assert store.reserve(["1"], IDENT, respect_plans=False)
+
+    def test_a_wall_mark_a_refusal_and_a_hold_are_dropped(self, store, clock):
+        def write():
+            store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=600)
+            store.mark_at_limit("1", IDENT)
+            store.mark_refused("1", IDENT)
+
+        self._write_ahead(store, clock, write)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.walled
+        assert entry.refused_until is None
+        assert not entry.held(clock.now)
+
+    def test_what_the_right_clock_wrote_stands(self, store, clock):
+        clock.advance(30)   # within the slack
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.mark_refused("1", IDENT)
+        clock.advance(-30)
+        entry = store.entries(IDENT)["1"]
+        assert entry.fetched_at == clock.now + 30
+        assert entry.refused_until == clock.now + 30 + REFUSAL_BAR_S
+
+    def test_a_struck_login_keeps_its_doubt_and_its_retry(self, store, clock):
+        """The doubt is "this row has a reading", so the reading's time goes to 0
+        and not away: a corrected clock never condemns a login."""
+        def write():
+            store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+            store.record(
+                {"1": FetchRecord(error="invalid_grant", struck_fp="sha256:a")}, IDENT)
+
+        self._write_ahead(store, clock, write)
+        assert not store.entries(IDENT)["1"].token_dead()
+        assert store.reserve(["1"], IDENT, respect_plans=False)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        assert not store.entries(IDENT)["1"].token_dead()
