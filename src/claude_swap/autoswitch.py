@@ -3670,6 +3670,9 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
+        # The outage hold's own start, under the same cap: neither hold uses up
+        # the other's time.
+        self._network_hold_since: float | None = None
         # Byte offset into the pin's trace the last tick read up to. None
         # until the first successful read takes its baseline; see
         # `_message_error_burst`.
@@ -4395,7 +4398,6 @@ class AutoSwitchEngine:
         between loop ticks keep their progress.
         """
         ticks = state.get("unhealthyTicks")
-        since = state.get("idleHoldSince")
         at = state.get("healthTickAt")
         fresh = (
             state.get("healthAccount") == current
@@ -4411,35 +4413,39 @@ class AutoSwitchEngine:
             and ticks > 0
             else 0
         )
-        self._idle_hold_since = (
+        self._idle_hold_since, self._network_hold_since = (
             float(since)
             if fresh
             and isinstance(since, (int, float))
             and not isinstance(since, bool)
             else None
+            for since in (state.get("idleHoldSince"), state.get("networkHoldSince"))
         )
 
     def _persist_health_counters(self, current: str | None) -> None:
         if self.dry_run:
             return
-        ticks, since = self._unhealthy_ticks, self._idle_hold_since
+        ticks = self._unhealthy_ticks
+        idle, network = self._idle_hold_since, self._network_hold_since
         now = self.clock()
+        counting = bool(ticks) or idle is not None or network is not None
 
         def store(state: dict) -> None:
-            if current is not None and (ticks or since is not None):
+            if current is not None and counting:
                 state["unhealthyTicks"] = ticks
-                state["idleHoldSince"] = since
+                state["idleHoldSince"] = idle
+                state["networkHoldSince"] = network
                 state["healthAccount"] = current
                 state["healthTickAt"] = now
             else:
                 for key in (
-                    "unhealthyTicks", "idleHoldSince", "healthAccount",
-                    "healthTickAt",
+                    "unhealthyTicks", "idleHoldSince", "networkHoldSince",
+                    "healthAccount", "healthTickAt",
                 ):
                     state.pop(key, None)
 
         stored = self._read_state()
-        if not (ticks or since is not None) and "healthAccount" not in stored:
+        if not counting and "healthAccount" not in stored:
             return
         self._mutate_state(store)
 
@@ -4449,11 +4455,18 @@ class AutoSwitchEngine:
         self._last_probe_num = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        # A start ahead of the clock was set by a clock since set back: that
+        # hold starts over.
         if (
             self._idle_hold_since is not None
             and self._idle_hold_since > self.clock() + CLOCK_SLACK_S
         ):
-            self._idle_hold_since = None  # a clock set back since: the hold starts over
+            self._idle_hold_since = None
+        if (
+            self._network_hold_since is not None
+            and self._network_hold_since > self.clock() + CLOCK_SLACK_S
+        ):
+            self._network_hold_since = None
         if self._overload_backoff:
             # Further ahead than a bar runs: written before the clock was set back.
             latest = self.clock() + OVERLOAD_BACKOFF_S + CLOCK_SLACK_S
@@ -4927,6 +4940,7 @@ class AutoSwitchEngine:
         if self.switcher.is_account_disabled(current):
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "disabled-active"
@@ -4935,6 +4949,7 @@ class AutoSwitchEngine:
             # honouring what it reports right now, whatever it says.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "overloaded"
@@ -4949,6 +4964,7 @@ class AutoSwitchEngine:
             # cooldown and freshness sets, so it leaves now.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "weekly-capped"
@@ -4975,6 +4991,7 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_hold_since = None
             self._network_outage_logged = False
             if settings.strategy == "dynamic":
                 trigger = _classify_dynamic_trigger(active_headroom, self._active_wall)
@@ -5058,25 +5075,28 @@ class AutoSwitchEngine:
                     "resuming unhealthy counting (dead refresh token?)",
                     IDLE_HOLD_MAX_S / 60,
                 )
-            elif (
-                active_entry is not None
-                and active_entry.sentinel is None  # a sentinel is the account's own state
-                and active_entry.last_error == "network"
-            ):
-                # No server answered, so that says nothing about this account:
-                # the count pauses. The cap runs from the first such failure,
-                # whatever fails in between; past it this one counts as usual.
-                now = self.clock()
-                if self._idle_hold_since is None:
-                    self._idle_hold_since = now
-                if now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
-                    self._emit(
-                        NoSwitchEvent(
-                            reason="active-usage-unknown",
-                            detail="the network cannot be reached; holding until it returns",
+            else:
+                self._idle_hold_since = None
+                if (
+                    active_entry is not None
+                    and active_entry.sentinel is None  # a sentinel is the account's own state
+                    and active_entry.last_error == "network"
+                ):
+                    # No server answered, so that says nothing about this
+                    # account: the count pauses. The cap runs from the first such
+                    # failure to the next healthy reading, whatever fails in
+                    # between; past it this one counts as usual.
+                    now = self.clock()
+                    if self._network_hold_since is None:
+                        self._network_hold_since = now
+                    if now - self._network_hold_since <= IDLE_HOLD_MAX_S:
+                        self._emit(
+                            NoSwitchEvent(
+                                reason="active-usage-unknown",
+                                detail="the network cannot be reached; holding until it returns",
+                            )
                         )
-                    )
-                    return TickOutcome.NO_ACTION
+                        return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(
@@ -8721,7 +8741,7 @@ class AutoSwitchEngine:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
 
         Takes the min over every row the planner could fetch, plus the
-        active account unconditionally: a candidate's reset-driven wake
+        active account's plan: a candidate's reset-driven wake
         (``plan_after_fetch`` pins its ``next_poll_at`` to its own reset)
         must cut the sleep too, or a reset that makes a candidate
         immediately due waits for the active row's cadence instead.
@@ -8736,8 +8756,6 @@ class AutoSwitchEngine:
           quarantined`` mirrors the candidate list ``_collect_scheduled_usage``
           builds — a disabled slot or one in the engine's own quarantine
           ledger is never planned or fetched regardless of its stored state;
-        - a row held for another machine's reading: ``reserve()`` refuses it,
-          the active's included, until the hold ends;
         - at the store: ``due_candidates`` additionally skips a row that is
           ``sentinel``, in backoff, a dead token (e.g. quarantined by
           ``authDeadStrikes``), or already at its hourly attempt cap
@@ -8745,14 +8763,17 @@ class AutoSwitchEngine:
           even though it passed the structural test — same reason, a
           different mechanism recording it.
 
-        The active row is exempt from the store-level test (it always votes
-        when eligible at all), matching every other call site that reads its
-        usage unconditionally; a sentinelled OR backed-off active (e.g. an
-        hour-scale post-429 backoff, where ``last_good`` stays decision-
-        trusted so the tick reads healthy) can still pin a sleep at a past
-        deadline for as long as that state lasts — bounded only by the
-        backoff's own expiry, not by anything in this function or in
-        ``tick()``.
+        A row held for another machine's reading votes no earlier than the end
+        of its hold, which bars its fetch until then, the active's included.
+
+        The active row is exempt from the store-level test (its plan always
+        counts, and a row with no plan casts no vote), matching every other
+        call site that reads its usage unconditionally; a sentinelled OR
+        backed-off active (e.g. an hour-scale post-429 backoff, where
+        ``last_good`` stays decision-trusted so the tick reads healthy) can
+        still pin a sleep at a past deadline for as long as that state lasts,
+        bounded only by the backoff's own expiry, not by anything in this
+        function or in ``tick()``.
 
         The planner tightens the active row to URGENT_INTERVAL_S while it
         burns toward the threshold, but the loop always slept
@@ -8795,11 +8816,10 @@ class AutoSwitchEngine:
             votable.add(current)
             entries = self.switcher.usage_entries_by_account(fetch=set())
             due_ats = [
-                entry.next_poll_at
+                max(entry.next_poll_at, entry.held_until or 0.0)
                 for num, entry in entries.items()
                 if entry.next_poll_at is not None
                 and num in votable
-                and not entry.held(now)  # no fetch is admitted before the hold ends
                 and (
                     num == current
                     or not (

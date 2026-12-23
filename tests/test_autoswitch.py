@@ -1808,14 +1808,12 @@ class TestIdleHold:
 
     def test_plain_fetch_failure_still_counts_unhealthy(self, harness):
         # A None (network failure / dead creds) is NOT the idle sentinel:
-        # unhealthy counting applies, and the hold's clock keeps its start.
+        # unhealthy counting and the hold clock reset both apply.
         harness.tick_with_usage(self._HELD)
-        start = harness.clock.now
-        harness.clock.advance(60)
         unknown = {"1": None, "2": _usage(10), "3": _usage(20)}
         assert harness.tick_with_usage(unknown) is TickOutcome.NO_ACTION
         assert harness.engine._unhealthy_ticks == 1
-        assert harness.engine._idle_hold_since == start
+        assert harness.engine._idle_hold_since is None
 
     @staticmethod
     def _expired_entries(last_error, backoff_until=None):
@@ -26888,7 +26886,8 @@ class TestANetworkOutageIsNoVerdictOnTheActive:
             assert harness.engine._unhealthy_ticks == (turn + 1) // 2
             harness.clock.advance(360)
 
-    def test_another_failure_does_not_start_the_hold_over(self, harness):
+    @pytest.mark.parametrize("between", ["timeout", "http-429"])
+    def test_another_failure_does_not_start_the_hold_over(self, harness, between):
         start = harness.clock.now
 
         def tick(error):
@@ -26896,7 +26895,7 @@ class TestANetworkOutageIsNoVerdictOnTheActive:
 
         tick("network")
         harness.clock.advance(IDLE_HOLD_MAX_S / 2)
-        tick("timeout")
+        tick(between)
         harness.clock.advance(IDLE_HOLD_MAX_S / 2)
         assert tick("network") is TickOutcome.NO_ACTION   # the last held one
         assert harness.engine._unhealthy_ticks == 1
@@ -26904,6 +26903,49 @@ class TestANetworkOutageIsNoVerdictOnTheActive:
         assert harness.clock.now - start > IDLE_HOLD_MAX_S
         assert tick("network") is TickOutcome.NO_ACTION
         assert tick("network") is TickOutcome.SWITCHED
+
+    _EXPIRED = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+
+    @pytest.mark.parametrize("why", ["weekly-capped", "disabled-active"])
+    def test_a_forced_leave_ends_the_outage_hold(self, harness, why):
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        assert harness.engine._network_hold_since is not None, "PREMISE"
+        if why == "weekly-capped":
+            harness.switcher.set_account_weekly_cap("1", 60)
+        else:
+            harness.switcher.set_account_disabled("1", True)
+        week = _usage7(10.0, 70.0, _iso_at(harness.clock.now + 5 * 86400))
+        harness.tick_with_usage({"1": week, "2": _usage(10), "3": _usage(20)})
+        assert [e.trigger for e in harness.events if isinstance(e, SwitchEvent)] == [why]
+        assert harness.engine._network_hold_since is None
+        assert "networkHoldSince" not in harness.state()
+
+    def test_an_outage_does_not_use_up_a_later_idle_hold(self, harness):
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        for _ in range(3):
+            assert harness.tick_with_usage(self._EXPIRED) is TickOutcome.NO_ACTION
+            assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(360)
+
+    def test_an_idle_hold_does_not_use_up_a_later_outage_hold(self, harness):
+        harness.tick_with_usage(self._EXPIRED)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_entries(self._entries(harness, last_error="network"))
+        assert harness.engine._unhealthy_ticks == 0
+
+    def test_the_hold_start_is_kept_across_engines_until_a_healthy_reading(self, harness):
+        def outage_tick():
+            harness.tick_with_entries(self._entries(harness, last_error="network"))
+            return harness.engine._unhealthy_ticks
+
+        outage_tick()
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.engine = harness._make_engine()
+        assert outage_tick() == 1
+        harness.tick_with_usage({"1": _usage(10), "2": _usage(10), "3": _usage(20)})
+        assert "networkHoldSince" not in harness.state()
+        assert outage_tick() == 0
 
     @pytest.mark.parametrize("own", [
         {"last_error": "timeout"},
@@ -26950,6 +26992,20 @@ class TestAStateStampFromAClockSetBack:
         harness.tick_with_usage(held)
         harness.clock.advance(IDLE_HOLD_MAX_S + 1)
         harness.tick_with_usage(held)
+        assert harness.engine._unhealthy_ticks == 1
+
+    def test_the_outage_hold_starts_over(self, harness):
+        down = TestANetworkOutageIsNoVerdictOnTheActive._entries
+
+        def outage_tick():
+            harness.tick_with_entries(down(harness, last_error="network"))
+
+        harness.clock.advance(self.AHEAD_S)
+        outage_tick()
+        harness.clock.advance(-self.AHEAD_S)
+        outage_tick()
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        outage_tick()
         assert harness.engine._unhealthy_ticks == 1
 
 
@@ -27019,3 +27075,17 @@ class TestAHeldRowWakesNobody:
         assert entry.held(harness.clock.now) and entry.next_poll_at < harness.clock.now, "PREMISE"
         delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
         assert 0.9 * 360 <= delay <= 1.1 * 360
+
+    @pytest.mark.parametrize("num, email", [
+        ("1", "a@example.com"), ("2", "b@example.com"),
+    ], ids=["active", "peer"])
+    def test_a_hold_that_ends_inside_the_interval_wakes_then(self, harness, num, email):
+        harness.engine.settings = replace(harness.engine.settings, interval_seconds=360.0)
+        store = harness.switcher._usage_store
+        identity = {num: (email, "")}
+        store.record({num: FetchRecord(usage=_usage(10.0))}, identity,
+                     plans={num: (harness.clock.now + 60, 60.0)})
+        store.adopt({num: (_usage(10.0), 0.0)}, identity, hold_s=2000)
+        harness.clock.advance(1800)
+        assert store.entries(identity)[num].held(harness.clock.now), "PREMISE"
+        assert harness.engine._next_delay(TickOutcome.NO_ACTION) == 200
