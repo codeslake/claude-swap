@@ -10216,53 +10216,6 @@ class TestWarmthAndAlternation:
         h.switcher.switch_to("3", force=True, manual_source="cli")  # a rewrite, not that
         assert log.read_text().count("no switch: already-active (manual: cli)") == 1
 
-    def test_a_probe_admitted_only_by_the_models_dropped_fallback_pass_is_named_probe(
-        self, temp_home
-    ):
-        """`_rank_candidates`'s model-gated primary pass and its `models=()`
-        fallback pass each return their OWN probe pick (`_rank_candidates_pass`'s
-        5th tuple field) — `self._last_probe_num` must be whichever pass's
-        `ordered` the caller actually goes on to use, not always the
-        primary's. Both accounts here are blocked on their Fable window
-        (95%, over the 90 threshold), so the primary pass admits nothing at
-        all and `ordered` is empty; only the fallback, dropping the model
-        set, sees #2's real 5h/7d headroom and its never-reported weekly
-        reset, and probes it. Setting `self._last_probe_num` to the
-        PRIMARY pass's pick (`None`, since it admitted nothing) instead of
-        the fallback's would leave the switch that follows named with the
-        tick's raw trigger ("dynamic") rather than "probe" — recording NO
-        cooldown for the account, so the very next tick probes it again."""
-        h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
-        h.seed(1, "a@example.invalid")
-        h.seed(2, "b@example.invalid")
-        h.make_live("a@example.invalid", 1)
-
-        active = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {
-                "pct": 10.0, "resets_at": _iso_at(h.clock.now + 100 * 3600),
-            },
-            "scoped": [{"name": "Fable", "pct": 95.0}],
-        }
-        probe_candidate = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {"pct": 10.0},  # never-reported weekly reset
-            "scoped": [{"name": "Fable", "pct": 95.0}],
-        }
-        outcome = h.tick_with_usage({"1": active, "2": probe_candidate})
-        assert outcome is TickOutcome.SWITCHED, f"got {outcome}"
-        assert h.active_number() == 2
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe", (
-            f"got {sw.trigger!r} — a switch admitted only by the fallback "
-            "pass's probe pick must still be named \"probe\""
-        )
-        cooldown = h.state().get("probeCooldown", {})
-        assert cooldown.get("2") is not None and cooldown["2"] > h.clock.now, (
-            f"got {cooldown!r} — a probe switch must record a cooldown for "
-            "the account it landed on, same as any other probe"
-        )
-
 
 class TestConsumeFirstStrategy:
     def _harness(self, temp_home: Path) -> EngineHarness:
@@ -24800,9 +24753,37 @@ class TestThePrimaryIsSpentToItsWall:
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
         return fleet
 
+    @pytest.mark.parametrize("fable", [(92.0, 95.0), (95.0, 95.0)], ids=["active-roomier", "level"])
+    def test_a_healthy_dynamic_active_is_not_probed_away_from(self, temp_home, fable):
+        """The model window walls both and 2 has no known 7d reset. 1 is healthy on
+        its 5h and 7d: nothing moves it to measure 2's reset."""
+        h = _xw_harness(temp_home, model="Fable", threshold=90.0)
+        usage = {
+            "1": {**_xw(h, 10.0, 10.0, 4 * _D), "scoped": [{"name": "Fable", "pct": fable[0]}]},
+            "2": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0},
+                  "scoped": [{"name": "Fable", "pct": fable[1]}]},
+            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
+            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert _xw_hold(h).reason == "below-threshold"
+
+    def test_a_probe_pick_an_earlier_tick_left_does_not_name_a_dynamic_move(self, temp_home):
+        h = _xw_harness(temp_home)
+        h.engine._last_probe_num = "2"
+        usage = {
+            "1": _xw(h, 99.0, 10.0, 4 * _D),
+            "2": _xw(h, 10.0, 10.0, 2 * _D),
+            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
+            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+
     def test_a_probe_that_cannot_be_landed_on_holds_the_primary(self, temp_home):
-        """A `--model` window walls both accounts with room and 2 has no known 7d reset, so it is
-        probed from the primary's hold. It cannot be landed on: the healthy primary holds."""
+        """A `--model` window walls both accounts with room and 2 has no known 7d reset.
+        It cannot be landed on: the healthy primary holds."""
         h = _xw_harness(temp_home, model="Fable", threshold=90.0)
         fable = {"scoped": [{"name": "Fable", "pct": 95.0}]}
         usage = {
@@ -24815,7 +24796,7 @@ class TestThePrimaryIsSpentToItsWall:
             assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "1 probe account(s) could not be landed on; #1: " in _xw_hold(h).detail
+        assert "; #1: " in _xw_hold(h).detail
 
     def test_a_partner_at_97_leaves_for_the_primary_at_98_and_it_holds_there(self, temp_home):
         h = _xw_harness(temp_home, switch_cost_pct=0.0)  # the knob has its own tests

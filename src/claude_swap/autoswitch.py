@@ -3925,6 +3925,7 @@ class AutoSwitchEngine:
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
         self._blackout = False
+        self._last_probe_num = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         self._settle_wait_until = None
@@ -4981,82 +4982,50 @@ class AutoSwitchEngine:
                 # same reason).
                 dynamic_ordered = escapees
             elif not alternation_admissible or not rotation_due:
-                # UNKNOWN-RESET PROBE, ONE LAST CHECK BEFORE GIVING UP: this
-                # arm's own warm/cold tiers have no notion of an unmeasured
-                # weekly reset at all, so a fleet-
-                # wide model wall (`_model_window_binds_everywhere`) that
-                # leaves a never-reported-reset candidate with real
-                # unmodeled headroom would otherwise dwell here forever,
-                # the same defect #325's own `_rank_candidates_pass` probe
-                # exists to close for `consume-first`. NOT gated on
-                # `model_window_dropped` (this arm's own retry flag): that
-                # only fires when BOTH tiers come back empty, but
-                # `_rank_dynamic_candidates` still places a barely-open
-                # model-walled candidate in `cold_ordered` with near-zero
-                # headroom, so the retry never runs and `model_window_
-                # dropped` stays False even though the model window binds
-                # everywhere -- the predicate is asked directly instead.
-                probe_target = (
-                    select_probe_target(
-                        usage, oauth_candidates, (), usage.get(current),
-                        _numeric_probe_cooldown(state.get("probeCooldown")), now,
-                        settings.threshold, settings.weekly_threshold, thresholds,
-                    )
-                    if self._axis
-                    and _model_window_binds_everywhere(
-                        usage, self._axis, settings.threshold,
-                        settings.weekly_threshold, thresholds,
-                    )
-                    else None
+                # One label per story: a warm partner not yet
+                # dwelt on, or a cold one below the floor.
+                # `partner is not None` (a perishing candidate, or
+                # a cold one the floor alone already admits) reads
+                # the same as a warm partner here -- held by dwell, not by
+                # the floor -- or `below-floor` would blame a bar that
+                # already admitted it. Nothing can clear
+                # `_clears_the_landing_floor` while `partner is None`
+                # (no giveback ceiling lets a floor-clearing
+                # candidate fall through here as `cold`),
+                # so `below-floor` alone covers every cold candidate left
+                # in this branch.
+                #
+                # In step mode a tick the step does not yet call for
+                # returns no partner at all, so the chain above would blame the
+                # floor for what the step holds: `below-threshold`, the
+                # watcher's quiet label for a hold by design.
+                step_holds = (
+                    settings.alternation_chunk_pct > 0 and not rotation_due
+                    and not spend_first
                 )
-                if probe_target is not None:
-                    self._last_probe_num = probe_target
-                    dynamic_ordered = [probe_target]
+                if spend_first or warm_ordered or partner is not None or step_holds:
+                    reason = "below-threshold"
+                elif cold_ordered:
+                    reason = "below-floor"
                 else:
-                    # One label per story: a warm partner not yet
-                    # dwelt on, or a cold one below the floor.
-                    # `partner is not None` (a perishing candidate, or
-                    # a cold one the floor alone already admits) reads
-                    # the same as a warm partner here -- held by dwell, not by
-                    # the floor -- or `below-floor` would blame a bar that
-                    # already admitted it. Nothing can clear
-                    # `_clears_the_landing_floor` while `partner is None`
-                    # (no giveback ceiling lets a floor-clearing
-                    # candidate fall through here as `cold`),
-                    # so `below-floor` alone covers every cold candidate left
-                    # in this branch.
-                    #
-                    # In step mode a tick the step does not yet call for
-                    # returns no partner at all, so the chain above would blame the
-                    # floor for what the step holds: `below-threshold`, the
-                    # watcher's quiet label for a hold by design.
-                    step_holds = (
-                        settings.alternation_chunk_pct > 0 and not rotation_due
-                        and not spend_first
+                    reason = "below-threshold"
+                # The active is healthy (not about to wall) here on
+                # EITHER side of `settings.threshold` -- no `< threshold`
+                # comparison, which can print a false "95% < 90%".
+                healthy = (
+                    f"active account is healthy ({pct_label(active_headroom)}"
+                    "% headroom, not about to wall)"
+                )
+                # The hold says the plan (`_plan_note`) after the cause that holds.
+                detail = healthy + (
+                    "; the alternation step is not reached" if step_holds else ""
+                )
+                if spend_first or not expiring:
+                    detail += "; " + _plan_note(
+                        _burn_rate(burn_record, now), walk, now, self._bars
                     )
-                    if spend_first or warm_ordered or partner is not None or step_holds:
-                        reason = "below-threshold"
-                    elif cold_ordered:
-                        reason = "below-floor"
-                    else:
-                        reason = "below-threshold"
-                    # The active is healthy (not about to wall) here on
-                    # EITHER side of `settings.threshold` -- no `< threshold`
-                    # comparison, which can print a false "95% < 90%".
-                    healthy = (
-                        f"active account is healthy ({pct_label(active_headroom)}"
-                        "% headroom, not about to wall)"
-                    )
-                    # The hold says the plan (`_plan_note`) after the cause that holds.
-                    detail = healthy + (
-                        "; the alternation step is not reached" if step_holds else ""
-                    )
-                    if spend_first or not expiring:
-                        detail += "; " + _plan_note(
-                            _burn_rate(burn_record, now), walk, now, self._bars
-                        )
-                    self._emit(NoSwitchEvent(reason=reason, detail=detail))
-                    return TickOutcome.NO_ACTION
+                self._emit(NoSwitchEvent(reason=reason, detail=detail))
+                return TickOutcome.NO_ACTION
             else:
                 if self._in_cooldown(state):
                     self._emit(NoSwitchEvent(reason="cooldown"))
@@ -5861,22 +5830,17 @@ class AutoSwitchEngine:
                     )
                 continue
 
-        if logged_trigger or spend_first:
-            # A discretionary pull, or the primary's unknown-reset probe, never blocks or
-            # fails a healthy active.
+        if logged_trigger:
+            # A discretionary pull never blocks or fails a healthy active.
             self._emit(
                 NoSwitchEvent(
                     reason="below-threshold",
                     detail=(
                         f"active account is healthy ({pct_label(active_headroom)}% headroom, "
                         f"not about to wall); {len(ordered)} "
-                        f"{'expiring' if logged_trigger else 'probe'} account(s) "
+                        "expiring account(s) "
                         "could not be landed on"
                         + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
-                        + (
-                            "; " + _plan_note(_burn_rate(burn_record, now), walk, now, self._bars)
-                            if spend_first else ""
-                        )
                     ),
                 )
             )
