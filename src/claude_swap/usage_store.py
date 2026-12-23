@@ -81,6 +81,9 @@ WALL_LIFT_PCT = 95.0
 # How long `UsageStore.mark_refused` keeps an account out of the engine's
 # landing pick (the span, and the reason, of autoswitch's `OVERLOAD_BACKOFF_S`).
 REFUSAL_BAR_S = 900.0
+# A stored time further ahead of the clock than this was written by a clock that has
+# been set back since (`_without_future_stamps`).
+CLOCK_SLACK_S = 60.0
 
 
 def _live_claim(
@@ -1270,7 +1273,13 @@ class UsageStore:
         if not isinstance(raw, dict) or raw.get("schemaVersion") != SCHEMA_VERSION:
             return {}  # legacy snapshot or future schema: start empty
         rows = raw.get("accounts")
-        return rows if isinstance(rows, dict) else {}
+        if not isinstance(rows, dict):
+            return {}
+        now = self.clock()
+        return {
+            num: _without_future_stamps(row, now) if isinstance(row, dict) else row
+            for num, row in rows.items()
+        }
 
     def _write_rows(self, rows: dict[str, dict]) -> None:
         atomic_write_json(
@@ -2254,6 +2263,31 @@ class UsageStore:
 
 def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
+
+
+def _without_future_stamps(row: dict, now: float) -> dict:
+    """``row`` with what a clock ahead of ``now`` wrote taken as not there: such a
+    reading would stay fresh, its plan not due and its bars up until the clock is
+    there again. Its times become 0, not absent: a row with no ``fetchedAt`` gets no
+    doubt on a strike (``_strike_is_suspected_race``)."""
+    ahead = now + CLOCK_SLACK_S
+
+    def future(key: str) -> bool:
+        return (_num_or_none(row.get(key)) or 0.0) > ahead
+
+    late = {k: 0.0 for k in ("fetchedAt", "lastAttemptAt") if future(k)}
+    gone: list[str] = []
+    if late:
+        gone += ("nextPollAt", "backoffUntil", "claimUntil", "heldUntil", "last429At")
+    if future("last429At"):
+        gone += ("last429At", "backoffUntil")
+    if future("walledAt"):
+        gone += ("walledAt", "walledUntil")
+    if (_num_or_none(row.get("refusedUntil")) or 0.0) > ahead + REFUSAL_BAR_S:
+        gone.append("refusedUntil")
+    if not gone:
+        return row
+    return {**{k: v for k, v in row.items() if k not in gone}, **late}
 
 
 def _pruned_attempts(row: dict, now: float) -> list[float]:

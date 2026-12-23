@@ -610,7 +610,7 @@ def rank_switch_candidates(
     ):
         models = ()  # as the tick's `_axis`
         model_headroom = _headroom_by_account(usage, ())
-    by_hand = _newest_switch(state) == (active_number, "manual")
+    by_hand = _newest_switch(state, now) == (active_number, "manual")
 
     def _walk(values: dict, headroom: dict) -> list:
         return dynamic_expiring_walk(

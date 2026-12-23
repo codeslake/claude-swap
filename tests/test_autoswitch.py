@@ -26850,3 +26850,32 @@ class TestANetworkOutageIsNoVerdictOnTheActive:
         for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
             assert harness.tick_with_entries(self._entries(harness, **own)) is expected
             harness.clock.advance(60)
+
+
+class TestAStateStampFromAClockSetBack:
+    """The engine's own times, written while the clock ran 6 h ahead."""
+
+    AHEAD_S = 6 * 3600.0
+
+    def test_the_cooldown_is_not_held(self, harness):
+        state = {"lastSwitchAt": harness.clock.now + self.AHEAD_S}
+        assert not harness.engine._in_cooldown(state)
+        assert harness.engine._in_cooldown({"lastSwitchAt": harness.clock.now + 30})
+
+    def test_it_hides_no_hand_switch(self, tmp_path):
+        now = time.time()
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "lastSwitchAt": now + self.AHEAD_S, "lastSwitchTo": "2", "leftTrigger": "proactive",
+            "lastManualSwitchAt": now - 60, "lastManualSwitchTo": "1",
+        }))
+        assert last_engine_switch(tmp_path) == ("1", "manual")
+
+    def test_the_idle_hold_starts_over(self, harness):
+        held = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+        harness.clock.advance(self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(-self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_usage(held)
+        assert harness.engine._unhealthy_ticks == 1

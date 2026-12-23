@@ -94,6 +94,7 @@ from claude_swap.switcher import (
     LoginWrites,
 )
 from claude_swap.usage_store import (
+    CLOCK_SLACK_S,
     STALE_OK_S,
     WALL_FALLBACK_S,
     UsageEntry,
@@ -1598,11 +1599,12 @@ def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     cswap-pin's session-affinity keep reads it and yields its keep to
     ``expiring-window`` and ``manual``. A missing or malformed field drops that
     entry; ``None`` when neither is left. No lock: the writers are atomic."""
-    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME))
+    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME), time.time())
 
 
-def _newest_switch(state: Mapping) -> tuple[str, str] | None:
-    """``last_engine_switch`` on an already read state file."""
+def _newest_switch(state: Mapping, now: float) -> tuple[str, str] | None:
+    """``last_engine_switch`` on an already read state file. A stamp ahead of
+    ``now`` (a clock set back since) would hide every later switch."""
     engine_trigger = state.get("lastSwitchTrigger") or state.get("leftTrigger")
     limit_trigger = state.get("lastLimitSwitchTrigger") or "at-limit"
     entries = []
@@ -1614,6 +1616,7 @@ def _newest_switch(state: Mapping) -> tuple[str, str] | None:
         when, slot = state.get(at), state.get(to)
         if (
             isinstance(when, (int, float))
+            and when <= now + CLOCK_SLACK_S
             and isinstance(slot, (str, int))
             and isinstance(trigger, str)
         ):
@@ -4446,6 +4449,11 @@ class AutoSwitchEngine:
         self._last_probe_num = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        if (
+            self._idle_hold_since is not None
+            and self._idle_hold_since > self.clock() + CLOCK_SLACK_S
+        ):
+            self._idle_hold_since = None  # a clock set back since: the hold starts over
         self._settle_wait_until = None
         # A demoted engine is ``dry_run`` too. Covers the whole tick on this
         # thread, the collector's passes included.
@@ -4670,7 +4678,8 @@ class AutoSwitchEngine:
         # The burn the walk reads: the saved record, until a live tick has added this
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
-        by_hand = _newest_switch(state) == (current, "manual")
+        # Only a hand record can say "manual", and the tick's clock is read for no other.
+        by_hand = "lastManualSwitchAt" in state and _newest_switch(state, self.clock()) == (current, "manual")
 
         def _walk_on(entries, usage, peers, now, models):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
@@ -8148,7 +8157,8 @@ class AutoSwitchEngine:
         last = state.get("lastSwitchAt")
         if not isinstance(last, (int, float)):
             return False
-        return (self.clock() - last) < self.settings.cooldown_seconds
+        # A stamp ahead of the clock was written by a clock that has been set back.
+        return -CLOCK_SLACK_S <= self.clock() - last < self.settings.cooldown_seconds
 
     def _track_burn(
         self,
