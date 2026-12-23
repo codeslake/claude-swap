@@ -5825,9 +5825,15 @@ class AutoSwitchEngine:
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
             }
+            oauth_candidates = _after_refetch(oauth_candidates, usage)
+            if settings.strategy == "dynamic":
+                # The fresh read can end a blackout or start one. `_active_wall`
+                # stays: the locked recheck asks the cooldown on the gate's wall.
+                healthy_peers, self._blackout, *_ = _plan_on(
+                    entries, usage, oauth_candidates, self.clock()
+                )
             headroom = _headroom_by_account(usage, self._axis)
             active_headroom = headroom.get(current)
-            oauth_candidates = _after_refetch(oauth_candidates, usage)
 
         # The engine's own state, not a fresh read: two-phase commit re-ranks
         # on later usage but the same tick's cooldown record, so a probe

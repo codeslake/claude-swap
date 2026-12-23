@@ -25664,6 +25664,29 @@ class TestThePrimaryInAFleetWideModelBlackout:
         assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "active-stale")
 
+    def test_the_read_before_a_stale_move_can_end_the_blackout(self, temp_home):
+        """2 resets first. The read made to leave the blind 1 shows room on the
+        model on 3, so the move lands there and the next tick stays."""
+        h = _xw_harness(temp_home, model="Fable", unhealthy_ticks=1)
+        usage = self._fleet(h)
+        stale = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        stale["1"] = TestActiveStaleLanding._blind(usage["1"], h.clock.now)
+        room = _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=10.0)
+        fresh = {**stale, "3": _entry_for(room, h.clock.now)}
+
+        def read(fetch=None, **kw):
+            # Only the landing's own read asks for peers without the active.
+            return fresh if fetch and "1" not in fetch and "scheduled" not in kw else stale
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "active-stale")
+        h.clock.advance(360)
+        now = {**usage, "3": room}
+        entries = {n: _entry_for(v, h.clock.now) for n, v in now.items()}
+        assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+
     @pytest.mark.parametrize("read_since", [False, True])
     def test_the_account_left_blind_is_no_primary_until_it_is_read(
         self, temp_home, read_since
