@@ -5235,6 +5235,50 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    @pytest.mark.parametrize(
+        ("latch", "first"), [({"drain": {}}, "2"), ({}, "3")], ids=["drain", "no-key"]
+    )
+    async def test_candidates_lead_with_the_primary_behind_a_draining_active(
+        self, tmp_path, fake_engine, latch, first
+    ):
+        """1 is at 97.5% of its 7d and drains, so 2, the next to reset, goes ahead of
+        3, which has the most room. Without the ``drain`` key nothing drains."""
+        now = time.time()
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": "dynamic"},
+        }))
+        burn = {
+            "since": now - 3 * 3600, "at": now, "levels": {}, "rises": [[now, 18.0]],
+        }
+        (tmp_path / "autoswitch_state.json").write_text(
+            json.dumps({"schemaVersion": 1, "burn": burn, **latch})
+        )
+
+        def week(pct: float, days: int) -> UsageEntry:
+            usage = {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": pct, "resets_at": _iso_in(days * 86400)},
+            }
+            return UsageEntry(last_good=usage, fetched_at=now, age_s=0.0)
+
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=week(97.5, 2)),
+                make_account(2, entry=week(40.0, 5)),
+                make_account(3, entry=week(10.0, 6)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            shown = sorted("23", key=lambda n: plain.index(f"user{n}@example.com"))
+            assert shown[0] == first, plain
+
     async def test_candidates_rank_by_policy_headroom_under_a_weekly_line(
         self, tmp_path, fake_engine
     ):

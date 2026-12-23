@@ -4778,15 +4778,15 @@ class AutoSwitchEngine:
         if settings.strategy == "dynamic" and _pin_holds_conversations(self.switcher.backup_dir):
             taken_back = _drain_latch(state.get("drain"))
 
-        def _walk_on(entries, usage, peers, now, models):
+        def _walk_on(entries, usage, peers, now, models, latch):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
                 current, peers, usage, _headroom_by_account(usage, models),
                 self._bars, policies, entries, last_active_at, settings, now,
-                _burn_rate(burn_record, now), by_hand, taken_back,
+                _burn_rate(burn_record, now), by_hand, latch,
             )
 
-        def _plan_on(entries, usage, oauth_candidates, now):
+        def _plan_on(entries, usage, oauth_candidates, now, latch):
             """(healthy_peers, blackout, walk, wall): the peers a healthy active's own
             moves may name (`_healthy_peers`: a rotation, an expiring window or the
             walled escape does not return to the account left under `active-stale`
@@ -4811,7 +4811,8 @@ class AutoSwitchEngine:
                     self._models, self._bars,
                 )
                 walk = _walk_on(
-                    entries, usage, healthy_peers, now, () if blackout else self._models
+                    entries, usage, healthy_peers, now,
+                    () if blackout else self._models, latch,
                 )
             wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
             return healthy_peers, blackout, walk, wall
@@ -4830,8 +4831,10 @@ class AutoSwitchEngine:
             ),
             weekly_cap=active_cap,
             overloaded=is_overloaded,
+            # On a copy of the latch: what this first read takes back is not kept.
             departure_wall=lambda entries, usage, now: _plan_on(
-                entries, usage, _peers_on(usage)[3], now
+                entries, usage, _peers_on(usage)[3], now,
+                None if taken_back is None else dict(taken_back),
             )[3],
         )
         # The collect pass above can itself settle a login restore
@@ -4866,11 +4869,12 @@ class AutoSwitchEngine:
         if now is not None and not self.dry_run:
             burn_record = self._track_burn(burn_record, usage, entries, now)
         healthy_peers, self._blackout, walk, self._active_wall = _plan_on(
-            entries, usage, oauth_candidates, now
+            entries, usage, oauth_candidates, now, taken_back
         )
         expiring = [n for n, _, _ in walk]
+        # Stored here for the early returns, and again if a later walk adds to it.
+        latched = None if taken_back is None else dict(taken_back)
         if not self.dry_run:
-            # Stored once, from the walk over every peer; no later walk of the tick is.
             self._store_drain(state.get("drain"), taken_back, now)
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
         unavailable = self._unavailable_peers(usage)
@@ -5442,7 +5446,9 @@ class AutoSwitchEngine:
                 dynamic_ordered += ahead
                 peers = [n for n in healthy_peers if n not in dynamic_ordered]
                 ahead = _expiring_ahead(
-                    [n for n, _, _ in _walk_on(entries, usage, peers, now, self._axis)],
+                    [n for n, _, _ in _walk_on(
+                        entries, usage, peers, now, self._axis, taken_back,
+                    )],
                     current, walled,
                 )
         elif by_hand and healthy and not walled:
@@ -5940,7 +5946,7 @@ class AutoSwitchEngine:
                 # The fresh read can end a blackout or start one. `_active_wall`
                 # stays: the locked recheck asks the cooldown on the gate's wall.
                 healthy_peers, self._blackout, *_ = _plan_on(
-                    entries, usage, oauth_candidates, self.clock()
+                    entries, usage, oauth_candidates, self.clock(), taken_back
                 )
             headroom = _headroom_by_account(usage, self._axis)
             active_headroom = headroom.get(current)
@@ -5991,9 +5997,12 @@ class AutoSwitchEngine:
                     settings, decided_now, current=current,
                     expiring=[n for n, _, _ in _walk_on(
                         entries, rest, [n for n in healthy_peers if n in ordered],
-                        decided_now, self._axis,
+                        decided_now, self._axis, taken_back,
                     )],
                 )
+
+        if not self.dry_run and taken_back != latched:
+            self._store_drain(latched, taken_back, decided_now)
 
         if trigger == "active-stale" and not ordered:
             # Every peer spent: wait for the earliest reset as an exhausted

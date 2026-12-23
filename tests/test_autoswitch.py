@@ -25342,6 +25342,73 @@ class TestThePrimaryDrainsBeforeItsWall:
         assert _xw_switch(h).trigger == "drain"
         assert "could not store the drain latch" in caplog.text
 
+    @staticmethod
+    def _blind_fleet(h, one: float, three: float) -> dict:
+        """1 is blind at ``one``% of its 7d; 3, at ``three``%, resets in an hour. At 96.5
+        its 2.5 points are over 0.2 of the 6 the burn spends by then: a walk latches it."""
+        now = h.clock.now
+        return {
+            "1": TestActiveStaleLanding._blind(_xw(h, 10.0, one, 6 * _D), now),
+            "2": _entry_for(_xw(h, 10.0, 20.0, 5 * _D), now),
+            "3": _entry_for(_xw(h, 10.0, three, 1 * _H), now),
+            "4": _entry_for(_xw_spent(h), now),
+        }
+
+    def _blind_tick(self, h, stored: dict, fresh: dict, dry_run=False) -> list:
+        """One tick whose two collect reads give ``stored`` and every later read
+        ``fresh``; returns the accounts in each drain latch written."""
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine(dry_run=dry_run)
+        write = h.engine._mutate_state
+        latches: list = []
+
+        def recording(mutator):
+            written: dict = {}
+            mutator(written)
+            if "drain" in written:
+                latches.append(list(written["drain"]))
+            return write(mutator)
+
+        with patch.object(h.engine, "_mutate_state", recording), patch.object(
+            h.switcher, "usage_entries_by_account",
+            side_effect=[stored, stored, *[fresh] * 5],
+        ):
+            h.engine.tick()
+        return latches
+
+    @pytest.mark.parametrize(
+        ("three", "dry_run", "written"),
+        [
+            (96.5, False, [[], ["3"]]),
+            (50.0, False, [[]]),
+            (96.5, True, []),
+        ],
+        ids=["latches", "adds-nothing", "dry-run"],
+    )
+    def test_the_fresh_replan_of_a_blind_active_keeps_its_latch(
+        self, temp_home, monkeypatch, three, dry_run, written
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home, unhealthy_ticks=1)
+        latches = self._blind_tick(
+            h, self._blind_fleet(h, 70.0, 50.0), self._blind_fleet(h, 70.0, three), dry_run
+        )
+        assert _xw_switch(h).trigger == "active-stale"
+        assert latches == written
+        assert list(h.state().get("drain", {})) == (written[-1] if written else [])
+
+    def test_the_wall_asked_of_a_blind_active_latches_nothing(
+        self, temp_home, monkeypatch
+    ):
+        """At its wall a blind active is read again with its peers: 3 is past the wall
+        by then, so only the stored reading would have latched it."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._blind_tick(
+            h, self._blind_fleet(h, 99.5, 96.5), self._blind_fleet(h, 99.5, 99.5)
+        )
+        assert h.state()["drain"] == {}
+
 
 class TestTheBurnIsMeasured:
     """The fleet's burn, from the rises of the 7d readings of the last 3 h."""
