@@ -20,6 +20,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -56,7 +57,7 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError, Co
 from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
-from claude_swap.models import Platform
+from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.transfer import FORMAT_VERSION, import_accounts
 from claude_swap.switcher import (
@@ -24589,7 +24590,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         # A systemic cause is named: the hold would otherwise read as nothing worth doing.
         assert _xw_hold(h).detail == (
             "active account is healthy (68% headroom, not about to wall); "
-            "2 expiring account(s) could not be landed on"
+            "2 account(s) could not be landed on"
             + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
         )
         assert not [e for e in h.events if isinstance(e, ErrorEvent)]
@@ -25012,6 +25013,336 @@ class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
         assert h.active_number() == 1
 
 
+def _xw_pin(monkeypatch, **attrs) -> None:
+    """A cswap-pin that keeps live conversations, its session affinity on; ``attrs``
+    replace its members."""
+    pin = SimpleNamespace(**{
+        "HOLDS_CONVERSATIONS": True,
+        "session_affinity_config": lambda certdir: (3600.0, 90.0, "dynamic"),
+        **attrs,
+    })
+    monkeypatch.setitem(sys.modules, "cswap_pin.proxy", pin)
+
+
+class TestThePrimaryDrainsBeforeItsWall:
+    """With a pin that keeps each live conversation where it is, the primary hands new
+    work on 30 minutes of burn before its wall."""
+
+    @staticmethod
+    def _fleet(h, one: float, **over) -> dict:
+        """1 is the primary (soonest reset), at ``one``% of its 7d."""
+        usage = {
+            "1": _xw(h, 10.0, one, 2 * _D), "2": _xw(h, 10.0, 20.0, 6 * _D),
+            "3": _xw_spent(h), "4": _xw_spent(h),
+        }
+        usage.update(over)
+        return usage
+
+    @staticmethod
+    def _tick(h, usage, burn: float = 6.0) -> TickOutcome:
+        """One tick of an engine that has measured ``burn`` points an hour."""
+        _xw_burn(h, burn)
+        h.events.clear()
+        return _xw_tick(h, usage)
+
+    @pytest.mark.parametrize(
+        ("one", "active", "trigger"),
+        [
+            (95.9, 1, None),
+            (96.0, 2, "drain"),
+            (97.5, 2, "drain"),
+            (99.0, 2, "proactive"),
+        ],
+        ids=["31-min", "30-min", "inside-the-97-line", "at-the-wall"],
+    )
+    def test_it_drains_at_thirty_minutes_of_burn_left(
+        self, temp_home, monkeypatch, one, active, trigger
+    ):
+        """At 6 points an hour 30 minutes are 3 points: 96% of a 99% wall."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, one))
+        assert h.active_number() == active
+        if trigger:
+            assert _xw_switch(h).trigger == trigger
+            assert last_engine_switch(h.switcher.backup_dir) == ("2", trigger)
+        if trigger == "drain":  # a draining active keeps the primary's wall
+            assert next(e for e in h.events if isinstance(e, PollEvent)).switch_bar == 99.0
+
+    def test_with_no_burn_nothing_drains(self, temp_home, monkeypatch):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        assert self._tick(h, self._fleet(h, 98.0), burn=0.0) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        ("pin", "holds"),
+        [
+            (None, False),
+            ({}, False),
+            ({"HOLDS_CONVERSATIONS": False}, False),
+            ({"HOLDS_CONVERSATIONS": True}, True),
+            ({"HOLDS_CONVERSATIONS": True, "session_affinity_config": lambda d: None}, False),
+            ({"HOLDS_CONVERSATIONS": True, "session_affinity_config": lambda d: 1 / 0}, False),
+        ],
+        ids=["no-pin", "older-pin", "not-holding", "holding", "affinity-off", "raises"],
+    )
+    def test_the_pin_arms_it(self, tmp_path, monkeypatch, pin, holds):
+        from claude_swap.autoswitch import _pin_holds_conversations
+
+        asked = []
+        if pin is not None:
+            pin = SimpleNamespace(**{
+                "session_affinity_config": lambda d: asked.append(d) or (1.0, 1.0, "x"),
+                **pin,
+            })
+        monkeypatch.setitem(sys.modules, "cswap_pin.proxy", pin)
+        assert _pin_holds_conversations(tmp_path) is holds
+        assert asked == ([tmp_path / "pin-proxy"] if holds else [])
+
+    def test_a_pin_whose_import_raises_does_not_arm_it(self, tmp_path, monkeypatch):
+        from claude_swap import autoswitch
+
+        monkeypatch.setattr(autoswitch.importlib, "import_module", lambda name: 1 / 0)
+        assert autoswitch._pin_holds_conversations(tmp_path) is False
+
+    @pytest.mark.parametrize(
+        "pin",
+        [None, {"HOLDS_CONVERSATIONS": False}, {"session_affinity_config": lambda d: None}],
+        ids=["no-pin", "older-pin", "affinity-off"],
+    )
+    def test_unarmed_it_decides_as_before_and_keeps_no_latch(
+        self, temp_home, monkeypatch, pin
+    ):
+        if pin is None:
+            monkeypatch.setitem(sys.modules, "cswap_pin.proxy", None)
+        else:
+            _xw_pin(monkeypatch, **pin)
+        h = _xw_harness(temp_home)
+        assert self._tick(h, self._fleet(h, 96.0)) is TickOutcome.NO_ACTION
+        assert "drain" not in h.state()
+        _xw_state(h, drain={"2": h.clock.now + _D})  # armed once, not now
+        self._tick(h, self._fleet(h, 96.0))
+        assert h.active_number() == 1
+        assert "drain" not in h.state()
+
+    @pytest.mark.parametrize(
+        ("one", "active"), [(96.0, 1), (99.0, 2)], ids=["short-of-the-wall", "at-the-wall"]
+    )
+    def test_with_every_other_account_draining_the_active_stays(
+        self, temp_home, monkeypatch, one, active
+    ):
+        """At its wall the active has nothing to stay for: it leaves as ever."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, one, **{"2": _xw(h, 10.0, 97.0, 6 * _D)}))
+        assert h.active_number() == active
+        assert h.state()["drain"] == {}
+        if active == 2:
+            assert _xw_switch(h).trigger == "proactive"
+
+    @pytest.mark.parametrize(("three", "active"), [(84.0, 1), (82.0, 3)])
+    def test_a_draining_account_takes_nothing_over_and_adds_no_room(
+        self, temp_home, monkeypatch, three, active
+    ):
+        """2 resets first with 2.5 points, under 30 minutes and in no danger of
+        lapsing. 1's 20 and 3's room are more than the 36 that half the burn spends
+        in 12 h only from 82% on, and never counting 2's points."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, 79.0, **{
+            "1": _xw(h, 10.0, 79.0, 6 * _D),
+            "2": _xw(h, 10.0, 96.5, 10 * _H),
+            "3": _xw(h, 10.0, three, 12 * _H),
+        }))
+        assert h.active_number() == active
+        if active == 3:
+            assert _xw_switch(h).trigger == "expiring-window"
+
+    def test_taken_back_once_its_rest_could_lapse_and_then_spent(
+        self, temp_home, monkeypatch
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        one, two = h.clock.now + 6 * _D, h.clock.now + 10 * _H
+
+        def tick(seven: float, reset: float) -> TickOutcome:
+            return self._tick(h, self._fleet(h, 39.0, **{
+                "1": _xw(h, 10.0, 39.0, one - h.clock.now),
+                "2": _xw(h, 10.0, seven, reset - h.clock.now),
+            }))
+
+        assert tick(96.5, two) is TickOutcome.NO_ACTION  # 2 drains: no takeover
+        assert h.state()["drain"] == {}
+        h.clock.advance(8 * _H)  # over 0.2 of 12 points: 2.5 could lapse
+        assert tick(96.5, two) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert list(h.state()["drain"]) == ["2"]
+        h.clock.advance(600.0)
+        assert tick(98.5, two) is TickOutcome.NO_ACTION  # half a point: no second drain
+        h.clock.advance(600.0)
+        assert tick(98.5, two + 1) is TickOutcome.NO_ACTION  # a jittering reset
+        assert list(h.state()["drain"]) == ["2"]
+        h.clock.advance(3 * _H)
+        assert tick(96.5, two + 7 * _D) is TickOutcome.SWITCHED  # the next window
+        assert (h.active_number(), _xw_switch(h).trigger) == (1, "drain")
+        assert h.state()["drain"] == {}
+
+    def test_a_drained_account_returns_only_once_the_burn_has_halved(
+        self, temp_home, monkeypatch
+    ):
+        """2 drains with 3 points left, 30 minutes at 6 points an hour. At 5.67 they are
+        more than that, and 2 stays drained; at 2.9 they are over an hour, and 1's 80
+        with them could lapse by 2's reset."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        one, two = h.clock.now + 6 * _D, h.clock.now + 10 * _H
+
+        def tick(burn: float) -> TickOutcome:
+            return self._tick(h, self._fleet(h, 19.0, **{
+                "1": _xw(h, 10.0, 19.0, one - h.clock.now),
+                "2": _xw(h, 10.0, 96.0, two - h.clock.now),
+            }), burn=burn)
+
+        for burn in (6.0, 5.67):
+            assert tick(burn) is TickOutcome.NO_ACTION
+            assert h.state()["drain"] == {}
+            h.clock.advance(600.0)
+        assert tick(2.9) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize(
+        ("limit", "stays", "drains"),
+        [({"threshold": 95.0}, 91.9, 92.0), ({"weeklyCap": 90.0}, 86.9, 87.0)],
+        ids=["own-threshold", "weekly-cap"],
+    )
+    def test_the_thirty_minutes_are_counted_to_the_accounts_own_line(
+        self, temp_home, monkeypatch, limit, stays, drains
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"].update(limit)
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        assert self._tick(h, self._fleet(h, stays)) is TickOutcome.NO_ACTION
+        assert self._tick(h, self._fleet(h, drains)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "drain")
+
+    def test_a_takeover_while_the_active_drains_keeps_its_name(
+        self, temp_home, monkeypatch
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        self._tick(h, self._fleet(h, 96.5, **{
+            "1": _xw(h, 10.0, 96.5, 6 * _D), "2": _xw(h, 10.0, 60.0, 10 * _H),
+        }))
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert h.state()["drain"] == {}
+
+    def test_the_drain_behind_a_takeover_that_cannot_land_is_a_drain(
+        self, temp_home, monkeypatch
+    ):
+        """3 is due to take over but a session holds it; what is left is the drain."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        usage = self._fleet(h, 96.5, **{
+            "1": _xw(h, 10.0, 96.5, 6 * _D), "2": _xw(h, 10.0, 10.0, 6.5 * _D),
+            "3": _xw(h, 10.0, 60.0, 10 * _H),
+        })
+        with _xw_live_session(h, "3"):
+            assert self._tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "drain")
+
+    @pytest.mark.parametrize("by_hand", [True, False], ids=["by-hand", "not-by-hand"])
+    def test_an_account_switched_to_by_hand_does_not_drain(
+        self, temp_home, monkeypatch, by_hand
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        h.switcher.switch_to(
+            "3", json_output=True, manual_source="cli" if by_hand else None
+        )
+        h.clock.advance(5.0)
+        self._tick(h, {
+            "1": _xw(h, 10.0, 20.0, 6 * _D), "2": _xw(h, 10.0, 20.0, 6.5 * _D),
+            "3": _xw(h, 10.0, 97.0, 2 * _D), "4": _xw_spent(h),
+        })
+        assert h.active_number() == (3 if by_hand else 1)
+        assert h.state()["drain"] == {}
+
+    @pytest.mark.parametrize(
+        ("latch", "first"),
+        [({}, "2"), ("torn", "2"), ({"1": "torn"}, "2"), ("latched", "3"), (None, "3")],
+        ids=["armed", "torn", "torn-entry", "taken-back", "unarmed"],
+    )
+    def test_the_panel_names_the_primary_the_tick_names(
+        self, temp_home, monkeypatch, latch, first
+    ):
+        """1 is at 97.5% and drains. The rotation alone lists 3, with the most room;
+        the primary 2 goes in front of it. The panel reads the latch, never the pin."""
+        from claude_swap.tui.data import rank_switch_candidates
+
+        h = _xw_harness(temp_home)
+        usage = self._fleet(h, 97.5, **{
+            "2": _xw(h, 10.0, 40.0, 5 * _D), "3": _xw(h, 10.0, 10.0, 6 * _D),
+        })
+        _xw_burn(h, 6.0)
+        if latch == "latched":
+            latch = {"1": h.clock.now + 2 * _D}
+        if latch is not None:
+            _xw_state(h, drain=latch)
+        snap = AccountsSnapshot(
+            active_number="1", taken_at=h.clock.now,
+            accounts=tuple(
+                AccountSnapshot(
+                    number=n, email=f"acct{n}@example.invalid", org_name="", org_uuid="",
+                    is_active=n == "1", kind="oauth", switchable=True,
+                    usage=_entry_for(value, h.clock.now),
+                )
+                for n, value in usage.items()
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "cswap_pin.proxy", None)
+        ordered, _axis, trigger, _unmodeled = rank_switch_candidates(
+            snap, h.settings, h.clock.now, "1", state=h.state()
+        )
+        assert (ordered[0], trigger) == (first, "dynamic-healthy")
+        if latch is not None:
+            _xw_pin(monkeypatch)
+            self._tick(h, usage)
+            assert h.active_number() == (int(first) if first == "2" else 1)
+
+    def test_a_dry_run_drains_and_writes_nothing(self, temp_home, monkeypatch):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine(dry_run=True)
+        h.tick_with_usage(self._fleet(h, 96.0))
+        assert _xw_switch(h).trigger == "drain"
+        assert "drain" not in h.state()
+
+    def test_a_latch_that_cannot_be_written_does_not_end_the_tick(
+        self, temp_home, monkeypatch, caplog
+    ):
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 6.0)
+        h.engine = h._make_engine()
+        write = h.engine._mutate_state
+
+        def full_disk(mutator):
+            written: dict = {}
+            mutator(written)
+            if "drain" in written:
+                raise OSError("disk full")
+            return write(mutator)
+
+        with patch.object(h.engine, "_mutate_state", full_disk):
+            assert h.tick_with_usage(self._fleet(h, 96.0)) is TickOutcome.SWITCHED
+        assert _xw_switch(h).trigger == "drain"
+        assert "could not store the drain latch" in caplog.text
+
+
 class TestTheBurnIsMeasured:
     """The fleet's burn, from the rises of the 7d readings of the last 3 h."""
 
@@ -25269,6 +25600,25 @@ def test_it_names_nothing_without_a_readable_reset_and_needs_no_burn_rate():
     assert order({}) == []
     assert order({"1": {"seven_day": {"pct": 32.0}}, "2": "token expired"}) == []  # no resets
     assert order(_xw_unit(now, **{"1": (0.0, 6 * _D), "2": (0.0, 2 * _H)})) == ["2"]  # nothing spent
+
+
+@pytest.mark.parametrize(
+    ("left", "expect", "taken"), [(10 * _H, "1", False), (3 * _H, "2", True)],
+    ids=["its-rest-cannot-lapse", "its-rest-could-lapse"],
+)
+def test_an_account_not_in_use_counts_as_drained_within_an_hour(left, expect, taken):
+    """2 has 4.5 points: over 30 minutes at 6 points an hour, within an hour of them."""
+    from claude_swap.autoswitch import _expiring_walk
+
+    now = 1_000_000.0
+    usage = _xw_unit(now, **{"1": (19.0, 6 * _D), "2": (94.5, left)})
+    taken_back: dict[str, float] = {}
+    rows = _expiring_walk(
+        ["1", "2"], usage, {"1": 81.0, "2": 5.5}, {}, {}, {}, lambda n: 0.0, now,
+        6 / _H, taken_back=taken_back,
+    )
+    assert [n for n, _, _ in rows] == [expect]
+    assert list(taken_back) == (["2"] if taken else [])
 
 
 def _xw_note(usage: dict, headroom: dict, now: float, burn: float = 0.0) -> str:
@@ -26052,7 +26402,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "1 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "1 account(s) could not be landed on" in _xw_hold(h).detail
 
     def test_all_of_them_skipped_is_the_hold(self, temp_home):
         h = _xw_harness(temp_home)
@@ -26060,7 +26410,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 3 * _H)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "2 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "2 account(s) could not be landed on" in _xw_hold(h).detail
 
 
 class TestAHandSwitchStands:
