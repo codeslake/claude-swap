@@ -10258,6 +10258,16 @@ def _left_out_fleet(case):
     if case == "quarantined":
         state = {"quarantine": {"2": {"email": "user2@example.com", "reason": "identity-conflict"}}}
         return rows, state, "quarantined, its login needs a repair"
+    if case == "dead-login":
+        rows["2"] = _next_best_entry(5.0, 10.0, days=4, auth_dead_strikes=2)
+        return rows, {}, "its login is dead"
+    if case == "spend-only":
+        spend = {"pct": 10.0, "used": 1.0, "limit": 10.0, "currency": "USD"}
+        rows["2"] = UsageEntry(
+            last_good={"spend": spend}, fetched_at=time.time(), age_s=0.0,
+            refused_until=time.time() + 800,
+        )
+        return rows, {}, "barred after an API refusal"
     rows["2"] = _next_best_entry(94.0, 10.0, days=4)
     state = {
         "lastSwitchFrom": 2, "lastSwitchTo": "1", "leftTrigger": "proactive",
@@ -10266,25 +10276,49 @@ def _left_out_fleet(case):
     return rows, state, "just switched away"
 
 
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("quick_pilot")
-@pytest.mark.parametrize("case", ["refused", "quarantined", "just-left"])
-async def test_next_best_leaves_out_what_the_tick_leaves_out(tmp_path, fake_engine, case):
+async def _next_best_shown(tmp_path, rows, strategy="dynamic", state={}):
+    """The "Next best" panel as the auto screen draws it."""
     from textual.widgets import Static
 
-    rows, state, words = _left_out_fleet(case)
     (tmp_path / "settings.json").write_text(json.dumps(
-        {"schemaVersion": 1, "autoswitch": {"strategy": "dynamic"}}
+        {"schemaVersion": 1, "autoswitch": {"strategy": strategy}}
     ))
     (tmp_path / "autoswitch_state.json").write_text(json.dumps({"schemaVersion": 1, **state}))
     app = make_app(FakeSwitcher(list(_next_best_snap(rows).accounts), tmp_path))
     async with app.run_test(size=(200, 40)) as pilot:
         await push_auto(app)
         await settle(pilot)
-        shown = app.screen.query_one("#candidates", Static).render().plain
+        return app.screen.query_one("#candidates", Static).render().plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(
+    "case", ["refused", "quarantined", "just-left", "dead-login", "spend-only"]
+)
+async def test_next_best_leaves_out_what_the_tick_leaves_out(tmp_path, fake_engine, case):
+    rows, state, words = _left_out_fleet(case)
+    shown = await _next_best_shown(tmp_path, rows, state=state)
     first = shown.split("\n")[1]
     assert "user3@example.com" in first, shown
     assert words in _row_of(shown, "2"), shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(("failures", "stale"), [(0, False), (1, True)])
+async def test_next_best_calls_usage_out_of_date_only_after_a_failed_poll(
+    tmp_path, fake_engine, failures, stale
+):
+    """A refused probe just read backs off with no failure: its figures are current."""
+    rows = {
+        "1": _next_best_entry(95.0, 30.0),
+        "2": _next_best_entry(
+            10.0, 10.0, backoff_until=time.time() + 600, consecutive_failures=failures
+        ),
+    }
+    shown = await _next_best_shown(tmp_path, rows, strategy="best")
+    assert ("usage out of date" in _row_of(shown, "2")) is stale, shown
 
 
 def test_next_best_leaves_out_an_account_the_engine_holds_for_a_5xx_burst():
@@ -10400,26 +10434,3 @@ def test_next_best_passes_over_a_dead_login_as_the_tick_does(temp_home, strategy
     h.tick_with_entries(rows)
     assert (ordered, h.active_number()) == (["3"], 3)
     assert reasons["2"] == "its login is dead"
-
-
-@pytest.mark.parametrize(("failures", "stale"), [(0, False), (1, True)])
-def test_next_best_calls_usage_out_of_date_only_after_a_failed_poll(failures, stale):
-    """A refused probe just read backs off with no failure: its figures are current."""
-    snap = _next_best_snap({
-        "1": _next_best_entry(95.0, 30.0),
-        "2": _next_best_entry(
-            10.0, 10.0, backoff_until=time.time() + 600, consecutive_failures=failures
-        ),
-    })
-    shown = _next_best_text(snap, "1", AutoSwitchSettings(strategy="best"))
-    assert ("usage out of date" in _row_of(shown, "2")) is stale, shown
-
-
-def test_next_best_says_why_a_spend_only_account_is_left_out():
-    spend = UsageEntry(
-        last_good={"spend": {"pct": 10.0, "used": 1.0, "limit": 10.0, "currency": "USD"}},
-        fetched_at=time.time(), age_s=0.0, refused_until=time.time() + 800,
-    )
-    snap = _next_best_snap({"1": _next_best_entry(95.0, 30.0), "2": spend})
-    shown = _next_best_text(snap, "1", AutoSwitchSettings(strategy="dynamic"))
-    assert "barred after an API refusal" in _row_of(shown, "2"), shown
