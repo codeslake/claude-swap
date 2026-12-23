@@ -1808,12 +1808,14 @@ class TestIdleHold:
 
     def test_plain_fetch_failure_still_counts_unhealthy(self, harness):
         # A None (network failure / dead creds) is NOT the idle sentinel:
-        # unhealthy counting and the hold clock reset both apply.
+        # unhealthy counting applies, and the hold's clock keeps its start.
         harness.tick_with_usage(self._HELD)
+        start = harness.clock.now
+        harness.clock.advance(60)
         unknown = {"1": None, "2": _usage(10), "3": _usage(20)}
         assert harness.tick_with_usage(unknown) is TickOutcome.NO_ACTION
         assert harness.engine._unhealthy_ticks == 1
-        assert harness.engine._idle_hold_since is None
+        assert harness.engine._idle_hold_since == start
 
     @staticmethod
     def _expired_entries(last_error, backoff_until=None):
@@ -26839,6 +26841,31 @@ class TestANetworkOutageIsNoVerdictOnTheActive:
         for expected in (TickOutcome.NO_ACTION, TickOutcome.NO_ACTION, TickOutcome.SWITCHED):
             assert harness.tick_with_entries(self._entries(harness, last_error="network")) is expected
             harness.clock.advance(360)
+
+    def test_an_outage_tick_pauses_the_count(self, harness):
+        for turn in range(6):
+            error = ("network", "timeout")[turn % 2]
+            outcome = harness.tick_with_entries(self._entries(harness, last_error=error))
+            assert outcome is (TickOutcome.SWITCHED if turn == 5 else TickOutcome.NO_ACTION), turn
+            assert harness.engine._unhealthy_ticks == (turn + 1) // 2
+            harness.clock.advance(360)
+
+    def test_another_failure_does_not_start_the_hold_over(self, harness):
+        start = harness.clock.now
+
+        def tick(error):
+            return harness.tick_with_entries(self._entries(harness, last_error=error))
+
+        tick("network")
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        tick("timeout")
+        harness.clock.advance(IDLE_HOLD_MAX_S / 2)
+        assert tick("network") is TickOutcome.NO_ACTION   # the last held one
+        assert harness.engine._unhealthy_ticks == 1
+        harness.clock.advance(1)
+        assert harness.clock.now - start > IDLE_HOLD_MAX_S
+        assert tick("network") is TickOutcome.NO_ACTION
+        assert tick("network") is TickOutcome.SWITCHED
 
     @pytest.mark.parametrize("own", [
         {"last_error": "timeout"},
