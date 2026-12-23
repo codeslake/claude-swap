@@ -8121,7 +8121,7 @@ class ClaudeAccountSwitcher:
             "email": current_email,
             "uuid": account_uuid,
             "organizationUuid": organization_uuid,
-            "organizationName": organization_name,
+            "organizationName": existing_org_name or organization_name,
             "added": get_timestamp(),
         }
         if alias is not None:
@@ -8137,7 +8137,7 @@ class ClaudeAccountSwitcher:
             ),
             displace_slot, migrate_from, adopted_live=True,
         )
-        tag = self._get_display_tag(current_email, organization_name, organization_uuid)
+        tag = self._get_display_tag(current_email, existing_org_name or organization_name, organization_uuid)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
@@ -8368,12 +8368,15 @@ class ClaudeAccountSwitcher:
 
         displace_slot = None
         migrate_from = None
+        existing_org_name = ""
 
         if slot is not None:
             account_num = str(slot)
 
             if self._account_exists(email, ""):
                 old_num = self._find_account_slot(data, email, "")
+                if old_num:
+                    existing_org_name = data["accounts"][old_num].get("organizationName") or ""
                 if old_num and old_num != account_num:
                     migrate_from = old_num
 
@@ -8418,7 +8421,7 @@ class ClaudeAccountSwitcher:
             "email": email,
             "uuid": "",
             "organizationUuid": "",
-            "organizationName": "",
+            "organizationName": existing_org_name,
             "added": get_timestamp(),
         }
         if is_api_key:
