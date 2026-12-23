@@ -243,6 +243,12 @@ def _refresh_token_expires_at_ms(credentials: str) -> float | None:
         or not _EPOCH_MS_FLOOR <= value < _EPOCH_MS_CEILING
     ):
         return None
+    try:
+        # A stamp no datetime can hold (infinity included) is as unknown as
+        # any other malformed value; which error says so depends on the platform.
+        datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return None
     return float(value)
 
 

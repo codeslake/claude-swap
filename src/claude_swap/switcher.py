@@ -1900,17 +1900,39 @@ class ClaudeAccountSwitcher:
         ``best`` and auto-switch all skipped, and had the TUI advise a login
         on a slot whose credential was fine.
         """
+        return bool(self._switchable_credentials(account_num))
+
+    def _switchable_credentials(self, account_num: str) -> str:
+        """The stored credentials of a switchable slot, else ``""``."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
         if not record:
-            return False
+            return ""
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
         # candidates): served from the display read cache. Every activation
         # path re-reads the backup fresh before using it.
-        return bool(
+        return (
             self._read_account_credentials(str(account_num), email, cached=True)
+            or ""
         )
+
+    def _account_is_rotation_eligible(self, account_num: str) -> bool:
+        """Switchable, and the stored login has not passed its end."""
+        if not self._account_is_switchable(account_num):
+            return False
+        creds = self._switchable_credentials(account_num)
+        return (oauth.login_expires_at_epoch(creds) or math.inf) > time.time()
+
+    def _note_lapsed_skip(
+        self, account_num: str, json_output: bool, warnings: list[str]
+    ) -> None:
+        """Report a slot automatic selection passed over for its ended login."""
+        reason = f"(login ended, run cswap login {account_num})"
+        if json_output:
+            warnings.append(f"Skipped Account-{account_num} {reason}")
+        else:
+            print(f"{accent('Skipping')} Account-{account_num} {reason}")
 
     def _config_naming_slot(
         self, config: str, account_num: str, email: str,
@@ -3693,17 +3715,26 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups and slots the user has
-        disabled (``cswap disable``). Disabled slots stay managed and remain
-        valid explicit ``cswap switch <num|email>`` targets — they are only
-        held out of automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups, slots whose stored login
+        has passed its end and slots the user has disabled (``cswap disable``).
+        The login's end holds a switch into a slot, so it never drops the live
+        one.
+        Disabled slots stay managed and remain valid explicit
+        ``cswap switch <num|email>`` targets: they are only held out of
+        automatic rotation and the usage-aware strategies.
         """
         data = self._get_sequence_data() or {}
         return [
             str(num)
             for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
-            and not self._disabled_from_data(data, str(num))
+            if not self._disabled_from_data(data, str(num))
+            and (
+                self._account_is_rotation_eligible(str(num))
+                or (
+                    self._account_is_switchable(str(num))
+                    and str(num) == self.current_account_number()
+                )
+            )
         ]
 
     def _empty_rotation_advice(self, any_readable: bool) -> str:
@@ -13077,7 +13108,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             str(n) for n in data.get("sequence", [])
             if str(n) != str(current_num)
             and str(n) not in exclude
-            and self._account_is_switchable(str(n))
+            and self._account_is_rotation_eligible(str(n))
             and not self._disabled_from_data(data, str(n))
             and not self._slot_token_dead(
                 str(n), data.get("accounts", {}).get(str(n), {}).get("email", "")
@@ -13662,6 +13693,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
+        if live is None:
+            live = self._read_active_credentials()
         entry, _login_expires_at = self._active_account_usage(
             account_num, email, org_uuid, live, read_only=read_only
         )
@@ -13685,6 +13718,9 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
         }
         if alias:
             active["alias"] = alias
+        login_expires_at = oauth.login_expires_at_iso(live.value or "")
+        if login_expires_at:
+            active["loginExpiresAt"] = login_expires_at
         if usage is not None:
             active.update(usage_freshness_fields(entry.fetched_at, entry.age_s))
         else:
@@ -14051,9 +14087,19 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
 
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
-            if target_disabled or not _fresh_machine_switchable(target):
+            if target_disabled or not (
+                self._account_is_rotation_eligible(target)
+                and _fresh_machine_switchable(target)
+            ):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
+                elif (
+                    self._account_is_switchable(target)
+                    and not self._account_is_rotation_eligible(target)
+                ):
+                    reason = console_reason = (
+                        f"(login ended, run cswap login {target})"
+                    )
                 else:
                     reason = "(no stored credentials)"
                     console_reason = (
@@ -14064,14 +14110,37 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                     warnings.append(f"Skipped Account-{target} {reason}")
                 else:
                     print(f"{accent('Skipping')} Account-{target} {console_reason}")
-                fallback = next(
-                    (str(num) for num in sequence
-                     if str(num) != target
-                     and not self._disabled_from_data(data, str(num))
-                     and _fresh_machine_switchable(str(num))),
-                    None,
-                )
+                fallback = None
+                for num in map(str, sequence):
+                    if num == target or self._disabled_from_data(data, num):
+                        continue
+                    if not self._account_is_rotation_eligible(num):
+                        if self._account_is_switchable(num):
+                            self._note_lapsed_skip(num, json_output, warnings)
+                    elif _fresh_machine_switchable(num):
+                        fallback = num
+                        break
                 if not fallback:
+                    # An enabled slot that only needs a login comes first.
+                    if any(
+                        not self._disabled_from_data(data, str(num))
+                        and self._account_is_switchable(str(num))
+                        and not self._account_is_rotation_eligible(str(num))
+                        for num in sequence
+                    ):
+                        raise ConfigError(
+                            "No stored login in rotation is still valid. Log in "
+                            "again with: cswap login <number>"
+                        )
+                    if any(
+                        self._account_is_switchable(str(num))
+                        and not self._account_is_rotation_eligible(str(num))
+                        for num in sequence
+                    ):
+                        raise ConfigError(
+                            "No accounts remain in rotation. Re-enable one with: "
+                            "cswap enable <num|email>"
+                        )
                     raise ConfigError(self._empty_rotation_advice(
                         any(self._account_is_switchable(str(num))
                             for num in sequence)
@@ -14084,6 +14153,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                 str(num) for num in sequence
                 if str(num) != target
                 and not self._disabled_from_data(data, str(num))
+                and self._account_is_rotation_eligible(str(num))
                 and _fresh_machine_switchable(str(num))
             ]
             for candidate in candidates:
@@ -14235,6 +14305,16 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             target, note = self._select_best_switchable(
                 current_num, models, best_usage, at_limit, exclude=struck
             )
+            # On "none" the rotation below walks the slots and reports them.
+            if note != "none":
+                for num in map(str, sequence):
+                    if (
+                        num != current_num
+                        and not self._disabled_from_data(data, num)
+                        and self._account_is_switchable(num)
+                        and not self._account_is_rotation_eligible(num)
+                    ):
+                        self._note_lapsed_skip(num, json_output, warnings)
             # Bounded by the candidate count: a struck candidate is excluded
             # from the NEXT `_select_best_switchable` call via `struck`
             # (`_slot_token_dead` alone is not enough here — it needs a
@@ -14405,6 +14485,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             next_account: str | None = None
             skipped_exhausted: list[str] = []
             skipped_capped: list[str] = []
+            skipped_lapsed = False
             for offset in range(1, len(sequence)):
                 candidate = str(sequence[(current_index + offset) % len(sequence)])
                 if self._disabled_from_data(data, candidate):
@@ -14424,6 +14505,10 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                             f"(no stored credentials, re-add with "
                             f"cswap --add-account --slot {candidate})"
                         )
+                    continue
+                if not self._account_is_rotation_eligible(candidate):
+                    skipped_lapsed = True
+                    self._note_lapsed_skip(candidate, json_output, warnings)
                     continue
                 if candidate in struck or self._slot_token_dead(
                     candidate,
@@ -14506,6 +14591,10 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
 
             if next_account is None:
                 no_target = "No other accounts have valid stored credentials/config."
+                remedy = "Re-add a skipped slot with: cswap --add-account --slot <number>"
+                if skipped_lapsed:
+                    no_target = "No other account can be switched to."
+                    remedy = "Log a skipped slot in again with: cswap login <number>"
                 if excluded_slots:
                     no_target += f" (excluded: {', '.join(sorted(excluded_slots))})"
                 if json_output:
@@ -14515,8 +14604,7 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         message=no_target,
                     )
                 print(dimmed(
-                    f"{no_target}\n"
-                    "Re-add a skipped slot with: cswap --add-account --slot <number>"
+                    f"{no_target}\n{remedy}"
                 ))
                 return None
 
