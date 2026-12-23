@@ -21363,7 +21363,7 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         assert h.active_number() == 1
 
     def test_warmth_breaks_an_exact_tie_between_admissible_escapees(self, temp_home):
-        """Two escapees with model room and the IDENTICAL binding reset — warmth
+        """Two escapees with model room and the IDENTICAL binding reset: warmth
         picks the warm one over the cold one."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in (
