@@ -26928,3 +26928,22 @@ class TestADynamicWeekEscalatesNearItsWall:
         if cap is not None:
             h.switcher.set_account_weekly_cap("1", cap)
         assert self._peers_refreshed(h, five, seven) is refreshed
+
+
+class TestAHeldRowWakesNobody:
+    """A reading handed over by another machine holds its row: no fetch is admitted
+    until the hold ends, so the row's passed poll time must not cut the sleep."""
+
+    @pytest.mark.parametrize("held", ["2", "1"], ids=["a peer", "the active"])
+    def test_the_sleep_is_the_configured_one(self, harness, held):
+        harness.engine.settings = replace(harness.engine.settings, interval_seconds=360.0)
+        store = harness.switcher._usage_store
+        identity = {held: (f"{'ab'[int(held) - 1]}@example.com", "")}
+        store.record({held: FetchRecord(usage=_usage(10.0))}, identity,
+                     plans={held: (harness.clock.now + 60, 60.0)})
+        store.adopt({held: (_usage(10.0), 0.0)}, identity, hold_s=3 * 3600)
+        harness.clock.advance(1800)
+        entry = store.entries(identity)[held]
+        assert entry.held(harness.clock.now) and entry.next_poll_at < harness.clock.now, "PREMISE"
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+        assert 0.9 * 360 <= delay <= 1.1 * 360

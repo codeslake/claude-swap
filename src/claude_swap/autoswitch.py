@@ -8726,6 +8726,8 @@ class AutoSwitchEngine:
           quarantined`` mirrors the candidate list ``_collect_scheduled_usage``
           builds — a disabled slot or one in the engine's own quarantine
           ledger is never planned or fetched regardless of its stored state;
+        - a row held for another machine's reading: ``reserve()`` refuses it,
+          the active's included, until the hold ends;
         - at the store: ``due_candidates`` additionally skips a row that is
           ``sentinel``, in backoff, a dead token (e.g. quarantined by
           ``authDeadStrikes``), or already at its hourly attempt cap
@@ -8787,6 +8789,7 @@ class AutoSwitchEngine:
                 for num, entry in entries.items()
                 if entry.next_poll_at is not None
                 and num in votable
+                and not entry.held(now)  # no fetch is admitted before the hold ends
                 and (
                     num == current
                     or not (
