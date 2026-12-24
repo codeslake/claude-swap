@@ -8275,6 +8275,69 @@ class TestActiveAccountRefresh:
         assert result2.usage == {"five_hour": {"pct": 7}}
         assert switcher._unpersisted == {}
 
+    @pytest.mark.parametrize(
+        "live_then, adopted",
+        [
+            ("", True),
+            (_EXPIRED, True),
+            (json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-racing"}}), False),
+        ],
+        ids=["cleared", "back-on-the-backup", "another-login"],
+    )
+    def test_a_live_sourced_successor_is_adopted_by_the_backup_it_left_behind(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, live_then: str, adopted: bool,
+    ):
+        """Both writes failed after the live login's grant was posted, so the
+        backup is behind that grant and the live store no longer holds it. A
+        login stored there since is left alone.
+        """
+        live_newer = json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-newer", "refreshToken": "rt-newer",
+                "expiresAt": 2000,
+            }
+        })
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com",
+            oauth.credential_fingerprint(live_newer),
+        )] = True
+
+        with patch.object(switcher, "_read_credentials", return_value=live_newer), \
+             patch.object(
+                 switcher, "_write_credentials", side_effect=OSError("disk full")
+             ), \
+             patch.object(
+                 switcher, "_write_account_credentials",
+                 side_effect=OSError("disk full"),
+             ), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok):
+            switcher._fetch_active_usage("1", "test@example.com", live_newer)
+
+        assert len(switcher.list_unclaimed_credentials()) == 1
+        # The collector read the live login before it changed, unless the store
+        # already held the backup's copy then.
+        collected = self._EXPIRED if live_then == self._EXPIRED else live_newer
+        with patch.object(switcher, "_read_credentials", return_value=live_then), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch(
+                 "claude_swap.oauth.try_refresh_oauth_credentials"
+             ) as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 7}})):
+            switcher._fetch_active_usage("1", "test@example.com", collected)
+
+        mock_refresh.assert_not_called()
+        assert switcher._read_account_credentials("1", "test@example.com") == (
+            self._REFRESHED if adopted else self._EXPIRED
+        )
+        assert write_live.call_args_list == (
+            [call(self._REFRESHED)] if adopted else []
+        )
+
     def test_live_keyed_adopt_recovers_a_stash_entry_after_a_restart(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):

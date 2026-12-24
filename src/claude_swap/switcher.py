@@ -5125,9 +5125,9 @@ class ClaudeAccountSwitcher:
         one can POST a grant and fail to persist its successor. ``current``
         is the caller's read of the slot backup, or the live login. The proof
         is this function's own match: the in-memory CAS (``pending[0] ==
-        cur_fp``) or the on-disk row's ``consumedFp`` == ``cur_fp``. The
-        consume gate (``by_backup``) also takes a row whose ``backupFp`` it
-        holds: the slot was behind the grant that pass POSTed. It needs
+        cur_fp``) or the on-disk row's ``consumedFp`` == ``cur_fp``. With
+        ``by_backup`` a row whose ``backupFp`` it holds is taken too: the slot
+        was behind the grant that pass POSTed. It needs
         no verdict, except that a row or entry naming no account is used for
         the live login only with a True one. (The live-keyed caller also
         refuses a lineage a verdict condemned as another account's.) A stash
@@ -9889,8 +9889,14 @@ class ClaudeAccountSwitcher:
                     if locked_backup_unreadable:
                         return _defer(force_refresh)
                     try:
+                        # By the backup only while the live store holds no
+                        # other login, which the write below would replace.
                         adopted = self._adopt_stashed_successor(
-                            account_num, email, locked_backup
+                            account_num, email, locked_backup,
+                            by_backup=not live or (
+                                oauth.credential_fingerprint(live)
+                                == oauth.credential_fingerprint(locked_backup)
+                            ),
                         )
                     except CredentialReadError:
                         self._logger.info(
