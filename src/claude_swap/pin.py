@@ -1387,17 +1387,16 @@ def keep_slot_tier(previous: str, credentials: str) -> str:
 def _ask(name: str, *args):
     """Call `name` on the package, or None when it cannot be asked.
 
-    The three passthroughs below were the same six lines three times. None
-    means "cannot ask", never "asked and got nothing" — every caller treats
-    those the same, so the collapse is honest. A caller that needs to tell
-    them apart should not use these.
+    None means "cannot ask", never "asked and got nothing": a caller that needs
+    to tell them apart should not use this.
     """
     impl = _live_impl()
     if impl is None:
         return None
     try:
         return getattr(impl, name)(*args)
-    except Exception:  # noqa: BLE001 — an optional extra cannot break a caller
+    except Exception as exc:  # noqa: BLE001 (an optional extra cannot break a caller)
+        _logger.debug("%s failed: %s", name, _safe(exc))
         return None
 
 

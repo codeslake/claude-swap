@@ -11842,8 +11842,10 @@ class TestAskSwallowsThePackagesOwnExceptions:
     here, never escape through the passthrough."""
 
     def test_client_ssl_context_swallows_the_packages_own_raise(
-        self, monkeypatch
+        self, monkeypatch, caplog
     ):
+        import logging
+
         from claude_swap import pin
 
         calls = []
@@ -11851,10 +11853,17 @@ class TestAskSwallowsThePackagesOwnExceptions:
         class _I:
             def client_ssl_context(self):
                 calls.append(1)
-                raise OSError("disk gone")
+                raise OSError("disk gone at http://user:hunter2@host")
 
         monkeypatch.setattr(pin, "_live_impl", lambda: _I())
-        assert pin.client_ssl_context() is None
+        with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            assert pin.client_ssl_context() is None
+        assert [
+            (r.levelno, r.getMessage()) for r in caplog.records
+        ] == [(
+            logging.DEBUG,
+            "client_ssl_context failed: disk gone at http://***@host",
+        )]
         assert calls, (
             "the patched client_ssl_context was never reached -- without "
             "this, a patch that silently failed to bind would still see "

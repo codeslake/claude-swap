@@ -3584,12 +3584,20 @@ class TestThePinAwareContextWithoutAnAnswerFromThePin:
                 client_ssl_context=lambda: None),
         }[case]
         monkeypatch.setattr(pin, "_live_impl", lambda: impl)
+        default = ssl.create_default_context()
+        builds = []
+        monkeypatch.setattr(
+            oauth.ssl, "create_default_context",
+            lambda *a, **kw: builds.append(1) or default,
+        )
+        oauth._default_ssl_context.cache_clear()
 
-        ctx = oauth._pin_aware_ssl_context()
-
-        assert ctx.verify_mode == ssl.CERT_REQUIRED
-        assert ctx.check_hostname
-        assert oauth._pin_aware_ssl_context() is ctx
+        try:
+            assert oauth._pin_aware_ssl_context() is default
+            assert oauth._pin_aware_ssl_context() is default
+            assert len(builds) == 1
+        finally:
+            oauth._default_ssl_context.cache_clear()
 
 
 class TestInvalidGrantTaxonomy:
