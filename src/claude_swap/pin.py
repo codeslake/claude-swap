@@ -1387,8 +1387,8 @@ def keep_slot_tier(previous: str, credentials: str) -> str:
 def _ask(name: str, *args):
     """Call `name` on the package, or None when it cannot be asked.
 
-    None means "cannot ask", never "asked and got nothing": a caller that needs
-    to tell them apart should not use this.
+    None means it could not be asked, or that it answered None: a caller that
+    needs to tell them apart should not use this.
     """
     impl = _live_impl()
     if impl is None:

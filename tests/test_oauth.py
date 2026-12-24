@@ -3588,14 +3588,17 @@ class TestThePinAwareContextWithoutAnAnswerFromThePin:
         builds = []
         monkeypatch.setattr(
             oauth.ssl, "create_default_context",
-            lambda *a, **kw: builds.append(1) or default,
+            lambda *a, **kw: builds.append((a, kw)) or default,
         )
         oauth._default_ssl_context.cache_clear()
 
         try:
+            context = oauth._pin_aware_ssl_context()
+            assert context is default
             assert oauth._pin_aware_ssl_context() is default
-            assert oauth._pin_aware_ssl_context() is default
-            assert len(builds) == 1
+            assert builds == [((), {})]
+            assert context.verify_mode == ssl.CERT_REQUIRED
+            assert context.check_hostname
         finally:
             oauth._default_ssl_context.cache_clear()
 
