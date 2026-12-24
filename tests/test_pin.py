@@ -12664,6 +12664,128 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert self._tier(stored) == self.ENT
 
 
+class TestTheLiveLoginsTierIsThePinsAnswer:
+    """The live write hands a team or enterprise login to the package and writes
+    what it answers. Where the pin's tier comes from is cswap-pin's to test."""
+
+    T = TestAPinKeepsTheTierItsAccountHas
+
+    @staticmethod
+    def _absent():
+        raise ClaudeSwitchError("not installed")
+
+    def _writer(self, monkeypatch, impl):
+        """A switcher, what its live store is given, and each reach for the
+        package."""
+        from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        reached, written = [], []
+        monkeypatch.setattr(pin, "_impl", lambda: reached.append(1) or impl())
+        s = ClaudeAccountSwitcher()
+        monkeypatch.setattr(s._store, "_write_credentials", written.append)
+        return s, written, reached
+
+    @pytest.mark.parametrize("tier", [
+        pytest.param(T.TEAM, id="team"), pytest.param(T.ENT, id="enterprise"),
+    ])
+    def test_a_seat_login_goes_live_as_the_package_answers(
+        self, temp_home: pathlib.Path, monkeypatch, tier,
+    ):
+        import types
+
+        asked = []
+        package = types.SimpleNamespace(
+            splice_live_tier=lambda *a: asked.append(a) or "the pin's answer")
+        s, written, _ = self._writer(monkeypatch, lambda: package)
+        login = self.T._blob("seat", tier)
+        s._write_credentials(login)
+        assert asked == [(s, login)]
+        assert written == ["the pin's answer"]
+
+    @pytest.mark.parametrize("tier", [
+        pytest.param(T.MAX, id="max"), pytest.param(T.PRO, id="pro"),
+        pytest.param({}, id="no tier"), pytest.param(None, id="api key"),
+    ])
+    def test_no_other_login_reaches_for_the_package(
+        self, temp_home: pathlib.Path, monkeypatch, tier,
+    ):
+        s, written, reached = self._writer(monkeypatch, self._absent)
+        login = ("sk-ant-api03-fake" if tier is None
+                 else self.T._blob("own", tier))
+        s._write_credentials(login)
+        assert written == [login]
+        assert reached == []
+
+    @pytest.mark.parametrize("package", [
+        "none", "empty", "not-text", "raises", "panics", "too-old", "absent"])
+    def test_without_an_answer_the_login_goes_live_unchanged(
+        self, temp_home: pathlib.Path, monkeypatch, package,
+    ):
+        import types
+
+        class _Panic(BaseException):
+            """What a broken Rust binding raises: not an Exception."""
+
+        def _splice(switcher, credentials):
+            if package == "raises":
+                raise OSError("store unreadable")
+            if package == "panics":
+                raise _Panic("binding panicked")
+            return {"none": None, "empty": "", "not-text": b"bytes"}[package]
+
+        def _impl():
+            if package == "absent":
+                self._absent()
+            if package == "too-old":
+                return types.SimpleNamespace()
+            return types.SimpleNamespace(splice_live_tier=_splice)
+
+        s, written, reached = self._writer(monkeypatch, _impl)
+        login = self.T._blob("seat", self.T.ENT)
+        s._write_credentials(login)
+        assert written == [login]
+        assert reached == [1]
+
+    def test_a_tier_left_on_the_live_login_stays_out_of_the_slot(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        """A login stamped under a pin is still live after the package is
+        removed, and the next switch stores it as the team slot's backup."""
+        import types
+        from unittest.mock import patch
+
+        from claude_swap import pin
+        from tests.test_login_account import C
+
+        s = self.T()._host(temp_home, monkeypatch, self.T.MAX)
+        s._write_account_credentials(
+            "3", C[0], self.T._blob("old3", self.T.TEAM), attributed=True)
+        stamping = types.SimpleNamespace(
+            splice_live_tier=lambda sw, c: pin._with_tier(c, self.T.MAX))
+        monkeypatch.setattr(pin, "_impl", lambda: stamping)
+        real, stored = s._write_account_credentials, []
+
+        def _spy(num, email, credentials, **kw):
+            stored.append((num, self.T._tier(credentials)))
+            return real(num, email, credentials, **kw)
+
+        with patch.object(s, "list_accounts"), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None,
+        ):
+            s._perform_switch("3", emit_output=False)
+            assert self.T._tier(
+                s._read_active_credentials().value) == self.T.MAX
+            monkeypatch.setattr(pin, "_impl", self._absent)
+            monkeypatch.setattr(s, "_write_account_credentials", _spy)
+            s._perform_switch("1", emit_output=False)
+
+        assert ("3", self.T.MAX) in stored, (
+            "the switch away must have stored the stamped login")
+        assert self.T._tier(
+            s._read_account_credentials("3", C[0])) == self.T.TEAM
+
+
 class TestAPinKeepsItsIdsOutOfSlotBackups:
     """Under a serving pin Claude Code stamps the PINNED ids on whatever login
     is live. A slot backup that keeps them names the wrong account for its

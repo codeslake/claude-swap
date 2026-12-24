@@ -1184,11 +1184,10 @@ def _fresher_remembered(switcher, oauth: dict) -> "dict | None":
 
 # Claude Code seats a built-in plugin for a process's lifetime when the live
 # credential's tier reads one of these. It reads the four tier keys together.
+# The pin package reads `_SEAT_TIERS`, `_tier_of` and `_with_tier` by name.
 _SEAT_TIERS = ("team", "enterprise")
 _TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
               "subscriptionTypeVerifiedAt")
-_TYPE_BY_ORG_TYPE = {"claude_max": "max", "claude_pro": "pro",
-                     "claude_team": "team", "claude_enterprise": "enterprise"}
 
 
 def _tier_of(credentials: str) -> dict:
@@ -1208,51 +1207,22 @@ def _with_tier(credentials: str, tier: dict) -> str:
     return json.dumps(data)
 
 
-def _pinned_tier(switcher) -> dict:
-    """The pinned account's own tier fields, or {} when unknown. No network:
-    its slot's backup, else the plan cache."""
-    from claude_swap import subscription
-
-    email, org = pinned_identity(switcher) or (None, "")
-    if not email:
-        return {}
-    num = _slot_for(switcher, email, org)
-    tier = _tier_of(switcher._read_account_credentials(str(num), email)) if num else {}
-    if tier.get("subscriptionType"):
-        return tier
-    record = switcher._subscription_store().load().get(
-        subscription.identity_key(email, org)) or {}
-    plan = record.get("plan") or {}
-    kind = _TYPE_BY_ORG_TYPE.get(plan.get("organizationType"))
-    if not kind:
-        _logger.warning("Pin tier unknown (not in its backup or the plan cache); "
-                        "a team or enterprise tier goes live unchanged")
-        return {}
-    tier = {"subscriptionType": kind}
-    if isinstance(plan.get("tier"), str):
-        tier["rateLimitTier"] = plan["tier"]
-    return tier
-
-
 def splice_live_tier(switcher, credentials: str) -> str:
-    """``credentials`` for the live store, carrying the pinned account's tier
-    in place of a team or enterprise one.
+    """``credentials`` for the live store, as the package would write them.
 
-    The splice moves ``oauthAccount`` only, and a live `team` or `enterprise`
-    tier seats a plugin in every session for its lifetime, so the pin's own
-    tier (never a team or enterprise one) goes live instead. Unchanged on no
-    pin, an unknown pin tier, and any failure: a write is never blocked.
+    Only a team or enterprise login is handed over: a live one seats a plugin
+    in every session for its lifetime, and under a pin the package puts the
+    pinned account's tier there instead. Unchanged on every other login and
+    when the package has no answer: a write is never blocked.
     """
     try:
-        if _tier_of(credentials).get("subscriptionType") not in _SEAT_TIERS:
-            return credentials
-        tier = _pinned_tier(switcher)
-        if not tier.get("subscriptionType") or tier["subscriptionType"] in _SEAT_TIERS:
-            return credentials
-        return _with_tier(credentials, tier)
+        if _tier_of(credentials).get("subscriptionType") in _SEAT_TIERS:
+            spliced = _ask("splice_live_tier", switcher, credentials)
+            if isinstance(spliced, str) and spliced:
+                return spliced
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("Pin tier splice skipped: %r", e)
-        return credentials
+    return credentials
 
 
 def without_pinned_ids(switcher, credentials: str) -> str:
