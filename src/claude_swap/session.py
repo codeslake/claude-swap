@@ -1371,6 +1371,20 @@ class SessionManager:
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
         if pre_creds and self._has_refresh_token(pre_creds):
+            # With a session running the gate does not check the profile, so
+            # an unreadable identity is judged here, before anything is posted.
+            if (
+                not is_session_stale(session_dir)
+                and session_identity_unreadable(session_dir)
+                and not profile_is_quiescent(session_dir)
+            ):
+                with FileLock(
+                    self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT
+                ):
+                    self._resolve_expecting(account_num, identity)
+                    self._keep_profile_login(
+                        session_dir, account_num, email, org_uuid
+                    )
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
             )

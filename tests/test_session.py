@@ -982,6 +982,49 @@ class TestBootstrap:
 
         assert profile.read_text() == other
 
+    @pytest.mark.parametrize("case", [
+        "ahead-and-unnamed", "marked-stale", "readable", "holds-the-stored-login",
+    ])
+    def test_a_running_sessions_unnamed_login_stops_the_launch_before_a_refresh(
+        self, manager, seeded_switcher, token_endpoint, monkeypatch, case,
+    ):
+        """With a session running, the gate does not look at the profile. A
+        stored login the profile may have rotated past must not be posted."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        profile = session_dir / ".credentials.json"
+        held = CREDS if case == "holds-the-stored-login" else ROTATED_CREDS
+        profile.write_text(held)
+        (session_dir / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {
+                "emailAddress": ACCOUNT_EMAIL, "organizationUuid": ORG_UUID,
+            }}) if case == "readable" else "{not json"
+        )
+        if case == "marked-stale":
+            _mark_stale(session_dir)
+        make_live(session_dir)
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid", lambda *a, **k: False
+        )
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda *a, **k: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+
+        with pytest.raises(SessionError) as raised:
+            manager.setup_session("2", share=False)
+
+        if case == "ahead-and-unnamed":
+            assert token_endpoint.posted == []
+            assert ".claude.json" in str(raised.value)
+        else:
+            assert token_endpoint.posted == ["stored-refresh"]
+        assert profile.read_text() == held
+
     def test_an_unreadable_backup_leaves_the_profiles_keychain_login(
         self, manager, seeded_switcher, auth_status_tracks_seed,
         block_real_keychain, monkeypatch,
@@ -1264,11 +1307,19 @@ class TestBootstrap:
         import subprocess
 
         probes = []
+        identity = session_dir / ".claude.json"
+        # Torn only after the launch has read it: torn from the start, a
+        # running session's login is refused before the refresh.
+        identity.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": ACCOUNT_EMAIL, "organizationUuid": ORG_UUID,
+        }}), encoding="utf-8")
 
         def timing_out(cmd, env=None, **kwargs):
             # invalid, invalid, then a timeout: the reuse path refuses, the
             # re-seed is skipped, and the third probe reaches the promotion.
             probes.append(1)
+            if len(probes) == 2:
+                identity.write_text("{{{torn", encoding="utf-8")
             if len(probes) <= 2:
                 return SimpleNamespace(
                     returncode=0,
