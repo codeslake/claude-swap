@@ -57,19 +57,11 @@ def _certdir(switcher):
 
 
 def _port_answers(port: int, connect_timeout: float) -> bool:
-    """Does a loopback connect to ``port`` succeed? The one probe, once.
-
-    Callers need different SHAPES of the answer -- the machine-wide AND
-    (:func:`_wired_port_is_serving`), one per config
-    (:func:`_dead_wired_configs`) -- and a second copy would be a second place
-    for a timeout or an exception class to drift.
-    """
+    """Does a loopback connect to ``port`` succeed? Never raises."""
     import socket
 
     # `socket.socket()` itself raises OSError on fd exhaustion, so it is
-    # inside the try; `sock` is bound first so `finally` cannot raise
-    # UnboundLocalError past the handler. This must never raise -- `heal`
-    # calls it unguarded.
+    # inside the try; `sock` is bound first for `finally`.
     sock = None
     try:
         sock = socket.socket()
@@ -85,19 +77,10 @@ def _port_answers(port: int, connect_timeout: float) -> bool:
 
 def _port_of_config(path) -> int | None:
     """The pin port ONE config file names, or None when it names none, is
-    unreadable, or malformed. The single-file read :func:`_wired_ports`
-    builds on, so a config's own answer is asked once.
+    unreadable, or malformed.
 
-    RANGE-CHECKED HERE, at the read, not at the probe. A value outside
-    0-65535 is not a port at all — `int()` accepts it happily, but
-    `socket.connect` raises `OverflowError` for it, a type
-    `_wired_port_is_serving` never catches (it only catches `OSError`), and
-    both its call sites inside `heal` sit OUTSIDE its bottom `try`. That
-    turned a malformed `CSWAP_PIN_PORT` (any hand-edit or future writer bug,
-    e.g. 99999, 70000, -1, 4294967296) into a traceback out of `cswap pin
-    --heal`, out of the function whose contract is "never raises". Treating
-    it as "no opinion" here, at the source, means every downstream consumer
-    inherits the fix for free.
+    RANGE-CHECKED HERE: `socket.connect` raises `OverflowError`, not `OSError`,
+    outside 0-65535, so a value out of range is no port.
     """
 
     try:
@@ -269,23 +252,10 @@ def _corroborating_daemon_port(_switcher, timeout: float = 1.0):
 def _dead_wired_configs(_switcher, connect_timeout: float = 2.0) -> list:
     """Every wired config whose OWN port is not answering -- and no more.
 
-    THE VERDICT IS MACHINE-WIDE; THE ACT MUST NOT BE. `_wired_port_is_serving`
-    is AND over every wired config, so one dead config makes the whole machine
-    "not serving" -- correct, because a live session config must not mask a
-    dead default one. But `clear_wiring` is unconditional over every wired
-    config, and composing the two unwired the OTHER config's live pin:
-
-        session cfg -> 42967 (LIVE)   default cfg -> 39967 (DEAD)
-        stale verdict : True      ->  clear_wiring strips BOTH
-
-    This list is also the staleness verdict, one bool wide: "should any wiring
-    be removed" is exactly "is any wired config's own port dead".
-
-    Whether any of it is cswap's to condemn at all is asked by
-    :func:`_port_of_config`, once per config, and not again here. A dead
-    PORT is not on its own a dead DAEMON: :func:`_corroborating_daemon_port`
-    corroborates the miss against the daemon's own record before this
-    condemns.
+    Per config: clearing every wired config for one dead port would unpin the
+    sessions of a config that is serving. Empty is "nothing to remove". A dead
+    PORT is not on its own a dead DAEMON, so
+    :func:`_corroborating_daemon_port` is asked before this condemns.
     """
     # Both guards are enforced one scope down, in `_port_of_config`: an
     # unmarked foreign port must not make this list non-empty, and "I cannot
@@ -561,9 +531,8 @@ def _each_config(level: int = logging.DEBUG):
     THE GETTER ITSELF CAN RAISE, which is why this is one function rather than
     three loops. ``get_default_global_config_path`` calls ``Path.home()``,
     which raises ``RuntimeError`` when HOME is unset and the uid has no
-    ``/etc/passwd`` entry (the rootless-container shape). ``heal``'s contract
-    is "never raises", and ``_wired_ports`` sits on the path from ``heal``
-    through ``_wired_port_is_serving`` with no guard above it.
+    ``/etc/passwd`` entry (the rootless-container shape). ``heal`` promises
+    never to raise, and walks the configs through here.
 
     A config this cannot even LOCATE has no opinion -- a fact about ONE config,
     never a reason to abandon the other.
@@ -772,10 +741,9 @@ def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> No
     A once-per-PROCESS cap cannot suppress anything here: `heal` runs as a
     fresh short-lived process per tick, so the cap's lifetime IS one tick.
 
-    DEBUG is the default because `heal` calls `_wiring_present` and
-    `_wired_ports` on EVERY tick regardless of wiring state; warning from
-    there costs ~4.2MB/day and overwrites the whole 4MB rotating history in
-    under a day. DEBUG keeps the record without paying for it every tick.
+    DEBUG is the default because a `heal` walks the configs on EVERY tick,
+    whatever the wiring state; warning from there costs ~4.2MB/day and
+    overwrites the whole 4MB rotating history in under a day. DEBUG keeps the record without paying for it every tick.
 
     `clear_wiring` overrides to WARNING because it is gated by
     `_dead_wired_configs`, and because a config that could not be LOCATED is the
@@ -784,8 +752,8 @@ def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> No
     the lock WARNING at the bottom of `clear_wiring`.
     """
     # `stacklevel=3` attributes the record to the consumer --
-    # `_wiring_present` / `_wired_ports` / `clear_wiring` -- rather than to
-    # the shared `_each_config` generator, so the per-tick getters can be told
+    # `_dead_wired_configs` / `wired_config_paths` / `clear_wiring` -- not to
+    # the shared `_each_config` generator, so the per-tick walks can be told
     # from the gated one. Three frames, not two, because the traversal is
     # shared.
     _logger.log(level, "%s could not be resolved: %s", get.__name__, exc, stacklevel=3)
@@ -1089,10 +1057,10 @@ def identity_for_config(switcher, email: str | None = None,
     Callers that pass it: in cswap-pin, the rollback, because by then the
     record has already been overwritten by the pin that failed,
     ``set_pin``, because this argument is evaluated BEFORE ``apply_pin``
-    writes the record, and ``repin_current``, which re-pins ``email`` and
-    must not read the record for it; and here, `_config_names_the_pin`,
-    `_live_login_for_config` and `heal`, each with an address it has already
-    read.
+    writes the record, ``repin_current``, which re-pins ``email`` and
+    must not read the record for it, and ``heal_pin``; and here,
+    `_config_names_the_pin` and `_live_login_for_config`, each with an address
+    it has already read.
 
     ``num`` is a slot the caller already resolved, and passing it skips the
     lookup. `_resolve_account_identifier` RAISES when one address matches two
@@ -1275,7 +1243,7 @@ def keep_slot_tier(previous: str, credentials: str) -> str:
         return credentials
 
 
-def _ask(name: str, *args):
+def _ask(name: str, *args, **kwargs):
     """Call `name` on the package, or None when it cannot be asked.
 
     None means it could not be asked, or that it answered None: a caller that
@@ -1285,7 +1253,7 @@ def _ask(name: str, *args):
     if impl is None:
         return None
     try:
-        return getattr(impl, name)(*args)
+        return getattr(impl, name)(*args, **kwargs)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as exc:  # noqa: BLE001 (an optional extra cannot break a caller)
@@ -1566,12 +1534,8 @@ def _wiring_present(_switcher) -> bool:
     failure. Read without a lock — a stale read here costs a re-run, while
     waiting on the same lock that just failed costs the command.
 
-    ``_switcher`` is unused: both configs resolve from ``claude_swap.paths``,
-    not from the switcher instance. Kept (and underscore-prefixed rather than
-    dropped) so every call site stays symmetric with :func:`clear_wiring` and
-    :func:`_wired_port_is_serving`, which the pin CLI/TUI pass a switcher to
-    interchangeably — dropping it here alone would make this one predicate
-    look different from its siblings for no reason a caller could see.
+    ``_switcher`` is unused: both configs resolve from ``claude_swap.paths``.
+    Kept so call sites read like :func:`clear_wiring`'s.
     """
     # ONE TRAVERSAL, in `wired_config_paths`. The getter-raises guard, the de-
     # dup and the unreadable-is-not-wired rule all live there now; see that
@@ -1853,110 +1817,6 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     return True, "Unpinned the cloud account"
 
 
-def _wired_ports() -> list[int]:
-    """Every pin port the configs name, in read order. Unreadable ones are
-    absent rather than zero — "no opinion" and "port 0" are different facts.
-
-    For "is ANYTHING wired at all" questions (``_wiring_present``,
-    ``clear_wiring``, the every-config-must-serve probe below) where both
-    configs' opinions genuinely apply at once.
-    """
-    return [port for path in _each_config() if (port := _port_of_config(path))]
-
-
-def _wired_port_is_serving(_switcher, connect_timeout: float = 2.0) -> bool:
-    """Is the port the CONFIG names actually answering?
-
-    NOT MEMOISED, and a reviewer proposing to cache it should read this first.
-    Every repeat sits AFTER something that can change the answer -- a restart,
-    a clear whose lock was contended -- so a cache is precisely the inference
-    those call sites refuse. The cost only bites on a port that DROPS: one
-    with nothing on it refuses instantly.
-
-    Asks the thing that is about to be removed, rather than any state file.
-    ``proxy.json`` is unlinked at the START of a respawn, so its absence is not
-    proof of death while the original daemon is still serving.
-
-    Works with the extra absent or broken: a loopback connect, not an import.
-
-    False when nothing is wired, when the port is unreadable, or when it
-    refuses -- all of which mean "healing is allowed to proceed".
-
-    ``_switcher`` is unused (see :func:`_wiring_present`) but kept, and
-    underscore-prefixed, for the same call-compatibility reason.
-    """
-    # EVERY wired config must serve, not merely one of them. The two are
-    # written asymmetrically -- `cswap_pin.wire_global_config` writes only the
-    # session config while this reads both -- so answering on the first config
-    # that serves lets a live session config mask a dead default one, and
-    # plain `claude` from a terminal boots against the dead port while
-    # `--heal` says "Nothing to heal". An unwired config is not a
-    # counter-example: only a config that NAMES a port has an opinion.
-    ports = _wired_ports()
-    return bool(ports) and all(
-        _port_answers(port, connect_timeout) for port in ports
-    )
-
-
-def _nothing_to_heal(switcher) -> tuple[bool, str]:
-    """The healthy verdict — unless a wired config cannot be read at all.
-
-    EVERY "Nothing to heal" EXIT OF `heal` RETURNS THROUGH HERE. A config
-    carrying the marker with no readable `CSWAP_PIN_PORT` is deliberately not
-    condemned (see `_dead_wired_configs`' second guard: "I cannot tell" is not
-    "it is dead"), but declining to ACT is not a reason to report the
-    all-clear, and `cswap pin --heal` is where this module's own messages send
-    a stranded user.
-
-    PER CONFIG, NOT MACHINE-WIDE.
-    `_wiring_present(...) and not _wired_ports()`
-    asks "does ANY config" twice, so a
-    default config on a LIVE port would hide
-    a session config whose own port is
-    hand-edited.
-
-    AND IT NAMES THE FILE. "somewhere a config is unreadable" sends the user
-    to grep two paths; `purge` learned that the expensive way.
-    """
-    unreadable = [
-        path for path in wired_config_paths(switcher)
-        if _port_of_config(path) is None
-    ]
-    if not unreadable:
-        return False, "Nothing to heal"
-    # Two states reach that list and they need different sentences. A config
-    # whose receipt names keys the env no longer has is a LEFTOVER RECEIPT,
-    # not a broken port value, and it is deterministic: `_ledger_path` keys
-    # the sidecar on the config PATH, so a `.claude.json` deleted and
-    # recreated inherits the same receipt.
-    # Hoisted because it is loop-invariant and re-walks both configs and both
-    # sidecars per unreadable path.
-    receipts = wired_env_keys(switcher)
-    # UNREADABLE IS NOT CLEAN -- the rule `env_keys_survive` states in those
-    # words. `_env_of_config` returns None for a config it could not read, and
-    # `or ()` turned that into an empty set: the intersection was then empty
-    # for a reason that has nothing to do with the env block, and the config
-    # was reported as a leftover receipt with "nothing is misrouted" over a
-    # file nobody managed to look at.
-    stale = [p for p in unreadable
-             if (env := _env_of_config(p)) is not None
-             and not (set(receipts.get(p, ())) & set(env))]
-    if stale:
-        return False, (
-            "A leftover cloud pin receipt names "
-            + " and ".join(str(path) for path in stale)
-            + ", whose env block no longer carries the wiring, so nothing is "
-            "misrouted. Run `cswap pin --clear` to drop the receipt"
-        )
-    return False, (
-        "A cloud pin wiring names no readable CSWAP_PIN_PORT in "
-        + " and ".join(str(path) for path in unreadable)
-        + ": it is left alone (it may still be serving) and cannot be "
-        "checked. Fix that value, or run `cswap pin --clear` to remove the "
-        "wiring"
-    )
-
-
 def _accepts(sig, name: str) -> bool:
     params = sig.parameters
     return name in params or any(
@@ -1987,143 +1847,53 @@ def heal(
     switcher, *, connect_timeout: float = 2.0,
     lock_timeout: float | None = None,
 ) -> tuple[bool, str]:
-    """Make the pin serving again, or make it harmless. ``(changed, message)``.
+    """Make the pin serve again, or make it harmless. ``(changed, message)``.
 
-    ``lock_timeout`` bounds OUR config lock, and the PACKAGE's config lock too
-    on a version that accepts it. It does not reach cswap-pin's SPAWN lock,
-    which `impl.heal` takes with no timeout of ours to give it.
-
-    Two outcomes, in order of preference:
-
-    1. Restart the daemon on the SAME port. Live sessions are already wired to
-       that address and their env is fixed at exec, so a daemon returning to it
-       is picked up with no restart and nothing to reconnect.
-    2. Failing that, REMOVE THE WIRING. Unpinned is a working session; wired to
-       a dead port is not, because the stale wiring is applied at BOOT and new
-       sessions inherit the dead port too.
-
-    Never raises. Its callers are `cswap pin --ensure`, run from an rc file
-    before every hand-launched ``claude``, and a hand-run ``cswap pin --heal``:
-    a launch, or a repair someone is waiting on.
-
-    ``connect_timeout`` is every loopback probe below, and the LAUNCH path must
-    pass it -- one call arms three probes, so a port that black-holes rather
-    than refuses costs the launch 4.2s on the ``--heal`` default. One more
-    GET can follow: when the recorded pid reads dead here,
-    `_corroborating_daemon_port` asks the recorded port's ``/health`` who
-    answers, bounded by the same budget (up to 2s on ``--heal``, 0.2s on the
-    launch path).
+    Restarting and wording it are the package's ``heal_pin``. With no answer
+    from it, a wiring whose own port is dead is undone. Never raises: it runs
+    before a launch, which bounds each loopback probe (``connect_timeout``) and
+    the config locks (``lock_timeout``).
     """
-    # A serving pin is never TORN DOWN -- that is what the guard protects, and
-    # the destructive operation is `clear_wiring` at the bottom, not the
-    # restart. Returning on `serving` before `impl.heal()` runs makes a daemon
-    # that serves its wired port while running code we no longer ship
-    # unreachable, which is exactly what an upgrade leaves behind. So the
-    # restart runs FIRST and the serving check gates only the unwire;
-    # `impl.heal` returns False for "serving, wired and current" and rebinds
-    # the same port when it recycles, so live sessions never see the swap.
-    impl = _live_impl()
-    if impl is not None:
-        try:
-            # `impl.heal` covers three states: a daemon that died, one
-            # serving while the config names nothing, and one serving but
-            # obsolete. Re-read the True as well as the False -- the package
-            # is a peer on its own release schedule, so an impl returning True
-            # while binding nothing would report success over a dead port.
-            #
-            # The signature is PROBED, not assumed (`_takes`): a version
-            # predating the keyword raises TypeError inside this try, which
-            # would swallow heal altogether.
-            _takes_identity = _takes(impl.heal, "identity")
-            # Through `_slot_for`, like every other caller: the bare form
-            # makes `identity_for_config` resolve an ADDRESS, and that raises
-            # when one address names two slots (the personal+org roster this
-            # composite key was built for). And the budget rides with it, or
-            # the package waits ten times as long as this caller allows --
-            # the splice inside `heal` takes the same config lock.
-            _kw = {}
-            if _takes_identity:
-                _pin_id = pinned_identity(switcher) or (None, None)
-                _kw["identity"] = identity_for_config(
-                    switcher, email=_pin_id[0],
-                    num=_slot_for(switcher, _pin_id[0], _pin_id[1]))
-            if lock_timeout is not None and _takes(impl.heal, "lock_timeout"):
-                _kw["lock_timeout"] = lock_timeout
-            _healed = impl.heal(switcher.backup_dir, **_kw)
-            if _healed and _wired_port_is_serving(
-                switcher, connect_timeout=connect_timeout
-            ):
-                return True, "Restored the cloud pin"
-        except Exception:  # noqa: BLE001 — fall through to the safe outcome
-            pass
-        # The restart may have succeeded while returning False (it also uses
-        # False for "already serving"). Re-READ rather than infer: unwiring a
-        # pin that just came back is the same damage as unwiring a live one.
-        if _wired_port_is_serving(switcher, connect_timeout=connect_timeout):
-            return _nothing_to_heal(switcher)
-    elif _wired_port_is_serving(switcher, connect_timeout=connect_timeout):
-        # No package, so nothing can restart or recycle -- but a serving pin
-        # is still a working one, and removing its wiring would unpin a
-        # healthy session. The port the WIRING names is the right question,
-        # not any state file: `_spawn_daemon` unlinks proxy.json as its first
-        # act, so a missing record is not proof of death.
-        return _nothing_to_heal(switcher)
-    # No package, or the restart failed. Either way the wiring must not
-    # outlive the daemon it points at, and `clear_wiring` works WITHOUT the
-    # package on purpose. Ask `_dead_wired_configs`, not `_wiring_present`:
-    # the latter keys on the marker alone, so a config carrying it with no
-    # readable CSWAP_PIN_PORT would be torn down over a live proxy. Re-read
-    # after the clear -- `clear_wiring`'s bool is False both for "nothing to
-    # remove" and for "the lock was contended".
+    answer = _ask("heal_pin", switcher, connect_timeout=connect_timeout,
+                  lock_timeout=lock_timeout)
+    if (isinstance(answer, tuple) and len(answer) == 2
+            and isinstance(answer[0], bool) and isinstance(answer[1], str)):
+        return answer
+    # No usable answer, which says nothing about the daemon: undo only the
+    # wirings whose own port is dead.
     try:
-        # THE DEAD CONFIGS, NOT "THE WIRING". The list IS the same question
-        # one bool wide, and asking it as a bool is what let a machine-wide
-        # verdict authorise a machine-wide ACT: with the session config
-        # live and the default config dead, `clear_wiring` stripped both and
-        # unpinned sessions that were routed correctly. Take the list instead
-        # and clear exactly what is dead — one probe round either way.
         dead = _dead_wired_configs(switcher, connect_timeout=connect_timeout)
         if dead:
-            # Budgeted per caller, like `connect_timeout` beside it:
-            # hardcoding the launch budget gave the human recovery command
-            # 0.5s while Claude Code holds `.claude.json.lock` routinely.
-            # Captured before the clear, against `dead` only, and read off the
-            # ENV BLOCK rather than the marker -- a config left wired on
-            # purpose is not a survivor.
+            # Re-read off the env block, for the dead configs alone: the others
+            # stay wired on purpose.
             wanted = {str(d) for d in dead}
-            before = {
-                p: keys for p, keys in wired_env_keys(switcher).items()
-                if str(p) in wanted
-            }
+            before = {p: keys for p, keys in wired_env_keys(switcher).items()
+                      if str(p) in wanted}
             clear_wiring(switcher, timeout=lock_timeout, only=dead)
             if not env_keys_survive(before):
                 return True, (
                     "Removed a cloud pin wiring whose proxy was gone. "
-                    "sessions fall back to the proxy they had before the pin"
-                )
-            # Name the condition, not a cause this cannot know.
-            # `clear_wiring` catches every exception around the lock, so one
-            # message covered a held lock AND an unwritable config directory
-            # and asserted the first for both -- on the permission shape
-            # "re-run `cswap pin --heal`" can never come true. And say where
-            # the cause is: `logging_config` attaches a console handler under
-            # `--debug` alone, so on an ordinary run this line is all the user
-            # sees.
+                    "sessions fall back to the proxy they had before the pin")
+            # No cause named: a held lock and an unwritable config directory
+            # both land here.
             return False, (
                 "A cloud pin wiring points at a proxy that is gone, and it "
                 "could not be removed; re-run `cswap pin --heal`, or "
                 "`cswap pin --heal --debug` for the reason (a held config "
-                "lock and a config directory you cannot write both land here)"
-            )
-    except Exception as exc:  # noqa: BLE001
+                "lock and a config directory you cannot write both land here)")
+        # Left alone, since it may be serving, but never reported healthy.
+        unread = [p for p in wired_config_paths(switcher)
+                  if _port_of_config(p) is None]
+        if unread:
+            return False, (
+                "A cloud pin wiring names no readable CSWAP_PIN_PORT in "
+                + " and ".join(map(str, unread))
+                + " and is left alone; run `cswap pin --clear` to remove it")
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 (a Rust panic is no Exception)
         return False, f"Could not heal the cloud pin ({_safe(exc)})"
-    # Refusing to act is not a reason to report the all-clear. A marker with
-    # no readable `CSWAP_PIN_PORT` reaches here because `_dead_wired_configs`
-    # declines to condemn it, correctly -- but declining leaves the wiring in
-    # place, and `cswap pin --heal` is where this module's own messages send a
-    # stranded user. Not a wolf: today's writer always emits the port, and
-    # `--ensure` discards the message, so the launch path stays silent.
-    return _nothing_to_heal(switcher)
+    return False, "Nothing to heal"
 
 
 def _health_bytes(port: int, timeout: float) -> bytes:
@@ -2174,39 +1944,23 @@ def run(
 
     # NOTHING HERE MAY NEED THE PACKAGE: these are the commands a user reaches
     # for when the pin is the broken thing. Each can be answered from cswap's
-    # own files (`--state` asks the package first, when it can answer).
+    # own files (`--state`, `--heal` and `--ensure` ask the package first).
     if ensure:
-        # The launch contract, which `--heal` deliberately does not make. An
-        # rc hook calls this before EVERY `claude`, so it never fails (every
-        # path exits 0, a raise included), stays silent, and is cheap on a
-        # machine that never pinned. The irreducible part is the TRIGGER: a
-        # hand-launched `claude` execs from the user's shell, and nothing of
-        # ours runs inside it.
+        # An rc hook runs this before every hand-launched `claude`: silent,
+        # exit 0 on every path, and no package import when nothing is wired or
+        # recorded.
         try:
-            # NOTHING WIRED AND NOTHING RECORDED IS THE COMMON CASE.
             if not _wiring_present(switcher) and _pinned_email_now(switcher) is None:
                 return 0
-            # BUDGETED, like the two probes below it.
             heal(switcher, connect_timeout=_LAUNCH_PROBE_S,
                  lock_timeout=_LAUNCH_LOCK_BUDGET_S)
-            # Re-read, do not trust `heal`'s return: only the config and a
-            # connect can say whether a port is being served, and `cswap_pin`
-            # is a peer on its own release schedule. Not dead code just
-            # because `heal` ran above -- it clears the same dead set under
-            # the same lock budget, so a config Claude Code holds through a
-            # credential refresh leaves the verdict stale and drops to here.
-            # Both the probe and the lock are budgeted, on a hook that runs
-            # before every hand-launched `claude`.
+            # Not `heal`'s word for it: "restored" over a dead port must not
+            # leave the wiring. Same budgets, so a held config lock waits for
+            # the next launch.
             dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
             if dead:
-                # BUDGETED, like every other call on a launch path.
-                # `_LAUNCH_LOCK_BUDGET_S` exists for exactly this site; the
-                # `heal` above already uses it. Giving up early is correct
-                # here: the wiring is stale, not dangerous-to-leave-one-more-
-                # launch, and the next launch tries again. A launch that blocks
-                # is the failure this whole module is written to avoid.
                 clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
-        except Exception:  # noqa: BLE001 — a launch must never fail on the pin
+        except Exception:  # noqa: BLE001, a launch must never fail on the pin
             pass
         return 0
 

@@ -36048,12 +36048,12 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
 class TestALeftoverWiringWithADeadPortAndAForgedConfigIsStillASplice:
     """A rejected fix for the R11 "leftover wiring, no serving pin" refusal
     proposed `_config_names_the_pin`'s `pinned is None` branch fall back to
-    ``_wiring_present(self) and _wired_port_is_serving(self)`` instead of
+    "wired and its port serving" instead of
     ``_wiring_present(self)`` alone. That reopens R11's own
     never-answer-the-forged-pin guarantee on a state none of R11's existing
     fixtures reach: those write the wiring marker only via the sidecar
     ledger with no ``CSWAP_PIN_PORT`` in the config's own ``env`` block, so
-    ``_wired_ports()`` is empty for them and the carve-out never fires.
+    no config names a port for them and the carve-out never fires.
 
     Here the marker and the port are REAL, written into the config file
     itself (what `apply_pin`'s wiring actually looks like), the port is

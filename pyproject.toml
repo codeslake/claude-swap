@@ -31,15 +31,14 @@ classifiers = [
 menubar = ["rumps>=0.4.0"]
 # A CORRECTNESS FLOOR, not a freshness one: below it a command fails or answers
 # wrong. Raise it for each API claude-swap requires OUTRIGHT, and name what the
-# old version actually does. `heal(identity=...)` is deliberately
-# NOT covered -- the caller probes the installed signature and falls back to
-# the positional form -- so do not raise the floor for it and do not delete
-# that probe as redundant. `carry_live_pointers`, `remembered_pin_identity`
-# and `_pointer_owner` are not covered either: absent below 0.1.223, 0.1.215
-# and 0.1.232, `_ask` answers None there -- `_pointer_owner` absent skips the
-# carry outright -- and every caller reads None as the behaviour it had
-# before the seam existed, so no command fails or answers wrong without them.
+# old version actually does. `carry_live_pointers`, `remembered_pin_identity`
+# and `_pointer_owner` are not covered: absent below 0.1.223, 0.1.215 and
+# 0.1.232, `_ask` answers None there -- `_pointer_owner` absent skips the carry
+# outright -- and every caller reads None as the behaviour it had before the
+# seam existed, so no command fails or answers wrong without them.
 #
+# Below 0.1.444 `cswap pin --heal` and `--ensure` restart no dead daemon: they
+# only undo a wiring whose port is dead.
 # Below 0.1.443 `cswap run` adds no pin environment to its session, and a team
 # or enterprise tier goes live unchanged under a pin. Below 0.1.442 the TUI has
 # no Cloud menu and no pin switches, the pin reads `autoswitch.cacheAware` and
@@ -53,7 +52,7 @@ menubar = ["rumps>=0.4.0"]
 # NO `; sys_platform != 'win32'` MARKER (proposed twice): the dev group
 # installs this so the seam test runs on Windows too, and a marker makes that
 # test decorative instead of red.
-pin = ["cswap-pin>=0.1.443"]
+pin = ["cswap-pin>=0.1.444"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"
