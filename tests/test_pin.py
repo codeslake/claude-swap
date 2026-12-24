@@ -12403,8 +12403,13 @@ class TestAPinKeepsTheTierItsAccountHas:
 
     def _host(self, temp_home, monkeypatch, pin_tier, pinned=True):
         """Slot 1 live, slot 2 the pin account, slot 3 an Enterprise seat."""
-        from tests.test_login_account import A, B, C, _switcher
+        from cswap_pin import proxy
 
+        from tests.test_login_account import A, B, C, _switcher
+        from tests.test_tui_pin import use_package
+
+        # The real package on every platform: `_impl` refuses it on Windows.
+        use_package(monkeypatch, proxy)
         s = _switcher(temp_home, live=A, stored=((1, A), (2, B), (3, C)))
         s._write_account_credentials("2", B[0], self._blob("old2", pin_tier))
         s._write_account_credentials("3", C[0], self._blob("old3", self.ENT))
@@ -12757,13 +12762,14 @@ class TestTheLiveLoginsTierIsThePinsAnswer:
 
         from claude_swap import pin
         from tests.test_login_account import C
+        from tests.test_tui_pin import use_package
 
         s = self.T()._host(temp_home, monkeypatch, self.T.MAX)
         s._write_account_credentials(
             "3", C[0], self.T._blob("old3", self.T.TEAM), attributed=True)
         stamping = types.SimpleNamespace(
             splice_live_tier=lambda sw, c: pin._with_tier(c, self.T.MAX))
-        monkeypatch.setattr(pin, "_impl", lambda: stamping)
+        use_package(monkeypatch, stamping)
         real, stored = s._write_account_credentials, []
 
         def _spy(num, email, credentials, **kw):
@@ -12776,7 +12782,7 @@ class TestTheLiveLoginsTierIsThePinsAnswer:
             s._perform_switch("3", emit_output=False)
             assert self.T._tier(
                 s._read_active_credentials().value) == self.T.MAX
-            monkeypatch.setattr(pin, "_impl", self._absent)
+            use_package(monkeypatch, None)
             monkeypatch.setattr(s, "_write_account_credentials", _spy)
             s._perform_switch("1", emit_output=False)
 

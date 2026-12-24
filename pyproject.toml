@@ -40,15 +40,15 @@ menubar = ["rumps>=0.4.0"]
 # carry outright -- and every caller reads None as the behaviour it had
 # before the seam existed, so no command fails or answers wrong without them.
 #
-# Below 0.1.443 `cswap run` adds no pin environment to its session. Below
-# 0.1.442 the TUI has no Cloud menu and no pin switches, the pin reads
-# `autoswitch.cacheAware` and the clear marker through names cswap does not have
-# (cache-aware stays off, no marker is read or written), `cswap pin --desktop`
-# and `--connectors` are refused and a bare `cswap pin` ends in an error. Below
-# 0.1.441 the pin's own options of `cswap pin`, setting an account included,
-# end in the install hint, and `--state` cannot answer. Below 0.1.440 the usage,
-# profile, plan and policy-limits reads also fail TLS verification in a pinned
-# shell.
+# Below 0.1.443 `cswap run` adds no pin environment to its session, and a team
+# or enterprise tier goes live unchanged under a pin. Below 0.1.442 the TUI has
+# no Cloud menu and no pin switches, the pin reads `autoswitch.cacheAware` and
+# the clear marker through names cswap does not have (cache-aware stays off, no
+# marker is read or written), `cswap pin --desktop` and `--connectors` are
+# refused and a bare `cswap pin` ends in an error. Below 0.1.441 the pin's own
+# options of `cswap pin`, setting an account included, end in the install hint,
+# and `--state` cannot answer. Below 0.1.440 the usage, profile, plan and
+# policy-limits reads also fail TLS verification in a pinned shell.
 #
 # NO `; sys_platform != 'win32'` MARKER (proposed twice): the dev group
 # installs this so the seam test runs on Windows too, and a marker makes that
