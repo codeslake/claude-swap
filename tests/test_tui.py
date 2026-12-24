@@ -4562,10 +4562,10 @@ def contended_fake_engine(monkeypatch):
     return _ContendedFakeEngine
 
 
-# (key, settings key, PinSettings field, summary text) of the Auto view's pin switches
+# (key, settings key, summary text) of the Auto view's pin switches
 PIN_TOGGLES = [
-    ("d", "desktopFollows", "desktop_follows", "desktop follows"),
-    ("o", "connectorsFollowPin", "connectors_follow_pin", "connectors follow pin"),
+    ("d", "desktopFollows", "desktop follows"),
+    ("o", "connectorsFollowPin", "connectors follow pin"),
 ]
 
 
@@ -4822,9 +4822,10 @@ class TestAutoScreen:
     async def test_c_toggles_cache_aware_under_dynamic_and_persists_it(
         self, tmp_path, fake_engine
     ):
+        from cswap_pin.proxy import switch_on
         from textual.widgets import RichLog, Static
 
-        from claude_swap.settings import load_settings, set_setting
+        from claude_swap.settings import set_setting
 
         set_setting(tmp_path, "autoswitch.strategy", "dynamic")
         fake = FakeSwitcher(
@@ -4839,11 +4840,11 @@ class TestAutoScreen:
             assert "c" in screen.active_bindings
             assert "cache-aware off" in summary.render().plain
             await pilot.press("c")
-            assert load_settings(tmp_path).cache_aware is True  # the file, not the session
+            assert switch_on(tmp_path, "autoswitch.cacheAware") is True  # the file
             assert "cache-aware on" in summary.render().plain
             assert any("\u2014 cache-aware on \u2014" in line.text for line in log.lines)
             await pilot.press("c")
-            assert load_settings(tmp_path).cache_aware is False
+            assert switch_on(tmp_path, "autoswitch.cacheAware") is False
             assert "cache-aware off" in summary.render().plain
 
     @pytest.mark.usefixtures("real_pin")
@@ -4872,9 +4873,10 @@ class TestAutoScreen:
     async def test_c_flips_the_files_current_value_not_the_mount_time_one(
         self, tmp_path, fake_engine
     ):
+        from cswap_pin.proxy import set_switch, switch_on
         from textual.widgets import Static
 
-        from claude_swap.settings import load_settings, set_setting
+        from claude_swap.settings import set_setting
 
         set_setting(tmp_path, "autoswitch.strategy", "dynamic")
         fake = FakeSwitcher(
@@ -4884,10 +4886,11 @@ class TestAutoScreen:
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open(pilot)
             screen = app.screen
-            assert screen._settings.cache_aware is False  # the mount-time value
-            set_setting(tmp_path, "autoswitch.cacheAware", "true")  # edited elsewhere
+            summary = screen.query_one("#auto-summary", Static)
+            assert "cache-aware off" in summary.render().plain  # the mount-time value
+            set_switch(tmp_path, "autoswitch.cacheAware", True)  # edited elsewhere
             await pilot.press("c")
-            assert load_settings(tmp_path).cache_aware is False
+            assert switch_on(tmp_path, "autoswitch.cacheAware") is False
             assert "cache-aware off" in screen.query_one("#auto-summary", Static).render().plain
 
     @pytest.mark.usefixtures("quick_pilot")
@@ -5086,15 +5089,15 @@ class TestAutoScreen:
             assert screen._settings.threshold == 40.0  # spec's lower bound
 
     @pytest.mark.usefixtures("real_pin")
-    @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES)
+    @pytest.mark.parametrize("key, json_key, text", PIN_TOGGLES)
     async def test_pin_toggle_flips_the_files_value_and_shows_it(
-        self, tmp_path, fake_engine, key, json_key, field, text
+        self, tmp_path, fake_engine, key, json_key, text
     ):
         """Persisted (the pin is another process), and it flips what the FILE
         holds now, not the value read at mount or the last one this key wrote."""
         import json as _json
 
-        from claude_swap.settings import load_pin_settings
+        from cswap_pin.proxy import switch_on
         from textual.widgets import RichLog, Static
 
         path = tmp_path / "settings.json"
@@ -5109,23 +5112,23 @@ class TestAutoScreen:
             summary = screen.query_one("#auto-summary", Static)
             assert f"{text} on" in summary.render().plain
             await pilot.press(key)
-            assert getattr(load_pin_settings(tmp_path), field) is False
+            assert switch_on(tmp_path, f"pin.{json_key}") is False
             assert f"{text} off" in summary.render().plain
             await pilot.press(key)
-            assert getattr(load_pin_settings(tmp_path), field) is True
+            assert switch_on(tmp_path, f"pin.{json_key}") is True
             # `cswap pin --desktop off` ran meanwhile: the next press flips THAT.
             path.write_text(_json.dumps({"schemaVersion": 1, "pin": {json_key: False}}))
             await pilot.press(key)
-            assert getattr(load_pin_settings(tmp_path), field) is True
+            assert switch_on(tmp_path, f"pin.{json_key}") is True
             log = screen.query_one("#event-log", RichLog)
             assert any(f"{text} on" in ln.text for ln in log.lines)
 
     # One key: every switch goes through one action, so the failed-save branch
     # is the same code for `o`; the `o` mapping is the flip case's press.
     @pytest.mark.usefixtures("real_pin")
-    @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES[:1])
+    @pytest.mark.parametrize("key, json_key, text", PIN_TOGGLES[:1])
     async def test_pin_toggle_reports_a_failed_save_and_keeps_the_old_state(
-        self, tmp_path, fake_engine, monkeypatch, key, json_key, field, text
+        self, tmp_path, fake_engine, monkeypatch, key, json_key, text
     ):
         import json as _json
 

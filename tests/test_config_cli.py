@@ -55,8 +55,6 @@ class TestConfigList:
             "ui.orgTag",
             "run.shareHistory",
             "updates.check",
-            "pin.desktopFollows",
-            "pin.connectorsFollowPin",
             "usage.headerProbe",
             "usage.fableProbe",
             "usage.requestLog",
@@ -110,8 +108,6 @@ class TestConfigList:
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
         assert by_key["updates.check"]["value"] is True
         assert payload["unrecognized"] == []
-        assert by_key["pin.desktopFollows"]["value"] is False
-        assert by_key["pin.connectorsFollowPin"]["value"] is False
 
     def test_list_warns_about_keys_nothing_reads(self, temp_home, capsys):
         path = _settings_file(capsys)
@@ -197,20 +193,25 @@ class TestConfigSetGet:
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["includeApiKeyAccounts"] is False
 
-    @pytest.mark.parametrize("key", ["desktopFollows", "connectorsFollowPin"])
-    def test_set_pin_switch_on_and_off(self, temp_home, capsys, key):
-        """`on`/`off` are accepted for bools: the pin's own switch speaks them."""
-        from claude_swap.settings import _read_raw
-
-        code, out, _ = _run(["set", f"pin.{key}", "on"], capsys)
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("pin.desktopFollows", "on"),
+            ("pin.connectorsFollowPin", "on"),
+            ("autoswitch.cacheAware", "true"),
+        ],
+    )
+    def test_a_key_the_pin_reads_is_not_a_setting(
+        self, temp_home, capsys, key, value
+    ):
+        path = _settings_file(capsys)
+        code, _, err = _run(["set", key, value], capsys)
+        assert code == 1
+        assert f"unknown setting '{key}'" in err
+        assert not path.exists()
+        code, out, _ = _run([], capsys)
         assert code == 0
-        assert f"pin.{key} = true" in out
-        assert _read_raw(_settings_file(capsys))["pin"] == {key: True}
-        code, out, _ = _run(["set", f"pin.{key}", "off"], capsys)
-        assert code == 0
-        assert f"pin.{key} = false" in out
-        _, out, _ = _run(["get", f"pin.{key}"], capsys)
-        assert out.strip() == "false"
+        assert key not in out
 
     def test_fable_probe_alone_says_it_needs_the_header_probe(
         self, temp_home, capsys

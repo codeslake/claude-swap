@@ -18,7 +18,6 @@ from claude_swap.settings import (
     SETTING_SPECS,
     atomic_write_json,
     AutoSwitchSettings,
-    PinSettings,
     ClaudeSettings,
     RunSettings,
     UiSettings,
@@ -32,7 +31,6 @@ from claude_swap.settings import (
     effective_settings,
     explicit_disable_account_dialog,
     explicit_share_history,
-    load_pin_settings,
     load_claude_settings,
     load_run_settings,
     load_settings,
@@ -139,14 +137,6 @@ class TestLoadSettings:
     def test_set_strategy_consume_first(self, tmp_path: Path):
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
-
-    def test_cache_aware_is_off_by_default_and_round_trips(self, tmp_path: Path):
-        assert load_settings(tmp_path).cache_aware is False
-        set_setting(tmp_path, "autoswitch.cacheAware", "true")
-        assert json.loads(settings_path(tmp_path).read_text())["autoswitch"] == {
-            "cacheAware": True
-        }
-        assert load_settings(tmp_path).cache_aware is True
 
     def test_dynamic_is_a_valid_strategy(self, tmp_path: Path):
         settings_path(tmp_path).write_text(
@@ -411,68 +401,92 @@ class TestUpdateSettings:
         assert "updates" not in json.loads(settings_path(tmp_path).read_text())
 
 
-@pytest.fixture(
-    params=[
-        ("pin.desktopFollows", "desktopFollows", "desktop_follows"),
-        ("pin.connectorsFollowPin", "connectorsFollowPin", "connectors_follow_pin"),
-    ],
-    ids=lambda p: p[1],
-)
-def pin_switch(request):
-    """(dotted key, JSON key, PinSettings field) of one pin switch."""
-    return request.param
+class TestKeysThePinReads:
+    """`pin.*` and `autoswitch.cacheAware` sit in cswap's file for another reader."""
 
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"pin": {"desktopFollows": True, "connectorsFollowPin": False},
+             "autoswitch": {"cacheAware": True}},
+            {"pin": {"desktopFollows": "x", "later": [1]},
+             "autoswitch": {"cacheAware": "on"}},
+            {"pin": True, "autoswitch": {"cacheAware": None}},
+        ],
+    )
+    def test_none_is_unrecognized(self, tmp_path: Path, raw):
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert unrecognized_keys(tmp_path) == []
 
-class TestPinSettings:
-    def test_missing_file_defaults_off(self, tmp_path: Path, pin_switch):
-        assert load_pin_settings(tmp_path) == PinSettings()
-        assert getattr(PinSettings(), pin_switch[2]) is False
-
-    def test_reads_true(self, tmp_path: Path, pin_switch):
-        _, key, field = pin_switch
-        settings_path(tmp_path).write_text(json.dumps({"pin": {key: True}}))
-        assert getattr(load_pin_settings(tmp_path), field) is True
-
-    def test_non_boolean_falls_back_to_default(self, tmp_path: Path, pin_switch):
-        _, key, field = pin_switch
-        settings_path(tmp_path).write_text(json.dumps({"pin": {key: "yes"}}))
-        assert getattr(load_pin_settings(tmp_path), field) is False
-
-    def test_non_dict_section_loads_as_off(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(json.dumps({"pin": True}))
-        assert load_pin_settings(tmp_path) == PinSettings()
-
-    def test_set_and_unset_round_trip_the_on_disk_shape(
-        self, tmp_path: Path, pin_switch
+    def test_no_typo_is_offered_one_and_no_other_answer_changes(
+        self, tmp_path: Path
     ):
-        """The key name round-trips; cswap-pin reads it through load_pin_settings."""
-        from claude_swap.settings import _read_raw
+        settings_path(tmp_path).write_text(json.dumps({
+            "autoswitch": {
+                "cacheAwar": 1,
+                # short for two keys, so it was answered with neither
+                "cache": 1,
+                "cacheTtlSecond": 1,
+            },
+            "Pin": {},
+            "pin.desktopFollows": True,
+            "autoswitch.cacheAware": True,
+        }))
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("autoswitch.cacheAwar"),
+            UnrecognizedKey("autoswitch.cache"),
+            UnrecognizedKey(
+                "autoswitch.cacheTtlSecond", "autoswitch.cacheTtlSeconds"
+            ),
+            UnrecognizedKey("Pin"),
+            UnrecognizedKey("pin.desktopFollows"),
+            UnrecognizedKey("autoswitch.cacheAware"),
+        ]
 
-        dotted, key, field = pin_switch
-        assert set_setting(tmp_path, dotted, "on") is True
-        assert _read_raw(settings_path(tmp_path))["pin"] == {key: True}
-        assert getattr(load_pin_settings(tmp_path), field) is True
-        assert set_setting(tmp_path, dotted, "off") is False
-        assert getattr(load_pin_settings(tmp_path), field) is False
-        assert unset_setting(tmp_path, dotted) is True
-        assert "pin" not in _read_raw(settings_path(tmp_path))
+    @pytest.mark.parametrize("local", [False, True], ids=["shared", "local"])
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            {"pin": {"desktopFollows": True, "connectorsFollowPin": False},
+             "autoswitch": {"cacheAware": "on", "cooldownSeconds": 5.0}},
+            # one set, two not
+            {"pin": {"connectorsFollowPin": "x", "later": [1]},
+             "autoswitch": {"cooldownSeconds": 5.0}},
+        ],
+        ids=["all", "some"],
+    )
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda root: set_setting(root, "autoswitch.threshold", "80"),
+            lambda root: set_setting(root, "ui.theme", "dark"),
+            lambda root: unset_setting(root, "autoswitch.cooldownSeconds"),
+            lambda root: save_settings(root, load_settings(root)),
+        ],
+        ids=["set-same-section", "set-other-section", "unset", "save"],
+    )
+    def test_every_write_keeps_them(self, tmp_path: Path, local, stored, write):
+        def theirs(path):
+            raw = json.loads(path.read_text())
+            # as text: a value rewritten as an equal one would still show
+            return (
+                json.dumps(raw.get("pin"), indent=2),
+                json.dumps(raw.get("autoswitch", {}).get("cacheAware", "absent")),
+            )
 
-    def test_listed_with_its_default_and_set_flag(self, tmp_path: Path, pin_switch):
-        dotted = pin_switch[0]
-        row = {s.dotted: (v, is_set) for s, v, is_set in effective_settings(tmp_path)}
-        assert row[dotted] == (False, False)
-        set_setting(tmp_path, dotted, "true")
-        row = {s.dotted: (v, is_set) for s, v, is_set in effective_settings(tmp_path)}
-        assert row[dotted] == (True, True)
-
-
-def test_a_mistyped_pin_switch_leaves_the_other_as_read(tmp_path: Path):
-    """One bad value must not turn off the switch the owner set."""
-    path = settings_path(tmp_path)
-    path.write_text(json.dumps({"pin": {"desktopFollows": True, "connectorsFollowPin": 1}}))
-    assert load_pin_settings(tmp_path) == PinSettings(desktop_follows=True)
-    path.write_text(json.dumps({"pin": {"desktopFollows": "x", "connectorsFollowPin": True}}))
-    assert load_pin_settings(tmp_path) == PinSettings(connectors_follow_pin=True)
+        shared = settings_path(tmp_path)
+        shared.write_text(json.dumps({"schemaVersion": 1, **stored}, indent=2))
+        target = shared
+        if local:
+            target = tmp_path / "settings.local.json"
+            target.write_bytes(shared.read_bytes())
+        before, untouched = theirs(target), shared.read_bytes()
+        written = target.read_bytes()
+        write(tmp_path)
+        assert target.read_bytes() != written, "nothing was written"
+        assert theirs(target) == before
+        if local:
+            assert shared.read_bytes() == untouched
 
 
 class TestUsageSettings:
@@ -553,9 +567,6 @@ class TestSettingSpecs:
         assert by_section["updates"] == {
             f.name for f in UpdateSettings.__dataclass_fields__.values()
         }
-        assert by_section["pin"] == {
-            f.name for f in PinSettings.__dataclass_fields__.values()
-        }
         assert by_section["usage"] == {
             f.name for f in UsageSettings.__dataclass_fields__.values()
         }
@@ -567,7 +578,6 @@ class TestSettingSpecs:
             "ui": UiSettings(),
             "run": RunSettings(),
             "updates": UpdateSettings(),
-            "pin": PinSettings(),
             "usage": UsageSettings(),
         }
         for spec in SETTING_SPECS.values():

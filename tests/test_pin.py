@@ -3744,7 +3744,7 @@ class TestClearRunsWithTheExtraGone:
         The record is readable without it, so the marker is what reads None."""
         import inspect
 
-        from claude_swap import settings as _s
+        from claude_swap import pin
         from cswap_pin import proxy
 
         p = inspect.signature(proxy.apply_pin).parameters.get("everywhere")
@@ -3755,7 +3755,7 @@ class TestClearRunsWithTheExtraGone:
         (tmp_path / "settings.json").write_text(
             json.dumps({"remoteControl": {"pinnedEmail": "a@b.c"}}))
         assert proxy.load_pin(tmp_path) == ("a@b.c", ""), "premise: the record reads"
-        _s.pin_cleared_path(tmp_path).touch()
+        pin._pin_cleared_path(tmp_path).touch()
         assert proxy.load_pin(tmp_path) is None, (
             "the installed cswap-pin reads a pin through this host's pin-cleared marker"
         )
@@ -11442,7 +11442,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
             return exc.value.code
 
         one, two = host("one", True), host("two", False)
-        marker = _s.pin_cleared_path(one[0].backup_dir)
+        marker = pin._pin_cleared_path(one[0].backup_dir)
         before = shared.read_bytes()
 
         assert cswap_pin(one, "--clear") == 0
@@ -11470,7 +11470,6 @@ class TestAClearOnASharedSettingsFileIsLocal:
 
         import claude_swap.paths as paths
         from claude_swap import pin
-        from claude_swap import settings as _s
 
         shared = tmp_path / "shared.json"
         shared.write_text(json.dumps(record, indent=2))
@@ -11483,7 +11482,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
         peer = types.SimpleNamespace(apply_pin=apply)
         monkeypatch.setattr(pin, "_impl", lambda: peer)
-        return types.SimpleNamespace(backup_dir=backup), shared, _s.pin_cleared_path(backup)
+        return types.SimpleNamespace(backup_dir=backup), shared, pin._pin_cleared_path(backup)
 
     @staticmethod
     def _broken_peer(sw, email, org, identity=None, *, everywhere=False):

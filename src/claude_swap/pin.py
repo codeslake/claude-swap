@@ -1480,6 +1480,11 @@ _LAUNCH_LOCK_BUDGET_S = 0.5
 _LAUNCH_PROBE_S = 0.2
 
 
+def _pin_cleared_path(backup_root):
+    """This host's "cleared the pin" marker, beside settings.json."""
+    return backup_root / "pin-cleared"
+
+
 def _pinned_email_now(switcher) -> tuple[str, str] | None:
     """The pin record as cswap's OWN file has it, or None. Never the package.
 
@@ -1488,9 +1493,7 @@ def _pinned_email_now(switcher) -> tuple[str, str] | None:
     and every reader that decides whether to wire, heal or report goes through
     here. :func:`_raw_pin_record` is the marker-blind read.
     """
-    from claude_swap import settings as _s
-
-    if _s.pin_cleared_path(switcher.backup_dir).exists():
+    if _pin_cleared_path(switcher.backup_dir).exists():
         return None
     return _raw_pin_record(switcher)
 
@@ -1615,7 +1618,7 @@ def _clear_pin_record(switcher, everywhere: bool = False) -> None:
         path = _s.settings_path(switcher.backup_dir)
         if path.is_symlink() and not everywhere:
             if _raw_pin_record(switcher) is not None:
-                _s.pin_cleared_path(switcher.backup_dir).touch()
+                _pin_cleared_path(switcher.backup_dir).touch()
             return
         raw = _s._read_raw_for_write(path)
         section = raw.get("remoteControl")
@@ -1886,10 +1889,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # pinned again. Only once the record is gone: a failed read or write leaves
     # it, and without the marker the host would read as pinned and heal re-wires.
     if everywhere and not survivors and not still_pinned:
-        from claude_swap import settings as _s
-
         try:
-            _s.pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
+            _pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
         except OSError as exc:
             _logger.warning(
                 "could not remove the clear marker (%s); this host keeps "

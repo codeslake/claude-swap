@@ -370,9 +370,9 @@ the cswap-pin package; the rest need it.
 the on-disk layout becomes a compatibility surface. It prints bare digits and
 probes the port first, so a stale record cannot report a dead daemon as live.
 
-`pin.desktopFollows` (default off) lets the Claude Desktop app's inference follow the account swap. Three toggles set it: `cswap config set pin.desktopFollows on`, `cswap pin --desktop on|off`, and `d` in the TUI's Auto view (the last two need the cswap-pin package). The value takes effect through cswap-pin's reader of `claude_swap.settings.load_pin_settings(backup_dir)`, the one entry point for reading it (do not open the settings files directly), and is read live, so nothing restarts; bare `cswap pin` prints `Desktop follows: on|off`. The `CSWAP_PIN_INFERENCE_FOLLOWS` environment variable, which the pin still honors, overrides the setting for that process.
+`pin.desktopFollows` (default off) lets the Claude Desktop app's inference follow the account swap. Set it with `cswap pin --desktop on|off`, or `d` in the TUI's Auto view; both need the cswap-pin package, and `cswap config` does not set it. It is read live, so nothing restarts; bare `cswap pin` prints `Desktop follows: on|off`. The `CSWAP_PIN_INFERENCE_FOLLOWS` environment variable, which the pin still honors, overrides the setting for that process.
 
-`pin.connectorsFollowPin` (default off) lets claude.ai MCP connectors follow the pinned account. It is set and read the same way as `pin.desktopFollows`: `cswap config set pin.connectorsFollowPin on`, `cswap pin --connectors on|off`, and `o` in the TUI's Auto view; bare `cswap pin` prints `Connectors follow pin: on|off`. The `CSWAP_PIN_CONNECTORS_FOLLOW_PIN` environment variable, which the pin honors, overrides the setting for that process.
+`pin.connectorsFollowPin` (default off) lets claude.ai MCP connectors follow the pinned account. It is set the same way, with `cswap pin --connectors on|off` or `o` in the TUI's Auto view; bare `cswap pin` prints `Connectors follow pin: on|off`. The `CSWAP_PIN_CONNECTORS_FOLLOW_PIN` environment variable, which the pin honors, overrides the setting for that process.
 
 `settings.json` may be a symlink into a repository shared across machines, so the pin record is one file for every host that links it. `cswap pin --clear` then unpins **this host only**: it unwires the host and writes a `pin-cleared` marker beside `settings.json`, leaving the shared record untouched for the other hosts (and for a commit of that repository). `cswap pin --clear --everywhere` drops the shared record and removes the marker; `cswap pin N` on a cleared host pins it again. The marker is per host: another host's `--clear --everywhere` followed by a re-pin leaves it standing here, and this host keeps reading as unpinned until `cswap pin N` runs on it. A `settings.json` that is not a symlink has no other hosts, so `--clear` drops its record as before.
 
@@ -402,8 +402,6 @@ cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fa
 cswap config set claude.disableAccountDialog true  # open Claude Code sessions carry on after a switch (see "auto")
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
-cswap config set pin.desktopFollows on    # Desktop app inference follows the account swap (see "Cloud pin")
-cswap config set pin.connectorsFollowPin on  # claude.ai MCP connectors follow the pinned account (see "Cloud pin")
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
 cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request
 cswap config set usage.requestLog true    # opt in: log one line per usage request (slot, token tag, request id, cf-ray)

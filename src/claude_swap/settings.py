@@ -2,7 +2,7 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``claude``, ``ui``, ``run``, ``updates``, ``pin`` and ``usage`` sections; other
+``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other
 sections can be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 One key reaches outside the backup root: ``claude.disableAccountDialog`` is
@@ -124,10 +124,6 @@ class AutoSwitchSettings:
     # alternation). 20 is the replay's winner (alternation-replay.md); the
     # proposed 3 never passed its acceptance rule.
     alternation_chunk_pct: float = 20.0
-    # `dynamic` + pin only: the pin keeps warm sessions on their account and
-    # keep-alives idle ones. Read by the pin; the engine learns of it only by
-    # asking the pin whether it holds conversations across a switch.
-    cache_aware: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,18 +156,6 @@ class UpdateSettings:
     ``cswap upgrade`` works either way."""
 
     check: bool = True
-
-
-@dataclass(frozen=True)
-class PinSettings:
-    """Cloud-pin switches (``pin`` section): ``desktop_follows`` lets the Claude
-    Desktop app's inference follow the account swap, ``connectors_follow_pin``
-    lets claude.ai MCP connectors follow the pinned account. cswap-pin reads
-    them through ``load_pin_settings(backup_dir)``, not by opening the settings
-    files."""
-
-    desktop_follows: bool = False
-    connectors_follow_pin: bool = False
 
 
 @dataclass(frozen=True)
@@ -220,7 +204,6 @@ _SECTION_DEFAULT_SOURCES = {
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
-    "pin": PinSettings,
     "usage": UsageSettings,
 }
 
@@ -234,7 +217,7 @@ class SettingSpec:
     (`parse_setting_value`) read from here, so the two can't drift.
     """
 
-    section: str  # top-level JSON section ("autoswitch", "ui", "updates", "pin", "usage")
+    section: str  # top-level JSON section ("autoswitch", "ui", "updates", "usage")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
     kind: str  # "float" | "int" | "bool" | "choice"
@@ -321,10 +304,6 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="dynamic, no primary account: points the active rises before rotating (0 = time only)",
         ),
         SettingSpec(
-            "autoswitch", "cacheAware", "cache_aware", "bool",
-            help="dynamic + pin: keep warm sessions on their account, keep-alive idle ones",
-        ),
-        SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
             help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
         ),
@@ -343,14 +322,6 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "updates", "check", "check", "bool",
             help="Check PyPI once a day and print a hint when a newer release exists",
-        ),
-        SettingSpec(
-            "pin", "desktopFollows", "desktop_follows", "bool",
-            help="Let the Claude Desktop app's inference follow the account swap (needs the cloud pin)",
-        ),
-        SettingSpec(
-            "pin", "connectorsFollowPin", "connectors_follow_pin", "bool",
-            help="Let claude.ai MCP connectors follow the pinned account (needs the cloud pin)",
         ),
         SettingSpec(
             "usage", "headerProbe", "header_probe", "bool",
@@ -381,6 +352,9 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     )
     for section in _SECTION_DEFAULT_SOURCES
 }
+
+# The cloud pin reads these from this file; no loader here does.
+_PIN_NAMES = ("remoteControl", "pin", "autoswitch.cacheAware")
 
 # How alike two names must be (difflib ratio, compared without case) before
 # one is offered as the spelling the other meant. 0.9 admits one wrong,
@@ -427,18 +401,6 @@ class UnrecognizedKey:
 
 def settings_path(backup_root: Path) -> Path:
     return backup_root / SETTINGS_FILENAME
-
-
-def pin_cleared_path(backup_root: Path) -> Path:
-    """This host's "cleared the pin" marker, beside settings.json.
-
-    A settings.json symlinked from a repository shared across machines holds
-    ONE pin record for every host that links it, so a one-host ``cswap pin
-    --clear`` records itself here instead of dropping that record. Its
-    existence is the whole fact, and the cswap-pin package keys its use of the
-    marker on this function being present.
-    """
-    return backup_root / "pin-cleared"
 
 
 def settings_stamp(backup_root: Path) -> tuple[float | None, float | None]:
@@ -577,8 +539,7 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        # remoteControl is the pin's record (pin.py); no loader here reads it.
-        if name in ("schemaVersion", "remoteControl"):
+        if name == "schemaVersion" or (name in _PIN_NAMES and "." not in name):
             continue
         known = _SECTION_KEYS.get(name)
         if known is None:
@@ -589,14 +550,15 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
                 UnrecognizedKey(name, flat or _nearest(name, tuple(_SECTION_KEYS)))
             )
         elif isinstance(value, dict):
+            theirs = tuple(
+                n.partition(".")[2] for n in _PIN_NAMES if n.startswith(f"{name}.")
+            )
+            names = known + theirs
             for key in value:
-                if key not in known:
-                    near = _nearest(key, known)
-                    found.append(
-                        UnrecognizedKey(
-                            f"{name}.{key}", f"{name}.{near}" if near else None
-                        )
-                    )
+                if key not in names:
+                    near = _nearest(key, names)
+                    hint = f"{name}.{near}" if near and near not in theirs else None
+                    found.append(UnrecognizedKey(f"{name}.{key}", hint))
     return found
 
 
@@ -823,30 +785,6 @@ def load_update_settings(backup_root: Path) -> UpdateSettings:
     return UpdateSettings(check=check)
 
 
-def load_pin_settings(backup_root: Path) -> PinSettings:
-    """Load the pin section; missing/corrupt file or non-boolean → default."""
-    raw = _read_raw(settings_path(backup_root))
-    section = raw.get("pin")
-    default = PinSettings()
-    if not isinstance(section, dict):
-        return default
-    desktop_follows = section.get("desktopFollows", default.desktop_follows)
-    if not isinstance(desktop_follows, bool):
-        _logger.warning(
-            "settings.json: pin.desktopFollows %r is not true or false; using %r",
-            desktop_follows, default.desktop_follows,
-        )
-        desktop_follows = default.desktop_follows
-    connectors = section.get("connectorsFollowPin", default.connectors_follow_pin)
-    if not isinstance(connectors, bool):
-        _logger.warning(
-            "settings.json: pin.connectorsFollowPin %r is not true or false; using %r",
-            connectors, default.connectors_follow_pin,
-        )
-        connectors = default.connectors_follow_pin
-    return PinSettings(desktop_follows=desktop_follows, connectors_follow_pin=connectors)
-
-
 def load_usage_settings(backup_root: Path) -> UsageSettings:
     """Load the usage section; missing/corrupt file → defaults, and a
     non-bool value → that key's default."""
@@ -1044,7 +982,6 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
         "ui": load_ui_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),
-        "pin": load_pin_settings(backup_root),
         "usage": load_usage_settings(backup_root),
     }
     rows = []
