@@ -6950,7 +6950,7 @@ class TestClearPinCapturesEvidenceBeforeAnythingUnwires:
             pin, "wired_env_keys",
             lambda _s: order.append("snapshot") or {})
         monkeypatch.setattr(pin, "_pinned_email_now", lambda _s: None)
-        monkeypatch.setattr(pin, "clear_wiring", lambda _s, **_k: False)
+        monkeypatch.setattr(pin, "clear_wiring", lambda _s, **_k: {})
         monkeypatch.setattr(pin, "env_keys_survive", lambda _b: {})
         monkeypatch.setattr(pin, "_clear_pin_record", lambda _s, **_k: None)
 
@@ -9024,20 +9024,33 @@ class TestTheUndo:
         assert pin.heal(sw)[0]
         assert json.loads(cfg.read_text()) == {}
 
-    def test_the_receipts_port_stands_for_a_config_that_lost_its_own(
-            self, temp_home, monkeypatch):
+    @pytest.mark.parametrize("package", [
+        pytest.param(lambda: None, id="absent"),
+        pytest.param(lambda: types.SimpleNamespace(), id="cannot-answer"),
+        pytest.param(lambda: _answering((True, "Restored")), id="says-restored"),
+    ])
+    @pytest.mark.parametrize("verb", ["ensure", "launch", "heal"])
+    def test_a_receipts_port_never_condemns_a_proxy_set_later(
+            self, temp_home, monkeypatch, verb, package):
+        """A receipt outlives its wiring, and the proxy in the env now need not
+        be the pin's."""
         from claude_swap import pin
+        from tests.test_tui_pin import use_package
 
         port = _dead_port()
         cfg, _side = self._config(
-            temp_home, port, env={"HTTPS_PROXY": f"http://127.0.0.1:{port}"},
-            receipt={self.MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"], "port": port,
-                     "config": "/somewhere/else/.claude.json"})
-        monkeypatch.setattr(pin, "_live_impl", lambda: None)
-        monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
+            temp_home, port, env={"HTTPS_PROXY": "http://mine:2"},
+            receipt={self.MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"], "port": port})
+        before = cfg.read_bytes()
+        use_package(monkeypatch, package())
+        sw = self._switcher()
 
-        assert pin.heal(self._switcher())[0]
-        assert json.loads(cfg.read_text()) == {}
+        if verb == "launch":
+            pin.wire_launch_env(sw, {})
+        else:
+            pin.run(sw, None, ensure=verb == "ensure", heal_only=verb == "heal")
+
+        assert cfg.read_bytes() == before
 
     @pytest.mark.parametrize("env", [
         pytest.param({"HTTPS_PROXY": "http://mine:1"}, id="restored"),
@@ -9094,7 +9107,8 @@ class TestTheUndo:
         assert pin.clear_wiring(self._switcher(), before=before) == {
             cfg: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}
 
-    def test_the_undo_never_reads_another_receipt(self, temp_home):
+    def test_the_undo_never_reads_another_receipt(
+            self, temp_home, monkeypatch):
         from claude_swap import pin
 
         _cfg_path, side = self._config(temp_home)
@@ -9103,8 +9117,14 @@ class TestTheUndo:
             self.MARK: ["HTTPS_PROXY"], "port": _dead_port(),
             "config": str(temp_home / "elsewhere.json")}))
         before = other.read_bytes()
+        sw = self._switcher()
+        read, real = [], pathlib.Path.read_text
+        monkeypatch.setattr(
+            pathlib.Path, "read_text",
+            lambda path, *a, **k: read.append(path) or real(path, *a, **k))
 
-        assert pin.clear_wiring(self._switcher()) == {}
+        assert pin.clear_wiring(sw) == {}
+        assert side in read and other not in read
         assert other.read_bytes() == before
 
     def test_a_receipt_that_cannot_be_emptied_is_success_named_once(
@@ -9127,6 +9147,90 @@ class TestTheUndo:
         assert json.loads(cfg.read_text()) == {}
         assert [r for r in caplog.records if str(side) in r.getMessage()]
         assert len(caplog.records) == 1
+
+    def test_ensure_leaves_the_env_wired_when_the_daemon_record_is_alive(
+            self, temp_home, monkeypatch):
+        """The package's own `heal_pin`: it spares a port that missed a connect
+        while the daemon's record names a live process."""
+        from cswap_pin import proxy
+
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        port = _dead_port()
+        cfg, _side = self._config(temp_home, port)
+        sw = self._switcher()
+        certdir = pin._certdir(sw)
+        certdir.mkdir(parents=True, exist_ok=True)
+        (certdir / "proxy.json").write_text(
+            json.dumps({"port": port, "pid": os.getpid()}))
+        before = cfg.read_bytes()
+        use_package(monkeypatch, proxy)
+
+        assert pin.run(sw, None, ensure=True) == 0
+        assert cfg.read_bytes() == before
+
+    @pytest.mark.parametrize("package, kept", [
+        pytest.param(lambda: _answering((False, "Nothing to heal")), True,
+                     id="leaves-it"),
+        pytest.param(lambda: _answering((True, "Restored")), False,
+                     id="says-restored"),
+        pytest.param(lambda: None, False, id="absent"),
+    ])
+    def test_ensure_takes_a_packages_false_as_final(
+            self, temp_home, monkeypatch, package, kept):
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        cfg, _side = self._config(temp_home)
+        before = cfg.read_bytes()
+        use_package(monkeypatch, package())
+
+        assert pin.run(self._switcher(), None, ensure=True) == 0
+        assert (cfg.read_bytes() == before) is kept
+
+    def _rewired_after_the_probe(self, monkeypatch, temp_home, name):
+        """Re-wire ``name`` to another port between the connects and the write."""
+        from claude_swap import pin
+
+        probe, written = pin._dead_ports, {}
+
+        def then_rewired(ports, connect_timeout):
+            dead = probe(ports, connect_timeout)
+            cfg, _side = self._config(temp_home, name=name)
+            written[cfg] = cfg.read_bytes()
+            return dead
+
+        monkeypatch.setattr(pin, "_dead_ports", then_rewired)
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        return written
+
+    def test_a_config_rewired_after_the_probe_is_left(
+            self, temp_home, monkeypatch):
+        from claude_swap import pin
+
+        self._config(temp_home)
+        written = self._rewired_after_the_probe(
+            monkeypatch, temp_home, ".claude.json")
+
+        assert pin.heal(self._switcher()) == (False, "Nothing to heal")
+        ((cfg, now),) = written.items()
+        assert cfg.read_bytes() == now
+
+    def test_one_rewired_config_does_not_keep_the_other_dead_one(
+            self, temp_home, monkeypatch):
+        from claude_swap import paths, pin
+
+        first, _ = self._config(temp_home)
+        second, _ = self._config(temp_home, name="session/.claude.json")
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: second)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: first)
+        written = self._rewired_after_the_probe(
+            monkeypatch, temp_home, ".claude.json")
+
+        assert pin.heal(self._switcher()) == _REMOVED
+        assert json.loads(second.read_text()) == {}
+        assert first.read_bytes() == written[first]
 
     def test_a_receipt_the_package_emptied_still_reports_the_env(
             self, temp_home, monkeypatch):

@@ -223,7 +223,7 @@ class TestThePinTuiSurface:
 
         real = (pin._impl, pin.clear_wiring, pin.pinned_email)
         pin._impl = lambda: _Impl()
-        pin.clear_wiring = lambda *a, **k: called.append("clear_wiring") or True
+        pin.clear_wiring = lambda *a, **k: called.append("clear_wiring") or {}
         pin.pinned_email = lambda _sw: None
         try:
             async with app.run_test(size=(100, 32)) as pilot:

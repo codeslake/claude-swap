@@ -62,9 +62,8 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 _LAUNCH_LOCK_BUDGET_S = 0.5
 _LAUNCH_PROBE_S = 0.2
 
-# A port is dead when this many connects in a row fail, this far apart: a busy
-# or restarting daemon answers by the last, and unwiring a live one unpins the
-# machine.
+# A port is dead when this many connects in a row fail, this far apart: they
+# outlast a momentary gap, and unwiring a live daemon unpins the machine.
 _DEAD_PROBES = 3
 _DEAD_PROBE_GAP_S = 1.0
 
@@ -145,15 +144,6 @@ def _read_ledger(config_path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _survivors(raw: dict, keys: dict) -> list:
-    """The ``keys`` still in ``raw``'s env with a value a clear would not put
-    back."""
-    env = raw.get("env")
-    # A dict or nothing: `key in "a string"` is a substring test.
-    env = env if isinstance(env, dict) else {}
-    return [k for k, old in keys.items() if k in env and env[k] != old]
-
-
 def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] | None":
     """The pin wiring one config carries, or None.
 
@@ -161,14 +151,13 @@ def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] |
     None}``, everything the wiring displaced, and the port it names. Keys and
     displaced values come from ONE place, the config's receipt or, when that
     names no keys, the marker inside the config. The port is the env block's
-    own, else the receipt's while a wired key is still in the env.
+    own: a receipt outlives its wiring, so its port says nothing about the env.
     """
     if raw is None:
         raw = _read_config(path)
         if raw is None:
             return None
-    receipt = _read_ledger(path)
-    for source in (receipt, raw):
+    for source in (_read_ledger(path), raw):
         mark = source.get(_WIRE_MARK)
         # A list naming no key is no wiring: it cannot say what is the pin's.
         mark = [k for k in mark if isinstance(k, str)] \
@@ -185,8 +174,6 @@ def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] |
     keys = {k: put_back.get(k) for k in mark}
     env = raw.get("env")
     port = env.get("CSWAP_PIN_PORT") if isinstance(env, dict) else None
-    if port is None and _survivors(raw, keys):
-        port = receipt.get("port")
     # Range-checked here: a connect outside 1-65535 raises no OSError.
     try:
         port = int(port)
@@ -222,7 +209,11 @@ def env_keys_survive(before: dict) -> dict:
         raw = _read_config(path)
         if raw is None:
             left[path] = list(keys)
-        elif still := _survivors(raw, keys):
+            continue
+        env = raw.get("env")
+        # A dict or nothing: `key in "a string"` is a substring test.
+        env = env if isinstance(env, dict) else {}
+        if still := [k for k, old in keys.items() if k in env and env[k] != old]:
             left[path] = still
     return left
 
@@ -236,7 +227,9 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
     recorded, restoring what they displaced, so a proxy set beforehand comes
     back.
 
-    ``only`` narrows it to those configs; ``before`` is a `wired_env_keys` read
+    ``only`` narrows it to ``{config path: the port found dead on it}``: one
+    that names another port under the lock is left, and dropped from ``only``
+    and from the answer. ``before`` is a `wired_env_keys` read
     taken earlier, whose keys are checked too; ``unsplice`` is
     ``(pinned, identity)`` and puts ``identity`` back into a config that still
     names the pinned account, in the same write, since identity and env block
@@ -264,6 +257,10 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                 if raw is None:
                     continue
                 found = _wiring(path, raw)
+                if only is not None and found and found[2] != only[path]:
+                    del only[path]
+                    wired.pop(path, None)
+                    continue
                 # THE PINNED NAME: left spliced with no record of a pin, the
                 # config is read literally and the next switch backs the live
                 # credential up under the pinned account's slot.
@@ -293,8 +290,9 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                     switcher._write_json(path, raw)
                 if found:
                     # The config first, then the receipt. EMPTIED, not deleted:
-                    # a missing one would let a marker a failed write left in
-                    # the config bring the wiring back.
+                    # the package's receipt reader stops at an emptied one, and
+                    # goes on to the config's marker past a missing one.
+                    # `_wiring` goes on to it either way.
                     _empty_ledger(switcher, path)
         except Exception as exc:  # noqa: BLE001
             # Skips THIS file, never the other one.
@@ -341,11 +339,15 @@ def _dead_ports(ports: set, connect_timeout: float) -> set:
 def _undo_dead(switcher, connect_timeout: float,
                lock_timeout: float | None) -> "dict | None":
     """Undo the wirings whose own port is dead; a live or portless one stays.
-    None when none is dead, else what `clear_wiring` answers."""
+    None when there is none to undo, else what `clear_wiring` answers."""
     ports = {path: w[2] for path in _each_config() if (w := _wiring(path))}
     dead = _dead_ports({p for p in ports.values() if p}, connect_timeout)
-    only = [path for path, port in ports.items() if port in dead]
-    return clear_wiring(switcher, lock_timeout, only=only) if only else None
+    only = {path: port for path, port in ports.items() if port in dead}
+    if not only:
+        return None
+    left = clear_wiring(switcher, lock_timeout, only=only)
+    # Emptied: every one of them was re-wired since it was probed.
+    return left if only else None
 
 
 def _config_address(oauth) -> str:
@@ -1319,12 +1321,15 @@ def run(
         try:
             if not _wiring_present(switcher) and _pinned_email_now(switcher) is None:
                 return 0
-            _ask("heal_pin", switcher, connect_timeout=_LAUNCH_PROBE_S,
-                 lock_timeout=_LAUNCH_LOCK_BUDGET_S)
-            # Not the package's word for it: "restored" over a dead port must
-            # not leave the wiring. One pass, so a dead port costs its pauses
-            # once; a held config lock waits for the next launch.
-            _undo_dead(switcher, _LAUNCH_PROBE_S, _LAUNCH_LOCK_BUDGET_S)
+            answer = _ask("heal_pin", switcher,
+                          connect_timeout=_LAUNCH_PROBE_S,
+                          lock_timeout=_LAUNCH_LOCK_BUDGET_S)
+            # A False is final: the package left the wiring on more than a
+            # connect tells. A True is checked, since "restored" over a dead
+            # port must not leave the wiring. One pass, so a dead port costs
+            # its pauses once; a held config lock waits for the next launch.
+            if not (_is_verdict(answer) and not answer[0]):
+                _undo_dead(switcher, _LAUNCH_PROBE_S, _LAUNCH_LOCK_BUDGET_S)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:  # noqa: BLE001 (a launch must never fail on the pin)
