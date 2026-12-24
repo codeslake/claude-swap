@@ -208,7 +208,7 @@ def _pin_package(argv: list[str], prog: str):
     Without them `--get_port` stays silent (a script reads it), help lists
     cswap's own verbs, and everything else raises.
     """
-    from claude_swap.pin import _impl, _install_hint
+    from claude_swap.pin import _impl, _install_hint, _safe
 
     try:
         impl = _impl()
@@ -217,13 +217,13 @@ def _pin_package(argv: list[str], prog: str):
             raise ClaudeSwitchError(_install_hint())
     except KeyboardInterrupt:
         raise
-    except BaseException:  # noqa: BLE001 (a broken binding is not an Exception)
+    except BaseException as exc:  # noqa: BLE001 (a broken binding is not an Exception)
         if [token for token in argv if token != "--debug"] == ["--get_port"]:
             sys.exit(1)
         if "-h" in argv or "--help" in argv:
             parser = _pin_own_parser(prog)
             parser.epilog = (
-                f"The rest of `{prog}` needs the 'pin' extra.\n{_install_hint()}")
+                f"The rest of `{prog}` needs the 'pin' extra.\n{_safe(exc)}")
             parser.print_help()
             sys.exit(0)
         raise
@@ -241,7 +241,9 @@ def _pin_errors():
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
-    except Exception as e:  # noqa: BLE001
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 (a broken binding is not an Exception)
         # A broken package root is not a ClaudeSwitchError: `_impl` re-raises
         # the underlying ImportError so "installed but unusable" stays distinct
         # from "not installed", and unrendered it reaches the user as a
@@ -269,7 +271,7 @@ def _pin_command(argv: list[str]) -> None:
     """
     prog = f"{_prog_name()} pin"
     own = (
-        sum(token in _PIN_ACTIONS for token in argv) == 1
+        len(_PIN_ACTIONS.intersection(argv)) == 1
         and set(argv) <= _PIN_ACTIONS | {"--everywhere", "--debug"}
         and ("--everywhere" not in argv or "--clear" in argv)
     )

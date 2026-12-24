@@ -13251,6 +13251,19 @@ class TestTheVerbsCswapKeeps:
                   else "nothing wired, nothing recorded")
         assert _pin_exit(capsys, ["--state"]) == (0, "OK\n", f"{detail}\n")
 
+    @pytest.mark.parametrize("flag", [
+        "--clear", "--heal", "--ensure", "--state", "--get_certdir"])
+    def test_a_verb_given_twice_is_the_verb(
+            self, temp_home, monkeypatch, capsys, flag):
+        from claude_swap import cli
+
+        self._host(monkeypatch, "absent")
+        monkeypatch.setattr(
+            cli, "_pin_package", lambda *a: pytest.fail("asked the package"))
+        once = _pin_exit(capsys, [flag])
+        assert once[0] == 0
+        assert _pin_exit(capsys, [flag, flag]) == once
+
     @pytest.mark.parametrize("argv, on", [
         (["--clear"], {"clear"}),
         (["--clear", "--everywhere"], {"clear", "everywhere"}),
@@ -13388,13 +13401,30 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
     @pytest.mark.parametrize("flag", ["-h", "--help"])
     def test_help_lists_cswaps_verbs_and_names_the_extra(
             self, monkeypatch, capsys, package, flag):
+        from claude_swap import pin
+
         self._host(monkeypatch, package)
         code, out, err = _pin_exit(capsys, [flag])
         assert (code, err) == (0, "")
         for text in ("--clear", "--everywhere", "--heal", "--ensure", "--state",
-                     "--get_certdir", "'pin' extra", "claude-swap[pin]"):
+                     "--get_certdir"):
             assert text in out, text
         assert "--set_port" not in out
+        why = {
+            "absent": pin._install_hint(),
+            "without-the-names": pin._install_hint(),
+            "raising": "cryptography is broken",
+            "panicking": "the binding panicked",
+        }[package]
+        assert f"needs the 'pin' extra.\n{why}\n" in out, out
+
+    def test_help_on_windows_says_the_pin_is_not_available(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "platform", "win32")
+        code, out, err = _pin_exit(capsys, ["-h"])
+        assert (code, err) == (0, "")
+        assert "not available on Windows" in out, out
+        assert "claude-swap[pin]" not in out, out
 
     @pytest.mark.parametrize("package", ["absent", "without-the-names"])
     @pytest.mark.parametrize("argv", [["2"], [], ["--set_port", "5"], ["--cl"]],
@@ -13407,9 +13437,26 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         assert _pin_exit(capsys, argv) == (
             1, "", f"Error: {pin._install_hint()}\n")
 
+    @pytest.mark.parametrize("package, why", [
+        ("raising", "cryptography is broken"),
+        ("panicking", "the binding panicked"),
+    ])
+    @pytest.mark.parametrize("argv", [
+        ["2"], [], ["--set_port", "5"], ["--desktop", "on"],
+        ["--connectors", "off"],
+    ], ids=" ".join)
     def test_the_rest_says_a_raising_package_is_not_usable(
-            self, monkeypatch, capsys):
-        self._host(monkeypatch, "raising")
-        code, out, err = _pin_exit(capsys, ["2"])
+            self, monkeypatch, capsys, package, why, argv):
+        self._host(monkeypatch, package)
+        code, out, err = _pin_exit(capsys, argv)
         assert (code, out) == (1, "")
-        assert "installed but not usable: cryptography is broken" in err, err
+        assert f"installed but not usable: {why}" in err, err
+        assert "`cswap pin --clear` still works" in err, err
+
+    def test_a_ctrl_c_during_the_packages_import_cancels(
+            self, monkeypatch, capsys):
+        _give_pin(monkeypatch, KeyboardInterrupt())
+        # `--get_port`: the verb a swallowed Ctrl-C would answer in silence.
+        code, out, err = _pin_exit(capsys, ["--get_port"])
+        assert (code, err) == (130, "")
+        assert "Operation cancelled" in out, out

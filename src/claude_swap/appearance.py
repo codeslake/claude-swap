@@ -169,10 +169,12 @@ def resolve_theme(setting: str, detect=detect_terminal_background) -> str:
 
 
 # The `cswap pin` invocations read by a script or an rc hook rather than by a
-# person. Two consumers: this module refuses to probe the terminal for them, and
-# `cli.main` keeps the native-TLS fallback warning off their stderr. The pin
-# package's own `SCRIPT_FLAGS` add to these.
-_PIN_SCRIPT_FLAGS = frozenset({"--ensure", "--get_certdir", "--get_port"})
+# person. One set, two consumers: this module refuses to probe the terminal for
+# them, and `cli.main` keeps the native-TLS fallback warning off their stderr.
+# The pin package's own flag is named here too: both consumers run before
+# dispatch, where nothing may import the package.
+_PIN_SCRIPT_FLAGS = frozenset(
+    {"--ensure", "--get_port", "--get_certdir", "--print-shell-prefix-path"})
 
 
 def pin_invocation_is_script_consumed(argv) -> bool:
@@ -181,14 +183,7 @@ def pin_invocation_is_script_consumed(argv) -> bool:
     ON THE FLAG, NOT ON `pin`: `cswap pin 2` renders to a human and keeps its
     theme, and is entitled to a warning on stderr.
     """
-    if argv[:1] != ["pin"]:
-        return False
-    if _PIN_SCRIPT_FLAGS.intersection(argv):
-        return True
-    from claude_swap import pin  # not paid by an argv the flags above answer
-
-    flags = getattr(pin._live_impl(), "SCRIPT_FLAGS", frozenset())
-    return bool(flags.intersection(argv))
+    return argv[:1] == ["pin"] and bool(_PIN_SCRIPT_FLAGS.intersection(argv))
 
 
 def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
