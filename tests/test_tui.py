@@ -22,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.cells import cell_len
 
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import (
@@ -1215,7 +1216,7 @@ class TestMiniAccountText:
             age_s=0.0,
         )
         text = mini_account_text(make_account(1, entry=entry), now).plain
-        assert text.endswith("5h(⟳?): 20%  7d(⟳?): 30%  rejected (!)")
+        assert text.endswith("5h(⟳?): 20%  7d(⟳?): 30%  rejected(⟳?) (!)")
 
     def test_seven_day_ahead_of_pace_marker(self):
         from claude_swap.tui.widgets import mini_account_text
@@ -10550,3 +10551,115 @@ def test_next_best_passes_over_a_dead_login_as_the_tick_does(temp_home, strategy
     h.tick_with_entries(rows)
     assert (ordered, h.active_number()) == (["3"], 3)
     assert reasons["2"] == "its login is dead"
+
+
+_SPENT_BUDGET = {"used": 19.0, "limit": 20.0, "pct": 95.0}
+
+
+def _login_due(acc):
+    return dataclasses.replace(acc, login_expires_at=time.time() + 3 * 86400 + 12 * 3600 + 600)
+
+
+async def _next_best_screen(accounts, tmp_path, width):
+    """The auto view's "Next best" rows by account number, and their box's width."""
+    from textual.widgets import Static
+
+    # `best` with the active over its line: the engine ranks the healthy peers,
+    # so their rows carry no refusal note to take width from the figures.
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"schemaVersion": 1, "autoswitch": {"strategy": "best"}}
+    ))
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(width, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        box = app.screen.query_one("#candidates", Static)
+        lines = box.render().plain.splitlines()
+        return {
+            int(ln.split()[0]): ln for ln in lines if re.match(r"\s+\d+  ", ln)
+        }, box.size.width
+
+
+@pytest.mark.asyncio
+async def test_next_best_shows_spend_beside_the_windows(tmp_path, fake_engine):
+    # a 5h window that is not running binds the account but draws no chip
+    idle = [make_entry(0.0, None, spend=_SPENT_BUDGET), make_entry(0.0, None)]
+    for entry in idle:
+        del entry.last_good["five_hour"]["resets_at"]
+    rows, _ = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        make_account(2, entry=make_entry(20.0, 10.0, spend=_SPENT_BUDGET)),
+        make_account(3, entry=make_entry(30.0, 10.0)),
+        make_account(4, entry=idle[0]),
+        make_account(5, entry=idle[1]),
+    ], tmp_path, 160)
+    assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10% · \$\$ 95% · \$19\.00 / \$20\.00$", rows[2]), rows[2]
+    assert "$$" not in rows[3], rows[3]
+    assert "$$ 95% · $19.00 / $20.00" in rows[4], rows[4]
+    assert "5h" not in rows[5] and "usage unknown" not in rows[5], rows[5]
+
+
+@pytest.mark.asyncio
+async def test_next_best_shows_a_model_window_with_no_model_configured(tmp_path, fake_engine):
+    """A per-model window is drawn at its limit, or when the account has no
+    other figure; the engine does not decide on it, so no note names it."""
+    rows, _ = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        make_account(2, entry=make_entry(20.0, 10.0, scoped=[("Fable", 100.0)])),
+        make_account(3, entry=make_entry(None, None, scoped=[("Fable", 99.0)])),
+        make_account(4, entry=make_entry(30.0, 10.0, scoped=[("Fable", 50.0)])),
+    ], tmp_path, 160)
+    assert re.search(r"7d\S+:\s*10% · Fable\(⟳\S+\):\s*100%", rows[2]), rows[2]
+    assert re.search(r"Fable\(⟳\S+\):\s*99%", rows[3]), rows[3]
+    assert "usage unknown" not in rows[3], rows[3]
+    assert "Fable" not in rows[4], rows[4]
+    assert not any("Fable limit" in row or "Fable full" in row for row in rows.values()), rows
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width, spend", [(90, "$$ 95%"), (76, "")])
+async def test_next_best_keeps_the_login_note_on_a_narrow_screen(tmp_path, fake_engine, width, spend):
+    """The spend gives up its amounts, then itself, before the login note goes."""
+    rows, box = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        _login_due(make_account(2, entry=make_entry(20.0, 10.0, spend=_SPENT_BUDGET))),
+    ], tmp_path, width)
+    assert cell_len(rows[2]) <= box, rows[2]
+    assert "re-login in 3d" in rows[2], rows[2]
+    assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10%", rows[2]), rows[2]
+    assert "$19.00" not in rows[2], rows[2]
+    assert (spend in rows[2]) if spend else ("$$" not in rows[2]), rows[2]
+
+
+@pytest.mark.asyncio
+async def test_next_best_model_windows_cost_no_login_note_on_a_narrow_screen(tmp_path, fake_engine):
+    """A window at its limit beside 5h and 7d yields to the login note; one
+    that is the account's only figure stays."""
+    rows, box = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        _login_due(make_account(2, entry=make_entry(20.0, 10.0, scoped=[("Fable", 100.0)]))),
+        _login_due(make_account(3, entry=make_entry(None, None, scoped=[("Fable", 99.0)]))),
+    ], tmp_path, 90)
+    for row in rows.values():
+        assert cell_len(row) <= box and "re-login in 3d" in row, row
+    assert "7d" in rows[2] and "Fable" not in rows[2], rows[2]
+    assert re.search(r"Fable\(⟳\S+\):\s*99%", rows[3]), rows[3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [130, 80])
+async def test_dashboard_row_shows_a_refused_probes_reset_time(tmp_path, width):
+    """At 80 columns the row is the refusal alone, with its login note."""
+    entry = make_entry(20.0, 30.0) if width > 80 else make_entry(None, None)
+    entry.last_good["rejected"] = {"retry_after_s": 7260.0, "resets_at": _iso_in(7290)}
+    app = make_app(FakeSwitcher(
+        [make_account(1, active=True), _login_due(make_account(2, entry=entry))], tmp_path,
+    ))
+    async with app.run_test(size=(width, 40)) as pilot:
+        await settle(pilot)
+        from claude_swap.tui.widgets import AccountsPanel
+
+        panel = app.screen.query_one(AccountsPanel)
+        row = next(ln for ln in panel.render().plain.splitlines() if "user2@" in ln)
+        assert re.search(r"rejected\(⟳2h01m\) \(!\)", row), row
+        assert "re-login in 3d" in row and cell_len(row) <= panel.size.width, row

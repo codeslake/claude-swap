@@ -184,6 +184,10 @@ class CandidateRow:
     login: Text = field(default_factory=Text)
     login_short: Text = field(default_factory=Text)
     note: bool = False  # usage is free text (a sentinel note): it sizes no column
+    # `usage` for a narrow panel: with the spend's amounts given up, then with only
+    # the windows the engine decides on (or the account's one figure). Empty keeps `usage`.
+    usage_short: Text = field(default_factory=Text)
+    usage_lean: Text = field(default_factory=Text)
 
     def __post_init__(self) -> None:
         for pieces in (self.status, self.short):
@@ -218,10 +222,12 @@ def render_candidate_rows(
     Over `width`, the block takes ONE form so its columns stay aligned. In
     this order it gives up: the login, to its short form; the email slot, cut
     to a shared width no narrower than EMAIL_FLOOR; the long status texts for
-    their short ones; the login; last, the note itself, cut to the room left.
+    their short ones, and the spend's amounts; the spend beside windows and the
+    model windows the engine does not decide on; the login; last, the note
+    itself, cut to the room left.
     A form given up stays given up at every narrower width: the email slot
     keeps the width its cut left it and takes back no room a later step frees.
-    The usage slot is never cut.
+    No usage text is cut.
     A free-text note row counts in the fit unless it overflows even with no
     login and the email at its floor: that one never fits, so it is left out
     and carries no login."""
@@ -251,13 +257,19 @@ def render_candidate_rows(
             return row.login
         return (row.login_short or row.login) if login else Text()
 
+    def usage_in(row: CandidateRow, short: bool, lean: bool) -> Text:
+        if lean:
+            return row.usage_lean or row.usage
+        return (row.usage_short if short else None) or row.usage
+
     def lines(
-        email: int, short: bool, login: str | None = None, room: int | None = None
+        email: int, short: bool, login: str | None = None, room: int | None = None,
+        lean: bool = False,
     ) -> list[Text]:
         """Every row at an email slot of at most `email` columns, its login in
         the `login` form; with `room`, a note is cut to end by that column."""
         grid = [
-            [row.number, _cut(row.email, email), row.usage, note(row, short),
+            [row.number, _cut(row.email, email), usage_in(row, short, lean), note(row, short),
              login_in(row, login if ok else None)]
             for row, ok in zip(rows, fits)
         ]
@@ -301,30 +313,31 @@ def render_candidate_rows(
     fits = [True] * len(rows)  # `lines` reads it; the probe below carries no login
     fits[:] = [
         not row.note or line.cell_len <= limit
-        for row, line in zip(rows, lines(EMAIL_FLOOR, True))
+        for row, line in zip(rows, lines(EMAIL_FLOOR, True, lean=True))
     ]
 
     def over(block: list[Text]) -> int:
         return max((line.cell_len for ok, line in zip(fits, block) if ok), default=0) - limit
 
-    # (login form, short status texts, email cut): each step keeps what the one
-    # before gave up, the email slot at the width the last cut left it.
+    # (login form, short texts, email cut, lean usage): each step keeps what the
+    # one before gave up, the email slot at the width the last cut left it.
     email = widest
-    for login, short, cut in (
-        ("full", False, False),
-        ("short", False, False),
-        ("short", False, True),
-        ("short", True, True),
-        (None, True, True),
+    for login, short, cut, lean in (
+        ("full", False, False, False),
+        ("short", False, False, False),
+        ("short", False, True, False),
+        ("short", True, True, False),
+        ("short", True, True, True),
+        (None, True, True, True),
     ):
-        shown = lines(email, short, login)
+        shown = lines(email, short, login, lean=lean)
         if cut and over(shown) > 0:
             email = max(EMAIL_FLOOR, email - over(shown))
-            shown = lines(email, short, login)
+            shown = lines(email, short, login, lean=lean)
         if over(shown) <= 0:
             break
     else:
-        shown = lines(EMAIL_FLOOR, True, room=limit)
+        shown = lines(EMAIL_FLOOR, True, room=limit, lean=True)
     out = Text()
     for line in shown:
         out.append("\n")
@@ -815,20 +828,38 @@ class AutoScreen(Screen):
         # can have different-length window lists built from that account's
         # own payload (`relevant_windows`), so "chip 1" is not the same
         # window across rows. Computed once, before any row is drawn, over
-        # exactly the accounts that will reach the chip branch below
-        # (switchable, no sentinel, a known binding pct).
+        # exactly the accounts that will draw chips below (switchable, no
+        # sentinel). `engine_windows` are the ones the engine decides on, so
+        # the row's notes read them alone; `row_windows` adds the model windows
+        # drawn as figures only: at their limit, or all of them on an account
+        # with neither another window nor spend.
+        engine_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_windows: dict[str, list[tuple[str, float, str | None]]] = {}
+        row_spend: dict = {}
         for acc in snap.accounts:
             if (
                 acc.number == active_number
                 or not acc.switchable
                 or acc.usage.sentinel is not None
-                or binding_pct(acc.usage.last_good, models) is None
                 # an unranked no-plan row draws no chips (below), so it sizes no column
                 or (data.is_no_plan(acc) and acc.number not in ordered_rank)
             ):
                 continue
-            row_windows[acc.number] = oauth.relevant_windows(oauth.display_usage(acc.usage.last_good), models)  # #199: no chip for a 5h window that is not running
+            spend = row_spend[acc.number] = spend_row(
+                usage_rows(acc.usage.last_good, now, acc.usage.fetched_at, entry=acc.usage)
+            )
+            last_good = oauth.display_usage(acc.usage.last_good)  # #199: no chip for a 5h window that is not running
+            decided = oauth.relevant_windows(last_good, models)
+            names = {label for label, _, _ in decided}
+            others = [w for w in oauth.relevant_windows(last_good, ("all",)) if w[0] not in names]
+            full_others = [
+                w for w in others
+                if w[1] >= 100 and not oauth.window_reset_passed({"resets_at": w[2]}, now)
+            ]
+            if decided or full_others or spend is not None:
+                others = full_others
+            engine_windows[acc.number] = decided
+            row_windows[acc.number] = decided + others
         # The column set is the union of window names over every chip row, in
         # first-seen order; a row without a window gets a blank cell, so no
         # later column moves. (label text, pct text) widths per column; the
@@ -853,6 +884,55 @@ class AutoScreen(Screen):
         chip_width = dict(sorted(
             chip_width.items(), key=lambda kv: {"5h": 0, "7d": 1}.get(kv[0], 2)
         ))
+
+        def chips_text(acc, windows, columns) -> Text:
+            """`windows` as chips in the block's `columns`, blank where the row has none."""
+            out = Text()
+            if not windows:
+                return out
+            # Each window's chip is read once (`_chip_parts`), so the widths above and the draw
+            # below agree on it.
+            have = {
+                label: (wpct, *_chip_parts(label, wpct, resets_at, now, acc.usage))
+                for label, wpct, resets_at in windows
+            }
+            shown = False
+            for i, (label, (label_w, pct_w)) in enumerate(columns.items()):
+                sep = "" if i == 0 else " · " if shown else "   "
+                if label not in have:
+                    out.append(" " * (len(sep) + label_w + pct_w))
+                    continue
+                wpct, label_text, pct_text, was_passed = have[label]
+                out.append(sep, style=palette.muted)
+                # Chip left-aligned so it starts in one column; pct
+                # right-aligned so the `%` ends in one. A passed window reads `5h ?` (upstream
+                # #625): the chip and its `?` stay together and the padding follows, so the column
+                # after it starts where it does on every row.
+                if was_passed:
+                    out.append(
+                        label_text + pct_text
+                        + " " * (label_w + pct_w - cell_len(label_text) - cell_len(pct_text)),
+                        style=palette.muted,
+                    )
+                else:
+                    out.append(
+                        label_text + " " * (label_w - cell_len(label_text))
+                        + " " * (pct_w - cell_len(pct_text)),
+                        style=palette.muted,
+                    )
+                    out.append(pct_text, style=palette.severity(wpct))
+                shown = True
+            return out
+
+        def spend_text(spend, amounts: bool) -> Text:
+            _label, spend_pct, spend_suffix, _full = spend
+            out = Text("$$ ", style=palette.muted)
+            out.append(f"{spend_pct:.0f}%", style=palette.severity(spend_pct))
+            if amounts:
+                out.append(f" · {spend_suffix}", style=palette.muted)
+            return out
+
+        engine_columns = {label for windows in engine_windows.values() for label, _, _ in windows}
 
         def key_of(acc) -> tuple:
             """The engine's own rank when it picked the row, else the tier every
@@ -917,6 +997,22 @@ class AutoScreen(Screen):
             status: dict[str, Text] = {}
             short: dict[str, Text] = {}
             free_text = False
+            # The row's figures, and their two narrow forms (`CandidateRow`).
+            windows = row_windows.get(acc.number, [])
+            decided = engine_windows.get(acc.number, [])
+            drawn = chips_text(acc, windows, chip_width)
+            usage_short = Text()
+            usage_lean = chips_text(acc, decided or windows, {
+                label: width for label, width in chip_width.items()
+                if label in (engine_columns if decided else {w[0] for w in windows})
+            })
+            spend = row_spend.get(acc.number)
+            if spend is not None and drawn:
+                sep = (" · ", palette.muted)
+                usage_short = Text.assemble(drawn, sep, spend_text(spend, False))
+                drawn = Text.assemble(drawn, sep, spend_text(spend, True))
+            elif spend is not None:
+                drawn = spend_text(spend, True)
             if acc.usage.sentinel is not None:
                 free_text = True
                 usage.append(
@@ -933,19 +1029,10 @@ class AutoScreen(Screen):
                 # a SPEND budget, and the watch screen already renders it.
                 # `relevant_windows` excludes spend on purpose (a separate
                 # axis from a rate-limit window), so this row was the only
-                # place the same account read two different ways.
-                spend = spend_row(
-                    usage_rows(
-                        acc.usage.last_good, now, acc.usage.fetched_at,
-                        entry=acc.usage,
-                    )
-                )
-                if spend is not None:
-                    _label, spend_pct, spend_suffix, _full = spend
-                    usage.append("$$ ", style=palette.muted)
-                    usage.append(f"{spend_pct:.0f}%",
-                                 style=palette.severity(spend_pct))
-                    usage.append(f" · {spend_suffix}", style=palette.muted)
+                # place the same account read two different ways. A model
+                # window the engine does not decide on is a figure too.
+                if drawn:
+                    usage = drawn
                 else:
                     free_text = True
                     usage.append("usage unknown", style=palette.muted)
@@ -970,48 +1057,10 @@ class AutoScreen(Screen):
             else:
                 # Per-window chips, from the same helper the dashboard uses
                 # (data.chip_label) so one account cannot read two ways. The
-                # SAME relevant_windows call feeds the label below, so the
-                # chips and the label can never disagree on which windows
-                # exist for this account.
-                windows = row_windows[acc.number]
-                # Each window's chip is read once (`_chip_parts`), so the widths above and the draw
-                # below agree on it.
-                chips = [
-                    (label, wpct, *_chip_parts(label, wpct, resets_at, now, acc.usage))
-                    for label, wpct, resets_at in windows
-                ]
-                have = {
-                    label: (wpct, label_text, pct_text, was_passed)
-                    for label, wpct, label_text, pct_text, was_passed in chips
-                }
-                shown = False
-                for i, (label, (label_w, pct_w)) in enumerate(
-                    chip_width.items() if windows else ()
-                ):
-                    sep = "" if i == 0 else " · " if shown else "   "
-                    if label not in have:
-                        usage.append(" " * (len(sep) + label_w + pct_w))
-                        continue
-                    wpct, label_text, pct_text, was_passed = have[label]
-                    usage.append(sep, style=palette.muted)
-                    # Chip left-aligned so it starts in one column (owner, 2026-10-05); pct
-                    # right-aligned so the `%` ends in one. A passed window reads `5h ?` (upstream
-                    # #625): the chip and its `?` stay together and the padding follows, so the column
-                    # after it starts where it does on every row.
-                    if was_passed:
-                        usage.append(
-                            label_text + pct_text
-                            + " " * (label_w + pct_w - cell_len(label_text) - cell_len(pct_text)),
-                            style=palette.muted,
-                        )
-                    else:
-                        usage.append(
-                            label_text + " " * (label_w - cell_len(label_text))
-                            + " " * (pct_w - cell_len(pct_text)),
-                            style=palette.muted,
-                        )
-                        usage.append(pct_text, style=palette.severity(wpct))
-                    shown = True
+                # notes below read the engine's own windows, the ones its
+                # binding label names, so they never disagree with it.
+                usage = drawn
+                have = {label for label, _, _ in decided}
                 # A candidate whose LAST poll failed (a run of failures; a
                 # success clears it) must not present its cached figures as
                 # live. A refused probe backs off with no failure: its
@@ -1032,7 +1081,7 @@ class AutoScreen(Screen):
                 # one included: the engine reads its stored pct. A window at
                 # its switch line but under 100% is not full: the engine's
                 # own reason says why such a row is left out, below.
-                full = full_window((label, p) for label, p, _ in windows)
+                full = full_window((label, p) for label, p, _ in decided)
                 if full:
                     name = "block" if full in _ACCOUNT_WINDOWS else "walled"
                     status[name] = Text(f"{full} limit reached", style=palette.muted)
@@ -1114,6 +1163,8 @@ class AutoScreen(Screen):
                 login=Text(login_segment(acc, "full", gap=""), style=palette.muted),
                 login_short=Text(login_segment(acc, "short", gap=""), style=palette.muted),
                 note=free_text,
+                usage_short=usage_short,
+                usage_lean=usage_lean,
             )
 
         text = Text()
