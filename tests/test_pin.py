@@ -19,7 +19,6 @@ import pytest
 import claude_swap.tui.app  # noqa: F401
 from claude_swap.exceptions import ClaudeSwitchError
 from tests.conftest import source_text, source_tree
-from tests.test_tui import needs_pin_surface
 
 
 @pytest.fixture(autouse=True)
@@ -2059,7 +2058,6 @@ class TestTheTuiSurfaceSurvivesTheSplit:
         )
         assert pin.pinned_email(object()) is None
 
-    @needs_pin_surface
     def test_the_dashboard_root_menu_still_offers_the_pin(self, monkeypatch):
         """The ROOT MENU ROW, not merely the handler behind it.
 
