@@ -831,8 +831,9 @@ class AutoScreen(Screen):
         # exactly the accounts that will draw chips below (switchable, no
         # sentinel). `engine_windows` are the ones the engine decides on, so
         # the row's notes read them alone; `row_windows` adds the model windows
-        # drawn as figures only: at their limit, or all of them on an account
-        # with neither another window nor spend.
+        # drawn as figures only, read off `scoped` even where a header reading
+        # is too incomplete to decide on: at their limit, or all of them on a
+        # row with neither a decided window nor spend.
         engine_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_spend: dict = {}
@@ -851,7 +852,15 @@ class AutoScreen(Screen):
             last_good = oauth.display_usage(acc.usage.last_good)  # #199: no chip for a 5h window that is not running
             decided = oauth.relevant_windows(last_good, models)
             names = {label for label, _, _ in decided}
-            others = [w for w in oauth.relevant_windows(last_good, ("all",)) if w[0] not in names]
+            scoped = last_good.get("scoped") if isinstance(last_good, dict) else None
+            others = [
+                (s["name"], float(s["pct"]), s.get("resets_at"))
+                for s in (scoped if isinstance(scoped, list) else [])
+                if isinstance(s, dict)
+                and isinstance(s.get("pct"), (int, float))
+                and isinstance(s.get("name"), str)
+                and s["name"] not in names
+            ]
             full_others = [
                 w for w in others
                 if w[1] >= 100 and not oauth.window_reset_passed({"resets_at": w[2]}, now)
@@ -1013,6 +1022,11 @@ class AutoScreen(Screen):
                 drawn = Text.assemble(drawn, sep, spend_text(spend, True))
             elif spend is not None:
                 drawn = spend_text(spend, True)
+                usage_short = spend_text(spend, False)
+                # The suffix is `reset  amounts`, or the amounts alone.
+                if reset := spend[2].rpartition("  ")[0]:
+                    usage_short.append(f" · {reset}", style=palette.muted)
+                usage_lean = usage_short  # no windows to fall back to
             if acc.usage.sentinel is not None:
                 free_text = True
                 usage.append(
