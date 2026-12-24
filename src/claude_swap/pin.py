@@ -22,7 +22,6 @@ dependency is imported lazily inside the entry points, exactly as
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import os
@@ -448,7 +447,7 @@ def _clear_wiring_locked(switcher, path, unsplice=None) -> bool:
     """The read-modify-write of :func:`clear_wiring`, under its lock.
 
     ``unsplice`` is ``(pinned_email, identity)`` and only ``clear_pin``'s
-    package-gone fallback passes it. It rides this function because the
+    undo passes it. It rides this function because the
     identity and the env block live in the same file under the same lock,
     and a second locked pass over both configs would be a second budget.
     """
@@ -1477,9 +1476,8 @@ def _config_still_names(email: str, instead_of: "dict | None") -> bool:
 def _clear_pin_record(switcher, everywhere: bool = False) -> None:
     """Drop the pin record from settings.json. Never raises.
 
-    Only for the path where the package cannot do it — normally ``apply_pin``
-    owns this file's pin section, and going around it would race the daemon's
-    own writes. Here there IS no package, so nothing else can.
+    Only for `clear_pin`'s undo: normally the package owns this file's pin
+    section, and going around it would race the daemon's own writes.
 
     A settings.json that is a symlink is ONE record for every host linking it,
     and the write goes through the link, so dropping the pair there unpins them
@@ -1662,105 +1660,54 @@ def wired_config_paths(_switcher=None) -> list:
 # than to forget a line.
 
 
+def _is_verdict(answer) -> bool:
+    """A package's ``(flag, message)``, as `clear_pin` and `heal` take it."""
+    return (isinstance(answer, tuple) and len(answer) == 2
+            and isinstance(answer[0], bool) and isinstance(answer[1], str))
+
+
 def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin AND its wiring. ``(ok, message)``.
 
-    Both halves are re-read afterwards rather than inferred: ``apply_pin``
-    cannot report on the wiring, and ``clear_wiring``'s bool is False both for
-    "nothing to remove" and for "the lock was contended so this path was
-    skipped" — only the second is a failure, and the skip is deliberate.
+    Clearing and wording it are the package's ``clear_pin``. Its answer is
+    taken when it reports a failure (it has tried the same undo) or the record
+    is gone. Otherwise the wiring is undone here and the record dropped last.
 
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
     """
-    _record = _raw_pin_record if everywhere else _pinned_email_now
-    _pinned = _record(switcher)
-    had_pin = _pinned is not None
-    # Captured before the first thing that unwires, which is `apply_pin`, not
-    # `clear_wiring`. Below both, the survivor check ran against a config the
-    # package had already rewritten, and reported `(True, 'Unpinned the cloud
-    # account')` over a config still naming a dead proxy port.
+    record = _raw_pin_record if everywhere else _pinned_email_now
+    # All three are read before anything unwires: afterwards no receipt says
+    # which keys were wired, and no record says whom the config may name.
+    pinned = record(switcher)
     before = wired_env_keys(switcher)
-    # WHOSE IDENTITY THE CONFIG CARRIES AFTERWARDS. The package cannot work
-    # this out — resolving an account to its stored identity means reading
-    # cswap's backup store — so the clear hands it over, the same split as
-    # `set_pin`. `_live_login_identity` un-splices, which is the point: the
-    # account that has been serving is the one the config should name once the
-    # pin is gone. None on any doubt leaves the field alone, and the next
-    # switch rewrites it; a blank owner would be worse than a stale one.
     try:
-        _back_to = _live_login_for_config(switcher)
+        back_to = _live_login_for_config(switcher)
     except Exception:  # noqa: BLE001 — nothing optional may block a clear
-        _back_to = None
+        back_to = None
+    # Not `_ask`: an exit raised while the package imports must pass too, with
+    # nothing removed.
     try:
-        impl = _impl()
-        # PROBED: an `everywhere` the peer does not take is a TypeError that
-        # lands in the fallback below with the peer's own clear never tried.
-        impl.apply_pin(
-            switcher, None, None, identity=_back_to,
-            **({"everywhere": everywhere}
-               if _takes(impl.apply_pin, "everywhere") else {}))
-        _unsplice = False
+        answer = _impl().clear_pin(switcher, everywhere=everywhere)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
-        # WHOSE WRITE CAN BE LOST RUNS LAST. Killed here, the worst case is
-        # record-live + wiring-gone: the next `--clear` re-triggers this same
-        # fallback and the record drops once `survivors` reads empty (below).
-        # Dropping the record here instead risks record-gone + wiring-live,
-        # which nothing here re-converges automatically, and that state can
-        # stand for hours. So the record moves
-        # below, after `clear_wiring` returns and the env keys are confirmed
-        # gone, not here.
-        _unsplice = True
-    # AND THE SAME FALLBACK WHEN IT DID NOT RAISE. A peer whose `apply_pin`
-    # RETURNS and clears nothing reaches the dead end the branch above exists
-    # to prevent, without going through it: the record is still there, the re-
-    # read below says "still pinned", and the user is told to "re-run once it
-    # frees up" — advice that never converges, which is the exact wording the
-    # comment above rejects. An older peer, or one whose pin backend is off,
-    # does precisely this.
-    if _record(switcher) is not None:
-        _unsplice = True
-    # THE SPLICE IS THE OTHER HALF OF THE SAME STATE, and only the fallback
-    # leaves it: a working `apply_pin` already un-spliced with this identity.
+        answer = None
+    if _is_verdict(answer) and (not answer[0] or record(switcher) is None):
+        return answer
     cleared = clear_wiring(
-        switcher,
-        unsplice=(_pinned, _back_to)
-        if (_unsplice and _pinned and _pinned[0] and _back_to)
-        else None,
-    )
-    # THE ENV BLOCK, NOT THE MARKER. `_clear_wiring_locked` returns
-    # `_clear_ledger(path)` AFTER the config write, so an unwritable
-    # `pin-wiring/` (root-owned parent, read-only mount, full disk) reported
-    # "could not remove the wiring; re-run once it frees up" FOREVER over a
-    # user whose launches were already fine. Its docstring argues the return
-    # prevents a phantom success; it substituted a permanent phantom failure,
-    # which is the same defect with the sign flipped.
+        switcher, unsplice=(pinned, back_to) if pinned and back_to else None)
+    # THE ENV BLOCK, NOT THE MARKER: a receipt that cannot be rewritten leaves
+    # the marker over a config that is already clean.
     survivors = env_keys_survive(before)
-    # THE RECORD DROPS HERE, LAST, AND ONLY WHEN THE WIRING IS ACTUALLY GONE.
-    # `clear_wiring` returning is not the wiring being gone: a contended lock
-    # returns False having removed nothing, and dropping the record there
-    # recreates the exact defect this order exists to prevent -- a process
-    # killed right after would leave record-gone + wiring-live, a state
-    # nothing re-converges and that can stand for hours. `env_keys_survive`
-    # re-reads each config fresh, so `not survivors` is a sound "the wiring is
-    # actually gone" measurement, not an inference from a return value.
-    if _unsplice and not survivors:
-        # The keyword is passed only when set: test_clear_pin_converges_against_
-        # a_peer_that_silently_does_nothing patches `_clear_pin_record` as a
-        # one-argument lambda and drives the local clear through it.
-        if everywhere:
-            _clear_pin_record(switcher, everywhere=True)
-        else:
-            _clear_pin_record(switcher)
-    still_pinned = _record(switcher) is not None
-    # THE MARKER GOES WITH THE WIRING AND THE RECORD, WHOEVER DROPPED THE RECORD.
-    # A peer that drops it and returns never reaches the fallback above, and a
-    # marker left standing keeps this host reading as cleared once the record is
-    # pinned again. Only once the record is gone: a failed read or write leaves
-    # it, and without the marker the host would read as pinned and heal re-wires.
+    # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
+    # with the record kept converges on a re-run, the reverse never does.
+    if not survivors:
+        _clear_pin_record(switcher, everywhere=everywhere)
+    still_pinned = record(switcher) is not None
+    # The marker goes with the wiring and the record, or this host would still
+    # read as cleared once the record is pinned again.
     if everywhere and not survivors and not still_pinned:
         try:
             _pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
@@ -1774,74 +1721,32 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             if on
         )
         return False, f"Could not remove {what}; re-run once it frees up"
-    # ONE VERDICT, SEVERAL ENDINGS. Computed BEFORE the stale-receipt return,
-    # because that branch fired first and dropped this entirely: an unwritable
-    # `pin-wiring/` fails AFTER a successful config write, so the env keys are
-    # already gone, `env_keys_survive` is empty, and nothing else in this
-    # function can see the splice. Two endings that compete lose one.
-    left_spliced = bool(
-        _pinned and _pinned[0] and _config_still_names(_pinned[0], _back_to)
-    )
-    _also_stranded = (
-        ". A config also still names the ex-pin as the logged-in account; "
-        "switch to the account you want."
-    )
+    # Asked before the stale-receipt ending, which must not swallow it.
+    left_spliced = bool(pinned and _config_still_names(pinned[0], back_to))
     stale = wired_config_paths(switcher)
     if stale:
-        # A DIFFERENT STATE AND A DIFFERENT SENTENCE. Nothing dials a dead
-        # port any more; only cswap's own bookkeeping is stuck, and a re-run
-        # cannot rewrite a directory it may not write. Name the file.
+        # Nothing dials a dead port any more; only the bookkeeping is stuck, and
+        # a re-run cannot rewrite a directory it may not write. Name the file.
         return True, (
             "Removed the cloud pin wiring. A stale receipt could not be "
             "deleted; remove "
             + " and ".join(str(_ledger_path(p)) for p in stale)
             + " by hand, or cswap will keep reporting a wiring that is gone"
-            + (_also_stranded if left_spliced else "")
+            + (". A config also still names the ex-pin as the logged-in "
+               "account; switch to the account you want."
+               if left_spliced else "")
         )
     if left_spliced:
-        # A DIFFERENT STATE AND A DIFFERENT SENTENCE, exactly like the stale
-        # receipt above. The pin is gone and nothing dials a dead port, but a
-        # config still names the ex-pin, so Claude Code keeps making sessions
-        # owned by an account nothing is pinned to -- the state the un-splice
-        # exists to prevent, so it is not reported as a plain success.
-        #
-        # NOT GATED ON THE AMBIGUITY DECLINE. Every route that leaves the
-        # splice ends here, including the one where `_live_login_for_config`
-        # answered None and there was no un-splice to attempt at all.
+        # No identity was put back, so new sessions would still be owned by an
+        # account nothing is pinned to.
         return True, (
             "Unpinned the cloud account, but a config still names it as the "
             "logged-in account. Switch to the account you want, so new "
             "sessions stop being owned by the old one"
         )
-    if not cleared and not had_pin:
+    if not cleared and pinned is None:
         return True, "No cloud account pinned"
     return True, "Unpinned the cloud account"
-
-
-def _accepts(sig, name: str) -> bool:
-    params = sig.parameters
-    return name in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-
-def _takes(fn, name: str) -> bool:
-    """Does calling ``fn`` with the keyword ``name`` bind?
-
-    Neither signature view alone is safe -- a `wraps` wrapper that DROPS
-    keywords looks accepting when followed, a transparent `(*a, **kw)` one
-    when unfollowed. The unfollowed view wins when it NAMES the parameter,
-    because that is the signature the call binds against: a compat shim that
-    grows a keyword over an older inner accepts it. Requiring both views to
-    agree can only turn a yes into a no. Agreement still decides a wrapper
-    claiming only `**kwargs`, where the inner is the only evidence there is.
-    """
-    try:
-        outer = inspect.signature(fn, follow_wrapped=False)
-        if name in outer.parameters:
-            return True
-        return _accepts(inspect.signature(fn), name) and _accepts(outer, name)
-    except (TypeError, ValueError):
-        return False
 
 
 def heal(
@@ -1857,8 +1762,7 @@ def heal(
     """
     answer = _ask("heal_pin", switcher, connect_timeout=connect_timeout,
                   lock_timeout=lock_timeout)
-    if (isinstance(answer, tuple) and len(answer) == 2
-            and isinstance(answer[0], bool) and isinstance(answer[1], str)):
+    if _is_verdict(answer):
         return answer
     # No usable answer, which says nothing about the daemon: undo only the
     # wirings whose own port is dead.

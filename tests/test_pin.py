@@ -2447,11 +2447,11 @@ class TestPurgeDoesNotStrandTheWiring:
 
         class _Impl:
             @staticmethod
-            def apply_pin(switcher, email, org_uuid, **kw):
+            def clear_pin(switcher, everywhere=False):
                 # `backup_dir` IS what the rmtree takes, and `pin-proxy/` is
                 # inside it — so its presence dates the call against the
                 # deletion without seeding anything.
-                seen.append((email, org_uuid, switcher.backup_dir.is_dir()))
+                seen.append(switcher.backup_dir.is_dir())
 
         monkeypatch.setattr(pin, "_impl", lambda: _Impl)
         self._purge_with(tmp_path, monkeypatch, _cfg(tmp_path, "cfgdir", _dead_port()))
@@ -2460,11 +2460,7 @@ class TestPurgeDoesNotStrandTheWiring:
             "purge never asked the pin to stop: it unwired the configs and "
             "deleted the daemon's state, leaving the proxy listening"
         )
-        assert seen[0][:2] == (None, None), (
-            f"purge called apply_pin with {seen[0][:2]}, which pins rather "
-            f"than unpins"
-        )
-        assert seen[0][2], (
+        assert seen[0], (
             "the stop ran AFTER the rmtree had taken pin-proxy/ — by then "
             "there is no daemon state left to stop the daemon with"
         )
@@ -3850,7 +3846,7 @@ class TestAFailedClearIsNotReportedAsSuccess:
           Leaving it made --clear fail, tell the user to REINSTALL the package
           they had just removed, never converge on a re-run, and re-pin the
           old account live the moment anything reinstalled it.
-        - `apply_pin` raises and the record cannot be cleared either: the
+        - `clear_pin` raises and the record cannot be cleared either: the
           control, when the record genuinely survives, say so.
         - a package that really clears: the message must be right exactly when
           it worked.
@@ -3874,16 +3870,17 @@ class TestAFailedClearIsNotReportedAsSuccess:
             raise ImportError("cryptography")
 
         class _Raises:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise OSError("disk full")
 
         class _Clears:
-            def apply_pin(self, sw, *a, **kw):
+            def clear_pin(self, sw, **kw):
                 (sw.backup_dir / "settings.json").write_text(json.dumps({}))
+                return True, "Unpinned the cloud account"
 
         for label, impl, clear_record, unpinned in (
             ("unusable package", unusable, real_clear_record, True),
-            ("record survives", lambda: _Raises(), lambda *a: None, False),
+            ("record survives", lambda: _Raises(), lambda *a, **k: None, False),
             ("real clear", lambda: _Clears(), real_clear_record, True),
         ):
             # A real pin record, written the way cswap writes one.
@@ -4234,80 +4231,6 @@ class TestTheVerdictIsSharedNotDuplicated:
         ok, msg = pin.clear_pin(sw)
         assert not ok, msg
         assert "wiring" in msg, msg
-
-    def test_clear_pin_converges_against_a_peer_that_silently_does_nothing(
-        self, tmp_path, monkeypatch
-    ):
-        """`--clear` MUST NOT TELL THE USER TO RE-RUN A COMMAND THAT CANNOT WORK.
-
-        Only the `except` branch sees `apply_pin` raise. A peer whose
-        `apply_pin` RETURNS WITHOUT RAISING and clears nothing reaches the
-        same dead end without going through it at all — the re-read below
-        is what catches that peer too, on the reasoning that advice which
-        "never converges (run 2 is identical)" is worse than useless.
-
-        A peer that clears nothing and returns, with no fallback to follow
-        it, answers every run with the same
-        "Could not remove the pin; re-run once it frees up",
-        and the record never moves: the answer is
-        identical on run 1 and on run 2,
-        while the record
-        is cswap's OWN file the whole time.
-        A released peer that no-ops on `apply_pin(sw, None, None)` — an older
-        one, or one whose pin backend is disabled — leaves the user unable to
-        unpin by any documented means.
-
-        The failure is what the peer DID, not whether it raised, so the
-        re-read that already runs is what should drive the fallback.
-
-        THE CONTROL is a peer that clears properly, which must NOT have its
-        record touched by the fallback path — otherwise "converges" would pass
-        for a `--clear` that ignores the peer entirely.
-        """
-        import types
-
-        from claude_swap import pin
-
-        state = {"pinned": "a@b.c", "record_cleared": 0}
-
-        def _run(peer_clears):
-            state["pinned"] = "a@b.c"
-            monkeypatch.setattr(
-                pin, "_impl",
-                lambda: types.SimpleNamespace(
-                    apply_pin=lambda *a, **k: (
-                        state.update(pinned=None) if peer_clears else None
-                    )
-                ),
-            )
-            monkeypatch.setattr(pin, "clear_wiring", lambda *a, **k: False)
-            monkeypatch.setattr(pin, "_wiring_present", lambda *a, **k: False)
-            monkeypatch.setattr(
-                pin, "_pinned_email_now", lambda sw: state["pinned"]
-            )
-            monkeypatch.setattr(
-                pin, "_clear_pin_record",
-                lambda sw: state.update(
-                    pinned=None, record_cleared=state["record_cleared"] + 1
-                ),
-            )
-            return pin.clear_pin(object())
-
-        # CONTROL: a peer that really clears must succeed on its own.
-        before = state["record_cleared"]
-        ok, msg = _run(peer_clears=True)
-        assert ok, f"CONTROL FAILED: a working peer could not unpin: {msg}"
-        assert state["record_cleared"] == before, (
-            "the fallback ran even though the peer had already cleared the "
-            "record — `--clear` is ignoring the peer"
-        )
-
-        ok, msg = _run(peer_clears=False)
-        assert ok, (
-            f"a peer that silently did nothing left the pin in place and told "
-            f"the user to re-run: {msg!r} — run 2 is identical, forever"
-        )
-        assert state["pinned"] is None, "the record survived a successful clear"
 
     def test_clear_pin_succeeds_when_both_are_gone(self, tmp_path, monkeypatch):
         import claude_swap.paths as paths
@@ -7775,8 +7698,8 @@ class TestClearPinCapturesEvidenceBeforeAnythingUnwires:
             # double reject it: the rejection raises inside `clear_pin`'s own
             # except, the append never happens, and this reads as an ORDER
             # failure when nothing about the order moved.
-            def apply_pin(switcher, *_a, **_k):
-                order.append("apply_pin")
+            def clear_pin(switcher, **_k):
+                order.append("clear_pin")
 
         monkeypatch.setattr(pin, "_impl", lambda: _Impl)
         monkeypatch.setattr(
@@ -7785,11 +7708,11 @@ class TestClearPinCapturesEvidenceBeforeAnythingUnwires:
         monkeypatch.setattr(pin, "_pinned_email_now", lambda _s: None)
         monkeypatch.setattr(pin, "clear_wiring", lambda _s, **_k: False)
         monkeypatch.setattr(pin, "env_keys_survive", lambda _b: {})
-        monkeypatch.setattr(pin, "_clear_pin_record", lambda _s: None)
+        monkeypatch.setattr(pin, "_clear_pin_record", lambda _s, **_k: None)
 
         pin.clear_pin(object())
 
-        assert order[:2] == ["snapshot", "apply_pin"], (
+        assert order[:2] == ["snapshot", "clear_pin"], (
             "the survivor evidence was captured after the call that unwires, "
             f"so a half-removed wiring is invisible to it: {order}")
 
@@ -8956,13 +8879,8 @@ class TestIdentityForConfigCanBeAskedAboutAnySlot:
 
 
 class TestClearingHandsBackTheLiveAccount:
-    """`--clear` has to say WHOSE identity the config should carry now.
-
-    The package cannot work that out: resolving an account to its stored
-    identity means reading cswap's backup store, and teaching the package that
-    layout is the dependency inversion the seam exists to prevent. So cswap
-    looks up the account that is actually serving and hands it over, exactly
-    as `set_pin` hands over the pinned one.
+    """The undo has to say WHOSE identity the config should carry now: the
+    account that is actually serving.
 
     Without it the cleared pin stays named in `~/.claude.json`, and Claude
     Code keeps minting bridges owned by an account nothing is pinned to.
@@ -8970,19 +8888,15 @@ class TestClearingHandsBackTheLiveAccount:
 
     def _wire(self, monkeypatch, calls, live_email):
         from claude_swap import pin
+        from tests.test_tui_pin import use_package
 
-        class _Impl:
-            @staticmethod
-            def apply_pin(_sw, email, org_uuid, identity=None):
-                calls.append({"email": email, "identity": identity})
-                return False
-
-        monkeypatch.setattr("claude_swap.pin._impl", lambda: _Impl)
+        use_package(monkeypatch, None)
         monkeypatch.setattr("claude_swap.pin._pinned_email_now",
                             lambda s: ("expin@example.com", "org-EX"))
         monkeypatch.setattr("claude_swap.pin.wired_env_keys", lambda s: {})
-        monkeypatch.setattr("claude_swap.pin.clear_wiring",
-                            lambda *a, **k: True)
+        monkeypatch.setattr(
+            "claude_swap.pin.clear_wiring",
+            lambda *a, unsplice=None, **k: calls.append(unsplice) or True)
         monkeypatch.setattr(
             "claude_swap.pin.identity_for_config",
             lambda s, email=None, **_k: ({"emailAddress": email}
@@ -9005,24 +8919,20 @@ class TestClearingHandsBackTheLiveAccount:
         calls = []
         pin = self._wire(monkeypatch, calls, "serving@example.com")
         pin.clear_pin(self._sw("serving@example.com"))
-        assert calls, "apply_pin was never reached -- the test proves nothing"
-        assert calls[0]["email"] is None, "this is the CLEAR call"
-        assert calls[0]["identity"] == {"emailAddress": "serving@example.com"}, (
+        assert calls == [(("expin@example.com", "org-EX"),
+                          {"emailAddress": "serving@example.com"})], (
             "the clear did not say who owns the config now, so it keeps "
             "naming the account that was just unpinned")
 
     def test_no_live_login_is_not_a_failure(self, monkeypatch):
-        """None means "could not look one up", and the package then leaves the
-        field alone. A clear must work when nothing is logged in."""
-        from claude_swap import pin as _p
-
+        """None means "could not look one up", and the field is then left
+        alone. A clear must work when nothing is logged in."""
         calls = []
         pin = self._wire(monkeypatch, calls, "serving@example.com")
         sw = self._sw("serving@example.com")
         sw._live_login_identity = lambda: None
         pin.clear_pin(sw)
-        assert calls[0]["identity"] is None
-        assert _p is pin
+        assert calls == [None]
 
     def test_a_switcher_that_raises_does_not_block_the_clear(self,
                                                              monkeypatch):
@@ -9037,8 +8947,7 @@ class TestClearingHandsBackTheLiveAccount:
 
         sw._live_login_identity = _boom
         pin.clear_pin(sw)
-        assert calls, "the clear did not run at all"
-        assert calls[0]["identity"] is None
+        assert calls == [None], "the clear did not run, or invented an identity"
 
 
 class TestNoNameIsDefinedTwiceInThisModule:
@@ -9852,34 +9761,137 @@ class TestHealAsksThePackageOnce:
         assert session.read_bytes() == before
 
 
-class TestTheKeywordProbe:
-    """`_takes` says whether a call with that keyword binds; `clear_pin` asks."""
+def _clearing(answer, drops=None):
+    """A package whose `clear_pin` answers ``answer``, or raises it, after
+    running ``drops``."""
+    calls = []
 
-    @staticmethod
-    def _plain(root):
-        pass
+    def clear_pin(switcher, **kw):
+        calls.append((switcher, kw))
+        if drops is not None:
+            drops()
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
-    @staticmethod
-    def _named(root, identity=None):
-        pass
+    return types.SimpleNamespace(clear_pin=clear_pin, calls=calls)
 
-    @staticmethod
-    def _kwargs(root, **kw):
-        pass
 
-    @pytest.mark.parametrize("fn, takes", [
-        (_plain, False), (_named, True), (_kwargs, True),
-        # A wrapper is judged by what the call binds against: its own name for
-        # it wins, and a `**kwargs` claim needs the inner to agree.
-        (functools.wraps(_named.__func__)(lambda root: None), False),
-        (functools.wraps(_plain.__func__)(lambda root, identity=None: None), True),
-        (functools.wraps(_plain.__func__)(lambda *a, **kw: None), False),
-    ], ids=["plain", "named", "kwargs", "wrapper-drops", "wrapper-adds",
-            "transparent-over-plain"])
-    def test_it(self, fn, takes):
+class TestClearAsksThePackageOnce:
+    """`clear_pin` is the package's `clear_pin`; with no answer from it, or a
+    True over a record that is still there, the undo."""
+
+    LIVE = {"emailAddress": "live@example.com", "accountUuid": "uuid-1"}
+
+    def _pinned(self, monkeypatch):
+        """A recorded pin, wired over a dead port and spliced into the config.
+        Returns (switcher, config, record file)."""
+        from claude_swap import paths, pin
+        from claude_swap.models import Platform
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        sw = ClaudeAccountSwitcher()
+        sw.platform = Platform.LINUX
+        sw._setup_directories()
+        rows = {"1": ("live@example.com", "uuid-1"),
+                "2": ("cloud@example.com", "uuid-2")}
+        sw._write_json(sw.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1, 2],
+            "accounts": {
+                num: {"email": email, "uuid": uuid, "organizationUuid": "",
+                      "organizationName": "", "added": "2024-01-01T00:00:00Z"}
+                for num, (email, uuid) in rows.items()}})
+        for num, (email, uuid) in rows.items():
+            sw._write_account_config(num, email, json.dumps(
+                {"oauthAccount": {"emailAddress": email, "accountUuid": uuid}}))
+        record = sw.backup_dir / "settings.json"
+        record.write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "cloud@example.com"}}))
+        cfg = paths.get_global_config_path()
+        port = _dead_port()
+        cfg.write_text(json.dumps({
+            "env": {"HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                    "CSWAP_PIN_PORT": str(port)},
+            "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+            "oauthAccount": {"emailAddress": "cloud@example.com",
+                             "accountUuid": "uuid-2"}}))
+        monkeypatch.setattr(pin, "_live_login_for_config",
+                            lambda _sw: dict(self.LIVE))
+        return sw, cfg, record
+
+    @pytest.mark.parametrize("everywhere", [False, True])
+    def test_its_failure_is_returned_and_nothing_else_is_tried(
+            self, temp_home, monkeypatch, everywhere):
         from claude_swap import pin
+        from tests.test_tui_pin import use_package
 
-        assert pin._takes(getattr(fn, "__func__", fn), "identity") is takes
+        sw, cfg, record = self._pinned(monkeypatch)
+        before = cfg.read_bytes(), record.read_bytes()
+        package = _clearing((False, "the package's own words"))
+        use_package(monkeypatch, package)
+
+        answer = pin.clear_pin(sw, everywhere=everywhere)
+
+        assert answer == (False, "the package's own words")
+        assert package.calls == [(sw, {"everywhere": everywhere})]
+        assert (cfg.read_bytes(), record.read_bytes()) == before
+
+    def test_its_success_over_a_dropped_record_is_taken(
+            self, temp_home, monkeypatch):
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        sw, cfg, record = self._pinned(monkeypatch)
+        before = cfg.read_bytes()
+        package = _clearing((True, "the package's own words"),
+                            drops=lambda: record.write_text("{}"))
+        use_package(monkeypatch, package)
+
+        assert pin.clear_pin(sw) == (True, "the package's own words")
+        assert len(package.calls) == 1
+        assert cfg.read_bytes() == before
+
+    @pytest.mark.parametrize("package", [
+        pytest.param(lambda: None, id="absent"),
+        pytest.param(lambda: types.SimpleNamespace(), id="too-old"),
+        pytest.param(lambda: _clearing(RuntimeError("broken")), id="raises"),
+        pytest.param(lambda: _clearing(_Panic("rust")), id="panics"),
+        pytest.param(lambda: _clearing(None), id="none"),
+        pytest.param(lambda: _clearing(False), id="bool"),
+        pytest.param(lambda: _clearing([False, "x"]), id="list"),
+        pytest.param(lambda: _clearing((False,)), id="short"),
+        pytest.param(lambda: _clearing((False, "x", 1)), id="long"),
+        pytest.param(lambda: _clearing((0, "x")), id="int-flag"),
+        pytest.param(lambda: _clearing((False, None)), id="no-text"),
+        pytest.param(lambda: _clearing((True, "x")), id="true-over-a-record"),
+    ])
+    def test_no_answer_undoes_the_wiring_the_record_and_the_name(
+            self, temp_home, monkeypatch, package):
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        sw, cfg, record = self._pinned(monkeypatch)
+        package = package()
+        use_package(monkeypatch, package)
+
+        assert pin.clear_pin(sw) == (True, "Unpinned the cloud account")
+        assert len(getattr(package, "calls", [None])) == 1
+        assert json.loads(cfg.read_text()) == {"oauthAccount": self.LIVE}
+        assert "pinnedEmail" not in record.read_text()
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    def test_an_interrupt_passes(self, temp_home, monkeypatch, interrupt):
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        sw, cfg, record = self._pinned(monkeypatch)
+        before = cfg.read_bytes(), record.read_bytes()
+        use_package(monkeypatch, _clearing(interrupt()))
+
+        with pytest.raises(interrupt):
+            pin.clear_pin(sw)
+        assert (cfg.read_bytes(), record.read_bytes()) == before
 
 
 class TestTheSwitchSplicePicksTheSlotNotTheAddress:
@@ -10573,10 +10585,9 @@ class TestAClearOnASharedSettingsFileIsLocal:
     """A settings.json symlinked from a repository shared across machines is ONE
     record for every host linking it, so a one-host `--clear` marks this host
     (`pin-cleared`) and leaves the record for the others; `--everywhere` drops it.
-    The peer here clears nothing, so the fallback is what is under test."""
+    The package here has no `clear_pin`, so the undo is what is under test."""
 
-    @pytest.mark.parametrize("modern", [True, False], ids=["everywhere-kw", "old-signature"])
-    def test_a_one_host_clear_leaves_the_shared_record(self, tmp_path, monkeypatch, modern):
+    def test_a_one_host_clear_leaves_the_shared_record(self, tmp_path, monkeypatch):
         import types
 
         import claude_swap.paths as paths
@@ -10586,20 +10597,8 @@ class TestAClearOnASharedSettingsFileIsLocal:
         shared = tmp_path / "shared.json"
         shared.write_text(json.dumps({"remoteControl": {
             "pinnedEmail": "a@b.c", "pinnedOrganizationUuid": "", "debugSlowMs": 5}}))
-        seen, heals, raising = [], [], []
-
-        def new_apply(sw, email, org, identity=None, *, everywhere=False):
-            seen.append(everywhere)
-            if raising:
-                raise RuntimeError("peer broke")
-
-        def old_apply(sw, email, org, identity=None):
-            seen.append(None)
-            if raising:
-                raise RuntimeError("peer broke")
-
+        heals = []
         peer = types.SimpleNamespace(
-            apply_pin=new_apply if modern else old_apply,
             heal_pin=lambda sw, **kw: heals.append(sw.backup_dir) or (False, ""))
         monkeypatch.setattr(pin, "_impl", lambda: peer)
         monkeypatch.setattr(pin, "_live_impl", lambda: peer)
@@ -10642,18 +10641,17 @@ class TestAClearOnASharedSettingsFileIsLocal:
         assert json.loads(shared.read_text())["remoteControl"] == {"debugSlowMs": 5}
         assert not marker.exists()
         # Nothing recorded: a marker would make this host ignore the next pin.
-        raising.append(1)
         assert cswap_pin(one, "--clear") == 0
         assert not marker.exists()
-        assert seen == ([False, True, False] if modern else [None] * 3)
 
-    def _shared_host(self, tmp_path, monkeypatch, record, apply):
-        """A host whose settings.json links a shared file holding `record`, and
-        a peer whose `apply_pin` is `apply`. Returns (switcher, shared, marker)."""
+    def _shared_host(self, tmp_path, monkeypatch, record):
+        """A host whose settings.json links a shared file holding `record`, with
+        no package. Returns (switcher, shared, marker)."""
         import types
 
         import claude_swap.paths as paths
         from claude_swap import pin
+        from tests.test_tui_pin import use_package
 
         shared = tmp_path / "shared.json"
         shared.write_text(json.dumps(record, indent=2))
@@ -10664,32 +10662,8 @@ class TestAClearOnASharedSettingsFileIsLocal:
         cfg.write_text(json.dumps({"env": {}}))
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        peer = types.SimpleNamespace(apply_pin=apply)
-        monkeypatch.setattr(pin, "_impl", lambda: peer)
+        use_package(monkeypatch, None)
         return types.SimpleNamespace(backup_dir=backup), shared, pin._pin_cleared_path(backup)
-
-    @staticmethod
-    def _broken_peer(sw, email, org, identity=None, *, everywhere=False):
-        raise RuntimeError("peer broke")
-
-    def test_everywhere_lifts_a_marker_the_peer_left_standing(self, tmp_path, monkeypatch):
-        """A peer that drops the record and returns leaves nothing for the
-        fallback to do, and the marker would keep this host reading as cleared
-        once the shared record is pinned again."""
-        from claude_swap import pin
-
-        def peer_drops_the_record(sw, email, org, identity=None, *, everywhere=False):
-            (sw.backup_dir / "settings.json").write_text("{}")
-
-        sw, shared, marker = self._shared_host(
-            tmp_path, monkeypatch,
-            {"remoteControl": {"pinnedEmail": "a@b.c"}}, peer_drops_the_record)
-        marker.touch()
-
-        ok, _msg = pin.clear_pin(sw, everywhere=True)
-
-        assert ok and json.loads(shared.read_text()) == {}, "premise: the record is gone"
-        assert not marker.exists()
 
     def test_everywhere_keeps_the_marker_while_the_record_stands(self, tmp_path, monkeypatch):
         """A record write the clear swallowed leaves the record, so the marker
@@ -10699,7 +10673,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
 
         sw, shared, marker = self._shared_host(
             tmp_path, monkeypatch,
-            {"remoteControl": {"pinnedEmail": "a@b.c"}}, self._broken_peer)
+            {"remoteControl": {"pinnedEmail": "a@b.c"}})
         marker.touch()
 
         def refuse(path, data):
@@ -10717,12 +10691,9 @@ class TestAClearOnASharedSettingsFileIsLocal:
 
         from claude_swap import pin
 
-        def drops_the_record(sw, email, org, identity=None, *, everywhere=False):
-            (sw.backup_dir / "settings.json").write_text("{}")
-
         sw, _shared, marker = self._shared_host(
             tmp_path, monkeypatch,
-            {"remoteControl": {"pinnedEmail": "a@b.c"}}, drops_the_record)
+            {"remoteControl": {"pinnedEmail": "a@b.c"}})
         marker.touch()
         real = Path.unlink
 
@@ -10753,7 +10724,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
         )):
             (tmp_path / str(i)).mkdir()
             sw, shared, marker = self._shared_host(
-                tmp_path / str(i), monkeypatch, record, self._broken_peer)
+                tmp_path / str(i), monkeypatch, record)
             before = shared.read_bytes()
 
             pin.clear_pin(sw)
@@ -10770,8 +10741,7 @@ class TestAClearOnASharedSettingsFileIsLocal:
             tmp_path, monkeypatch,
             {"remoteControl": {"pinnedEmail": "a@b.c", "pinnedOrganizationUuid": "",
                                "debugSlowMs": 5},
-             "theme": "dark"},
-            self._broken_peer)
+             "theme": "dark"})
 
         pin.clear_pin(sw, everywhere=True)
 
@@ -12453,17 +12423,17 @@ class TestTheVerbsCswapKeeps:
             {"remoteControl": {"pinnedEmail": "a@b.c"}}))
         return cfg, record, _wired_over_a_user_proxy(cfg)
 
-    @pytest.mark.parametrize("breaks", ["import", "apply_pin"])
+    @pytest.mark.parametrize("breaks", ["import", "clear_pin"])
     def test_clear_removes_the_pin_past_a_panicking_package(
             self, temp_home, monkeypatch, capsys, breaks):
         import types
 
-        def apply_pin(*a, **k):
+        def clear_pin(*a, **k):
             raise _Panic("the binding panicked")
 
         _give_pin(monkeypatch, {
             "import": _Panic("the binding panicked"),
-            "apply_pin": types.SimpleNamespace(apply_pin=apply_pin),
+            "clear_pin": types.SimpleNamespace(clear_pin=clear_pin),
         }[breaks])
         cfg, record, put_back = self._wired_and_recorded()
 
@@ -12475,7 +12445,7 @@ class TestTheVerbsCswapKeeps:
 
     def test_clear_removes_the_pin_past_a_panicking_identity_lookup(
             self, temp_home, monkeypatch, capsys):
-        """The identity a clear hands over is asked of the package too."""
+        """The identity the undo puts back is asked of the package too."""
         import types
 
         from claude_swap.switcher import ClaudeAccountSwitcher
@@ -12493,15 +12463,16 @@ class TestTheVerbsCswapKeeps:
         def remembered_pin_identity(certdir):
             raise _Panic("the binding panicked")
 
-        handed = []
         _give_pin(monkeypatch, types.SimpleNamespace(
-            remembered_pin_identity=remembered_pin_identity,
-            apply_pin=lambda *a, identity=None, **k: handed.append(identity)))
+            remembered_pin_identity=remembered_pin_identity))
         cfg, record, put_back = self._wired_and_recorded()
+        cfg.write_text(json.dumps({
+            **json.loads(cfg.read_text()),
+            "oauthAccount": {"emailAddress": "a@b.c"}}))
 
         assert _pin_exit(capsys, ["--clear"]) == (
             0, "Unpinned the cloud account\n", "")
-        assert handed == [stored]
+        assert json.loads(cfg.read_text())["oauthAccount"] == stored
         assert json.loads(cfg.read_text())["env"] == {
             **put_back, "UNRELATED": "keep me"}
         assert "pinnedEmail" not in record.read_text()

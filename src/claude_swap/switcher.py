@@ -8629,10 +8629,8 @@ class ClaudeAccountSwitcher:
         discarded fact that unpinned a live account whenever its same-email
         sibling was removed.
 
-        NOT GATED ON THE PACKAGE. `_pinned_email_now` reads cswap's OWN
-        settings.json and `clear_pin` works with `cswap_pin` absent, so an
-        availability check turned this off on exactly the machine where a
-        leftover record has nothing else to remove it.
+        NOT GATED ON THE PACKAGE: `clear_pin` works without it, which is where
+        a leftover record has nothing else to remove it.
         """
         try:
             from claude_swap import pin as _pin
@@ -17571,38 +17569,15 @@ class ClaudeAccountSwitcher:
             # behind it points every hand-launched `claude` at a port nothing
             # serves, with nothing left that knows how to remove it.
             #
-            # AND THE DAEMON, which unwiring does not touch: the proxy is a
-            # SEPARATE PROCESS holding OAuth bearers, and the rmtree takes the
-            # cert dir and `proxy.json` with it, leaving nothing on the machine
-            # that names its port. `clear_pin` does both and already tolerates a
-            # missing or broken package, which is why it needs no guard here.
-            #
-            # RE-READ AROUND IT, DO NOT TRUST A RETURN: neither bool separates
-            # "nothing to remove" from "the lock was contended", so only reading
-            # the configs tells ABSENT from FAILED. A survivor warns and the purge
-            # continues, and the message names the file and the keys because after
-            # this the user is the only one who can remove it.
+            # BEFORE THE RMTREE for the daemon too: it holds OAuth bearers, and
+            # the pin's record of it is inside `backup_dir`.
             from claude_swap import pin as _pin
 
-            # CAPTURED BEFORE THE CLEAR, because the receipt is one of the things
-            # the clear removes and it is the only record of WHICH env keys were
-            # cswap's. `wired_config_paths` afterwards returned empty for two
-            # opposite reasons — the wiring went, or the RECEIPT went and left the
-            # wiring behind — and on a sidecar-era wiring with an unwritable
-            # config dir it is always the second: `clear_pin` clears the writable
-            # sidecar, the config then reads as unwired, and this printed
-            # "Removed: Cloud pin wiring" with NO warning while HTTPS_PROXY and
-            # CSWAP_PIN_PORT still named a dead port. Measured, not reasoned.
+            # CAPTURED BEFORE THE CLEAR, which removes the receipt: afterwards
+            # a config whose receipt went and whose env did not reads as unwired.
             before = _pin.wired_env_keys(self)
-            # GUARDED LIKE EVERY OTHER STEP IN THIS FUNCTION. `clear_pin` is not
-            # documented never-raising and several of its steps are not guarded —
-            # `_pinned_email_now`, `clear_wiring` (whose `_write_json` catches only
-            # OSError and ConfigError), and `_ledger_path`, which calls
-            # `get_backup_root()`. This is the FIRST destructive step and it runs
-            # after the user has already confirmed, so a raise here leaves the
-            # credentials, the session profiles and `backup_dir` in place and exits
-            # with a traceback — the one partial failure in `purge` that does not
-            # `warning()` and continue.
+            # GUARDED: `clear_pin` may raise, and a purge the user confirmed
+            # warns and continues.
             try:
                 _pin.clear_pin(self)
             except Exception as exc:  # noqa: BLE001 — purge continues, always
@@ -17611,13 +17586,8 @@ class ClaudeAccountSwitcher:
                     "Continuing the purge; the wiring check below still reports "
                     "what survived."
                 )
-            # NAME THE FILE THAT ACTUALLY SURVIVED. This printed
-            # `get_global_config_path()` after asking a check that reads BOTH
-            # configs, so when the survivor was the other one the user was sent to
-            # a file that was already clean — while the wiring that strands them
-            # sat in a file they were never told about. By this point the record,
-            # cert dir and daemon state are gone, so hand editing is the only cure
-            # and naming the wrong file is the whole failure.
+            # RE-READ, not the clear's verdict, and name each config and its
+            # keys: after the purge, editing by hand is the only cure.
             survivors = _pin.env_keys_survive(before)
             if before and not survivors:
                 removed_items.append("Cloud pin wiring in .claude.json")

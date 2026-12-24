@@ -38,7 +38,8 @@ menubar = ["rumps>=0.4.0"]
 # seam existed, so no command fails or answers wrong without them.
 #
 # Below 0.1.444 `cswap pin --heal` and `--ensure` restart no dead daemon: they
-# only undo a wiring whose port is dead.
+# only undo a wiring whose port is dead, and `--clear` removes the record and
+# the wiring without telling the pin.
 # Below 0.1.443 `cswap run` adds no pin environment to its session, and a team
 # or enterprise tier goes live unchanged under a pin. Below 0.1.442 the TUI has
 # no Cloud menu and no pin switches, the pin reads `autoswitch.cacheAware` and
