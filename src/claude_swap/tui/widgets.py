@@ -583,8 +583,10 @@ def _mini_body(
         if pct >= 100:
             cell.append(" (!)", style=palette.sev_crit)
         cells[window["name"]] = cell
-    if isinstance(last_good.get("rejected"), dict):  # a refused setup-token probe
-        cells["rejected"] = Text("rejected (!)", style=palette.sev_crit)
+    rejected = last_good.get("rejected")
+    if isinstance(rejected, dict):  # a refused setup-token probe
+        chip = data.chip_label("rejected", data.reset_text(rejected, now, fetched_at, entry=entry))
+        cells["rejected"] = Text(f"{chip.removesuffix(':')} (!)", style=palette.sev_crit)
     # Spend is a separate axis from a rate-limit window (never enters the
     # ranking — see oauth.relevant_windows) so it must show whether or not a
     # 5h/7d window already rendered above, not only as a last-resort fallback
@@ -688,7 +690,7 @@ def mini_account_text(
     Pcts only, severity colored; a window reads as the chip the auto view
     draws, padded so every pct of a window starts at one column, a maxed
     per-model window carries ``(!)``, the spend is a cell of its own after the
-    windows, and a refused setup-token probe reads ``rejected (!)``. A window whose
+    windows, and a refused setup-token probe reads ``rejected(⟳2h01m) (!)``. A window whose
     reset has passed shows ``?``, a per-model one too. A
     window the account lacks is a blank cell, and a sentinel state shows its
     label in place of the cells (ellipsized past ``_MINI_NOTE_CAP`` and the
