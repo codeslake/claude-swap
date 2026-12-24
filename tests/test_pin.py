@@ -49,6 +49,10 @@ def _fast_default_lock_timeout(monkeypatch):
         sleep=lambda s: time.sleep(s / 10)))
 
 
+class _Panic(BaseException):
+    """What a package's Rust binding raises when it panics: not an Exception."""
+
+
 def _pinwiring():
     """The module the wiring helpers actually live in: `claude_swap.pin`.
 
@@ -458,83 +462,91 @@ class TestLaunchIsNeverBlocked:
         env = {"A": "1"}
         assert pin.wire_launch_env(object(), env) == env
 
-    def test_a_failing_pin_does_not_block_the_launch(self, monkeypatch):
-        """An optional feature must never be able to stop claude from starting."""
+    @pytest.mark.parametrize("package", ["absent", "too old", "panics"])
+    def test_a_package_without_launch_env_undoes_a_dead_wiring(
+        self, tmp_path, monkeypatch, package
+    ):
         import types
 
+        import claude_swap.paths as paths
         from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
 
-        impl = types.SimpleNamespace(
-            ensure_proxy=lambda sw: (_ for _ in ()).throw(RuntimeError("boom"))
-        )
-        monkeypatch.setattr(pin, "_impl", lambda: impl)
+        def _impl():
+            if package == "too old":
+                return types.SimpleNamespace()
+            raise (_Panic if package == "panics" else ClaudeSwitchError)("boom")
+
+        cfg = TestTheWiringCanAlwaysBeRemoved()._wired(tmp_path)
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        monkeypatch.setattr(pin, "_impl", _impl)
         env = {"A": "1"}
-        assert pin.wire_launch_env(object(), env) == env
+        assert pin.wire_launch_env(ClaudeAccountSwitcher(), env) is env
+        assert env == {"A": "1"}
+        assert "_cswapPinWiredKeys" not in json.loads(cfg.read_text())
 
-    def test_wire_launch_env_actually_wires_the_pinned_proxy(self, tmp_path, monkeypatch):
-        """`grep -rn 'wire_env' tests/` was zero hits: every existing test
-        drives a FAILURE shape (no package, ensure_proxy raising, ensure_proxy
-        returning None) and none drives an active pin actually getting wired.
-
-        Mutating the success path to `return env` (the pin wires nothing at
-        all) left the suite at 150 passed — this is the test that closes that
-        gap. Asserts on the RESULT `wire_env` produced, not that it was
-        called: a "wire_env was called" mock assertion passes even when
-        wire_env's return value is thrown away.
-        """
+    def test_the_package_answers_from_a_copy_of_the_env(self, monkeypatch):
         import types
 
         from claude_swap import pin
 
-        # `tmp_path`, not a literal "/tmp/..." — a POSIX path literal renders as
-        # `\tmp\pin-ca.pem` on Windows and the equality fails there while
-        # passing here. this test was the whole of the first
-        # red CI, on test-windows only.
-        ca = tmp_path / "pin-ca.pem"
-        impl = types.SimpleNamespace(
-            ensure_proxy=lambda sw: (9955, ca),
-            wire_env=lambda env, port, ca_path: {
-                **env,
-                "HTTPS_PROXY": f"http://127.0.0.1:{port}",
-                "NODE_EXTRA_CA_CERTS": str(ca_path),
-            },
-        )
-        monkeypatch.setattr(pin, "_impl", lambda: impl)
-        result = pin.wire_launch_env(object(), {"A": "1"})
-        assert result == {
-            "A": "1",
-            "HTTPS_PROXY": "http://127.0.0.1:9955",
-            "NODE_EXTRA_CA_CERTS": str(ca),
-        }, f"the pin was resolved and returned a proxy but the env is {result!r}"
+        asked = []
 
-    def test_wire_env_raising_leaves_the_launch_unpinned(self, tmp_path, monkeypatch):
-        """The fail-open invariant on the SAME path as the test above: an
-        `ensure_proxy` that succeeds followed by a `wire_env` that RAISES must
-        still return an env that names no proxy — never partial wiring, never
-        a propagated exception. Checked on the env content, not just that no
-        exception escaped `wire_launch_env`.
-        """
+        def launch_env(switcher, env):
+            asked.append((switcher, env, dict(env)))
+            return {**env, "HTTPS_PROXY": "http://127.0.0.1:9955"}
+
+        monkeypatch.setattr(
+            pin, "_impl", lambda: types.SimpleNamespace(launch_env=launch_env))
+        switcher, env = object(), {"A": "1"}
+        assert pin.wire_launch_env(switcher, env) == {
+            "A": "1", "HTTPS_PROXY": "http://127.0.0.1:9955"}
+        ((sw, given, seen),) = asked
+        assert sw is switcher and given is not env and seen == {"A": "1"}
+        assert env == {"A": "1"}
+
+    @pytest.mark.parametrize("answer", [
+        None, "not a dict", {"PORT": 41234}, {1: "a"},
+        RuntimeError("boom"), _Panic("boom")])
+    def test_an_answer_that_cannot_launch_leaves_the_env_as_it_was(
+        self, monkeypatch, answer
+    ):
+        """The answer reaches `os.execvpe` outside the launch's `try`, where
+        None hands the child the parent's environment and a non-text value
+        kills the launch."""
         import types
 
         from claude_swap import pin
 
-        def _boom(env, port, ca_path):
-            raise RuntimeError("wire_env boom")
+        def launch_env(switcher, env):
+            env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
 
-        impl = types.SimpleNamespace(
-            ensure_proxy=lambda sw: (9955, tmp_path / "pin-ca.pem"),
-            wire_env=_boom,
-            unwire_if_dead=lambda p: None,
-        )
-        monkeypatch.setattr(pin, "_impl", lambda: impl)
-        # Isolate this test from the real config lock/unwire tail below the
-        # guarded call: that tail is tested on its own, not here.
-        monkeypatch.setattr(pin, "_config_lock_is_free", lambda budget: False)
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-        result = pin.wire_launch_env(sw, {"A": "1"})
-        assert result == {"A": "1"}, (
-            f"wire_env raised but the returned env still names a proxy: {result!r}"
-        )
+        monkeypatch.setattr(
+            pin, "_impl", lambda: types.SimpleNamespace(launch_env=launch_env))
+        env = {"A": "1"}
+        assert pin.wire_launch_env(object(), env) is env
+        assert env == {"A": "1"}
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+    @pytest.mark.parametrize("where", ["_impl", "launch_env"])
+    def test_an_interrupt_passes_through_the_guard(
+        self, monkeypatch, where, interrupt
+    ):
+        import types
+
+        from claude_swap import pin
+
+        def _stop(*a, **k):
+            raise interrupt()
+
+        monkeypatch.setattr(pin, "_impl", _stop if where == "_impl" else (
+            lambda: types.SimpleNamespace(launch_env=_stop)))
+        with pytest.raises(interrupt):
+            pin.wire_launch_env(object(), {})
 
     def test_ensure_heals_only_when_there_is_something_to_heal(
         self, tmp_path, monkeypatch
@@ -680,68 +692,6 @@ class TestLaunchIsNeverBlocked:
             "still in .claude.json — `--ensure` stops repairing and every new "
             "session keeps dialling the proxy"
         )
-
-    def test_a_peer_that_returns_a_broken_env_cannot_reach_execvpe(
-        self, tmp_path, monkeypatch
-    ):
-        """The peer's return value is the one thing taken on trust, and both
-        wrong shapes are worse than a raise.
-
-        `wire_launch_env` guards the CALL but returns whatever `wire_env`
-        hands back, and `os.execvpe` sits outside `_exec`'s try. Measured:
-
-          returns None            `execvpe(argv, None)` does NOT fail. It
-                                  hands the child the PARENT's environ, so
-                                  CLAUDE_CONFIG_DIR is silently dropped and
-                                  the session launches against the default
-                                  login instead of the selected account.
-                                  Verified: the child printed the parent's
-                                  value. That is an account-isolation break
-                                  with no error anywhere.
-          returns {"K": 41234}    `execvpe` raises TypeError out of `_exec`
-                                  and kills the launch.
-
-        This module's standing rule is that the peer may be wrong — `heal`
-        re-reads state rather than believing a return value. The same rule
-        belongs here: a peer that answers nonsense degrades to an UNPINNED
-        launch, which is the failure mode everything else is built to
-        tolerate.
-        """
-        import types
-
-        from claude_swap import pin
-
-        base = {"CLAUDE_CONFIG_DIR": "/selected/account", "PATH": "/usr/bin"}
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-
-        class _Peer:
-            def __init__(self, answer):
-                self._answer = answer
-
-            def ensure_proxy(self, switcher):
-                return (41234, tmp_path / "ca.pem")
-
-            def wire_env(self, env, port, ca_path):
-                return self._answer
-
-            def unwire_if_dead(self, certdir):
-                return False
-
-        for answer, label in (
-            (None, "None"),
-            ({"CLAUDE_CONFIG_DIR": "/selected/account", "PORT": 41234}, "a non-str value"),
-            ("not a dict", "a string"),
-        ):
-            monkeypatch.setattr(pin, "_impl", lambda a=answer: _Peer(a))
-            out = pin.wire_launch_env(sw, dict(base))
-            assert isinstance(out, dict), f"{label}: returned {type(out).__name__}"
-            assert all(
-                isinstance(k, str) and isinstance(v, str) for k, v in out.items()
-            ), f"{label}: reached execvpe with a non-str entry — the launch dies"
-            assert out.get("CLAUDE_CONFIG_DIR") == "/selected/account", (
-                f"{label}: the account's config dir was lost — the session "
-                f"launches against the default login, silently"
-            )
 
     def test_ensure_gives_up_the_config_lock_rather_than_stalling_a_launch(
         self, tmp_path, monkeypatch
@@ -4378,143 +4328,6 @@ class TestTheCliRendersABrokenPackageHonestly:
             f"{combined[-500:]}"
         )
 
-    def test_the_launch_unwire_is_bounded_by_the_budget(self, monkeypatch):
-        """The unwire took the package's own 5s lock, unbounded by the budget
-        the no-package branch gets. Assert the PROBE gates it."""
-        import types
-
-        from claude_swap import pin
-
-        calls = []
-        impl = types.SimpleNamespace(
-            ensure_proxy=lambda sw: None,
-            unwire_if_dead=lambda p: calls.append("unwired"),
-        )
-        monkeypatch.setattr(pin, "_impl", lambda: impl)
-        monkeypatch.setattr(pin, "_config_lock_is_free", lambda b: False)
-        sw = types.SimpleNamespace(backup_dir=__import__("pathlib").Path("/tmp"))
-        assert pin.wire_launch_env(sw, {"A": "1"}) == {"A": "1"}
-        assert calls == [], "the unwire ran while the lock was held"
-
-        monkeypatch.setattr(pin, "_config_lock_is_free", lambda b: True)
-        pin.wire_launch_env(sw, {"A": "1"})
-        assert calls == ["unwired"], "the unwire never runs, even when free"
-
-
-class TestTheLockProbeActuallyProbes:
-    """`_config_lock_is_free`'s only two references in the suite
-    (`test_the_launch_unwire_is_bounded_by_the_budget` above) both
-    monkeypatch the function itself — its real body, the `proper_lockfile`
-    call, never runs under test. Inverting both returns (True<->False) left
-    the suite at 150 passed.
-
-    THE COPY PRODUCTION CALLS.
-    `_config_lock_is_free` is defined in
-    `claude_swap.pin`, the module of
-    `wire_launch_env`, so this drives
-    it there, on the function
-    production runs.
-
-    Drives the REAL function against a real lock directory in `tmp_path`, no
-    monkeypatch of `_config_lock_is_free` itself. `get_global_config_path` is
-    pointed at a tmp path the same way `TestHealNeverTearsDownAServingPin`
-    and others already do in this file.
-
-    THE CONTROL: asserting "returned in under N seconds" for the held case
-    passes trivially if the lock was never actually taken by anything — a
-    broken fixture and a working one both return fast. So the held case's
-    False is paired with a free probe on the SAME path returning True; only
-    together do they prove the probe reached the real lock.
-    """
-
-    def test_a_held_lock_answers_false_within_the_budget(self, tmp_path, monkeypatch):
-        import time as _time
-
-        import claude_swap.claude_locks as claude_locks
-        import claude_swap.paths as paths
-        from claude_swap import pin
-        from claude_swap.claude_locks import proper_lockfile
-
-        # Above the 2.0s bar below: the module default (0.05s) sits inside this
-        # test's own 0.1s budget, so a mutant dropping `_config_lock_is_free`'s
-        # `timeout=budget` and falling back to the default would land inside
-        # the window too. Only the mutant pays this value; the probe below
-        # always passes its own explicit budget.
-        monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 4.0)
-
-        cfg = tmp_path / ".claude.json"
-        cfg.write_text("{}")
-        # BOTH GETTERS. The probe walks `_each_config`, and leaving the
-        # default one unpatched points it at the REAL `~/.claude.json` and
-        # takes a lock there.
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-
-        lock_dir = cfg.parent / (cfg.name + ".lock")
-        with proper_lockfile(lock_dir, timeout=5):
-            start = _time.monotonic()
-            held_result = pin._config_lock_is_free(0.1)
-            elapsed = _time.monotonic() - start
-
-        assert held_result is False, "answered True while the lock was held"
-        # roughly `budget`, not instant and not the process default (9s) —
-        # confirms the probe actually waited on the held lock rather than
-        # short-circuiting some other way.
-        assert 0.1 <= elapsed <= 2.0, (
-            f"took {elapsed:.2f}s against a 0.1s budget, not bounded by it"
-        )
-
-        # THE CONTROL: same path, lock released, must now answer True. If a
-        # broken fixture made the held probe return False for some reason
-        # unrelated to the real lock, this would also fail — it is what rules
-        # that out.
-        assert pin._config_lock_is_free(1.0) is True, (
-            "a free probe on the same path after release did not answer True "
-            "— the held-case False above is not trustworthy without this"
-        )
-
-    def test_a_held_default_config_is_not_invisible(self, tmp_path, monkeypatch):
-        """THE PROBE ASKED ABOUT ONE CONFIG AND GATED AN OPERATION ON TWO.
-
-        `clear_wiring` establishes that the two diverge as soon as
-        `CLAUDE_CONFIG_DIR` is set — "BOTH configs, because the writing side
-        resolves the same way this does". With the session config free and
-        `~/.claude.json` held by a Claude Code credential refresh, the probe
-        said free, `unwire_if_dead` ran, and it blocked on the package's own
-        `claude_config_lock(timeout=5)`: a 5.3 s launch stall, ten times the
-        `_LAUNCH_LOCK_BUDGET_S` this guard exists to enforce, reached THROUGH
-        the guard.
-
-        The session config is left FREE here on purpose. A version that probes
-        only the first path answers True and fails this; one that probes only
-        the second passes it and fails its sibling above.
-        """
-        import claude_swap.paths as paths
-        from claude_swap import pin
-        from claude_swap.claude_locks import proper_lockfile
-
-        session_cfg = tmp_path / "session" / ".claude.json"
-        session_cfg.parent.mkdir()
-        session_cfg.write_text("{}")
-        default_cfg = tmp_path / "home" / ".claude.json"
-        default_cfg.parent.mkdir()
-        default_cfg.write_text("{}")
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: session_cfg)
-        monkeypatch.setattr(
-            paths, "get_default_global_config_path", lambda: default_cfg)
-
-        assert pin._config_lock_is_free(0.1) is True, (
-            "precondition: with neither lock held the probe must say free")
-
-        lock_dir = default_cfg.parent / (default_cfg.name + ".lock")
-        with proper_lockfile(lock_dir, timeout=5):
-            held = pin._config_lock_is_free(0.1)
-
-        assert held is False, (
-            "the DEFAULT config's lock was held and the probe said free — the "
-            "unwire it gates then waits out the package's own 5s timeout on "
-            "the interactive launch path")
-
 
 class TestSetShowAndRepinAreThePackagesToRun:
     """Set, `repin_current` and `run`'s show and set arms are cswap-pin's.
@@ -5042,60 +4855,6 @@ class TestHealADeadPin:
         assert out.getvalue().strip() == str(backup / "pin-proxy"), (
             f"stdout must be the bare path and nothing else, or it lands "
             f"inside the caller's variable: {out.getvalue()!r}"
-        )
-
-    def test_a_peer_that_mutates_the_env_cannot_half_wire_a_launch(
-        self, tmp_path, monkeypatch
-    ):
-        """"Degrades to an UNPINNED launch" must hold for a peer that WRITES.
-
-        `wire_launch_env` validates `wire_env`'s RETURN and falls back to an
-        unpinned launch when it is not a str->str mapping — but the fallback
-        returns the caller's own `env` object, so the guard only covers a peer
-        that returns wrongly, not one that MUTATES. `session.py` hands in its
-        own dict and the result reaches `os.execvpe`, which sits outside the
-        launch's `try`: a half-wired env there is not a caught exception, it
-        is the launch.
-
-        Not reachable through 0.1.68 — its `wire_env` opens with
-        `out = dict(env)` (verified in the package source). This is the peer
-        threat model the module states in its own words: "the package is a
-        PEER on an independent release schedule", and `heal` already refuses
-        to trust its return value. Trusting it not to write, while validating
-        what it returns, was the half that was missing.
-        """
-        import types
-
-        from claude_swap import pin
-
-        class _Mutating:
-            @staticmethod
-            def ensure_proxy(_sw):
-                return (41234, tmp_path / "ca.pem")
-
-            @staticmethod
-            def wire_env(env, port, ca_path, *a, **k):
-                env["HTTPS_PROXY"] = f"http://127.0.0.1:{port}"
-                env["NODE_EXTRA_CA_CERTS"] = str(ca_path)
-                return None  # the shape the existing guard already rejects
-
-        monkeypatch.setattr(pin, "_impl", lambda: _Mutating)
-        monkeypatch.setattr(pin, "_pinned_email_now", lambda _sw: ("c@e.com", None))
-        monkeypatch.setattr(_pinwiring(), "_dead_wired_configs", lambda *a, **k: [])
-
-        caller_env = {"PATH": "/usr/bin"}
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-        out = pin.wire_launch_env(sw, caller_env)
-
-        assert "HTTPS_PROXY" not in out, (
-            f"a rejected wire still reached the launch env: {sorted(out)} — "
-            f"the value execvpe receives is half-wired, pointing at a proxy "
-            f"the guard just refused to trust"
-        )
-        assert caller_env == {"PATH": "/usr/bin"}, (
-            f"the caller's own dict was mutated: {caller_env}. session.py "
-            f"passes the dict it goes on to use, so the damage outlives this "
-            f"call even when the return value is discarded"
         )
 
     def test_heal_runs_before_the_package_is_required(self, tmp_path, monkeypatch):

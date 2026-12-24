@@ -764,36 +764,6 @@ def _read_ledger(config_path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _config_lock_is_free(budget: float) -> bool:
-    """Can the config lock be taken within ``budget`` seconds?
-
-    A probe, not a hold -- the caller re-locks immediately after. That race is
-    deliberate: losing it costs one skipped unwire (the next launch heals it),
-    while the alternative is the launch waiting on the package's own 5-second
-    lock timeout, which it has no way to shorten.
-
-    BOTH CONFIGS, because the operation this gates acts on both. Probing
-    `get_global_config_path()` alone let a free session config and a HELD
-    `~/.claude.json` pass, and `unwire_if_dead` then blocked on the package's
-    `claude_config_lock(timeout=5)`: a 5.3s launch stall reached THROUGH the
-    guard.
-
-    The budget is per config rather than shared: two is the maximum, they are
-    the same path whenever `CLAUDE_CONFIG_DIR` is unset, and splitting a
-    sub-second budget makes each probe likelier to lose a race it would win.
-    """
-    from claude_swap.claude_locks import proper_lockfile
-
-    for path in _each_config():
-        try:
-            with proper_lockfile(
-                    path.parent / (path.name + ".lock"), timeout=budget):
-                continue
-        except Exception:  # noqa: BLE001
-            return False
-    return True
-
-
 def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> None:
     """Record a path getter's raise, every time it happens. DEBUG by default.
 
@@ -861,63 +831,35 @@ def _install_hint() -> str:
 
 
 def wire_launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
-    """Route a child Claude Code through the pin proxy, if one is pinned.
+    """``env`` for a child Claude Code, routed by the package when it can be.
 
-    Returns ``env`` unchanged when there is no pin, when the extra is not
-    installed, or when the proxy cannot be started: an optional feature must
-    never be able to block a launch.
+    Never blocks a launch and never writes ``env``.
     """
-    # ONE guard around everything, including _impl(). A split try leaves the
-    # resolution step uncovered, so anything raised there — a broken
-    # cryptography, a corrupt install — kills the launch instead of starting
-    # it unpinned.
     try:
-        pin = _impl()
-    except Exception:  # noqa: BLE001 — never block the launch
-        # No pin this launch, whatever the reason. Ask first and lock only if
-        # there is work, and ask whether the port is DEAD rather than merely
-        # wired: `_impl()` raising says nothing about the daemon. Per-config,
-        # because the verdict is machine-wide and the act must not be.
+        launch = _impl().launch_env
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 (a Rust panic is no Exception)
+        # Absent, broken or too old, which says nothing about the daemon: undo
+        # only the wirings whose own port is dead.
         try:
             dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
             if dead:
-                # THE HOST'S CLEAR, NOT OURS. `clear_wiring` lives in cswap on
-                # purpose — the case it exists for is this package being gone —
-                # so calling a copy here would enforce that guarantee with the
-                # implementation that does not survive our death.
                 clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
         except Exception:  # noqa: BLE001
             pass
         return env
     try:
-        pinned = pin.ensure_proxy(switcher)
-        if pinned:
-            port, ca_path = pinned
-            # A COPY, so the peer can only scribble on a throwaway. The
-            # validation below covers what `wire_env` RETURNS; a version that
-            # also WROTE would leave a half-wired env in the object the caller
-            # keeps (`session.py` passes the dict it goes on to use) and in the
-            # one this function falls back to returning, which reaches
-            # `os.execvpe` OUTSIDE the launch's try.
-            wired = pin.wire_env(dict(env), port, ca_path)
-            # Validated, not trusted: this reaches `os.execvpe`, which sits
-            # outside the launch's try. `None` does not even fail -- it hands
-            # the child the parent's environ, dropping CLAUDE_CONFIG_DIR.
-            if isinstance(wired, dict) and all(
-                isinstance(k, str) and isinstance(v, str) for k, v in wired.items()
-            ):
-                return wired
-    except Exception:  # noqa: BLE001 — never block the launch
-        pass
-    # No proxy this launch. The env block is applied at boot, so a wiring a
-    # previous launch left behind would send this child at a dead port. One
-    # tail, not one per branch. Bounded: `unwire_if_dead` uses the package's
-    # own 5s config lock and Claude Code holds that lock routinely, so if it
-    # is not free right now, skip -- the next launch heals it.
-    try:
-        if _config_lock_is_free(_LAUNCH_LOCK_BUDGET_S):
-            pin.unwire_if_dead(_certdir(switcher))
-    except Exception:  # noqa: BLE001
+        wired = launch(switcher, dict(env))
+        # This reaches `os.execvpe`: None would give the child the parent's
+        # environment, and a value that is not text would raise there.
+        if isinstance(wired, dict) and all(
+            isinstance(k, str) and isinstance(v, str) for k, v in wired.items()
+        ):
+            return wired
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001
         pass
     return env
 
