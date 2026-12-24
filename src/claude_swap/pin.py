@@ -743,7 +743,8 @@ def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> No
 
     DEBUG is the default because a `heal` walks the configs on EVERY tick,
     whatever the wiring state; warning from there costs ~4.2MB/day and
-    overwrites the whole 4MB rotating history in under a day. DEBUG keeps the record without paying for it every tick.
+    overwrites the whole 4MB rotating history in under a day. DEBUG keeps the
+    record without paying for it every tick.
 
     `clear_wiring` overrides to WARNING because it is gated by
     `_dead_wired_configs`, and because a config that could not be LOCATED is the
@@ -1886,8 +1887,8 @@ def heal(
                   if _port_of_config(p) is None]
         if unread:
             return False, (
-                "A cloud pin wiring names no readable CSWAP_PIN_PORT in "
-                + " and ".join(map(str, unread))
+                "A cloud pin wiring or receipt names no readable "
+                "CSWAP_PIN_PORT in " + " and ".join(map(str, unread))
                 + " and is left alone; run `cswap pin --clear` to remove it")
     except (KeyboardInterrupt, SystemExit):
         raise
@@ -1960,7 +1961,9 @@ def run(
             dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
             if dead:
                 clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
-        except Exception:  # noqa: BLE001, a launch must never fail on the pin
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # noqa: BLE001 (a launch must never fail on the pin)
             pass
         return 0
 

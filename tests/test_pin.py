@@ -870,10 +870,10 @@ class TestLaunchIsNeverBlocked:
     ):
         """No socket on the `--ensure` path may carry the 2.0s default.
 
-        The sibling test above stubs `heal`, so it measured ONE probe and the
-        two INSIDE `heal` stayed invisible — a launch hook that looked fixed
-        while still arming 4.2s. Counting `settimeout` instead of wall clock
-        is what makes that visible: a refusing port and a black-holing one arm
+        The sibling test above stubs `heal`, so it sees only the probe `run`
+        makes after it: the one INSIDE `heal` (with no package, one per wired
+        config) is out of its sight. Counting `settimeout` instead of wall
+        clock is what shows both: a refusing port and a black-holing one arm
         the same budgets and only the second pays them, so a Linux runner
         cannot tell them apart by elapsed time. Windows already proved the
         difference is real.
@@ -939,6 +939,31 @@ class TestLaunchIsNeverBlocked:
             "a raising heal made --ensure exit nonzero; an rc hook "
             "propagating that fails the launch it was protecting"
         )
+
+    @pytest.mark.parametrize("raised", [_Panic, KeyboardInterrupt, SystemExit])
+    def test_ensure_swallows_a_panic_and_lets_an_interrupt_pass(
+        self, tmp_path, monkeypatch, capsys, raised
+    ):
+        """The dead check `run` makes after `heal`: a Rust panic is no
+        `Exception`, and unswallowed it fails the launch."""
+        import types
+
+        from claude_swap import pin
+
+        def _dead(_s, **_k):
+            raise raised()
+
+        monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
+        monkeypatch.setattr(pin, "heal", lambda s, **_k: (False, ""))
+        monkeypatch.setattr(pin, "_dead_wired_configs", _dead)
+        sw = types.SimpleNamespace(backup_dir=tmp_path)
+
+        if raised is _Panic:
+            assert pin.run(sw, None, ensure=True) == 0
+        else:
+            with pytest.raises(raised):
+                pin.run(sw, None, ensure=True)
+        assert capsys.readouterr() == ("", "")
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="_guard_root's euid check is POSIX-only"
@@ -4862,10 +4887,8 @@ class TestHealNeverTearsDownAServingPin:
         A bare ``listen(n)`` that never accepts is not "a serving port" — it is
         a port with n free backlog slots, and each probe consumes one for the
         life of the test. On Linux with ``listen(1)``: connect #1 OK,
-        #2 OK, #3 times out. Windows CI is stricter and refused the SECOND
-        connect, which is what made
-        ``test_the_serving_check_needs_no_package`` red there while `test` and
-        `macos-keychain` passed.
+        #2 OK, #3 times out. Windows CI is stricter and refuses the SECOND
+        connect.
 
         Raising the backlog would only move the ceiling, and silently: the next
         probe someone adds to `heal` puts it back, on one platform, in CI. So
@@ -6600,16 +6623,14 @@ class TestNoFixtureNamesARealDaemonPort:
 
 
 class TestHealSurvivesAMalformedPinPort:
-    """`_port_of_config` does `int(env.get("CSWAP_PIN_PORT") or 0)` and
-    range-checks nothing. `socket.connect` raises `OverflowError`, not
-    `OSError`, for a port outside 0-65535, and the probe
-    catches only `OSError`, so a config naming a malformed port takes `cswap pin
-    --heal` down with a traceback instead of the exit-0-and-a-message `heal`
-    documents.
+    """`_port_of_config` answers None for a port outside 1-65535. Without that
+    check, `socket.connect` raises `OverflowError`, not `OSError`, outside
+    0-65535, past the probe's `except OSError`, and `heal` answers "Could not
+    heal the cloud pin" instead of naming the config that holds the bad port.
 
-    Reproduced at the
-    `pin.run(..., heal_only=True)` level — the call the status line actually
-    makes on its timer, unattended — not at the predicate level.
+    `heal` catches everything, so exit 0 alone proves nothing: the message is
+    asserted, at the `pin.run(..., heal_only=True)` level the status line calls
+    on its timer.
     """
 
     def _sw_with_port(self, tmp_path, port_value: str):
@@ -6635,7 +6656,7 @@ class TestHealSurvivesAMalformedPinPort:
 
     @pytest.mark.parametrize("port_value", ["99999", "70000", "-1", "4294967296"])
     def test_heal_does_not_raise_on_a_malformed_port(
-        self, tmp_path, monkeypatch, port_value
+        self, tmp_path, monkeypatch, capsys, port_value
     ):
         from claude_swap import pin
         import claude_swap.paths as paths
@@ -6646,9 +6667,10 @@ class TestHealSurvivesAMalformedPinPort:
 
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
 
-        # Must not raise, and must exit 0 — this is exactly what the status
-        # line calls on its timer.
+        assert pin._port_of_config(cfg) is None
         assert pin.run(sw, None, heal_only=True) == 0
+        out = capsys.readouterr().out
+        assert "no readable CSWAP_PIN_PORT" in out and str(cfg) in out, out
 
 
 class TestTheSiblingGettersGuardTheirPathGettersToo:
@@ -6982,9 +7004,9 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         # them — and it separates
         # the getter sites too: `stacklevel=3` moves `lineno` to the consumer
         # just as it moves `funcName`, giving three distinct values. It is
-        # rejected for being BRITTLE, not blind — see the class-level comment
-        # above, where editing `pin.py`'s COMMENTS alone renumbered two of
-        # them. The message axis has an independent merit besides: it is the
+        # rejected for being BRITTLE, not blind: a line number moves with every
+        # edit of `pin.py`, comments included.
+        # The message axis has an independent merit besides: it is the
         # text the user actually reads, so it catches a site-swap that leaves
         # the counting key identical.
         #
@@ -7298,10 +7320,10 @@ class TestTheLockFailureThatStrandsTheWiringIsNamed:
     it is not. `stacklevel=3` moves `lineno` to the consumer exactly
     as it moves `funcName`, so the sites differ on that axis too (
     the records come out at three distinct linenos, not one). `funcName` is
-    chosen because a lineno key is BRITTLE — see the comment at
-    `_PER_TICK_SITES`, where editing `pin.py`'s COMMENTS alone renumbered two
-    of them. A new record on `heal`'s path that is not attributable the same
-    way cannot be distinguished from a per-tick regression.
+    chosen because a lineno key is BRITTLE: it moves with every edit of
+    `pin.py`, comments included. A new record on `heal`'s path that is not
+    attributable the same way cannot be distinguished from a per-tick
+    regression.
 
     THE FIRST TEST BELOW NEEDS NO PERMISSION BITS, and that is why it is
     first. The other two in this class, and the `removable=False` case in
@@ -9208,6 +9230,26 @@ class TestTheUnspliceOnAnAmbiguousAddress:
         ), ("DEFECT: the address names two slots, the lookup raised, and the "
             "un-splice fell back to the composite it exists to replace")
 
+    def test_the_call_heal_pin_makes_gets_the_pinned_slot(
+            self, tmp_path, monkeypatch):
+        """The package's `heal_pin` resolves the slot and hands it over: by
+        address alone the lookup raises. The pin is the SECOND row, so a
+        lookup that ignores the organization cannot pass."""
+        from claude_swap import pin
+
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        sw = self._sw()
+        sw.backup_dir = tmp_path
+        (tmp_path / "settings.json").write_text(json.dumps({"remoteControl": {
+            "pinnedEmail": "cloud@example.com",
+            "pinnedOrganizationUuid": "org-C"}}))
+
+        email, org = pin.pinned_identity(sw)
+        got = pin.identity_for_config(
+            sw, email=email, num=pin._slot_for(sw, email, org))
+
+        assert got and got["accountUuid"] == "UUID-5", got
+
     def test_a_sibling_signed_in_is_still_refused(self):
         """DEFECT, direction two: the same lookup failure ACCEPTS a stranger.
 
@@ -9804,8 +9846,9 @@ class TestHealAsksThePackageOnce:
         use_package(monkeypatch, None)
 
         assert pin.heal(sw) == (False, (
-            f"A cloud pin wiring names no readable CSWAP_PIN_PORT in {session} "
-            "and is left alone; run `cswap pin --clear` to remove it"))
+            "A cloud pin wiring or receipt names no readable CSWAP_PIN_PORT "
+            f"in {session} and is left alone; run `cswap pin --clear` to "
+            "remove it"))
         assert session.read_bytes() == before
 
 
@@ -9854,9 +9897,6 @@ class TestTheSwitchSplicePicksTheSlotNotTheAddress:
     `num=_slot_for(...)`. The two `_perform_switch` sites could not: they do
     not know the pin's organization. The default now resolves on the
     composite, which covers them and anything added later.
-
-    `TestTheCarrySurvivesAnAddressThatNamesTwoSlots` proves the same for
-    `heal` and never touches the switch path.
     """
 
     EMAIL, ORG_A, ORG_B = "shared@example.com", "org-a", "org-b"
