@@ -4396,3 +4396,26 @@ class TestRefreshTokenSpent:
             {"claudeAiOauth": {"refreshTokenExpiresAt": 1_600_000_000_000}}
         )
         assert oauth.refresh_token_spent(creds) is True
+
+
+@pytest.mark.no_policy_limits_fake
+class TestThePolicyFetchFollowsNoRedirect:
+    """The login's token goes to the policy address only, and what another
+    address answers is never taken for the organization's policy."""
+
+    def test_a_redirect_is_no_answer_and_reaches_no_second_address(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        import urllib.request
+
+        # The suite replaces urlopen with a guard. A request sent through
+        # urlopen has to meet the opener it stands in for, or it would fail
+        # here for the guard's reason rather than follow the redirect.
+        stock = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        monkeypatch.setattr(oauth.urllib.request, "urlopen", stock.open)
+        policy = (200, b'{"restrictions": {}}')
+        with _redirecting_pair(302, elsewhere_answer=policy) as (url, received):
+            monkeypatch.setattr(oauth, "_POLICY_LIMITS_URL", url)
+            document = oauth.fetch_policy_limits("tok", timeout_s=5)
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+        assert document is None

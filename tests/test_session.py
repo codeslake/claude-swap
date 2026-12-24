@@ -894,7 +894,7 @@ class TestBootstrap:
             assert "is live against it" in said
             # What running again may do after a /login to another account, and
             # how to store that account first.
-            assert f"may sign the profile in as Account-{ACCOUNT_NUM} over" in said
+            assert f"the profile in as Account-{ACCOUNT_NUM} over" in said
             assert "cswap login" in said
         if login:
             assert profile.read_text() == other
@@ -1507,6 +1507,13 @@ class TestBootstrap:
             "DEFECT: the launch names a remedy that routes through the same "
             "liveness chokepoint and refuses"
         )
+        # After a /login to another account, the next run replaces that login.
+        # This profile holds no other login, so the text must not claim one.
+        assert (
+            f"signs the profile in as Account-{ACCOUNT_NUM} over any login it "
+            f"holds for another account"
+        ) in message
+        assert "if there is one, sign in to that account with cswap login" in message
 
     def test_a_marker_that_cannot_be_honoured_is_announced(
         self, manager, seeded_switcher, monkeypatch, refresh_rotates,

@@ -1523,7 +1523,7 @@ class ClaudeAccountSwitcher:
         state: unreadable is "cannot verify", which refuses like a
         mismatch, never "empty", which would permit like an absent slot.
         """
-        # ponytail: refuses the write that would CREATE a new duplicate, not
+        # Refuses the write that would CREATE a new duplicate, not
         # a backfill scan for one already on disk before this guard existed
         # -- a census finding no existing duplicate across the managed
         # accounts is what makes that ceiling acceptable today.
@@ -1976,93 +1976,67 @@ class ClaudeAccountSwitcher:
         """`config` with its `oauthAccount` set to the slot's own identity.
         ``record`` is the row of a slot the list on disk does not name yet.
 
-        The inverse of the pin splice, for the moment a live config is
-        archived as a slot's backup. Returns the input unchanged on any
-        doubt — a backup that is merely stale beats one this could not parse.
+        For storing a live config as a slot's backup: a program that rewrote
+        the live config can leave another account's identity in it, and
+        nothing rewrites a backup afterwards. Returns the input unchanged on
+        any doubt: a backup that is merely stale beats one this could not
+        parse.
         """
         try:
             data = json.loads(config)
             if not isinstance(data, dict) or "oauthAccount" not in data:
                 return config
-            # THE ROSTER FIRST, and this order is the whole correctness of
-            # the repair. Asking the slot's STORED config who it belongs to
-            # trusts a file that may already carry the pin: measured on a real
-            # backup, the lookup returned the pin, decided it already matched,
-            # and changed nothing. The roster is the index of which slot is
-            # whose; the stored config is only a fallback for a slot the
-            # roster has not caught up with.
+            # The roster says which slot is whose. The stored config may
+            # itself name another account, so it cannot answer that.
             # ``record`` first: the list may not name the slot yet.
             row = record or (self._get_sequence_data() or {}).get(
                 "accounts", {}).get(str(account_num)) or {}
             slot_email = row.get("email")
-            here = data["oauthAccount"]
-            # ALREADY OURS — LEAVE EVERY FIELD ALONE. Anything built from the
-            # roster is still a PARTIAL identity — it carries the uuid, the org
-            # and a name, while a real one also carries
-            # `organizationName`, `organizationRole` and `displayName`, and
-            # Claude Code identifies an account by the uuid. Comparing the
-            # whole dict to the synthesis can never be equal, so without this
-            # the rewrite fired on EVERY switch, pin or no pin, and the loss
-            # outlives the pin: nothing rewrites a backup afterwards.
+            if not slot_email:
+                return config
             slot_org = row.get("organizationUuid", "") or ""
-            if isinstance(here, dict) and slot_email and \
-                    here.get("emailAddress") == slot_email and \
-                    (here.get("organizationUuid") or "") == slot_org:
+
+            def is_slots(identity: object) -> bool:
+                # Address and organization together: one address can hold a
+                # slot in two organizations. Not the account uuid: an add in
+                # place leaves the row's as it was.
+                return (
+                    isinstance(identity, dict)
+                    and identity.get("emailAddress") == slot_email
+                    and (identity.get("organizationUuid") or "") == slot_org
+                )
+
+            # An identity that is already the slot's is kept whole: the roster
+            # holds only part of one (no role or display name).
+            if is_slots(data["oauthAccount"]):
                 return config
             own = None
-            if slot_email:
-                # It names someone else. The stored backup is the only place a
-                # FULL identity for this slot exists; the roster is the
-                # fallback when there is none.
-                stored = self._read_account_config(account_num, email)
-                if stored:
-                    # ITS OWN GUARD. This parse sits inside the function-wide
-                    # try, so a torn backup raised and the bare except handed
-                    # the config back UNCHANGED — under a pin, archiving the
-                    # pin. A bad backup must cost the full identity, not the
-                    # repair.
-                    try:
-                        _parsed = json.loads(stored)
-                    except (ValueError, TypeError):
-                        _parsed = None
-                    kept = (_parsed.get("oauthAccount")
-                            if isinstance(_parsed, dict) else None)
-                    # THE COMPOSITE. A backup that names the right address in
-                    # the wrong org is another slot's, or the pin's.
-                    if isinstance(kept, dict) and \
-                            kept.get("emailAddress") == slot_email and \
-                            (kept.get("organizationUuid") or "") == slot_org:
-                        own = kept
-                if own is None:
-                    # THE UUID IS IN THE ROSTER ROW, so do not synthesise an
-                    # identity without it. Claude Code identifies an account by
-                    # `accountUuid` and compares a stored bridge pointer
-                    # against it; a backup written with only the two keys hands
-                    # a later switch a config CC cannot compare, and nothing
-                    # rewrites a backup afterwards. `pin.identity_for_config`
-                    # already reads `row["uuid"]` for exactly this reason.
-                    own = {"emailAddress": slot_email,
-                           "organizationUuid": slot_org}
-                    if row.get("uuid"):
-                        own["accountUuid"] = row["uuid"]
-                    if row.get("organizationName"):
-                        own["organizationName"] = row["organizationName"]
-            else:
-                stored = self._read_account_config(account_num, email)
-                if stored:
-                    try:
-                        _parsed = json.loads(stored)
-                    except (ValueError, TypeError):
-                        _parsed = None
-                    own = (_parsed.get("oauthAccount")
-                           if isinstance(_parsed, dict) else None)
-            if not isinstance(own, dict) or not own:
-                return config
-            if here == own:
-                return config
+            # The stored backup is the only place a full identity for this
+            # slot exists; the roster is the fallback.
+            stored = self._read_account_config(account_num, email)
+            if stored:
+                # Its own guard: an unreadable backup costs the full identity,
+                # not the correction.
+                try:
+                    _parsed = json.loads(stored)
+                except (ValueError, TypeError):
+                    _parsed = None
+                kept = (_parsed.get("oauthAccount")
+                        if isinstance(_parsed, dict) else None)
+                if is_slots(kept):
+                    own = kept
+            if own is None:
+                # Claude Code identifies an account by `accountUuid`, so carry
+                # it when the roster has it.
+                own = {"emailAddress": slot_email,
+                       "organizationUuid": slot_org}
+                if row.get("uuid"):
+                    own["accountUuid"] = row["uuid"]
+                if row.get("organizationName"):
+                    own["organizationName"] = row["organizationName"]
             data["oauthAccount"] = own
             return json.dumps(data)
-        except Exception:  # noqa: BLE001 — never block a switch
+        except Exception:  # noqa: BLE001 - never block a switch
             return config
 
     def _write_account_config(
@@ -6208,7 +6182,7 @@ class ClaudeAccountSwitcher:
         for a caller that also needs the text it read."""
         if not data:
             return None
-        oauth_account = data.get("oauthAccount", {})
+        oauth_account = data.get("oauthAccount") or {}
         email = oauth_account.get("emailAddress", "")
         if not email:
             return None
@@ -7396,9 +7370,13 @@ class ClaudeAccountSwitcher:
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str]
+        self, verified: tuple[str, str, str], config: dict | None = None
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
+
+        ``config`` is the ``.claude.json`` text about to be stored, parsed:
+        judging it, not a read of its own, leaves no gap between the two.
+        Without it the file as it reads now is judged: the check under the lock.
 
         ``add_account`` verifies a credential over the network and then reads
         ``.claude.json`` again for the bytes it stores. A ``/login`` landing in
@@ -7408,7 +7386,8 @@ class ClaudeAccountSwitcher:
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
         """
-        now = self._get_current_identity_triple()
+        now = (self._get_current_identity_triple() if config is None
+               else self._identity_triple_of(config))
         if now == verified:
             return
         # A PIN GIVES THIS FIELD A SECOND WRITER. The switch splices the pinned
@@ -8119,24 +8098,28 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        # Get account UUID and org fields. Read strictly, because the ownership
-        # probe's network round-trip sits between the identity read this add was
-        # verified against and this one: a `.claude.json` caught mid-rewrite came
-        # back as None and the `.get` below died with a raw AttributeError, which
-        # `cli.py`'s `except ClaudeSwitchError` does not catch -- so `--json`
-        # emitted no envelope at all. Falling back to `{}` is not the answer
-        # either; it would blank the uuid and org fields of a slot whose live
-        # config carries real ones. `strict` speaks for a file that is THERE but
-        # unreadable, so None now means only that it was deleted in that same
-        # window, which is the refusal the read above already makes.
-        config_data = self._read_json(config_path, strict=True)
-        if config_data is None:
-            raise ConfigError("Claude config file not found")
+        # Parsed once: what is judged is the text that gets stored.
+        try:
+            config_data = json.loads(current_config)
+        except ValueError:
+            config_data = None
+        if not isinstance(config_data, dict):
+            raise ConfigError(
+                f"The Claude config could not be read while {current_email} was "
+                f"being verified. Nothing was changed. Run the command again."
+            )
+        # Under a splice it names the pin: nothing to compare with.
+        if not spliced:
+            self._reject_identity_drift_since_verify(identity, config_data)
+        # The text can name the pin and still pass, so only one naming the
+        # verified login adds to the row.
+        oauth_data = (config_data["oauthAccount"]
+                      if self._identity_triple_of(config_data) == identity else {})
 
         with FileLock(self.lock_file):
             displaced = self._add_account_locked(
                 slot, alias, identity, current_creds, current_config,
-                config_data.get("oauthAccount", {}), asked, shown,
+                oauth_data, asked, shown,
                 spliced=spliced,
             )
         # Outside the lock: the pin's clear can ask the server and waits on
@@ -8159,11 +8142,12 @@ class ClaudeAccountSwitcher:
     ) -> tuple[str, str] | None:
         """Rest of :meth:`add_account`; the caller holds ``self.lock_file``.
 
-        ``identity``, ``current_creds``, ``current_config`` and ``oauth_data``
-        are the live login as verified. ``asked`` is the account list the
-        ``--slot`` question was asked from; without ``--slot`` it is None and
-        the slot is chosen here. ``spliced`` says that ``identity`` came from
-        the server, the config naming the pin. Returns the (email,
+        ``identity``, ``current_creds`` and ``current_config`` are the live
+        login as verified. ``oauth_data`` is the config's ``oauthAccount``
+        where it names that login, else empty. ``asked`` is the account list
+        the ``--slot`` question was asked from; without ``--slot`` it is None
+        and the slot is chosen here. ``spliced`` says that ``identity`` came
+        from the server, the config naming the pin. Returns the (email,
         organizationUuid) of the account that lost its slot to this one.
         """
         current_email, current_org_uuid, current_account_uuid = identity
@@ -8271,13 +8255,7 @@ class ClaudeAccountSwitcher:
                     f"Alias '{alias}' is already used by account {conflict}"
                 )
 
-        account_uuid = oauth_data.get("accountUuid", "") or ""
-        organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
-        if spliced:
-            # Under a splice those three name the pin; the login is the triple.
-            account_uuid, organization_uuid = current_account_uuid, current_org_uuid
-            organization_name = ""
 
         carried: dict = {}
         existing_org_name = ""
@@ -8299,8 +8277,8 @@ class ClaudeAccountSwitcher:
 
         record = {
             "email": current_email,
-            "uuid": account_uuid,
-            "organizationUuid": organization_uuid,
+            "uuid": current_account_uuid,
+            "organizationUuid": current_org_uuid,
             "organizationName": existing_org_name or organization_name,
             "added": get_timestamp(),
         }
@@ -8310,15 +8288,15 @@ class ClaudeAccountSwitcher:
         data["activeAccountNumber"] = int(account_num)
         self._store_slot(
             data, account_num, record, current_creds,
-            # Under a splice the live config names the pin, and the list on
-            # disk does not name this slot yet: the record does.
+            # The live config can name the pin, and the list on disk does not
+            # name this slot yet: the record does.
             self._config_naming_slot(
                 current_config, account_num, current_email, record
             ),
             displace_slot, migrate_from, adopted_live=True,
         )
-        tag = self._get_display_tag(current_email, existing_org_name or organization_name, organization_uuid)
-        self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
+        tag = self._get_display_tag(current_email, existing_org_name or organization_name, current_org_uuid)
+        self._logger.info(f"Added account {account_num}: {current_email} (org: {current_org_uuid or 'personal'})")
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
