@@ -9148,6 +9148,10 @@ class TestTheUndo:
         assert [r for r in caplog.records if str(side) in r.getMessage()]
         assert len(caplog.records) == 1
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="the package probes the pid with signal 0, a console control "
+        "event on Windows that would end the test run")
     def test_ensure_leaves_the_env_wired_when_the_daemon_record_is_alive(
             self, temp_home, monkeypatch):
         """The package's own `heal_pin`: it spares a port that missed a connect

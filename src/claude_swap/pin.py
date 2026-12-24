@@ -290,9 +290,9 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                     switcher._write_json(path, raw)
                 if found:
                     # The config first, then the receipt. EMPTIED, not deleted:
-                    # the package's receipt reader stops at an emptied one, and
-                    # goes on to the config's marker past a missing one.
-                    # `_wiring` goes on to it either way.
+                    # the package's `_read_ledger` stops at an emptied one and
+                    # goes on to the config's marker past a missing one. Its
+                    # heal and clear go on to it either way, as `_wiring` does.
                     _empty_ledger(switcher, path)
         except Exception as exc:  # noqa: BLE001
             # Skips THIS file, never the other one.
@@ -1325,7 +1325,8 @@ def run(
                           connect_timeout=_LAUNCH_PROBE_S,
                           lock_timeout=_LAUNCH_LOCK_BUDGET_S)
             # A False is final: the package left the wiring on more than a
-            # connect tells. A True is checked, since "restored" over a dead
+            # connect tells, or could not remove it, and then the next launch
+            # tries again. A True is checked, since "restored" over a dead
             # port must not leave the wiring. One pass, so a dead port costs
             # its pauses once; a held config lock waits for the next launch.
             if not (_is_verdict(answer) and not answer[0]):
