@@ -397,7 +397,7 @@ class AutoScreen(Screen):
         # asked about, not the session copy.
         self._configured_strategy: str | None = None
         # The screen's own keys, and the (key, label, group) of each switch
-        # bound beside them.
+        # last offered.
         self._own_bindings: BindingsMap | None = None
         self._offered: list[tuple] = []
         # The bar the engine's last poll leaves the ACTIVE at (the primary's 99

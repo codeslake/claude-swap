@@ -4846,6 +4846,7 @@ class TestAutoScreen:
             assert load_settings(tmp_path).cache_aware is False
             assert "cache-aware off" in summary.render().plain
 
+    @pytest.mark.usefixtures("real_pin")
     async def test_c_follows_the_file_strategy_not_the_session_one(
         self, tmp_path, fake_engine
     ):

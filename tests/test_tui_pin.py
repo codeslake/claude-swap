@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import threading
 import types
 
@@ -32,6 +33,7 @@ from tests.test_tui import (
     make_account,
     make_app,
     settle,
+    wait_for,
 )
 
 
@@ -560,13 +562,20 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
         """A partial clear drops the record and keeps the wiring ("re-run once
         it frees up"); every unwire but a clear drops the wiring and keeps the
         record. Either one needs the row that removes it."""
-        from claude_swap import pin
+        from claude_swap import paths
 
         use_package(monkeypatch, proxy)
-        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: wired)
-        monkeypatch.setattr(
-            pin, "_pinned_email_now",
-            lambda _sw: ("a@b.c", "") if recorded else None)
+        # Real files, so it holds whether cswap or the package reads them.
+        cfg = tmp_path / ".claude.json"
+        cfg.write_text(json.dumps({
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:0"},
+            "_cswapPinWiredKeys": ["HTTPS_PROXY"],
+        } if wired else {}))
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        if recorded:
+            (tmp_path / "settings.json").write_text(
+                json.dumps({"remoteControl": {"pinnedEmail": "a@b.c"}}))
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -1086,30 +1095,32 @@ class TestCswapDrawsWhatThePackageNames:
             screen = app.screen
             summary = screen.query_one("#auto-summary", Static)
 
-            async def redraw(status):
-                app.refresh_status = status
-                await pilot.pause()
-                await pilot.pause()
+            def footer():
                 return [k.description for k in screen.query(FooterKey)]
 
+            async def redraw(status, keys):
+                app.refresh_status = status
+                await wait_for(pilot, footer, keys)
+
             own = ["Go live / dry-run", "Threshold", "Strategy", "Back", "Theme"]
-            assert await redraw("one") == own
+            await redraw("one", own)
 
             use_package(monkeypatch, proxy)
-            assert await redraw("two") == [
+            await redraw("two", [
                 "Go live / dry-run", "Threshold", "Strategy", "Cache-aware",
                 "Desktop follows", "Connectors follow pin", "Back", "Theme",
-            ]
+            ])
             assert "cache-aware off" in summary.render().plain
 
             bound = screen._bindings
             await pilot.press("c")
             assert "cache-aware on" in summary.render().plain
-            await redraw("three")
+            app.refresh_status = "three"
+            assert "three" in summary.render().plain
             assert screen._bindings is bound, "an unchanged offer was rebound"
 
             use_package(monkeypatch, None)
-            assert await redraw("four") == own
+            await redraw("four", own)
             assert not {"c", "d", "o"} & set(screen.active_bindings)
             assert "cache-aware" not in summary.render().plain
 
