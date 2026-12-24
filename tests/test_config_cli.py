@@ -184,14 +184,17 @@ class TestConfigSetGet:
         assert set(raw["autoswitch"]) == {"threshold"}
         assert raw["autoswitch"]["threshold"] == 80.0
 
-    def test_set_bool_words(self, temp_home, capsys):
+    @pytest.mark.parametrize(
+        "word, expected", [("no", False), ("on", True), ("off", False)]
+    )
+    def test_set_bool_words(self, temp_home, capsys, word, expected):
         code, out, _ = _run(
-            ["set", "autoswitch.includeApiKeyAccounts", "no"], capsys
+            ["set", "autoswitch.includeApiKeyAccounts", word], capsys
         )
         assert code == 0
-        assert "= false" in out
+        assert f"= {str(expected).lower()}" in out
         raw = json.loads(_settings_file(capsys).read_text())
-        assert raw["autoswitch"]["includeApiKeyAccounts"] is False
+        assert raw["autoswitch"]["includeApiKeyAccounts"] is expected
 
     @pytest.mark.parametrize(
         "key, value",
