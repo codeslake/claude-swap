@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import ssl
+import types
 import urllib.error
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -3564,147 +3565,31 @@ class TestProbeOauthProfileLive:
         assert received == {"first": ["Bearer sk-live"], "elsewhere": []}
 
 
-class TestThePinAwareContextAddsTheCaAndNeverReplacesTheStore:
-    """`_pin_aware_ssl_context` hands back the DEFAULT context with our CA loaded."""
+class TestThePinAwareContextWithoutAnAnswerFromThePin:
+    """With nothing from the pin, a caller gets a verifying default context."""
 
-    def test_the_pin_aware_context_trusts_our_own_proxy_without_an_env_var(self):
-        """A python client of the pin must ADD our CA, never REPLACE the store.
+    @pytest.mark.parametrize(
+        "case", ["no-package", "no-function", "raises", "answers-none"])
+    def test_one_verifying_default_context(self, monkeypatch, case):
+        from claude_swap import pin
 
-        The profile fetch, the usage poll and the policy-limits fetch are
-        plain urllib through whatever proxy the session was wired to. When
-        that proxy is the pin, it MITMs api.anthropic.com, so the default
-        context cannot verify it and every call dies CERTIFICATE_VERIFY_FAILED,
-        swallowed to debug and returning None, which is how a failed fetch
-        stayed invisible for hours with nothing in any log.
+        def boom():
+            raise RuntimeError("pin refactored")
 
-        SSL_CERT_FILE WAS THE WRONG TOOL AND THE MEASUREMENTS SAY SO. It
-        REPLACES OpenSSL's file, so it is only safe where the bundle subsumes
-        the store it displaces — measured per machine:
+        impl = {
+            "no-package": None,
+            "no-function": types.SimpleNamespace(),
+            "raises": types.SimpleNamespace(client_ssl_context=boom),
+            "answers-none": types.SimpleNamespace(
+                client_ssl_context=lambda: None),
+        }[case]
+        monkeypatch.setattr(pin, "_live_impl", lambda: impl)
 
-            host-a     ambient 124  bundle 126  safe
-            host-b      ambient 128  bundle 167  NOT (27 missing)
-            host-c  ambient 128  bundle   2  NOT (128 missing)
+        ctx = oauth._pin_aware_ssl_context()
 
-        so the gate that writes it correctly refuses on two of the three, and
-        the calls stay broken there. Adding the CA to a default context keeps
-        the system roots and needs no variable at all. Measured on
-        host-c, same process, same proxy:
-
-            default ctx                 CERTIFICATE_VERIFY_FAILED
-            default ctx + our CA added  HTTP 200
-
-        This pins that the context builder ADDS: it hands back the DEFAULT
-        context, with our CA loaded into it.
-
-        A CERT COUNT CANNOT ASK THIS QUESTION. An
-        `assert len(ctx.get_ca_certs()) > 20` is wrong twice over:
-
-          - `get_ca_certs()` reports only certs loaded from a *cafile*. Roots
-            that arrive from a *capath* directory load lazily and never appear,
-            so a perfectly healthy store reads 0 on such a machine. Measured on
-            host-a: `get_default_verify_paths().cafile` is None and the
-            count is 0 while verification works fine.
-          - it is a COUNT, and containment is not size. Measured on
-            host-b: a 167-cert bundle was still missing 27 certs of the
-            128-cert store it would have displaced. A bigger number looked like
-            an answer and was not.
-
-        So assert the structure instead: `create_default_context()` is the
-        base — whatever roots this machine and this interpreter give it — and
-        the pin CA goes in through `load_verify_locations`, which ADDS. Both
-        claims are checked without asking any context to enumerate anything,
-        which is also why this survives `truststore.inject_into_ssl()` — its
-        context class raises NotImplementedError from `get_ca_certs()`.
-        """
-        import ssl
-
-        from claude_swap import oauth
-
-        class Recorder:
-            """Stands in for the default context and records what was ADDED."""
-
-            def __init__(self):
-                self.loaded = []
-
-            def load_verify_locations(self, cafile=None, capath=None, cadata=None):
-                self.loaded.append(cafile)
-
-        def build(ca):
-            """Run the builder with `pin.ca_path_for_trust -> ca`.
-
-            AT THE SEAM, not sys.modules: oauth.py asks `claude_swap.pin` now,
-            and the seam already collapses "no extra" and "extra raised" to
-            None, which is the only distinction this builder ever made.
-            """
-            from claude_swap import pin as _pin
-
-            spy = Recorder()
-            # THE CACHE IS PROCESS-WIDE, so a build under a different CA state
-            # would otherwise hand this one a context built for that state.
-            # ONE SLOT now rather than a dict — see `_PIN_CTX_SLOT`, which
-            # replaced an entry-per-CA map that never evicted.
-            oauth._PIN_CTX_SLOT = None
-            real_ctx = ssl.create_default_context
-            real_ca = _pin.ca_path_for_trust
-            _pin.ca_path_for_trust = lambda: ca
-            ssl.create_default_context = lambda *a, **k: spy
-            try:
-                return spy, oauth._pin_aware_ssl_context()
-            finally:
-                ssl.create_default_context = real_ctx
-                _pin.ca_path_for_trust = real_ca
-
-        # A PIN IS INSTALLED AND HAS A CA.
-        spy, ctx = build("/somewhere/pin-proxy/ca.pem")
-        # THE SAME OBJECT BACK. A builder that returned a fresh, narrower
-        # context — which is what SSL_CERT_FILE effectively does — fails here,
-        # because the ambient roots live in the object it was handed.
-        assert ctx is spy, (
-            "the builder did not return the default context — the ambient "
-            "roots were replaced, which is SSL_CERT_FILE's bug rebuilt in code")
-        assert spy.loaded == ["/somewhere/pin-proxy/ca.pem"], spy.loaded
-
-        # THE CONTROL: the case of a machine WITHOUT a
-        # pin, simulated here with a None CA path. An
-        # assertion that the CA is always added
-        # fails there for correct behaviour: with no
-        # pin there is nothing to add, and adding nothing is right.
-        spy, ctx = build(None)
-        assert ctx is spy, "no pin must still yield the untouched default context"
-        assert spy.loaded == [], (
-            f"nothing to trust, so nothing may be loaded; got {spy.loaded}")
-
-        # AND IT IS BUILT ONCE PER CA STATE, not once per API call. This runs
-        # on the polling path — once per account per usage poll, plus every
-        # profile fetch and policy-limits fetch, and each build loads the
-        # whole system trust store before parsing ours on top.
-        again = oauth._pin_aware_ssl_context()
-        assert again is ctx, (
-            "the second call rebuilt the context, so every polled request "
-            "reloads ~130 system certificates for an answer that cannot have "
-            "changed")
-
-        # AND A REGENERATED CA INVALIDATES IT, which is the only way a cache
-        # here can be wrong: `cswap pin` can mint a new CA at the SAME path,
-        # and a context still trusting the old one fails every call with
-        # exactly the error this helper exists to prevent.
-        import os
-        import tempfile
-
-        with tempfile.TemporaryDirectory() as d:
-            ca = os.path.join(d, "ca.pem")
-            with open(ca, "w") as fh:
-                fh.write("first")
-            first_spy, first = build(ca)
-            assert first is first_spy, "precondition: the first build is fresh"
-            with open(ca, "w") as fh:
-                fh.write("regenerated")
-            os.utime(ca, (0, 0))
-            second = oauth._pin_aware_ssl_context()
-            assert second is not first, (
-                "a regenerated CA at the same path kept the context built for "
-                "the old one — every call afterwards dies "
-                "CERTIFICATE_VERIFY_FAILED and the cache is the cause")
+        assert ctx.verify_mode == ssl.CERT_REQUIRED
+        assert ctx.check_hostname
+        assert oauth._pin_aware_ssl_context() is ctx
 
 
 class TestInvalidGrantTaxonomy:
@@ -3962,11 +3847,11 @@ class TestConsumeBusyIsDeterministic:
 class TestEveryPinRoutedCallCarriesThePinAwareContext:
     """The helper existing is not the helper being USED.
 
-    `_pin_aware_ssl_context` is covered by a test that proves it ADDS rather
-    than replaces. Nothing proved any call site passes it. That is the shape
-    where a fix ships and changes nothing: the builder is correct, the callers
-    still hand urllib the default context, and every request through the pin
-    keeps dying CERTIFICATE_VERIFY_FAILED exactly as before.
+    A right answer from `_pin_aware_ssl_context` proves nothing about whether
+    any call site passes it. That is the shape where a fix ships and changes
+    nothing: the builder is correct, the callers still hand urllib the default
+    context, and every request through the pin keeps dying
+    CERTIFICATE_VERIFY_FAILED exactly as before.
 
     Measured through the pin on all three machines, each with its own
     interpreter and its port read from `cswap pin --get_port`:
@@ -4044,6 +3929,25 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         assert seen[0].get("context") is self.SENTINEL, (
             "fetch_policy_limits did not pass the pin-aware context")
 
+    @pytest.mark.no_policy_limits_fake
+    def test_all_four_send_the_context_the_package_answers(self, monkeypatch):
+        from claude_swap import pin, subscription
+
+        theirs, asked = ssl.create_default_context(), []
+        real = oauth._pin_aware_ssl_context
+        seen = self._capture(monkeypatch)
+        monkeypatch.setattr(oauth, "_pin_aware_ssl_context", real)
+        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace(
+            client_ssl_context=lambda: asked.append(1) or theirs))
+
+        oauth.request_usage_data("tok")
+        oauth.fetch_oauth_profile("tok")
+        subscription.fetch_plan("tok")
+        oauth.fetch_policy_limits("tok")
+
+        assert [sent.get("context") for sent in seen] == [theirs] * 4
+        assert len(asked) == 4
+
     def test_the_token_refresh_needs_no_pin_ca(self):
         """THE ONE SITE THAT DOES NOT NEED IT: the token refresh, which
         goes to a host that the pin does not re-sign.
@@ -4074,55 +3978,6 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         assert urlparse(oauth._POLICY_LIMITS_URL).hostname == mitm, (
             "the scan is broken: if the policy-limits endpoint is not on the MITM'd "
             "host either, this case proves nothing about the split")
-
-
-class TestTheSslContextCacheHasACeiling:
-    """It kept one full trust store per CA REGENERATION, forever.
-
-    Keyed on the CA file's path and mtime, so a re-pin — which regenerates the
-    CA — inserted a new entry while the old `SSLContext`, holding a parsed copy
-    of the system roots (~130 of them), stayed referenced. In `cswap tui`, the
-    menu-bar app or a long-running `cswap auto`, repeated re-pins grew it
-    monotonically. "Bounded by construction: a machine has one pin CA" held
-    only until the CA changed, which is precisely what a re-pin does.
-    """
-
-    def test_a_hundred_regenerations_leave_one_context(self, monkeypatch):
-        from claude_swap import oauth
-
-        oauth._PIN_CTX_SLOT = None
-        made = []
-
-        # A CONTEXT THAT ACCEPTS THE CA, because the fingerprint below says
-        # there is one. A bare `object()` made `load_verify_locations` an
-        # AttributeError, so this walked the no-CA path while claiming to
-        # regenerate a CA a hundred times.
-        class _Ctx:
-            def load_verify_locations(self, cafile=None):
-                pass
-
-        monkeypatch.setattr(
-            oauth.ssl, "create_default_context",
-            lambda *a, **k: made.append(1) or _Ctx())
-        # Each "regeneration" is a new mtime on the same path, which is what
-        # the key is built from.
-        for i in range(100):
-            monkeypatch.setattr(
-                oauth, "_pin_ca_fingerprint", lambda i=i: ("/p/ca.pem", i))
-            oauth._pin_aware_ssl_context()
-
-        held = 0 if oauth._PIN_CTX_SLOT is None else 1
-        assert held == 1, (
-            f"the cache holds {held} contexts after 100 CA regenerations; each "
-            "carries a parsed copy of the system trust store")
-        # CONTROL: it must still be CACHING. A slot that holds one because it
-        # rebuilds every call passes the assertion above and defeats the point.
-        before = len(made)
-        oauth._pin_aware_ssl_context()
-        assert len(made) == before, (
-            "a repeat call with an unchanged CA built a new context, so the "
-            "single slot is not caching at all")
-        oauth._PIN_CTX_SLOT = None
 
 
 @pytest.mark.no_policy_limits_fake
@@ -4170,193 +4025,6 @@ class TestThePolicyFetchActuallyCarriesItsBudget:
         """THE CONTROL. One value can be matched by a literal that happens to
         agree; two cannot."""
         assert self._run(monkeypatch, 3.5)["timeout"] == 3.5
-
-
-class TestAFailedCaLoadIsNotCached:
-    """A transient failure must not outlive itself.
-
-    The cache is keyed on the CA file's path and mtime, and neither moves
-    because a load failed. So caching the fallback context under that key
-    freezes it for the life of the process: every later profile fetch, usage
-    poll and policy-limits fetch goes out on a context that does not trust the
-    pin's CA, dies CERTIFICATE_VERIFY_FAILED, and is swallowed to debug --
-    which is the silent hours this helper exists to end.
-    """
-
-    def _spy_ctx(self, monkeypatch, oauth, ca, fail_load=False, second_ca=...):
-        loaded = []
-
-        class _Ctx:
-            def load_verify_locations(self, cafile=None):
-                if fail_load and not loaded:
-                    loaded.append(None)
-                    raise OSError("CA momentarily unreadable")
-                loaded.append(cafile)
-
-        monkeypatch.setattr(oauth.ssl, "create_default_context", _Ctx)
-        return loaded
-
-    def test_a_transient_load_failure_is_retried(self, tmp_path, monkeypatch):
-        from claude_swap import oauth, pin
-
-        ca = tmp_path / "ca.pem"
-        ca.write_text("cert", encoding="utf-8")
-        monkeypatch.setattr(oauth, "_PIN_CTX_SLOT", None)
-        monkeypatch.setattr(pin, "ca_path_for_trust", lambda: ca)
-        loaded = self._spy_ctx(monkeypatch, oauth, ca, fail_load=True)
-
-        oauth._pin_aware_ssl_context()
-        assert loaded == [None], f"the failure did not happen: {loaded}"
-        oauth._pin_aware_ssl_context()
-        assert loaded == [None, str(ca)], (
-            "the context built WITHOUT the pin CA was cached under the CA's "
-            "own path+mtime, so nothing can ever rebuild it: every later "
-            f"request dies CERTIFICATE_VERIFY_FAILED. {loaded}")
-
-    def test_the_ca_is_read_once_per_rebuild(self, tmp_path, monkeypatch):
-        """The key and the file loaded must come from ONE read.
-
-        `ca_path_for_trust` collapses every failure inside the optional
-        package to None, so asking it twice lets the two answers disagree: a
-        None on the second read caches a context with no CA under a key that
-        says one was there, and the key cannot move on its own.
-        """
-        from claude_swap import oauth, pin
-
-        ca = tmp_path / "ca.pem"
-        ca.write_text("cert", encoding="utf-8")
-        asked = []
-        monkeypatch.setattr(oauth, "_PIN_CTX_SLOT", None)
-        monkeypatch.setattr(pin, "ca_path_for_trust",
-                            lambda: asked.append(1) or ca)
-        self._spy_ctx(monkeypatch, oauth, ca)
-
-        oauth._pin_aware_ssl_context()
-        assert asked == [1], (
-            f"the CA was read {len(asked)} times to build one context, so the "
-            "key and the file loaded are two separate answers that can "
-            "disagree")
-
-
-class TestDaemonSslContext:
-    """In the pin daemon the egress is a re-signing hop, so the pin's own
-    `_verifying_context` decides what is trusted; everywhere else the
-    roots-plus-ca.pem context is unchanged."""
-
-    DAEMON = "cswap_pin.proxy"
-
-    @pytest.fixture(autouse=True)
-    def _fresh_slot(self, monkeypatch):
-        from claude_swap import pin
-
-        monkeypatch.setattr(oauth, "_PIN_CTX_SLOT", None)
-        monkeypatch.setattr(pin, "ca_path_for_trust", lambda: None)
-
-    def _as_main(self, monkeypatch, spec_name, impl):
-        import sys
-        import types
-
-        from claude_swap import pin
-
-        spec = None if spec_name is None else types.SimpleNamespace(name=spec_name)
-        monkeypatch.setitem(sys.modules, "__main__",
-                            types.SimpleNamespace(__spec__=spec))
-        monkeypatch.setattr(pin, "_live_impl", lambda: impl)
-
-    @staticmethod
-    def _impl(verifying):
-        import types
-
-        return types.SimpleNamespace(_DAEMON_MODULE_NAMES=("cswap_pin.proxy",),
-                                     _verifying_context=verifying)
-
-    def test_a_non_daemon_main_keeps_the_cached_pin_context(self, monkeypatch):
-        from claude_swap import pin
-
-        sentinel = ssl.create_default_context()
-        self._as_main(monkeypatch, "claude_swap.__main__",
-                      self._impl(lambda: sentinel))
-
-        assert pin.daemon_ssl_context() is None
-        first = oauth._pin_aware_ssl_context()
-        assert first is not sentinel
-        assert oauth._pin_aware_ssl_context() is first
-
-    def test_the_daemon_gets_the_pins_verifying_context(self, monkeypatch):
-        from claude_swap import pin
-
-        sentinel = ssl.create_default_context()
-        self._as_main(monkeypatch, self.DAEMON, self._impl(lambda: sentinel))
-
-        assert pin.daemon_ssl_context() is sentinel
-        assert oauth._pin_aware_ssl_context() is sentinel
-        assert oauth._PIN_CTX_SLOT is None, (
-            "the daemon context went into the slot keyed on the pin CA alone")
-
-    @pytest.mark.parametrize("case", [
-        "no-spec", "no-impl", "no-names", "no-verifying", "raises"])
-    def test_anything_missing_or_raising_falls_back(self, monkeypatch, case):
-        import types
-
-        from claude_swap import pin
-
-        def boom():
-            raise RuntimeError("pin refactored")
-
-        impl = {
-            "no-impl": None,
-            "no-names": types.SimpleNamespace(_verifying_context=boom),
-            "no-verifying": types.SimpleNamespace(
-                _DAEMON_MODULE_NAMES=(self.DAEMON,)),
-        }.get(case, self._impl(boom))
-        self._as_main(monkeypatch, None if case == "no-spec" else self.DAEMON, impl)
-
-        assert pin.daemon_ssl_context() is None
-        ctx = oauth._pin_aware_ssl_context()
-        assert isinstance(ctx, ssl.SSLContext)
-        assert oauth._pin_aware_ssl_context() is ctx
-
-    def test_a_pin_that_asks_the_host_back_does_not_recurse(self, monkeypatch):
-        """cswap-pin 0.1.309 and 0.1.310 answer `_verifying_context` with the
-        host's own `_pin_aware_ssl_context`, which would be this same call."""
-        asked = []
-
-        def asks_the_host():
-            asked.append(1)
-            return oauth._pin_aware_ssl_context()
-
-        self._as_main(monkeypatch, self.DAEMON, self._impl(asks_the_host))
-
-        ctx = oauth._pin_aware_ssl_context()
-        assert asked == [1], f"the impl was entered {len(asked)} times"
-        assert isinstance(ctx, ssl.SSLContext)
-
-    def test_the_re_entry_guard_is_per_thread(self, monkeypatch):
-        """`_verifying_context` builds a context in milliseconds, so a second
-        `_run_usage_fetches` pool thread arriving meanwhile must not see the
-        first one's guard and fall back to a context that fails `tls-cert`."""
-        import threading
-
-        sentinel = ssl.create_default_context()
-        meet = threading.Barrier(2, timeout=5)
-
-        def verifying():
-            meet.wait()
-            return sentinel
-
-        self._as_main(monkeypatch, self.DAEMON, self._impl(verifying))
-        got = []
-        threads = [threading.Thread(
-            target=lambda: got.append(oauth._pin_aware_ssl_context()))
-            for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-
-        assert [c is sentinel for c in got] == [True, True], (
-            "a concurrent caller was refused the daemon context because "
-            "another thread was inside `_verifying_context`")
 
 
 class TestLoginExpiresAtIso:

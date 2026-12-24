@@ -2258,100 +2258,20 @@ def fetch_policy_limits(access_token: str,
     return data if isinstance(data, dict) else None
 
 
-# One slot, not a dict, keyed on the CA's path and mtime. A dict grew
-# monotonically across re-pins, each dead entry holding a full parsed copy of
-# the system trust store; a single slot has the same hit rate, because the key
-# changes only when the CA does and the old context is dead when it does.
-_PIN_CTX_SLOT: "tuple | None" = None
+@functools.cache
+def _default_ssl_context() -> ssl.SSLContext:
+    # Loads the whole system trust store, and this sits on the polling path.
+    return ssl.create_default_context()
 
 
-def _pin_ca_fingerprint():
-    """What the cached context was built FOR -- path and mtime, or None.
+def _pin_aware_ssl_context() -> ssl.SSLContext:
+    """The context for a call to the API host: the pin's, else the default one.
 
-    A regenerated CA must not keep the old context, which is the only way a
-    cache here can be wrong: `cswap pin` can mint a new CA at the same path,
-    and a context still trusting the old one fails every call afterwards.
-    mtime answers that without reading the file.
-
-    None when there is no pin at all -- a real key, not an error.
-    """
-    # THROUGH THE SEAM. `pin.ca_path_for_trust` already returns None for
-    # "cannot ask", so this site needs no guard of its own.
-    from claude_swap import pin as _pin
-
-    ca = _pin.ca_path_for_trust()
-    if not ca:
-        return None
-    # A CA naming a path we cannot stat is not the same state as no pin at
-    # all; collapsing the two hands the no-pin caller a context built for a
-    # pin. Distinct key, so each caches its own.
-    try:
-        stamp = os.stat(ca).st_mtime_ns
-    except OSError:
-        stamp = None
-    return (str(ca), stamp)
-
-
-def _pin_aware_ssl_context():
-    """A verifying context that ALSO trusts the pin's CA, if there is one.
-
-    Named for the property, not the caller: three sites in this module have
-    the identical problem -- profile, usage and policy limits.
-
-    TOKEN REFRESH IS NOT ONE OF THEM. The helper is only needed where the pin
-    RE-SIGNS the host: it MITMs `UPSTREAM_HOST` and blind-tunnels everything
-    else, and `OAUTH_TOKEN_URL` is on a different host, so that call is
-    verified against the real certificate by an ordinary default context. A
-    test pins that relationship, because it holds between two packages.
-
-    These calls are plain urllib through whatever proxy the session was wired
-    to. When that is the pin it MITMs api.anthropic.com, so a default context
-    cannot verify it and every call dies CERTIFICATE_VERIFY_FAILED, which
-    the callers log at debug.
-
-    ADD, NEVER REPLACE. `SSL_CERT_FILE` REPLACES OpenSSL's file, so it is safe
-    only where the bundle subsumes the store it displaces -- measured by
-    certificate SET across three machines, two were missing 27 and 128 roots
-    respectively, so the writer that sets it correctly refuses on both.
-    Loading our CA into a default context keeps every ambient root and needs
-    no environment variable.
-
-    NEVER RAISES and never returns None: with no pin installed, or an
-    unreadable CA, the caller still gets an ordinary verifying context.
-
-    INSIDE THE PIN DAEMON the egress is a re-signing hop, not the pin, so this
-    context fails on it; the pin's own `_verifying_context` trusts what that
-    hop presents and is returned instead, uncached.
+    The pin re-signs that host, so the pin's own call answers what to trust,
+    and adding its CA to the roots rather than replacing them is the pin's to
+    keep. The token refresh does not use this: it goes to another host.
     """
     from claude_swap import pin as _pin
 
-    ctx = _pin.daemon_ssl_context()
-    if ctx is not None:
-        return ctx
-
-    # Built once per CA, not per call: `create_default_context()` loads the
-    # whole system trust store and this sits on the polling path. Nothing in
-    # the result changes unless the pin's CA file does, so the cache is keyed
-    # on that file's path and mtime.
-    global _PIN_CTX_SLOT
-
-    key = _pin_ca_fingerprint()
-    if _PIN_CTX_SLOT is not None and _PIN_CTX_SLOT[0] == key:
-        return _PIN_CTX_SLOT[1]
-
-    # The key CARRIES the path, so the file loaded and the key it is cached
-    # under are one read. Asking the seam again let the two disagree:
-    # `ca_path_for_trust` collapses every failure to None, so a None on the
-    # second read cached a context with no CA under a key that named one.
-    ctx = ssl.create_default_context()
-    try:
-        if key:
-            ctx.load_verify_locations(cafile=key[0])
-    except Exception as e:  # noqa: BLE001 — a missing CA is not a failed call
-        # NOT CACHED: the key is the CA's path and mtime and neither moves
-        # because a load failed, so caching this would freeze it for the life
-        # of the process. Uncached, the next call retries.
-        _logger.debug("pin-aware ssl context: pin CA not added: %r", e)
-        return ctx
-    _PIN_CTX_SLOT = (key, ctx)
-    return ctx
+    ctx = _pin.client_ssl_context()
+    return ctx if ctx is not None else _default_ssl_context()

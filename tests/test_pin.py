@@ -11836,14 +11836,12 @@ class TestOneLoopbackProbe:
 
 
 class TestAskSwallowsThePackagesOwnExceptions:
-    """`_ask` is the one seam every passthrough (`ca_path_for_trust`,
-    `carry_live_pointers`) shares with the package.
-    `oauth._pin_ca_fingerprint` deleted its own guard in favour of it --
-    "THROUGH THE SEAM. `pin.ca_path_for_trust` already returns None for
-    'cannot ask'" -- so a raise inside the package must still come back
-    None here, never escape through the passthrough."""
+    """`_ask` is the one seam every passthrough (`client_ssl_context`,
+    `carry_live_pointers`) shares with the package. Their callers carry no
+    guard of their own, so a raise inside the package must come back None
+    here, never escape through the passthrough."""
 
-    def test_ca_path_for_trust_swallows_the_packages_own_raise(
+    def test_client_ssl_context_swallows_the_packages_own_raise(
         self, monkeypatch
     ):
         from claude_swap import pin
@@ -11851,14 +11849,14 @@ class TestAskSwallowsThePackagesOwnExceptions:
         calls = []
 
         class _I:
-            def ca_path_for_trust(self):
+            def client_ssl_context(self):
                 calls.append(1)
                 raise OSError("disk gone")
 
         monkeypatch.setattr(pin, "_live_impl", lambda: _I())
-        assert pin.ca_path_for_trust() is None
+        assert pin.client_ssl_context() is None
         assert calls, (
-            "the patched ca_path_for_trust was never reached -- without "
+            "the patched client_ssl_context was never reached -- without "
             "this, a patch that silently failed to bind would still see "
             "None (no live impl in the test environment either) and the "
             "case would prove nothing about the swallow")
