@@ -1378,7 +1378,9 @@ def _ask(name: str, *args):
         return None
     try:
         return getattr(impl, name)(*args)
-    except Exception as exc:  # noqa: BLE001 (an optional extra cannot break a caller)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 (an optional extra cannot break a caller)
         _logger.debug("%s failed: %s", name, _safe(exc))
         return None
 

@@ -13164,6 +13164,63 @@ class TestTheVerbsCswapKeeps:
             **put_back, "UNRELATED": "keep me"}
         assert "pinnedEmail" not in record.read_text()
 
+    def test_clear_removes_the_pin_past_a_panicking_identity_lookup(
+            self, temp_home, monkeypatch, capsys):
+        """The identity a clear hands over is asked of the package too."""
+        import types
+
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        stored = {"accountUuid": "LIVE", "emailAddress": "live@example.com"}
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_live_login_identity",
+            lambda self, **k: ("live@example.com", ""))
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "current_account_number", lambda self: "2")
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_read_account_config",
+            lambda self, num, email: json.dumps({"oauthAccount": stored}))
+
+        def remembered_pin_identity(certdir):
+            raise _Panic("the binding panicked")
+
+        handed = []
+        _give_pin(monkeypatch, types.SimpleNamespace(
+            remembered_pin_identity=remembered_pin_identity,
+            apply_pin=lambda *a, identity=None, **k: handed.append(identity)))
+        cfg, record, put_back = self._wired_and_recorded()
+
+        assert _pin_exit(capsys, ["--clear"]) == (
+            0, "Unpinned the cloud account\n", "")
+        assert handed == [stored]
+        assert json.loads(cfg.read_text())["env"] == {
+            **put_back, "UNRELATED": "keep me"}
+        assert "pinnedEmail" not in record.read_text()
+
+    def test_a_call_that_panics_is_a_missing_answer(self, monkeypatch):
+        import types
+
+        from claude_swap import pin
+
+        def boom():
+            raise _Panic("the binding panicked")
+
+        _give_pin(monkeypatch, types.SimpleNamespace(boom=boom))
+        assert pin._ask("boom") is None
+
+    @pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+    def test_a_call_told_to_stop_is_not_answered(self, monkeypatch, stop):
+        import types
+
+        from claude_swap import pin
+
+        def boom():
+            raise stop
+
+        _give_pin(monkeypatch, types.SimpleNamespace(boom=boom))
+        with pytest.raises(stop):
+            pin._ask("boom")
+
     @pytest.mark.parametrize("stop, code", [
         (KeyboardInterrupt(), 130), (SystemExit(3), 3)], ids=["ctrl-c", "exit"])
     def test_a_clear_told_to_stop_removes_nothing(

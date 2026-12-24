@@ -357,7 +357,9 @@ class DashboardScreen(Screen):
                 try:
                     action = pin._impl().menu_action(
                         app.switcher, action_id, snap.accounts if snap else ())
-                except Exception as exc:  # noqa: BLE001
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:  # noqa: BLE001 (a panic is not an Exception)
                     # Scrubbed: the text comes from an optional package.
                     app.notify(pin._safe(exc))
                 else:

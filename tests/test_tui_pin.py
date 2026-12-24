@@ -35,6 +35,10 @@ from tests.test_tui import (
 )
 
 
+class _Panic(BaseException):
+    """What a broken Rust binding raises: not an Exception."""
+
+
 async def workers_done(pilot) -> None:
     """Await every worker, then one pause for the UI updates they queued.
 
@@ -987,12 +991,13 @@ class TestCswapDrawsWhatThePackageNames:
     @pytest.mark.parametrize("answer, shown", [
         ("that gadget is gone", "that gadget is gone"),
         (RuntimeError("broke at http://u:secret@h"), "broke at http://***@h"),
+        (_Panic("panicked at http://u:secret@h"), "panicked at http://***@h"),
     ])
     async def test_a_notice_or_a_raise_is_a_toast_and_starts_nothing(
         self, tmp_path, monkeypatch, answer, shown
     ):
         def menu_action(*_a):
-            if isinstance(answer, Exception):
+            if isinstance(answer, BaseException):
                 raise answer
             return answer
 
@@ -1075,23 +1080,28 @@ def _a_package_without_the_names():
     return types.SimpleNamespace()
 
 
-def _a_raising_package():
+def _a_raising_package(error=RuntimeError):
     def boom(*_a):
-        raise RuntimeError("broken")
+        raise error("broken")
 
     return types.SimpleNamespace(
         menu_root=boom, menu_rows=boom, menu_action=boom, view_switches=boom)
 
 
-UNUSABLE = pytest.mark.parametrize(
-    "package", [_no_package, _a_package_without_the_names, _a_raising_package])
+def _a_panicking_package():
+    return _a_raising_package(_Panic)
+
+
+UNUSABLE = pytest.mark.parametrize("package", [
+    _no_package, _a_package_without_the_names, _a_raising_package,
+    _a_panicking_package])
 
 LEFTOVER = ("Remove the leftover pin wiring", "pin:clear")
 
 
 @pytest.mark.asyncio
 class TestWithoutThePackagesSurface:
-    """No package, one too old to have the names, or one that raises."""
+    """No package, one too old to have the names, or one that raises or panics."""
 
     def _state(self, monkeypatch, package, *, wired=False, recorded=False):
         from claude_swap import pin
@@ -1134,6 +1144,22 @@ class TestWithoutThePackagesSurface:
             await workers_done(pilot)
             assert cleared == [app.switcher]
             assert menu_title(app) == "menu"
+
+    async def test_a_package_that_panics_at_import_leaves_the_clear_row(
+        self, tmp_path, monkeypatch
+    ):
+        from claude_swap import pin
+
+        def _impl():
+            raise _Panic("the binding panicked")
+
+        monkeypatch.setattr(pin, "_impl", _impl)
+        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: True)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            rows = menu_rows_shown(app)
+            assert [r for r in rows if r[1].startswith("pin")] == [LEFTOVER], rows
 
     async def test_a_submenu_that_cannot_be_asked_still_offers_the_clear(
         self, tmp_path, monkeypatch
