@@ -830,10 +830,10 @@ class AutoScreen(Screen):
         # window across rows. Computed once, before any row is drawn, over
         # exactly the accounts that will draw chips below (switchable, no
         # sentinel). `engine_windows` are the ones the engine decides on, so
-        # the row's notes read them alone; `row_windows` adds the model windows
-        # drawn as figures only, read off `scoped` even where a header reading
-        # is too incomplete to decide on: at their limit, or all of them on a
-        # row with neither a decided window nor spend.
+        # the row's notes read them alone; `row_windows` adds figures it does not
+        # decide on, read off the whole reading even where a header one is too
+        # incomplete for it: a 5h or 7d always, a model window at its limit
+        # always, and one below it only on a row with no other figure.
         engine_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_spend: dict = {}
@@ -852,21 +852,16 @@ class AutoScreen(Screen):
             last_good = oauth.display_usage(acc.usage.last_good)  # #199: no chip for a 5h window that is not running
             decided = oauth.relevant_windows(last_good, models)
             names = {label for label, _, _ in decided}
-            scoped = last_good.get("scoped") if isinstance(last_good, dict) else None
-            others = [
-                (s["name"], float(s["pct"]), s.get("resets_at"))
-                for s in (scoped if isinstance(scoped, list) else [])
-                if isinstance(s, dict)
-                and isinstance(s.get("pct"), (int, float))
-                and isinstance(s.get("name"), str)
-                and s["name"] not in names
-            ]
-            full_others = [
+            # With no source, no window is withheld: what the engine will not decide on is still a figure.
+            whole = {**last_good, "source": None} if isinstance(last_good, dict) else None
+            others = [w for w in oauth.relevant_windows(whole, ("all",)) if w[0] not in names]
+            kept = [
                 w for w in others
-                if w[1] >= 100 and not oauth.window_reset_passed({"resets_at": w[2]}, now)
+                if w[0] in _ACCOUNT_WINDOWS
+                or (w[1] >= 100 and not oauth.window_reset_passed({"resets_at": w[2]}, now))
             ]
-            if decided or full_others or spend is not None:
-                others = full_others
+            if decided or kept or spend is not None:
+                others = kept
             engine_windows[acc.number] = decided
             row_windows[acc.number] = decided + others
         # The column set is the union of window names over every chip row, in
@@ -1075,18 +1070,6 @@ class AutoScreen(Screen):
                 # binding label names, so they never disagree with it.
                 usage = drawn
                 have = {label for label, _, _ in decided}
-                # A candidate whose LAST poll failed (a run of failures; a
-                # success clears it) must not present its cached figures as
-                # live. A refused probe backs off with no failure: its
-                # figures are current. Not `fresh()`'s 180 s TTL: a
-                # healthy row's `fetched_at` is older than that for most of
-                # every poll cycle, and the engine lands on it happily.
-                if acc.usage.consecutive_failures:
-                    # A lapsed plan is a permanent 403, not a poll gap: the
-                    # no-plan marker below speaks for it, never "stale".
-                    if not no_plan:
-                        status["stale"] = Text("usage out of date", style=palette.sev_warn)
-                        short["stale"] = Text("stale", style=palette.sev_warn)
                 if no_plan:
                     status["no-plan"] = Text(_NO_PLAN_TEXT, style=palette.sev_warn)
                     short["no-plan"] = Text("no plan", style=palette.sev_warn)
@@ -1150,6 +1133,22 @@ class AutoScreen(Screen):
                     status.pop("threshold", None)
                     short.pop("threshold", None)
                 ranked.append((key_of(acc), acc.number))
+            # A candidate whose LAST poll failed (a run of failures; a success
+            # clears it) must not present its cached figures as live, with a
+            # binding window or with figures alone. A refused probe backs off
+            # with no failure: its figures are current. Not `fresh()`'s 180 s
+            # TTL: a healthy row's `fetched_at` is older than that for most of
+            # every poll cycle, and the engine lands on it happily. A lapsed
+            # plan is a permanent 403, not a poll gap: the no-plan marker
+            # speaks for it, never "stale".
+            if (
+                acc.usage.consecutive_failures
+                and acc.usage.sentinel is None
+                and (binding is not None or windows)
+                and not no_plan
+            ):
+                status["stale"] = Text("usage out of date", style=palette.sev_warn)
+                short["stale"] = Text("stale", style=palette.sev_warn)
             # Outside the usage branches on purpose: an account whose usage is
             # unknown still owns the claude.ai side, so the badge must not hang
             # off whichever branch happened to run.

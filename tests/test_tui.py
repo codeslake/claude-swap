@@ -10560,14 +10560,14 @@ def _login_due(acc):
     return dataclasses.replace(acc, login_expires_at=time.time() + 3 * 86400 + 12 * 3600 + 600)
 
 
-async def _next_best_screen(accounts, tmp_path, width):
+async def _next_best_screen(accounts, tmp_path, width, model=None):
     """The auto view's "Next best" rows by account number, and their box's width."""
     from textual.widgets import Static
 
     # `best` with the active over its line: the engine ranks the healthy peers,
     # so their rows carry no refusal note to take width from the figures.
     (tmp_path / "settings.json").write_text(json.dumps(
-        {"schemaVersion": 1, "autoswitch": {"strategy": "best"}}
+        {"schemaVersion": 1, "autoswitch": {"strategy": "best", **({"model": model} if model else {})}}
     ))
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=(width, 40)) as pilot:
@@ -10653,7 +10653,8 @@ def _header_entry(pct5, pct7, fable, **extra):
 
 
 @pytest.mark.asyncio
-async def test_next_best_shows_a_header_readings_model_window(tmp_path, fake_engine):
+@pytest.mark.parametrize("model", [None, "all"])
+async def test_next_best_shows_a_header_readings_model_window(tmp_path, fake_engine, model):
     """A header reading is never complete for every model, yet the model window
     at its limit is drawn, beside a refusal too, which is drawn once."""
     refused = {"rejected": {"resets_at": _iso_in(7200)}}
@@ -10662,11 +10663,12 @@ async def test_next_best_shows_a_header_readings_model_window(tmp_path, fake_eng
         make_account(2, entry=_header_entry(20.0, 10.0, 100.0)),
         make_account(3, entry=_header_entry(20.0, 10.0, 100.0, **refused)),
         make_account(4, entry=_header_entry(None, None, 100.0, **refused)),
-    ], tmp_path, 160)
+    ], tmp_path, 160, model=model)
     assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10% · Fable\(⟳\S+\):\s*100%", rows[2]), rows[2]
     for number in (3, 4):
         assert re.search(r"Fable\(⟳\S+\):\s*100%", rows[number]), rows[number]
         assert rows[number].count("rejected(") == 1, rows[number]  # one chip
+    assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10%", rows[3]), rows[3]
     assert not any("Fable limit" in row or "Fable full" in row for row in rows.values()), rows
 
 
@@ -10680,6 +10682,32 @@ async def test_next_best_shows_a_header_readings_only_window(tmp_path, fake_engi
     assert list(rows) == [3, 2], rows  # a figure to show is not a figure to rank on
     assert re.search(r"Fable\(⟳\S+\):\s*99%", rows[2]), rows[2]
     assert "usage unknown" not in rows[2], rows[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "seven", "failures"),
+    [("all", 90.0, 0), ("Fable,Opus", 90.0, 0), ("all", 90.0, 1), (None, None, 0)],
+    ids=["all", "two-models", "failed-poll", "no-7d"],
+)
+async def test_next_best_shows_what_an_incomplete_header_reading_holds(
+    tmp_path, fake_engine, model, seven, failures
+):
+    """The engine decides on none of it, so it ranks last, yet its 5h and 7d are
+    drawn, and a model window below its limit yields to them."""
+    entry = dataclasses.replace(
+        _header_entry(95.0, seven, 20.0), consecutive_failures=failures
+    )
+    rows, _ = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        make_account(2, entry=entry),
+        make_account(3, entry=make_entry(30.0, 10.0)),
+    ], tmp_path, 160, model=model)
+    assert list(rows) == [3, 2], rows
+    figures = r"5h\S+:\s*95%" + (r" · 7d\S+:\s*90%" if seven else "")
+    assert re.search(figures, rows[2]), rows[2]
+    assert "Fable" not in rows[2] and "usage unknown" not in rows[2], rows[2]
+    assert ("usage out of date" in rows[2]) is bool(failures), rows[2]
 
 
 @pytest.mark.asyncio
