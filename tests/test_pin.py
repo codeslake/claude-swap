@@ -13213,9 +13213,9 @@ def _pin_exit(capsys, argv):
 
 class TestTheVerbsCswapKeeps:
     """`--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` answer
-    with the package present, absent or raising."""
+    with the package present, absent, raising or panicking."""
 
-    PACKAGES = ("present", "absent", "raising")
+    PACKAGES = ("present", "absent", "raising", "panicking")
 
     def _host(self, monkeypatch, package):
         import types
@@ -13226,7 +13226,51 @@ class TestTheVerbsCswapKeeps:
                 apply_pin=lambda *a, **k: None),
             "absent": ClaudeSwitchError("not installed"),
             "raising": RuntimeError("cryptography is broken"),
+            "panicking": _Panic("the binding panicked"),
         }[package])
+
+    def _wired_and_recorded(self):
+        """A config wired over the user's own proxy, and a pin record. Returns
+        (config, record file, the proxy a clear puts back)."""
+        from claude_swap import paths
+
+        cfg = paths.get_global_config_path()
+        record = paths.get_backup_root() / "settings.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "a@b.c"}}))
+        return cfg, record, _wired_over_a_user_proxy(cfg)
+
+    @pytest.mark.parametrize("breaks", ["import", "apply_pin"])
+    def test_clear_removes_the_pin_past_a_panicking_package(
+            self, temp_home, monkeypatch, capsys, breaks):
+        import types
+
+        def apply_pin(*a, **k):
+            raise _Panic("the binding panicked")
+
+        _give_pin(monkeypatch, {
+            "import": _Panic("the binding panicked"),
+            "apply_pin": types.SimpleNamespace(apply_pin=apply_pin),
+        }[breaks])
+        cfg, record, put_back = self._wired_and_recorded()
+
+        assert _pin_exit(capsys, ["--clear"]) == (
+            0, "Unpinned the cloud account\n", "")
+        assert json.loads(cfg.read_text())["env"] == {
+            **put_back, "UNRELATED": "keep me"}
+        assert "pinnedEmail" not in record.read_text()
+
+    @pytest.mark.parametrize("stop, code", [
+        (KeyboardInterrupt(), 130), (SystemExit(3), 3)], ids=["ctrl-c", "exit"])
+    def test_a_clear_told_to_stop_removes_nothing(
+            self, temp_home, monkeypatch, capsys, stop, code):
+        _give_pin(monkeypatch, stop)
+        cfg, record, _ = self._wired_and_recorded()
+        before = cfg.read_text(), record.read_text()
+
+        assert _pin_exit(capsys, ["--clear"])[0] == code
+        assert (cfg.read_text(), record.read_text()) == before
 
     @pytest.mark.parametrize("package", PACKAGES)
     @pytest.mark.parametrize("argv, out", [
@@ -13391,8 +13435,9 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         }[package])
 
     @pytest.mark.parametrize("package", PACKAGES)
-    @pytest.mark.parametrize("argv", [["--get_port"], ["--debug", "--get_port"]],
-                             ids=" ".join)
+    @pytest.mark.parametrize("argv", [
+        ["--get_port"], ["--debug", "--get_port"], ["--get_port", "--get_port"],
+    ], ids=" ".join)
     def test_get_port_is_silent(self, monkeypatch, capsys, package, argv):
         self._host(monkeypatch, package)
         assert _pin_exit(capsys, argv) == (1, "", "")
@@ -13413,8 +13458,8 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         why = {
             "absent": pin._install_hint(),
             "without-the-names": pin._install_hint(),
-            "raising": "cryptography is broken",
-            "panicking": "the binding panicked",
+            "raising": "installed but not usable: cryptography is broken",
+            "panicking": "installed but not usable: the binding panicked",
         }[package]
         assert f"needs the 'pin' extra.\n{why}\n" in out, out
 

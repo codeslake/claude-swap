@@ -1840,7 +1840,9 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             **({"everywhere": everywhere}
                if _takes(impl.apply_pin, "everywhere") else {}))
         _unsplice = False
-    except Exception:  # noqa: BLE001 — this command must work when the pin does not
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
         # WHOSE WRITE CAN BE LOST RUNS LAST. Killed here, the worst case is
         # record-live + wiring-gone: the next `--clear` re-triggers this same
         # fallback and the record drops once `survivors` reads empty (below).

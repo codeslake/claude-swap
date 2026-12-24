@@ -218,12 +218,14 @@ def _pin_package(argv: list[str], prog: str):
     except KeyboardInterrupt:
         raise
     except BaseException as exc:  # noqa: BLE001 (a broken binding is not an Exception)
-        if [token for token in argv if token != "--debug"] == ["--get_port"]:
+        if set(argv) - {"--debug"} == {"--get_port"}:
             sys.exit(1)
         if "-h" in argv or "--help" in argv:
+            why = _safe(exc)
+            if not isinstance(exc, ClaudeSwitchError):
+                why = f"installed but not usable: {why}"
             parser = _pin_own_parser(prog)
-            parser.epilog = (
-                f"The rest of `{prog}` needs the 'pin' extra.\n{_safe(exc)}")
+            parser.epilog = f"The rest of `{prog}` needs the 'pin' extra.\n{why}"
             parser.print_help()
             sys.exit(0)
         raise
