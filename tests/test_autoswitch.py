@@ -861,6 +861,57 @@ class TestDecisionTable:
             "perishes soonest"
         )
 
+    def _disabled_active_tick(self, temp_home, rows, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, threshold=90.0, hysteresis_pct=10.0, **settings)
+        for num, email in enumerate(("a", "b", "c"), 1):
+            h.seed(num, f"{email}@example.com")
+        h.make_live("a@example.com", 1)
+        h.switcher.set_account_disabled("1", True)
+        assert h.tick_with_usage(rows) is TickOutcome.SWITCHED
+        return h
+
+    def test_a_disabled_active_keeps_room_under_the_line_ahead_of_a_sooner_reset(
+        self, temp_home
+    ):
+        """Five points under its line is inside the hysteresis margin, so the
+        sooner weekly reset does not win, as on an at-limit or failover escape.
+        """
+        h = self._disabled_active_tick(temp_home, {
+            "1": _usage7(20.0, 20.0, _R_LATEST),
+            "2": _usage7(85.0, 10.0, _R_SOON),
+            "3": _usage7(1.0, 10.0, _R_LATER),
+        }, strategy="consume-first")
+
+        assert h.active_number() == 3
+
+    def test_a_disabled_active_ranks_on_room_when_every_peer_is_over_a_line(
+        self, temp_home
+    ):
+        """The disabled account's own low reading does not count: it is being
+        left, so the candidates alone decide whether all of them are over.
+        """
+        h = self._disabled_active_tick(temp_home, {
+            "1": _usage7(20.0, 20.0),
+            "2": _usage7(10.0, 98.0),   # over the weekly line, 2 points
+            "3": _usage7(94.0, 10.0),   # over the 5h line, 6 points
+        }, strategy="best", weekly_threshold=97.0)
+
+        assert h.active_number() == 3
+
+    def test_a_disabled_active_under_dynamic_keeps_the_line_headroom_order(
+        self, temp_home
+    ):
+        """Both peers hold two points. `dynamic` takes the one less far over
+        its line, not the lower slot an exact room tie would give.
+        """
+        h = self._disabled_active_tick(temp_home, {
+            "1": _usage7(20.0, 20.0),
+            "2": _usage7(96.0, 98.0),   # 13 points over its weekly line
+            "3": _usage7(98.0, 10.0),   # 8 points over its 5h line
+        }, strategy="dynamic", weekly_threshold=85.0)
+
+        assert h.active_number() == 3
+
     def test_the_escape_does_not_land_on_a_peer_that_walls_immediately(
         self, temp_home
     ):

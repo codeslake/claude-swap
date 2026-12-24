@@ -6957,14 +6957,17 @@ class AutoSwitchEngine:
         # Deliberately narrow. It engages only when every measured OAuth
         # candidate is at/over its own lines, so a single peer still under
         # them wins the normal way. A proactive move needs the active over
-        # its lines too; the escapes leave whatever the active reads, and
-        # failover cannot read it at all, so for them the candidates alone
-        # decide.
+        # its lines too; the escapes (at-limit, failover, weekly-capped,
+        # and disabled-active outside `dynamic`) leave whatever the active
+        # reads, and failover cannot read it at all, so for them the
+        # candidates alone decide.
         over_by_account = {
             num: _over_at(usage.get(num), settings, models, thresholds[num])
             for num in oauth_candidates
         }
-        if trigger in ("at-limit", "failover", "weekly-capped"):
+        if trigger in ("at-limit", "failover", "weekly-capped") or (
+            trigger == "disabled-active" and settings.strategy != "dynamic"
+        ):
             all_above = _every_candidate_above_threshold(
                 oauth_candidates, over_by_account
             )
@@ -7544,11 +7547,12 @@ class AutoSwitchEngine:
                 key_axis[num] = "at-limit escape" if escape_h is not None else "most headroom"
             if (
                 not dynamic_landing
-                and trigger in ("at-limit", "failover")
+                and trigger in ("at-limit", "failover", "disabled-active")
                 and not all_above
             ):
-                # Escapes skip the landing gate on purpose (any account with
-                # real headroom beats a dead one) but must still prefer a target
+                # The at-limit, failover and disabled-active escapes skip the
+                # landing gate on purpose (any account with real headroom beats
+                # a dead or disabled one) but must still prefer a target
                 # that can keep working, and one below its lines first: ranking
                 # by weekly reset alone escaped onto an account at Fable 94% of
                 # a 90 line while one at 1% / 3% was free (#305), and a target
