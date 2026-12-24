@@ -2432,8 +2432,9 @@ class CredentialStore:
         # sweep above can run up to `bound` unrelated reads (a locked
         # Keychain costs 10-50ms each) with no lock held, so a concurrent
         # writer (e.g. `cswap add`) may have filled `account_num` while it
-        # ran. Never clobber something that landed with an equally-or-more
-        # current generation than what the sweep found.
+        # ran. Never replace another lineage, which `expiresAt` cannot rank
+        # (a setup token and an API key have none), or an equally-or-more
+        # current generation.
         #
         # A `failed` list is required here: without one, a transient
         # read denial (a locked Keychain) comes back indistinguishable from
@@ -2443,7 +2444,10 @@ class CredentialStore:
         current = self._read_account_credentials_direct(account_num, email, current_failed)
         if current_failed:
             return value
-        if current and _credential_generation(current) >= _credential_generation(value):
+        if current and (
+            oauth.credential_fingerprint(current) != oauth.credential_fingerprint(value)
+            or _credential_generation(current) >= _credential_generation(value)
+        ):
             return current
         # A read-only command leaves here too, and so does a thread that may
         # write no login (a dry run that renews nothing). A pass that only

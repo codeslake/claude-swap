@@ -22323,6 +22323,51 @@ class TestUnclaimedStashSweep:
             "mid-sweep with the stale copy the sweep found"
         )
 
+    @pytest.mark.parametrize(
+        "other_login",
+        [
+            json.dumps({"claudeAiOauth": {"accessToken": "sk-ant-oat01-racing"}}),
+            "sk-ant-api03-racing",
+        ],
+        ids=["setup-token", "api-key"],
+    )
+    def test_renumber_fallback_keeps_another_login_stored_mid_sweep(
+        self, temp_home, other_login,
+    ):
+        """Neither shape carries an expiry, so age cannot rank it against the
+        leftover.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email = "user@example.com"
+        leftover = self._oauth_creds(1000)
+        switcher._write_json(
+            switcher.sequence_file,
+            {
+                "activeAccountNumber": 1,
+                "lastUpdated": "2024-01-01T00:00:00Z",
+                "sequence": [1],
+                "accounts": {"1": {"email": email, "uuid": "uuid-1"}},
+            },
+        )
+        _write_slot_backup(switcher, "2", email, leftover)
+
+        orig_direct = store._read_account_credentials_direct
+
+        def racing_direct_read(account_num, email_, failed=None, **kw):
+            result = orig_direct(account_num, email_, failed, **kw)
+            if account_num == "2":
+                store._write_backup_enc("1", email_, other_login)
+            return result
+
+        with patch.object(
+            store, "_read_account_credentials_direct", side_effect=racing_direct_read,
+        ):
+            read = store._read_account_credentials("1", email)
+
+        assert store._read_account_credentials_direct("1", email) == other_login
+        assert read == other_login
+
     def test_renumber_fallback_never_clobbers_a_fresh_write_masked_by_a_denied_reread(
         self, temp_home,
     ):
