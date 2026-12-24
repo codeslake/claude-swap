@@ -844,7 +844,7 @@ class TestSnapshotSource:
 
     def test_without_a_keychain_stamp_every_poll_reads(self, tmp_path):
         fake, source, _, handles = self._stamped(tmp_path)
-        handles["keychain"].unlink()  # not macOS, or unreadable: today's cadence
+        handles["keychain"].unlink()  # not macOS, or unreadable: every poll reads
         source.take(store_only=True)
         source.take(store_only=True)
         assert len(fake.fetch_sets) == 2
@@ -4613,8 +4613,8 @@ class TestAutoScreen:
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
 
     async def test_summary_shows_snapshot_age(self, tmp_path, fake_engine):
-        """The auto screen only runs the store lane: a hung store worker froze
-        the panel with nothing on screen saying how old it was."""
+        """The auto screen runs only the store lane, so its summary line says how
+        old the snapshot is when that lane hangs."""
         from textual.widgets import Static
 
         fake = FakeSwitcher(
