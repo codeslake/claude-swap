@@ -1670,8 +1670,9 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin AND its wiring. ``(ok, message)``.
 
     Clearing and wording it are the package's ``clear_pin``. Its answer is
-    taken when it reports a failure (it has tried the same undo) or the record
-    is gone. Otherwise the wiring is undone here and the record dropped last.
+    taken when it reports a failure (it has tried the same undo), or when the
+    record is gone and no wired key survives. Otherwise the wiring is undone
+    here and the record dropped last.
 
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
@@ -1694,7 +1695,10 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
         answer = None
-    if _is_verdict(answer) and (not answer[0] or record(switcher) is None):
+    if _is_verdict(answer) and (
+        not answer[0]
+        or (record(switcher) is None and not env_keys_survive(before))
+    ):
         return answer
     cleared = clear_wiring(
         switcher, unsplice=(pinned, back_to) if pinned and back_to else None)
@@ -1702,7 +1706,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # the marker over a config that is already clean.
     survivors = env_keys_survive(before)
     # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
-    # with the record kept converges on a re-run, the reverse never does.
+    # with the record kept converges on a re-run. With the record gone first, a
+    # re-run still finds the receipt but has no name to take out of the config.
     if not survivors:
         _clear_pin_record(switcher, everywhere=everywhere)
     still_pinned = record(switcher) is not None
@@ -1737,8 +1742,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                if left_spliced else "")
         )
     if left_spliced:
-        # No identity was put back, so new sessions would still be owned by an
-        # account nothing is pinned to.
+        # A config still names it, or cannot be read: new sessions may still be
+        # owned by an account nothing is pinned to.
         return True, (
             "Unpinned the cloud account, but a config still names it as the "
             "logged-in account. Switch to the account you want, so new "

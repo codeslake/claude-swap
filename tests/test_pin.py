@@ -6,7 +6,6 @@ install, not as a traceback.
 """
 
 import contextlib
-import functools
 import json
 import os
 import pathlib
@@ -1934,18 +1933,15 @@ class TestClearReachesBothConfigsWithTheExtraINSTALLED:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: session)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: default)
 
-        # The extra IS installed and apply_pin succeeds — the path that had no
-        # clear_wiring call at all. It unwires only what its own resolver sees.
-        def apply_pin(switcher, email, org, **kw):
+        # The extra IS installed, gives no verdict, and unwires only what its
+        # own resolver sees.
+        def clear_pin(switcher, **kw):
             session.write_text(json.dumps({"env": {}}))
-            return False
 
         monkeypatch.setattr(
             pin,
             "_impl",
-            lambda: types.SimpleNamespace(
-                apply_pin=apply_pin, load_pin=lambda d: ("a@b.c", None)
-            ),
+            lambda: types.SimpleNamespace(clear_pin=clear_pin),
         )
         pin.run(ClaudeAccountSwitcher(), None, clear=True)
         assert "_cswapPinWiredKeys" not in json.loads(default.read_text()), (
@@ -2707,7 +2703,7 @@ class TestTheUnspliceDecidesOnTheAccount:
     """
 
     class _Dead:
-        def apply_pin(self, *a, **k):
+        def clear_pin(self, *a, **k):
             raise ImportError("cryptography")
 
 
@@ -2788,7 +2784,7 @@ class TestTheUnspliceTouchesOnlyWhatThePinSpliced:
         return s
 
     class _Dead:
-        def apply_pin(self, *a, **k):
+        def clear_pin(self, *a, **k):
             raise ImportError("cryptography")
 
     def test_a_clear_with_nothing_pinned_must_not_rewrite_the_config(
@@ -2894,7 +2890,7 @@ class TestAClearWithoutThePackageUnsplicesTheConfig:
         assert json.loads(cfg.read_text())["oauthAccount"]["emailAddress"] == pinned
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()):
@@ -2957,7 +2953,7 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
         s = self._pinned_switcher(temp_home)
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
@@ -2979,7 +2975,7 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
         s = self._pinned_switcher(temp_home)
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
@@ -3038,11 +3034,12 @@ class TestAClearThatGaveTheUsersProxyBackIsAClear:
         s, cfg, mine = self._pinned(temp_home)
 
         class _Impl:
-            def apply_pin(self, switcher, email, org_uuid, **kw):
+            def clear_pin(self, switcher, **kw):
                 if package == "raising":
                     raise RuntimeError("broken")
                 pin_mod.clear_wiring(switcher)
                 pin_mod._clear_pin_record(switcher)
+                return True, "restored"
 
         def _load():
             if package == "absent":
@@ -3154,7 +3151,7 @@ class TestAClearThatCouldNotUnspliceSaysSo:
             "oauthAccount": {"emailAddress": pinned, "accountUuid": "uuid-3"}}))
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()):
@@ -3229,7 +3226,7 @@ class TestAClearThatCouldNotUnspliceSaysSo:
         led.write_text(json.dumps({"_cswapPinWiredKeys": ["HTTPS_PROXY"]}))
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
@@ -3286,7 +3283,7 @@ class TestAClearThatCouldNotUnspliceSaysSo:
             "oauthAccount": {"emailAddress": me, "accountUuid": "uuid-1"}}))
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()):
@@ -3349,7 +3346,7 @@ class TestAClearOnAMachineWithNoConfig:
             "premise: this test is about the config being ABSENT")
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()):
@@ -3597,7 +3594,7 @@ class TestAConfigWhoseEmailIsNotAString:
         from claude_swap import pin as pin_mod
 
         class _Dead:
-            def apply_pin(self, *a, **k):
+            def clear_pin(self, *a, **k):
                 raise ImportError("cryptography")
 
         for bad in (42, ["a@example.com"], {"x": 1}, True):
@@ -4113,13 +4110,14 @@ class TestAnActionReportedDoneMustReReadWhatItChanged:
         return r, cfg, backup
 
     def test_a_clear_that_cannot_remove_the_wiring_is_a_failure(self, tmp_path):
-        # apply_pin succeeds (the pin goes), but the wiring cannot be removed.
+        # The package drops the record, gives no verdict and leaves the wiring,
+        # which cannot be removed.
         # Reported as success, the daemon idles out and every hand-launched
         # claude dials a dead port — the stranding clear_wiring exists to stop.
         impl = (
             "import json as _j\n"
             "class _I:\n"
-            "    def apply_pin(self, sw, *a, **kw):\n"
+            "    def clear_pin(self, sw, **kw):\n"
             "        (sw.backup_dir / 'settings.json').write_text(_j.dumps({}))\n"
             "def _impl_factory(): return _I()\n"
         )
@@ -4221,7 +4219,7 @@ class TestTheVerdictIsSharedNotDuplicated:
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
 
         class _I:
-            def apply_pin(self, s, *a):
+            def clear_pin(self, s, **k):
                 (s.backup_dir / "settings.json").write_text("{}")
 
         monkeypatch.setattr(pin, "_impl", lambda: _I())
@@ -4242,7 +4240,7 @@ class TestTheVerdictIsSharedNotDuplicated:
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
 
         class _I:
-            def apply_pin(self, s, *a):
+            def clear_pin(self, s, **k):
                 (s.backup_dir / "settings.json").write_text("{}")
 
         monkeypatch.setattr(pin, "_impl", lambda: _I())
@@ -7678,13 +7676,9 @@ class TestAnUnreadableSidecarIsNotAnAbsentOne:
 class TestClearPinCapturesEvidenceBeforeAnythingUnwires:
     """The survivor check must see the config as the user left it.
 
-    `clear_pin` snapshotted `wired_env_keys` for `env_keys_survive`, but did it
-    AFTER `impl.apply_pin(switcher, None, None)` — the package call that
-    unwires. So a peer that removed the receipt and left the env keys produced
-    an empty snapshot, no survivors, and `(True, 'Unpinned the cloud account')`
-    over a config still naming a dead proxy port. `purge` captures before it
-    calls `clear_pin`; the comment claimed parity with that and was only true
-    relative to `clear_wiring`, one step later.
+    The keys are read before the package is asked: a package that empties the
+    receipt and leaves the env keys would otherwise leave an empty read, no
+    survivors, and a success over a config still naming a dead proxy port.
     """
 
     def test_the_snapshot_precedes_the_package_call(self, monkeypatch):
@@ -9843,14 +9837,35 @@ class TestClearAsksThePackageOnce:
         from tests.test_tui_pin import use_package
 
         sw, cfg, record = self._pinned(monkeypatch)
-        before = cfg.read_bytes()
-        package = _clearing((True, "the package's own words"),
-                            drops=lambda: record.write_text("{}"))
+        unwired = json.dumps({"oauthAccount": self.LIVE})
+
+        def drops():
+            record.write_text("{}")
+            cfg.write_text(unwired)
+
+        package = _clearing((True, "the package's own words"), drops=drops)
         use_package(monkeypatch, package)
 
         assert pin.clear_pin(sw) == (True, "the package's own words")
         assert len(package.calls) == 1
-        assert cfg.read_bytes() == before
+        assert cfg.read_text() == unwired
+
+    @pytest.mark.parametrize("answer", [
+        pytest.param((True, "x"), id="true"),
+        pytest.param(None, id="no-verdict"),
+    ])
+    def test_a_dropped_record_over_a_wiring_that_stays_is_undone(
+            self, temp_home, monkeypatch, answer):
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        sw, cfg, record = self._pinned(monkeypatch)
+        package = _clearing(answer, drops=lambda: record.write_text("{}"))
+        use_package(monkeypatch, package)
+
+        assert pin.clear_pin(sw) == (True, "Unpinned the cloud account")
+        assert len(package.calls) == 1
+        assert json.loads(cfg.read_text()) == {"oauthAccount": self.LIVE}
 
     @pytest.mark.parametrize("package", [
         pytest.param(lambda: None, id="absent"),
@@ -12405,7 +12420,7 @@ class TestTheVerbsCswapKeeps:
         _give_pin(monkeypatch, {
             "present": types.SimpleNamespace(
                 pin_state=lambda sw: ("OK", "the pin's reason"),
-                apply_pin=lambda *a, **k: None),
+                clear_pin=lambda *a, **k: None),
             "absent": ClaudeSwitchError("not installed"),
             "raising": RuntimeError("cryptography is broken"),
             "panicking": _Panic("the binding panicked"),

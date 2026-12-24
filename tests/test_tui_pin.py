@@ -215,7 +215,7 @@ class TestThePinTuiSurface:
         called = []
 
         class _Impl:
-            def apply_pin(self, *_a):
+            def clear_pin(self, *_a, **_k):
                 return None
 
             def live_remote_control_sessions(self):
