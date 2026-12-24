@@ -506,18 +506,32 @@ class TestLaunchIsNeverBlocked:
         assert sw is switcher and given is not env and seen == {"A": "1"}
         assert env == {"A": "1"}
 
+    @pytest.mark.parametrize("port", ["dead", "serving"])
     @pytest.mark.parametrize("answer", [
         None, "not a dict", {"PORT": 41234}, {1: "a"},
         RuntimeError("boom"), _Panic("boom")])
     def test_an_answer_that_cannot_launch_leaves_the_env_as_it_was(
-        self, monkeypatch, answer
+        self, tmp_path, monkeypatch, answer, port
     ):
         """The answer reaches `os.execvpe` outside the launch's `try`, where
         None hands the child the parent's environment and a non-text value
-        kills the launch."""
+        kills the launch. The child applies the config's `env` block at boot,
+        so a dead wiring goes and a serving one stays."""
         import types
 
+        import claude_swap.paths as paths
         from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        cfg = TestTheWiringCanAlwaysBeRemoved()._wired(tmp_path)
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        if port == "serving":
+            srv, number = TestHealNeverTearsDownAServingPin._serving()
+            raw = json.loads(cfg.read_text())
+            raw["env"]["CSWAP_PIN_PORT"] = str(number)
+            cfg.write_text(json.dumps(raw))
+        before = cfg.read_bytes()
 
         def launch_env(switcher, env):
             env["HTTPS_PROXY"] = "http://127.0.0.1:1"
@@ -528,11 +542,66 @@ class TestLaunchIsNeverBlocked:
         monkeypatch.setattr(
             pin, "_impl", lambda: types.SimpleNamespace(launch_env=launch_env))
         env = {"A": "1"}
-        assert pin.wire_launch_env(object(), env) is env
+        try:
+            assert pin.wire_launch_env(ClaudeAccountSwitcher(), env) is env
+        finally:
+            if port == "serving":
+                srv.close()
         assert env == {"A": "1"}
+        if port == "serving":
+            assert cfg.read_bytes() == before
+        else:
+            assert "_cswapPinWiredKeys" not in json.loads(cfg.read_text())
+
+    @pytest.mark.parametrize("answer", [
+        {"A": "1"}, {"A": "1", "HTTPS_PROXY": "http://127.0.0.1:9955"}])
+    def test_a_valid_answer_is_never_followed_by_an_undo(
+        self, tmp_path, monkeypatch, answer
+    ):
+        """The package's "no pin" is an answer too: the wiring is its call."""
+        import types
+
+        import claude_swap.paths as paths
+        from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        cfg = TestTheWiringCanAlwaysBeRemoved()._wired(tmp_path)
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace(
+            launch_env=lambda switcher, env: answer))
+        before = cfg.read_bytes()
+        assert pin.wire_launch_env(ClaudeAccountSwitcher(), {"A": "1"}) == answer
+        assert cfg.read_bytes() == before
+
+    def test_an_undo_that_panics_does_not_stop_the_launch(
+        self, tmp_path, monkeypatch
+    ):
+        """A too old package still reads its own daemon record for the undo."""
+        import types
+
+        import claude_swap.paths as paths
+        from claude_swap import pin
+
+        def read_daemon_state(certdir):
+            asked.append(certdir)
+            raise _Panic("boom")
+
+        asked = []
+        cfg = TestTheWiringCanAlwaysBeRemoved()._wired(tmp_path)
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace(
+            read_daemon_state=read_daemon_state))
+        switcher = types.SimpleNamespace(backup_dir=tmp_path)
+        (tmp_path / "pin-proxy").mkdir()
+        (tmp_path / "pin-proxy" / "proxy.json").write_text("{}")
+        env = {"A": "1"}
+        assert pin.wire_launch_env(switcher, env) is env
+        assert asked, "the package's reader was never asked"
 
     @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
-    @pytest.mark.parametrize("where", ["_impl", "launch_env"])
+    @pytest.mark.parametrize("where", ["_impl", "launch_env", "the undo"])
     def test_an_interrupt_passes_through_the_guard(
         self, monkeypatch, where, interrupt
     ):
@@ -543,8 +612,12 @@ class TestLaunchIsNeverBlocked:
         def _stop(*a, **k):
             raise interrupt()
 
-        monkeypatch.setattr(pin, "_impl", _stop if where == "_impl" else (
-            lambda: types.SimpleNamespace(launch_env=_stop)))
+        if where == "the undo":
+            monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace())
+            monkeypatch.setattr(pin, "_dead_wired_configs", _stop)
+        else:
+            monkeypatch.setattr(pin, "_impl", _stop if where == "_impl" else (
+                lambda: types.SimpleNamespace(launch_env=_stop)))
         with pytest.raises(interrupt):
             pin.wire_launch_env(object(), {})
 

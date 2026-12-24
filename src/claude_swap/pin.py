@@ -836,27 +836,23 @@ def wire_launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
     Never blocks a launch and never writes ``env``.
     """
     try:
-        launch = _impl().launch_env
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except BaseException:  # noqa: BLE001 (a Rust panic is no Exception)
-        # Absent, broken or too old, which says nothing about the daemon: undo
-        # only the wirings whose own port is dead.
-        try:
-            dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
-            if dead:
-                clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
-        except Exception:  # noqa: BLE001
-            pass
-        return env
-    try:
-        wired = launch(switcher, dict(env))
+        wired = _impl().launch_env(switcher, dict(env))
         # This reaches `os.execvpe`: None would give the child the parent's
         # environment, and a value that is not text would raise there.
         if isinstance(wired, dict) and all(
             isinstance(k, str) and isinstance(v, str) for k, v in wired.items()
         ):
             return wired
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 (a Rust panic is no Exception)
+        pass
+    # No answer from the package, which says nothing about the daemon: undo
+    # only the wirings whose own port is dead.
+    try:
+        dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
+        if dead:
+            clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001
