@@ -1029,22 +1029,6 @@ def pinned_email(switcher) -> str | None:
     return pin[0] if pin else None
 
 
-def pinned_email_recorded(switcher) -> str | None:
-    """The pinned address as cswap's OWN record has it, for display.
-
-    `pinned_email` asks the PACKAGE and answers None whenever it is absent, so
-    the Cloud row said `none` while the badge beside it -- which reads the
-    record through `pinned_identity` -- lit up on the same account. Every
-    unwire except `clear_pin` leaves exactly that state, so it is where the
-    row normally lands, not a corner.
-
-    The address only, and only for a label: a badge must still go through
-    `account_is_pinned`, because two slots may share one address.
-    """
-    identity = pinned_identity(switcher)
-    return identity[0] if identity else None
-
-
 def account_is_pinned(identity, email: str, org_uuid: str) -> bool:
     """Is ``(email, org_uuid)`` the pinned account?
 
@@ -1950,17 +1934,6 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     if not cleared and not had_pin:
         return True, "No cloud account pinned"
     return True, "Unpinned the cloud account"
-
-
-def set_pin(
-    switcher, email: str, org_uuid: str | None, num: str | None = None
-) -> tuple[bool, str]:
-    """Pin the cloud surface to ``email``. ``(ok, message)``.
-
-    The refusals, the rollback and the verdict are cswap-pin's: the TUI and
-    `cswap pin` both land in its `set_pin`, so there is one copy of them.
-    """
-    return _impl().set_pin(switcher, email, org_uuid, num=num)
 
 
 def _wired_ports() -> list[int]:

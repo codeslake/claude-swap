@@ -19,6 +19,7 @@ import pytest
 import claude_swap.tui.app  # noqa: F401
 from claude_swap.exceptions import ClaudeSwitchError
 from tests.conftest import source_text, source_tree
+from tests.test_tui import needs_pin_surface
 
 
 @pytest.fixture(autouse=True)
@@ -2040,44 +2041,6 @@ class TestTheTuiSurfaceSurvivesTheSplit:
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr[-400:]
 
-    def test_opening_the_pin_submenu_lists_the_accounts(self, monkeypatch):
-        """The row existing is not the same as the row WORKING.
-
-        Every other guard here asserts the pin surface is present; none of
-        them called it. A stray `del impl` on the last line shipped an
-        UnboundLocalError into the one function the menu row opens — the
-        submenu raised on every successful call, and the whole suite was
-        green. Call it.
-        """
-        import types
-
-        from claude_swap.tui import dashboard
-
-        # `org_uuid`, because the badge asks the COMPOSITE: a stub without
-        # it passes only while the site still matches on the address.
-        acc = types.SimpleNamespace(
-            number="2", email="a@b.c", alias=None, org_uuid="")
-        monkeypatch.setattr(dashboard.pin, "_impl", lambda: types.SimpleNamespace())
-        monkeypatch.setattr(dashboard.pin, "pinned_email", lambda sw: "a@b.c")
-        # The badge reads the COMPOSITE now, so the stub must answer the
-        # seam the code actually calls.
-        monkeypatch.setattr(
-            dashboard.pin, "pinned_identity", lambda sw: ("a@b.c", ""))
-        monkeypatch.setattr(
-            dashboard.DashboardScreen,
-            "app",
-            property(lambda self: types.SimpleNamespace(
-                switcher=object(), snapshot=types.SimpleNamespace(accounts=[acc]))),
-            raising=False,
-        )
-        screen = object.__new__(dashboard.DashboardScreen)
-        entries = screen._pin_entries()
-        labels = [label for label, _a in entries]
-        actions = [a for _l, a in entries]
-        assert "pin:2" in actions, f"the account is not pinnable: {actions}"
-        assert any("○ cloud" in label for label in labels), "the pinned account is unmarked"
-        assert "pin:clear" in actions, "no way to unpin from the TUI"
-
     def test_the_badge_helper_is_reachable_and_fails_open(self, monkeypatch):
         """pinned_email answers the TUI's one question and never raises: no
         extra, no pin, and a malformed pin file all render as no badge."""
@@ -2093,6 +2056,7 @@ class TestTheTuiSurfaceSurvivesTheSplit:
         )
         assert pin.pinned_email(object()) is None
 
+    @needs_pin_surface
     def test_the_dashboard_root_menu_still_offers_the_pin(self, monkeypatch):
         """The ROOT MENU ROW, not merely the handler behind it.
 
@@ -2112,10 +2076,8 @@ class TestTheTuiSurfaceSurvivesTheSplit:
             property(lambda self: types.SimpleNamespace(switcher=object(), snapshot=None)),
             raising=False,
         )
-        # With the extra present — the row following the wiring rather than the
-        # extra is tests/test_tui_pin.py::test_the_row_follows_the_wiring_not_the_extra;
-        # this one is about the row existing at all when it should.
-        monkeypatch.setattr(dashboard.pin, "is_available", lambda: True)
+        # With the extra present; what stands without it is
+        # tests/test_tui_pin.py::TestWithoutThePackagesSurface.
         monkeypatch.setattr(dashboard.pin, "pinned_email", lambda sw: None)
         screen = object.__new__(dashboard.DashboardScreen)
         ids = [action for _label, action in screen._root_entries()]
@@ -2139,50 +2101,6 @@ class TestTheTuiSurfaceSurvivesTheSplit:
             f"the row does not name the pinned account: {pinned!r}"
         )
 
-
-    def test_the_row_names_the_pin_the_badge_lights_from(self, monkeypatch):
-        """Two readers of one fact, side by side, answering opposite.
-
-        `pinned_identity` -- what every badge site uses -- reads cswap's OWN
-        `settings.json`. `pinned_email` asks the PACKAGE. On a machine where
-        the extra is absent but the record survives (every `heal`, every
-        `wire_launch_env`, every `--ensure` leaves exactly that), the accounts
-        panel drew `○ cloud` on the account while the Cloud row one screen up
-        said `none`. The row's gate already admits that state deliberately, so
-        this is not a corner it fails to reach: it is the state it was built
-        for, rendered wrong.
-        """
-        import types
-        from claude_swap.tui import dashboard
-
-        monkeypatch.setattr(
-            dashboard.DashboardScreen,
-            "app",
-            property(lambda self: types.SimpleNamespace(
-                switcher=object(), snapshot=None)),
-            raising=False,
-        )
-        # THE ABSENT PACKAGE, and a record that outlived it.
-        monkeypatch.setattr(dashboard.pin, "is_available", lambda: False)
-        monkeypatch.setattr(dashboard.pin, "_live_impl", lambda: None)
-        monkeypatch.setattr(dashboard.pin, "_wiring_present", lambda sw: False)
-        monkeypatch.setattr(dashboard.pin, "_pinned_email_now",
-                            lambda sw: ("recorded@example.com", "org-R"))
-
-        screen = object.__new__(dashboard.DashboardScreen)
-        labels = [label for label, action in screen._root_entries()
-                  if action == "pin-menu"]
-        assert labels, "premise: the row is not shown, so it cannot be wrong"
-        # THE BADGE'S OWN READER, so the two are compared and not merely
-        # asserted about separately.
-        badge_lights = dashboard.pin.account_is_pinned(
-            dashboard.pin.pinned_identity(object()),
-            "recorded@example.com", "org-R")
-        assert badge_lights, "premise: the badge does not light, so nothing disagrees"
-        assert "recorded@example.com" in labels[0], (
-            "the badge names an account the row calls 'none': "
-            f"{labels[0]!r}"
-        )
 
     def test_both_account_renderers_actually_render_the_badge(self):
         """The badge rides on the account rows, and there are two renderers —
@@ -4595,7 +4513,7 @@ class TestTheLockProbeActuallyProbes:
 
 
 class TestSetShowAndRepinAreThePackagesToRun:
-    """`set_pin`, `repin_current` and `run`'s show and set arms are cswap-pin's.
+    """Set, `repin_current` and `run`'s show and set arms are cswap-pin's.
 
     cswap keeps what must work with the package absent or broken (clear, heal,
     the flag arms, the wiring removal). Pinning itself is
@@ -4612,10 +4530,6 @@ class TestSetShowAndRepinAreThePackagesToRun:
         def __init__(self):
             self.calls = []
 
-        def set_pin(self, sw, email, org, num=None):
-            self.calls.append(("set_pin", sw, email, org, num))
-            return True, "the package's verdict"
-
         def pin_run(self, sw, account):
             self.calls.append(("pin_run", sw, account))
             return 7
@@ -4627,15 +4541,6 @@ class TestSetShowAndRepinAreThePackagesToRun:
         monkeypatch.setattr(pin, "_impl", lambda: pkg)
         monkeypatch.setattr(pin, "_live_impl", lambda: pkg)
         return pkg
-
-    def test_set_pin_is_the_packages_verdict_reached_once(self, monkeypatch):
-        from claude_swap import pin
-
-        pkg = self._fake(monkeypatch)
-        sw = object()
-        assert pin.set_pin(sw, "a@example.com", "org", num="2") == (
-            True, "the package's verdict")
-        assert pkg.calls == [("set_pin", sw, "a@example.com", "org", "2")]
 
     def test_run_still_reaches_the_shared_clear_and_never_apply_pin(self):
         import ast

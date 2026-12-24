@@ -46,6 +46,17 @@ from claude_swap.usage_store import STALE_OK_S, UsageEntry
 from tests._digest_harness import _entry_for
 from tests.test_switcher import _TWO_ORGS, _managing
 
+try:
+    from cswap_pin import proxy as pin_proxy
+except Exception:  # noqa: BLE001 (an optional package)
+    pin_proxy = None
+
+#: A case that draws cswap-pin's own menu or switches. The `pin` extra's floor
+#: carries them, so at that floor it always runs.
+needs_pin_surface = pytest.mark.skipif(
+    not hasattr(pin_proxy, "menu_rows"), reason="this cswap-pin has no menu_rows"
+)
+
 
 # ---------------------------------------------------------------------------
 # Builders
@@ -1973,7 +1984,7 @@ class TestDashboard:
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path, monkeypatch):
         # SAY WHICH WORLD THIS IS, rather than inherit it. An expected list
-        # that does not fix `is_available` is decided by what
+        # that does not fix the package is decided by what
         # happens to be on sys.path: the dev group carries
         # `claude-swap[pin]`, so the peer contract
         # can be tested, and the navigation behaviour
@@ -1983,7 +1994,7 @@ class TestDashboard:
         # indices the presses below depend on.
         from claude_swap import pin
 
-        monkeypatch.setattr(pin, "is_available", lambda: False)
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -4808,15 +4819,15 @@ class TestAutoScreen:
             assert app.threshold_pct == 90.0
             assert fake._poll_inputs_override is None
 
+    @needs_pin_surface
     async def test_c_toggles_cache_aware_under_dynamic_and_persists_it(
         self, tmp_path, fake_engine
     ):
-        from dataclasses import replace
-
         from textual.widgets import RichLog, Static
 
-        from claude_swap.settings import load_settings
+        from claude_swap.settings import load_settings, set_setting
 
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
@@ -4826,36 +4837,20 @@ class TestAutoScreen:
             screen = app.screen
             summary = screen.query_one("#auto-summary", Static)
             log = screen.query_one("#event-log", RichLog)
-            # not dynamic (the default is consume-first): the key is inert
-            assert screen.check_action("toggle_cache_aware", ()) is False
-            assert "c" not in screen.active_bindings
-            # the action, not the key (`press` idles about 0.1 s; c_flips sends
-            # `c`, c_follows presses it); run_action honours check_action as the key does
-            await screen.run_action("toggle_cache_aware")
-            assert not (tmp_path / "settings.json").exists()
-            assert "cache-aware" not in summary.render().plain
-
-            # `dynamic` is not a strategy here (the file value is
-            # clamped), so the state is injected.
-            screen._settings = replace(screen._settings, strategy="dynamic")
-            screen._configured_strategy = "dynamic"
-            screen.refresh_bindings()
-            screen._update_summary()
             assert "c" in screen.active_bindings
             assert "cache-aware off" in summary.render().plain
-            await screen.run_action("toggle_cache_aware")
+            await pilot.press("c")
             assert load_settings(tmp_path).cache_aware is True  # the file, not the session
             assert "cache-aware on" in summary.render().plain
-            assert any("cache-aware on" in line.text for line in log.lines)
-            await screen.run_action("toggle_cache_aware")
+            assert any("\u2014 cache-aware on \u2014" in line.text for line in log.lines)
+            await pilot.press("c")
             assert load_settings(tmp_path).cache_aware is False
             assert "cache-aware off" in summary.render().plain
 
+    @needs_pin_surface
     async def test_c_follows_the_file_strategy_not_the_session_one(
         self, tmp_path, fake_engine
     ):
-        from dataclasses import replace
-
         from textual.widgets import Static
 
         fake = FakeSwitcher(
@@ -4866,25 +4861,23 @@ class TestAutoScreen:
             await self._open(pilot)
             screen = app.screen
             # The pin arms on the FILE's strategy (still consume-first); a
-            # session override to dynamic (what `s` makes) is not the file.
-            screen._settings = replace(screen._settings, strategy="dynamic")
-            screen.refresh_bindings()
-            screen._update_summary()
-            assert screen.check_action("toggle_cache_aware", ()) is False
+            # session override to dynamic is not the file.
+            await pilot.press("s")
+            assert screen._settings.strategy == "dynamic"
             assert "c" not in screen.active_bindings
             assert "cache-aware" not in screen.query_one("#auto-summary", Static).render().plain
             await pilot.press("c")
             assert not (tmp_path / "settings.json").exists()
 
+    @needs_pin_surface
     async def test_c_flips_the_files_current_value_not_the_mount_time_one(
         self, tmp_path, fake_engine
     ):
-        from dataclasses import replace
-
         from textual.widgets import Static
 
         from claude_swap.settings import load_settings, set_setting
 
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
@@ -4892,23 +4885,9 @@ class TestAutoScreen:
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open(pilot)
             screen = app.screen
-            screen._settings = replace(screen._settings, strategy="dynamic")
-            screen._configured_strategy = "dynamic"
-            screen.refresh_bindings()
             assert screen._settings.cache_aware is False  # the mount-time value
             set_setting(tmp_path, "autoswitch.cacheAware", "true")  # edited elsewhere
-            # The real binding, awaited on its action: `press` idles about
-            # 0.1 s; c_follows still presses `c` for the inert case.
-            ran = asyncio.Event()
-            toggle = screen.action_toggle_cache_aware
-
-            def toggled():
-                toggle()
-                ran.set()
-
-            screen.action_toggle_cache_aware = toggled
-            app.simulate_key("c")
-            await asyncio.wait_for(ran.wait(), 2)
+            await pilot.press("c")
             assert load_settings(tmp_path).cache_aware is False
             assert "cache-aware off" in screen.query_one("#auto-summary", Static).render().plain
 
@@ -5161,6 +5140,7 @@ class TestAutoScreen:
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
 
+    @needs_pin_surface
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES)
     async def test_pin_toggle_flips_the_files_value_and_shows_it(
         self, tmp_path, fake_engine, key, json_key, field, text
@@ -5170,7 +5150,6 @@ class TestAutoScreen:
         import json as _json
 
         from claude_swap.settings import load_pin_settings
-        from textual import events
         from textual.widgets import RichLog, Static
 
         path = tmp_path / "settings.json"
@@ -5183,29 +5162,22 @@ class TestAutoScreen:
             await self._open(pilot)
             screen = app.screen
             summary = screen.query_one("#auto-summary", Static)
-            toggle = getattr(screen, f"action_toggle_{field}")
             assert f"{text} on" in summary.render().plain
-            # The one real key press: binding to action. The driver's own path (an
-            # events.Key posted to the app). pilot.press and pilot.pause wait for CPU
-            # idle (~0.07 s here); the handler is synchronous, so wait for its effect.
-            app.post_message(events.Key(key, key))
-            for _ in range(100):
-                await asyncio.sleep(0)
-                if getattr(load_pin_settings(tmp_path), field) is False:
-                    break
+            await pilot.press(key)
             assert getattr(load_pin_settings(tmp_path), field) is False
             assert f"{text} off" in summary.render().plain
-            toggle()
+            await pilot.press(key)
             assert getattr(load_pin_settings(tmp_path), field) is True
             # `cswap pin --desktop off` ran meanwhile: the next press flips THAT.
             path.write_text(_json.dumps({"schemaVersion": 1, "pin": {json_key: False}}))
-            toggle()
+            await pilot.press(key)
             assert getattr(load_pin_settings(tmp_path), field) is True
             log = screen.query_one("#event-log", RichLog)
             assert any(f"{text} on" in ln.text for ln in log.lines)
 
-    # One key: both toggles share `_toggle_pin_switch`, so the failed-save
-    # branch is the same code for `o`; the `o` mapping is the flip case's press.
+    # One key: every switch goes through one action, so the failed-save branch
+    # is the same code for `o`; the `o` mapping is the flip case's press.
+    @needs_pin_surface
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES[:1])
     async def test_pin_toggle_reports_a_failed_save_and_keeps_the_old_state(
         self, tmp_path, fake_engine, monkeypatch, key, json_key, field, text
@@ -5220,7 +5192,7 @@ class TestAutoScreen:
         (tmp_path / "settings.json").write_text(
             _json.dumps({"schemaVersion": 1, "pin": {json_key: True}})
         )
-        monkeypatch.setattr("claude_swap.settings.set_setting", _boom)
+        monkeypatch.setattr("claude_swap.settings.atomic_write_json", _boom)
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
         )
@@ -5231,8 +5203,8 @@ class TestAutoScreen:
             monkeypatch.setattr(
                 app.screen, "notify", lambda msg, **kw: notes.append(msg)
             )
-            getattr(app.screen, f"action_toggle_{field}")()
-            assert len(notes) == 1 and "read-only" in notes[0]
+            await pilot.press(key)
+            assert notes == [f"Could not save {text}: read-only"]
             summary = app.screen.query_one("#auto-summary", Static)
             assert f"{text} on" in summary.render().plain
 
@@ -6394,10 +6366,9 @@ class TestUnswitchableRowsAreListed:
         """CONTROL for the probe below: consulting the sentinel must not let it
         overrule `kind`.
 
-        `dashboard.py`'s pin-menu comment records the measured divergence — an
-        API-key slot behind a locked macOS keychain derives
-        USAGE_KEYCHAIN_UNAVAILABLE — and `kind` is the fact the CLI and set_pin
-        refuse on. "try again" is wrong advice for a slot that has no login to
+        An API-key slot behind a locked macOS keychain derives
+        USAGE_KEYCHAIN_UNAVAILABLE, and `kind` is the fact the cloud pin
+        refuses on. "try again" is wrong advice for a slot that has no login to
         come back to, however many times you retry.
         """
         out = self._render(self._snap(

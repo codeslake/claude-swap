@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingsMap
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
 from textual.widgets import Footer, RichLog, Static
@@ -47,7 +47,6 @@ from claude_swap.settings import (
     AutoSwitchSettings,
     load_settings,
     parse_model_names,
-    set_setting,
 )
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
@@ -368,12 +367,9 @@ class AutoScreen(Screen):
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
         Binding("s", "cycle_strategy", "Strategy"),
-        Binding("c", "toggle_cache_aware", "Cache-aware"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "adjust_done", "Done"),
-        Binding("d", "toggle_desktop_follows", "Desktop follows"),
-        Binding("o", "toggle_connectors_follow_pin", "Connectors follow pin"),
         Binding("escape,q", "back", "Back"),
     ]
 
@@ -397,9 +393,8 @@ class AutoScreen(Screen):
         # Session-only strategy override (s cycles best -> consume-first ->
         # dynamic). Same precedent as the threshold above: never written to
         # settings.json. ``_configured_strategy`` is the mount-time file
-        # value the screen reverts to on exit, and the strategy the pin arms
-        # cache-aware on: `c` and the summary's cache-aware segment follow
-        # it, not the session copy.
+        # value the screen reverts to on exit, and the one `view_switches` is
+        # asked about, not the session copy.
         self._configured_strategy: str | None = None
         # The bar the engine's last poll leaves the ACTIVE at (the primary's 99
         # under `dynamic`, not 97); dropped on a session setting change.
@@ -432,6 +427,7 @@ class AutoScreen(Screen):
         # The weekly line is not session-adjustable, so this is only the same
         # sync-to-the-file correction; nothing to restore on unmount.
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
+        self._bind_switches()
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
@@ -456,6 +452,50 @@ class AutoScreen(Screen):
             )
         self.app.set_store_only(False)
 
+    # -- the package's switches ----------------------------------------------
+
+    def _view_switches(self) -> list:
+        """``(key, footer label, group, summary text, flip)`` per switch, none
+        where the package cannot be asked. Asked on each use, so the texts are
+        what the files hold now."""
+        return pin._ask(
+            "view_switches", self.app.switcher, self._configured_strategy) or []
+
+    def _bind_switches(self) -> None:
+        """Bind each switch's key, in the footer right after `s` (group
+        "strategy") or right before Back (group "end"). A key cswap binds is
+        not overwritten."""
+        taken = {*self._bindings.key_to_bindings, *self.app._bindings.key_to_bindings}
+        added: dict[str, dict] = {"strategy": {}, "end": {}}
+        for key, label, group, _text, _flip in self._view_switches():
+            new = BindingsMap([Binding(key, f"toggle_switch({key!r})", label)])
+            added["strategy" if group == "strategy" else "end"].update(
+                (k, v) for k, v in new.key_to_bindings.items() if k not in taken)
+        # The footer follows the order of this map.
+        keys: dict[str, list[Binding]] = {}
+        for key, bound in self._bindings.key_to_bindings.items():
+            if key == "escape":
+                keys.update(added["end"])
+            keys[key] = bound
+            if key == "s":
+                keys.update(added["strategy"])
+        self._bindings = BindingsMap.from_keys(keys)
+        self.refresh_bindings()
+
+    def action_toggle_switch(self, key: str) -> None:
+        flip = next((row[4] for row in self._view_switches() if row[0] == key), None)
+        if flip is None:
+            return
+        try:
+            line = flip()
+        except Exception as exc:  # best-effort, like the theme; never crash the UI
+            self.notify(pin._safe(exc), severity="warning")
+            return
+        self._update_summary()
+        self.query_one("#event-log", RichLog).write(
+            Text(line, style=Palette.from_theme(self.app.current_theme).muted)
+        )
+
     def _on_theme_change(self, _theme: str) -> None:
         self._update_summary()
         self._update_badge()
@@ -474,8 +514,6 @@ class AutoScreen(Screen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("threshold_step", "adjust_done") and not self._adjusting:
             return False  # hidden and inert until adjust mode is armed
-        if action == "toggle_cache_aware":
-            return self._configured_strategy == "dynamic"
         return True
 
     def action_adjust_threshold(self) -> None:
@@ -497,34 +535,6 @@ class AutoScreen(Screen):
         spec = SETTING_SPECS["autoswitch.threshold"]
         value = min(spec.hi, max(spec.lo, self._settings.threshold + delta))
         self._set_threshold(value)
-
-    def action_toggle_desktop_follows(self) -> None:
-        self._toggle_pin_switch("desktop_follows", "pin.desktopFollows", "desktop follows")
-
-    def action_toggle_connectors_follow_pin(self) -> None:
-        self._toggle_pin_switch(
-            "connectors_follow_pin", "pin.connectorsFollowPin", "connectors follow pin"
-        )
-
-    def _toggle_pin_switch(self, field: str, key: str, label: str) -> None:
-        # Persisted, unlike `t`: the pin is another process and reads the saved setting.
-        # Flips the file's value now, not what this screen last saw.
-        from claude_swap.settings import load_pin_settings, set_setting
-
-        backup_dir = self.app.switcher.backup_dir
-        value = not getattr(load_pin_settings(backup_dir), field)
-        try:
-            set_setting(backup_dir, key, "true" if value else "false")
-        except Exception as exc:  # best-effort, like the theme; never crash the UI
-            self.notify(f"Could not save {label}: {exc}", severity="warning")
-            return
-        self._update_summary()
-        self.query_one("#event-log", RichLog).write(
-            Text(
-                f"{label} {'on' if value else 'off'}",
-                style=Palette.from_theme(self.app.current_theme).muted,
-            )
-        )
 
     def _end_adjust(self) -> None:
         self._adjusting = False
@@ -588,27 +598,6 @@ class AutoScreen(Screen):
             )
         )
 
-    def action_toggle_cache_aware(self) -> None:
-        # Persisted, unlike `t`: the pin is another process and reads the
-        # file. Nothing to hand to the engine, which asks the pin.
-        value = not load_settings(self.app.switcher.backup_dir).cache_aware
-        try:
-            set_setting(
-                self.app.switcher.backup_dir, "autoswitch.cacheAware",
-                "true" if value else "false",
-            )
-        except Exception as exc:  # best-effort, like the theme; never crash the UI
-            self.notify(f"Could not save cache-aware: {exc}", severity="warning")
-            return
-        self._settings = replace(self._settings, cache_aware=value)
-        self._update_summary()
-        self.query_one("#event-log", RichLog).write(
-            Text(
-                f"— cache-aware {'on' if value else 'off'} —",
-                style=Palette.from_theme(self.app.current_theme).muted,
-            )
-        )
-
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
@@ -637,18 +626,18 @@ class AutoScreen(Screen):
         text.append(f" · {self._settings.strategy}")
         if self._settings.strategy != self._configured_strategy:
             text.append(" (session)", style=palette.muted)
-        if self._configured_strategy == "dynamic":
-            text.append(f" · cache-aware {'on' if self._settings.cache_aware else 'off'}")
+        switches = self._view_switches()
+        for _key, _label, group, words, _flip in switches:
+            if group == "strategy":
+                text.append(f" · {words}")
         if self._settings.weekly_threshold is not None:
             text.append(
                 f" · weekly {pct_label(self._settings.weekly_threshold)}%"
             )
         text.append(f" · poll every {self._settings.interval_seconds:.0f}s")
-        from claude_swap.settings import load_pin_settings
-
-        follows = load_pin_settings(self.app.switcher.backup_dir)
-        text.append(f" · desktop follows {'on' if follows.desktop_follows else 'off'}")
-        text.append(f" · connectors follow pin {'on' if follows.connectors_follow_pin else 'off'}")
+        for _key, _label, group, words, _flip in switches:
+            if group != "strategy":
+                text.append(f" · {words}")
         if self._adjusting:
             text.append("   ← → adjust · enter done", style=palette.muted)
         self.query_one("#auto-summary", Static).update(text)

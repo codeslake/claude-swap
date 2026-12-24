@@ -135,6 +135,7 @@ class DashboardScreen(Screen):
     def _root_entries(self) -> MenuEntries:
         # No "Refresh" entry: every view auto-refreshes, so a menu item would
         # wrongly imply the user has to. `f` stays as a hidden escape hatch.
+        cloud = pin._ask("menu_root", self.app.switcher)
         return [
             ("Switch account…", "switch"),
             ("Watch accounts", "watch"),
@@ -142,53 +143,33 @@ class DashboardScreen(Screen):
             ("Add account…", "add-menu"),
             ("Disable / enable account…", "disable-menu"),
             ("Weekly cap…", "cap-menu"),
-            # Only when the extra is installed — OR when a wiring it left
-            # behind is still in .claude.json. A user who never asked for the
-            # pin should not see a row for it; one who installs it while the
-            # TUI is open sees the row appear (see refresh_root_menu).
-            #
-            # The second half is what makes the pin removable from here at
-            # all: uninstalling the extra is exactly when `--clear` is needed,
-            # and the CLI is deliberately able to do it without the package.
-            # Gating the row on is_available() alone left a TUI-first user
-            # with a wired config and no visible way out.
-            *(
-                # The row answers "is a pin set, and where does it point"
-                # without being opened — the whole question a user has when
-                # glancing at the menu. "RC/artifacts" names the scope, which
-                # is wider than Remote Control alone (artifacts, triggers and
-                # marketplace sync all follow the pin).
-                [(
-                    "Cloud account (RC/artifacts)… "
-                    # THE RECORD, which is what the badge reads. Asking the
-                    # package here made the row say `none` beside a lit badge
-                    # on every machine without the extra.
-                    f"{pin.pinned_email_recorded(self.app.switcher) or 'none'}",
-                    "pin-menu",
-                )]
-                if (
-                    pin.is_available()
-                    or pin._wiring_present(self.app.switcher)
-                    # AND THE RECORD, which is the state every unwire LEAVES.
-                    # Only `clear_pin` removes settings.json -> remoteControl;
-                    # `heal`, `wire_launch_env` and `--ensure` all remove the
-                    # wiring and keep it, deliberately — the wiring is what
-                    # strands a launch and the record is not. So "record, no
-                    # wiring" is not a corner case, it is where every one of
-                    # those paths lands, and the row must stay visible there:
-                    # the record names an account that re-pins live the
-                    # moment anything reinstalls the package. The leaf gate in
-                    # `_pin_entries` already asks all three and says why: a
-                    # gate must ask what the ACTION asks, or it hides work
-                    # that exists. So this gate asks all three as well.
-                    or pin._pinned_email_now(self.app.switcher) is not None
-                )
-                else []
-            ),
+            # The package's row. Without it, only what a pin left behind.
+            *([(cloud[0], "pin-menu")] if cloud else self._leftover_entries()),
             ("Remove account…", "remove-menu"),
             ("Theme…", "theme-menu"),
             ("Quit", "quit"),
         ]
+
+    def _leftover_entries(self) -> MenuEntries:
+        """The row that clears what a pin left behind, which needs no package."""
+        # Either half: every unwire but a clear keeps the record, and a partial
+        # clear can keep the wiring.
+        if (
+            pin._wiring_present(self.app.switcher)
+            or pin._pinned_email_now(self.app.switcher) is not None
+        ):
+            return [("Remove the leftover pin wiring", "pin:clear")]
+        return []
+
+    def _pin_menu(self) -> tuple[str, MenuEntries]:
+        """The Cloud submenu's title and rows, both the package's."""
+        snap = self.app.snapshot
+        rows = pin._ask(
+            "menu_rows", self.app.switcher, snap.accounts if snap else ())
+        if rows is None:
+            rows = self._leftover_entries()
+        cloud = pin._ask("menu_root", self.app.switcher)
+        return cloud[1] if cloud else "cloud account", [*rows, _BACK]
 
     def _add_entries(self) -> MenuEntries:
         return [
@@ -280,105 +261,6 @@ class DashboardScreen(Screen):
             raise ClaudeSwitchError(msg)
         print(msg)
 
-    def _apply_pin(self, acc, impl) -> tuple[bool, str]:
-        """Pin to ``acc`` and add the note only this side can produce.
-
-        Runs on a worker thread (see the dispatch): pin.set_pin takes locks and
-        can spawn a daemon, and the CLI is a fresh process while this one has a
-        UI to keep responsive.
-        """
-        # Pass the slot we ALREADY have. set_pin re-deriving it from the
-        # email made a duplicate address (cswap's own personal+org pattern)
-        # raise inside the API-key refusal, skipping it entirely.
-        ok, msg = pin.set_pin(
-            self.app.switcher, acc.email, acc.org_uuid, num=acc.number
-        )
-        if ok:
-            # An RC session that is already open keeps its old owner (the
-            # server fixed it at creation); reconnecting inside it is what
-            # moves it. Say so only when there is one.
-            try:
-                if impl.live_remote_control_sessions():
-                    msg += (
-                        "  Reconnect open Remote Control sessions to move them "
-                        "(/rc → Disconnect → /rc)."
-                    )
-            except Exception:  # noqa: BLE001 — a note must not fail the action
-                pass
-        return ok, msg
-
-    def _pin_entries(self) -> MenuEntries:
-        """One row per account (→ pin the claude.ai surface to it), plus clear."""
-        try:
-            pin._impl()  # resolved only to prove the package is usable
-        except Exception as exc:  # noqa: BLE001
-            # The package is gone or broken, but the row was offered because a
-            # WIRING it left behind is still in .claude.json. Removing that is
-            # the one pin operation this repo can do on its own (see
-            # pin.clear_wiring), and it is exactly what a user reaches for at
-            # this moment — so offer it rather than dead-ending on the reason.
-            #
-            # Scrubbed: the text comes from an optional package and lands in a
-            # MENU LABEL (see pin._safe).
-            rows: MenuEntries = [(pin._safe(exc), "")]
-            # THE RECORD COUNTS HERE TOO, same gate one screen down.
-            # `clear_pin` removes it without the package — that is the whole
-            # reason it reads `_pinned_email_now` rather than asking the
-            # extra — so gating the row on a surviving WIRING dead-ends the
-            # user on the error string with removable state on disk.
-            if (
-                pin._wiring_present(self.app.switcher)
-                or pin._pinned_email_now(self.app.switcher) is not None
-            ):
-                rows.append(("Remove the leftover pin wiring", "pin:clear"))
-            rows.append(_BACK)
-            return rows
-        # THE COMPOSITE, like every other badge site. Two managed slots may
-        # share one address across organizations, and an email-only test lights
-        # BOTH rows.
-        pinned_identity = pin.pinned_identity(self.app.switcher)
-        snap = self.app.snapshot
-        entries: MenuEntries = []
-        for acc in (snap.accounts if snap else ()):
-            name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
-            state = "  ○ cloud" if pin.account_is_pinned(
-                pinned_identity, acc.email, acc.org_uuid) else ""
-            # An API-key account can never be pinned: sk-ant-api… is not OAuth
-            # JSON, so every pinned request fails open. The CLI refuses it; the
-            # menu says so instead of offering a row that reports success and
-            # pins nothing. No action id — an informational row (see _dispatch).
-            # `acc.kind` — the SAME fact the CLI refuses on
-            # (switcher._account_kind). The sentinel is derived and diverges:
-            # it reads USAGE_NO_CREDENTIALS for an unreadable backup blob and
-            # USAGE_KEYCHAIN_UNAVAILABLE for an API-key slot behind a locked
-            # macOS keychain, so filtering on it offered the row and the pin
-            # went through — the state the CLI refusal exists to prevent.
-            if getattr(acc, "kind", None) == "api_key":
-                entries.append((f"{acc.number}  {name}  · api key, cannot pin", ""))
-                continue
-            entries.append((f"{acc.number}  {name}{state}", f"pin:{acc.number}"))
-        # Only offer the clear when there is something to clear — an inert row
-        # reads as "a pin exists" to anyone scanning the menu. The SAME
-        # question the root gate asks: a partial clear_pin drops the record
-        # and gets locked out of the wiring, and gating on the record alone
-        # then hid the row while the root menu still showed the Cloud line and
-        # the message said "re-run once it frees up".
-        #
-        # AND THE RECORD IS READ THE WAY `clear_pin` READS IT.
-        # `pinned_identity` and `clear_pin` both decide from
-        # `_pinned_email_now`, which reads cswap's OWN settings.json and can
-        # still clear a record with the extra absent. The gate keeps the
-        # explicit `_pinned_email_now` call so it reads as the same question
-        # the ACTION asks; a gate that asks less hides work that exists.
-        if (
-            pinned_identity
-            or pin._pinned_email_now(self.app.switcher) is not None
-            or pin._wiring_present(self.app.switcher)
-        ):
-            entries.append(("Clear cloud pin", "pin:clear"))
-        entries.append(_BACK)
-        return entries
-
     async def _push_menu(self, title: str, entries: MenuEntries) -> None:
         self._menu_stack.append((title, entries))
         await self._render_menu()
@@ -454,66 +336,42 @@ class DashboardScreen(Screen):
             await self._pop_menu()
             await self._pop_menu()
         elif action_id == "pin-menu":
-            await self._push_menu(
-                "cloud account (slot order: numbers stay put)", self._pin_entries()
-            )
+            await self._push_menu(*self._pin_menu())
         elif action_id.startswith("pin:"):
-            target = action_id.split(":", 1)[1]
             # CLEAR does not need the package, and must not: uninstalling the
             # extra is precisely when a leftover wiring has to come out, and
             # clear_pin is written to work without it (see pin.clear_wiring).
-            # Resolving _impl() for every pin: action made the TUI refuse the
-            # one operation still available to it.
-            impl = None
-            if target != "clear":
-                try:
-                    impl = pin._impl()
-                except Exception as exc:  # noqa: BLE001
-                    # Names the real reason, which _impl already distinguishes:
-                    # "install the extra" for a missing package, the underlying
-                    # error for one that is present and broken.
-                    app.notify(pin._safe(exc))
-                    await self._pop_menu()
-                    return
-            snap = app.snapshot
-            # THE VERDICT COMES FROM pin.py, not from a second copy here: one
-            # decision implemented twice is how the TUI and the CLI drift
-            # apart. Implemented once, both sides render the result.
+            # Every other id is the package's to act on.
             #
             # THROUGH _start_action, like every sibling action in this file.
             # clear_wiring takes a 9s lock; run inline it freezes the dashboard
             # for that long with no toast and no keystrokes while Claude Code
             # holds .claude.json.lock — routine during a credential refresh.
-            if target == "clear":
+            if action_id == "pin:clear":
                 app._start_action(
                     "clear cloud pin",
                     partial(self._run_pin_op, partial(pin.clear_pin, app.switcher)),
                 )
             else:
-                acc = next(
-                    (a for a in (snap.accounts if snap else ()) if a.number == target),
-                    None,
-                )
-                if acc is not None:
-                    app._start_action(
-                        f"pin cloud → {acc.email}",
-                        partial(self._run_pin_op, partial(self._apply_pin, acc, impl)),
-                    )
+                snap = app.snapshot
+                try:
+                    action = pin._impl().menu_action(
+                        app.switcher, action_id, snap.accounts if snap else ())
+                except Exception as exc:  # noqa: BLE001
+                    # Scrubbed: the text comes from an optional package.
+                    app.notify(pin._safe(exc))
                 else:
-                    # The row outlived its account: an open submenu is not
-                    # rebuilt while the snapshot updates (refresh_root_menu
-                    # returns early below depth 1), so `cswap remove` mid-menu
-                    # leaves a row that resolves to nothing. Silently popping
-                    # reads as "pinned" — say what happened instead.
-                    app.notify(
-                        f"Account {target} is no longer in the list, so "
-                        "nothing was pinned"
-                    )
+                    if isinstance(action, str):
+                        app.notify(action)
+                    else:
+                        title, op = action
+                        app._start_action(title, partial(self._run_pin_op, op))
+            # From the root menu (the leftover row) there is nothing to pop.
             await self._pop_menu()
         elif not action_id:
             # AN INFORMATIONAL ROW, and it says so by carrying no id at all
-            # (see `_pin_entries`, which shows the reason the pin is
-            # unusable). `actions[action_id]()` raised KeyError out of
+            # (the package's note on an account it cannot pin).
+            # `actions[action_id]()` raised KeyError out of
             # on_list_view_selected and killed the dashboard — the same class
             # of failure as a raising apply_pin, one menu level up. Selecting
             # a row that says nothing should do nothing.

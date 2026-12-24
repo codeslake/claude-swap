@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import threading
 import types
 
 import pytest
@@ -25,7 +26,14 @@ import claude_swap.tui.app  # noqa: F401
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS
 from tests.conftest import source_tree
-from tests.test_tui import FakeSwitcher, make_account, make_app, settle
+from tests.test_tui import (
+    FakeSwitcher,
+    fake_engine,  # noqa: F401 (a fixture)
+    make_account,
+    make_app,
+    needs_pin_surface,
+    settle,
+)
 
 
 async def workers_done(pilot) -> None:
@@ -36,6 +44,33 @@ async def workers_done(pilot) -> None:
     """
     await pilot.app.workers.wait_for_complete()
     await pilot.pause()
+
+
+def use_package(monkeypatch, package) -> None:
+    """Make ``package`` the one cswap finds; None is an install without it."""
+    from claude_swap import pin
+
+    def _impl():
+        if package is None:
+            raise ClaudeSwitchError("The cloud pin requires 'cswap-pin'")
+        return package
+
+    monkeypatch.setattr(pin, "_impl", _impl)
+    monkeypatch.setattr(pin, "_live_impl", lambda: package)
+
+
+def menu_rows_shown(app) -> list[tuple[str, str]]:
+    """``(label, action id)`` of every row of the menu on screen."""
+    from claude_swap.tui.widgets import MenuItem
+
+    return [
+        (item.query_one(Static).render().plain, item.action_id)
+        for item in app.screen.query(MenuItem)
+    ]
+
+
+def menu_title(app) -> str:
+    return app.screen.query_one("#menu-title", Static).render().plain
 
 
 async def open_switch(pilot) -> None:
@@ -68,10 +103,7 @@ class TestThePinTuiSurface:
         a remembered integer lands on a different action than the one the user
         was pointing at. The identity to preserve is the action id.
         """
-        from claude_swap import pin
-
-        # Off the real resolution, which imports the package on every call.
-        monkeypatch.setattr(pin, "is_available", lambda: False)
+        use_package(monkeypatch, None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -92,12 +124,14 @@ class TestThePinTuiSurface:
             menu.index = target
 
             # The extra becomes available: a row is inserted ABOVE the cursor.
-            monkeypatch.setattr(pin, "is_available", lambda: True)
+            use_package(monkeypatch, types.SimpleNamespace(
+                menu_root=lambda _sw: ("Cloud account", "cloud account")))
             await app.screen.refresh_root_menu()
             items = list(menu.query(MenuItem))
             assert "pin-menu" in [it.action_id for it in items]
             assert items[menu.index].action_id == "remove-menu"
 
+    @needs_pin_surface
     async def test_a_failing_pin_does_not_kill_the_dashboard(
         self, tmp_path, monkeypatch
     ):
@@ -119,45 +153,29 @@ class TestThePinTuiSurface:
         app = make_app(fake)
         fired = []
 
-        def _apply_pin(*_a, **_k):
+        def _full_disk(*_a, **_k):
             fired.append("apply_pin")
             raise OSError("disk full")
 
-        monkeypatch.setattr(proxy, "apply_pin", _apply_pin)
+        monkeypatch.setattr(proxy, "apply_pin", _full_disk)
         # `_impl` refuses on Windows before it looks for the package; the
         # module itself imports there, so hand it over and keep this case
         # running on every platform.
-        monkeypatch.setattr(pin, "_impl", lambda: proxy)
-        real_avail = pin.is_available
-        pin.is_available = lambda: True
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await app.workers.wait_for_complete()
-                # `pin:1`, NOT `pin:clear`. This said "apply_pin failing"
-                # and dispatched the ONE action that never calls it: the
-                # clear branch skips `_impl()` on purpose ("CLEAR does not
-                # need the package, and must not"). Measured — replacing the
-                # raise with `return None` left the test passing, so the
-                # injection was inert and the assertion held for a reason
-                # unrelated to its name.
-                #
-                # `workers_done`, not a bare pause: this goes through
-                # `_start_action`, so the failure runs on a WORKER and one
-                # pause does not wait for it. The sibling below caught that
-                # half the loud way — Windows CI, `assert 'clear_wiring' in []`.
-                await app.screen._dispatch("pin:1")
-                await workers_done(pilot)
-                assert fired, "the injected fault never fired"
-                assert app.is_running, "a failing pin killed the dashboard"
-        finally:
-            pin.is_available = real_avail
+        use_package(monkeypatch, proxy)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            # `pin:1`, not `pin:clear`: the clear never calls `apply_pin`. It runs
+            # on a worker, which `workers_done` waits for.
+            await app.screen._dispatch("pin:1")
+            await workers_done(pilot)
+            assert fired, "the injected fault never fired"
+            assert app.is_running, "a failing pin killed the dashboard"
 
     async def test_only_the_actionless_row_is_inert(self, tmp_path, monkeypatch):
         """A row with no action does nothing; an unknown id is still loud.
 
-        INFORMATIONAL. `_pin_entries` returns [(str(exc), ""), _BACK] when the
-        package is present but unusable: an informational row, deliberately
-        without an action. `actions[action_id]()` raised KeyError out of
+        INFORMATIONAL. A menu row may carry no action (the package's note on an
+        API-key account). `actions[action_id]()` raised KeyError out of
         on_list_view_selected and took the app down: the same class as a
         raising apply_pin, one menu level up.
 
@@ -169,9 +187,7 @@ class TestThePinTuiSurface:
         SUPPOSED to resolve must still be loud when it does
         not.
         """
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "is_available", lambda: False)
+        use_package(monkeypatch, None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -264,68 +280,7 @@ class TestThePinTuiSurface:
             assert "Pinned" in buf.getvalue()
             assert app.is_running
 
-    async def test_the_tui_asks_pin_py_and_filters_api_keys_by_kind(self, tmp_path):
-        """The TUI must not re-implement the verdict, and must filter on the
-        SAME fact the CLI refuses on.
-
-        VERDICT. A second copy here lets the CLI and the TUI decide differently.
-        `_apply_pin` therefore delegates to `pin.set_pin` and only adds the note
-        it alone can produce. `num` is asserted too: passing the slot the TUI
-        already has is what keeps a duplicate email from bypassing the API-key
-        refusal.
-
-        KIND. The CLI refuses on switcher._account_kind(n) == "api_key"; this
-        filtered on acc.usage.sentinel == USAGE_API_KEY, and those diverge: the
-        sentinel reads USAGE_NO_CREDENTIALS for an unreadable backup blob and
-        USAGE_KEYCHAIN_UNAVAILABLE for an API-key slot behind a locked macOS
-        keychain. Either one offered the row, and the pin went through.
-        """
-        from claude_swap import pin
-        from claude_swap.json_output import USAGE_NO_CREDENTIALS
-
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        seen = []
-
-        class _Impl:
-            def live_remote_control_sessions(self):
-                return ["sess-1"]
-
-        # `_live_impl` is what is_available() calls; stubbing both keeps this
-        # off the real resolution path, which invalidates importlib caches and
-        # cost 15s per run.
-        real = (pin.set_pin, pin.is_available, pin._impl, pin.pinned_email)
-        pin.set_pin = lambda sw, email, org, num=None: (
-            seen.append((email, num)) or (True, f"Pinned {email}")
-        )
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await settle(pilot)
-                acc = app.snapshot.accounts[0]
-                ok, msg = app.screen._apply_pin(acc, _Impl())
-                assert seen == [(acc.email, acc.number)], (
-                    "the TUI did not go through pin.set_pin with its resolved slot"
-                )
-                assert ok and "Pinned" in msg
-                assert "Reconnect open Remote Control" in msg, (
-                    "the RC note only this side can produce was dropped"
-                )
-
-                pin.is_available = lambda: True
-                pin._impl = lambda: object()
-                pin.pinned_email = lambda _sw: None
-                # kind says api_key while the sentinel says something else:
-                # exactly the divergence that let the row through.
-                object.__setattr__(acc, "kind", "api_key")
-                object.__setattr__(acc.usage, "sentinel", USAGE_NO_CREDENTIALS)
-                ids = [aid for _label, aid in app.screen._pin_entries()]
-                assert f"pin:{acc.number}" not in ids, (
-                    "an API-key account was offered for pinning"
-                )
-        finally:
-            pin.set_pin, pin.is_available, pin._impl, pin.pinned_email = real
-
-    async def test_pin_actions_run_off_the_event_loop(self, tmp_path):
+    async def test_pin_actions_run_off_the_event_loop(self, tmp_path, monkeypatch):
         """clear_wiring takes a 9s lock; inline it froze the dashboard.
 
         Without the fix: 9.31s frozen, no toast, no keystrokes, while
@@ -334,26 +289,19 @@ class TestThePinTuiSurface:
         app._start_action; these two did not, and nothing asserted it, so the
         next edit would reintroduce the freeze silently.
         """
-        from claude_swap import pin
-
+        use_package(monkeypatch, types.SimpleNamespace(
+            menu_action=lambda *_a: ("pin cloud", lambda: (True, ""))))
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         started = []
-        real = (pin.is_available, pin._impl, pin.pinned_email)
-        pin.is_available = lambda: True
-        pin._impl = lambda: object()
-        pin.pinned_email = lambda _sw: "cloud@example.com"
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await app.workers.wait_for_complete()
-                app._start_action = lambda label, fn, **k: started.append(label)
-                await app.screen._dispatch("pin:clear")
-                assert started, "pin:clear ran on the event loop"
-                started.clear()
-                await app.screen._dispatch("pin:1")
-                assert started, "pin:<n> ran on the event loop"
-        finally:
-            pin.is_available, pin._impl, pin.pinned_email = real
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            app._start_action = lambda label, fn, **k: started.append(label)
+            await app.screen._dispatch("pin:clear")
+            assert started, "pin:clear ran on the event loop"
+            started.clear()
+            await app.screen._dispatch("pin:1")
+            assert started, "pin:<n> ran on the event loop"
 
 
 class TestThePinBadgeDoesNotOverstate:
@@ -606,85 +554,27 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
     who uninstalled the extra had a wired config and no visible way out.
     """
 
-    async def test_the_row_follows_the_wiring_not_the_extra(self, tmp_path):
-        """A wiring the uninstalled extra left behind keeps its way out, and a
-        user who never asked for the pin still sees nothing."""
-        from claude_swap import pin
-
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        real = (pin.is_available, pin._wiring_present, pin.pinned_email)
-        pin.is_available = lambda: False          # the extra is gone
-        pin._wiring_present = lambda _sw: True    # its wiring is not
-        pin.pinned_email = lambda _sw: None
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await settle(pilot)
-                ids = [aid for _label, aid in app.screen._root_entries()]
-                assert "pin-menu" in ids, (
-                    "no way to remove a wiring the uninstalled extra left behind"
-                )
-                pin._wiring_present = lambda _sw: False
-                ids = [aid for _label, aid in app.screen._root_entries()]
-                assert "pin-menu" not in ids
-        finally:
-            pin.is_available, pin._wiring_present, pin.pinned_email = real
-
+    @needs_pin_surface
+    @pytest.mark.parametrize("wired, recorded", [(True, False), (False, True)])
     async def test_the_submenu_offers_the_clear_whichever_half_survived(
-        self, tmp_path
+        self, tmp_path, monkeypatch, wired, recorded
     ):
-        """The two gates must ask the same question, in both directions.
-
-        The root gate is `is_available() or _wiring_present(...)`; the submenu
-        gated the clear row on the RECORD alone.
-
-        WIRING ONLY. A partial `clear_pin` drops the record and gets locked out
-        of the wiring ("Could not remove the wiring: re-run once it frees up"),
-        so the root menu showed the Cloud row, the submenu showed the accounts
-        and `<- back`, and the user following the TUI's own advice found nothing
-        to press. `_impl` must resolve: without it `_pin_entries` takes its
-        broken-package branch, which offers the clear on `_wiring_present`
-        already, so the case would pass against the record-only gate it exists
-        to catch.
-
-        RECORD ONLY. The row is gated on `pinned_email`, which asks the PACKAGE
-        (`_live_impl().load_pin`) and returns None whenever the package is
-        absent or broken. `clear_pin` decides from `_pinned_email_now`, which
-        reads cswap's OWN settings.json. So with a live record and a package
-        that cannot answer, the two disagree: `clear_pin` has real work to do
-        (it clears the record itself, precisely for this case) and the TUI
-        offers no row to run it from. The wiring is absent, so `_wiring_present`
-        cannot carry the row either and the record is the only thing that can.
-        """
+        """A partial clear drops the record and keeps the wiring ("re-run once
+        it frees up"); every unwire but a clear drops the wiring and keeps the
+        record. Either one needs the row that removes it."""
         from claude_swap import pin
 
+        use_package(monkeypatch, proxy)
+        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: wired)
+        monkeypatch.setattr(
+            pin, "_pinned_email_now",
+            lambda _sw: ("a@b.c", "") if recorded else None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
-        real = (pin._impl, pin._wiring_present, pin.pinned_email,
-                pin._pinned_email_now)
-        pin._impl = lambda: object()
-        pin._wiring_present = lambda _sw: True   # the wiring survived
-        pin.pinned_email = lambda _sw: None      # the record did not
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await settle(pilot)
-                ids = [aid for _label, aid in app.screen._pin_entries()]
-                assert "pin:clear" in ids, (
-                    "the TUI told the user to re-run the clear and then "
-                    f"offered no row to run it from: {ids}"
-                )
-
-                pin._wiring_present = lambda _sw: False        # no wiring left
-                pin._pinned_email_now = lambda _sw: ("a@b.c", "")  # cswap's file CAN
-                ids = [aid for _label, aid in app.screen._pin_entries()]
-                assert "pin:clear" in ids, (
-                    f"a pin record cswap can see and remove, and which keeps "
-                    f"the pin live the moment the package returns, had no "
-                    f"row to remove it from: {ids}"
-                )
-        finally:
-            (pin._impl, pin._wiring_present, pin.pinned_email,
-             pin._pinned_email_now) = real
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await app.screen._dispatch("pin-menu")
+            assert ("Clear cloud pin", "pin:clear") in menu_rows_shown(app)
 
     async def test_clear_reaches_pin_py_without_the_package(self, tmp_path):
         """The dispatcher resolved _impl() for EVERY pin: action, so the one
@@ -765,68 +655,27 @@ class TestAnOrphanedRecordDoesNotHideItsOwnRemoval:
     record — by design, because the wiring is what strands a launch and the
     record is not. So "record present, wiring gone" is not a corner case, it
     is where every one of those paths lands.
-
-    In that state the root menu asked `is_available() or _wiring_present()`
-    and hid the Cloud row, while the record still named an account that
-    re-pins live the moment anything reinstalls the package. The leaf gate one
-    screen down already had the rule in its own comment — "a gate must ask
-    what the ACTION asks, or it hides work that exists" — and the root gate
-    was the copy that did not get it.
-
-    THE SAME DRIFT AS `clear_wiring`'s three call sites, one file over: a rule
-    written once at one site and not at its siblings.
     """
 
-    def _orphaned_record(self, tmp_path, monkeypatch):
+    def _orphaned_record(self, monkeypatch):
         """Record present, wiring absent, package gone — what `heal` leaves."""
         from claude_swap import pin
-        from claude_swap.tui import dashboard as _dash
 
-        monkeypatch.setattr(_dash.pin, "is_available", lambda: False)
-        monkeypatch.setattr(_dash.pin, "_wiring_present", lambda _sw: False)
-        monkeypatch.setattr(
-            _dash.pin, "_pinned_email_now", lambda _sw: ("c@e.com", None)
-        )
-        return pin
-
-    async def test_the_root_menu_still_offers_the_cloud_row(
-        self, tmp_path, monkeypatch
-    ):
-        from claude_swap.tui.widgets import MenuItem
-
-        self._orphaned_record(tmp_path, monkeypatch)
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            actions = [i.action_id for i in app.screen.query(MenuItem)]
-            assert "pin-menu" in actions, (
-                f"the Cloud row is hidden while a pin RECORD still names an "
-                f"account: {actions}. That record re-pins live the moment the "
-                f"package is reinstalled, and the TUI now offers no way to "
-                f"remove it"
-            )
+        use_package(monkeypatch, None)
+        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: False)
+        monkeypatch.setattr(pin, "_pinned_email_now", lambda _sw: ("c@e.com", ""))
 
     async def test_the_broken_package_submenu_still_offers_the_clear(
         self, tmp_path, monkeypatch
     ):
         """The row exists but dead-ends: same gate, one screen down.
 
-        With the package BROKEN rather than absent, `_pin_entries` takes its
-        error branch and offers the clear only when a wiring survives —
-        while `clear_pin` can remove the record without the package at all.
+        A package that stops answering between the root menu and the submenu
+        leaves `clear_pin`, which needs no package, as the thing to offer.
         """
-        from claude_swap.exceptions import ClaudeSwitchError
-        from claude_swap.tui import dashboard as _dash
         from claude_swap.tui.widgets import MenuItem
 
-        self._orphaned_record(tmp_path, monkeypatch)
-        monkeypatch.setattr(_dash.pin, "is_available", lambda: True)
-
-        def _boom():
-            raise ClaudeSwitchError("the extra is installed but not usable")
-
-        monkeypatch.setattr(_dash.pin, "_impl", _boom)
+        self._orphaned_record(monkeypatch)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -838,16 +687,15 @@ class TestAnOrphanedRecordDoesNotHideItsOwnRemoval:
                 f"with a removable record still on disk: {actions}"
             )
 
+    @needs_pin_surface
     async def test_the_pin_menu_title_says_why_slot_order_stays(self, tmp_path, monkeypatch):
-        """`_pin_entries` lists accounts in slot order on purpose: you pick
+        """The submenu lists accounts in slot order on purpose: you pick
 
         the one to pin BY its slot number, so ranking the list would move
         rows between opens. A list that keeps its order only for a
         reason states that reason in the title, not just the label.
         """
-        from claude_swap.tui import dashboard as _dash
-
-        monkeypatch.setattr(_dash.pin, "is_available", lambda: True)
+        use_package(monkeypatch, proxy)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -1076,3 +924,252 @@ class TestEveryBadgeSiteAsksTheSameQuestion:
             f"render as pinned: {offenders}"
         )
 
+
+@pytest.mark.asyncio
+class TestCswapDrawsWhatThePackageNames:
+    """cswap knows no pin option by name: rows, ids, titles, keys and texts are
+    the package's, so these stand-ins use ones cswap has never heard of."""
+
+    def _package(self, monkeypatch, menu_action):
+        use_package(monkeypatch, types.SimpleNamespace(
+            menu_root=lambda _sw: ("Gadgets\u2026 off", "gadgets"),
+            menu_rows=lambda _sw, accounts: [
+                *((f"gadget for {a.number}", f"pin:frob-{a.number}") for a in accounts),
+                ("just a note", ""),
+            ],
+            menu_action=menu_action,
+        ))
+
+    def _app(self, tmp_path):
+        return make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+
+    async def test_the_menu_is_the_packages_and_its_op_runs_on_the_worker(
+        self, tmp_path, monkeypatch
+    ):
+        asked, ran, notes = [], [], []
+
+        def menu_action(_sw, action_id, accounts):
+            asked.append((action_id, [a.number for a in accounts]))
+
+            def op():
+                ran.append(threading.get_ident())
+                return True, "frobbed"
+
+            return "frob it", op
+
+        self._package(monkeypatch, menu_action)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            assert ("Gadgets\u2026 off", "pin-menu") in menu_rows_shown(app)
+            await app.screen._dispatch("pin-menu")
+            assert menu_title(app) == "menu \u203a gadgets"
+            assert menu_rows_shown(app) == [
+                ("gadget for 1", "pin:frob-1"),
+                ("just a note", ""),
+                ("\u2190 back", "back"),
+            ]
+            monkeypatch.setattr(app, "notify", lambda msg, **_k: notes.append(msg))
+            await app.screen._dispatch("pin:frob-1")
+            await workers_done(pilot)
+            assert asked == [("pin:frob-1", ["1"])]
+            assert ran and ran[0] != threading.get_ident()
+            assert any("frobbed" in n for n in notes), notes
+            assert menu_title(app) == "menu", "the submenu was not left"
+
+    async def test_a_failing_op_opens_the_modal(self, tmp_path, monkeypatch):
+        from claude_swap.tui.modals import OutputModal
+
+        self._package(
+            monkeypatch, lambda *_a: ("frob it", lambda: (False, "no gadget")))
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await app.screen._dispatch("pin-menu")
+            await app.screen._dispatch("pin:frob-1")
+            await workers_done(pilot)
+            assert isinstance(app.screen, OutputModal)
+
+    @pytest.mark.parametrize("answer, shown", [
+        ("that gadget is gone", "that gadget is gone"),
+        (RuntimeError("broke at http://u:secret@h"), "broke at http://***@h"),
+    ])
+    async def test_a_notice_or_a_raise_is_a_toast_and_starts_nothing(
+        self, tmp_path, monkeypatch, answer, shown
+    ):
+        def menu_action(*_a):
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        self._package(monkeypatch, menu_action)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            notes, started = [], []
+            monkeypatch.setattr(app, "notify", lambda msg, **_k: notes.append(msg))
+            monkeypatch.setattr(app, "_start_action", lambda *a, **_k: started.append(a))
+            await app.screen._dispatch("pin-menu")
+            await app.screen._dispatch("pin:frob-1")
+            assert (notes, started) == ([shown], [])
+            assert menu_title(app) == "menu"
+
+    async def test_the_auto_view_binds_draws_and_flips_the_packages_switches(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        from textual.widgets import RichLog
+        from textual.widgets._footer import FooterKey
+
+        from claude_swap.tui.autoview import AutoScreen
+
+        on = {"gizmo": False}
+        asked = []
+
+        def flip_gizmo():
+            on["gizmo"] = not on["gizmo"]
+            return f"gizmo turned {'on' if on['gizmo'] else 'off'}"
+
+        def broken():
+            raise RuntimeError("Could not save zap: http://u:secret@h")
+
+        def view_switches(_sw, strategy):
+            asked.append(strategy)
+            return [
+                ("g", "Gizmo", "end",
+                 f"gizmo {'on' if on['gizmo'] else 'off'}", flip_gizmo),
+                ("z", "Zap", "strategy", "zap idle", broken),
+                # cswap binds `t` itself
+                ("t", "Taken", "end", "taken", broken),
+            ]
+
+        use_package(monkeypatch, types.SimpleNamespace(view_switches=view_switches))
+        app = self._app(tmp_path)
+        async with app.run_test(size=(200, 40)) as pilot:
+            await settle(pilot)
+            await app.push_screen(AutoScreen())
+            await settle(pilot)
+            screen = app.screen
+            assert set(asked) == {"consume-first"}
+            footer = [k.description for k in screen.query(FooterKey)]
+            assert footer == [
+                "Go live / dry-run", "Threshold", "Strategy", "Zap",
+                "Gizmo", "Back", "Theme",
+            ], footer
+            summary = screen.query_one("#auto-summary", Static)
+            assert (" \u00b7 consume-first \u00b7 zap idle \u00b7 poll every 60s"
+                    " \u00b7 gizmo off \u00b7 taken") in summary.render().plain
+            log = screen.query_one("#event-log", RichLog)
+            await pilot.press("g")
+            assert on == {"gizmo": True}
+            assert "gizmo on" in summary.render().plain
+            assert any("gizmo turned on" in line.text for line in log.lines)
+            notes = []
+            monkeypatch.setattr(
+                screen, "notify", lambda msg, **kw: notes.append((msg, kw)))
+            await pilot.press("z")
+            assert notes == [("Could not save zap: http://***@h",
+                              {"severity": "warning"})]
+            await pilot.press("t")
+            assert screen._adjusting, "the package took over a key cswap binds"
+
+
+def _no_package():
+    return None
+
+
+def _a_package_without_the_names():
+    return types.SimpleNamespace()
+
+
+def _a_raising_package():
+    def boom(*_a):
+        raise RuntimeError("broken")
+
+    return types.SimpleNamespace(
+        menu_root=boom, menu_rows=boom, menu_action=boom, view_switches=boom)
+
+
+UNUSABLE = pytest.mark.parametrize(
+    "package", [_no_package, _a_package_without_the_names, _a_raising_package])
+
+LEFTOVER = ("Remove the leftover pin wiring", "pin:clear")
+
+
+@pytest.mark.asyncio
+class TestWithoutThePackagesSurface:
+    """No package, one too old to have the names, or one that raises."""
+
+    def _state(self, monkeypatch, package, *, wired=False, recorded=False):
+        from claude_swap import pin
+
+        use_package(monkeypatch, package())
+        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: wired)
+        monkeypatch.setattr(
+            pin, "_pinned_email_now",
+            lambda _sw: ("c@e.com", "") if recorded else None)
+
+    def _app(self, tmp_path):
+        return make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+
+    @UNUSABLE
+    async def test_a_clean_host_has_no_cloud_row(self, tmp_path, monkeypatch, package):
+        self._state(monkeypatch, package)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            ids = [aid for _label, aid in menu_rows_shown(app)]
+            assert not [i for i in ids if i.startswith("pin")], ids
+
+    @UNUSABLE
+    @pytest.mark.parametrize("wired, recorded", [(True, False), (False, True)])
+    async def test_what_is_left_has_one_row_that_clears_it(
+        self, tmp_path, monkeypatch, package, wired, recorded
+    ):
+        from claude_swap import pin
+
+        self._state(monkeypatch, package, wired=wired, recorded=recorded)
+        cleared = []
+        monkeypatch.setattr(
+            pin, "clear_pin", lambda sw: cleared.append(sw) or (True, "Unpinned"))
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            rows = menu_rows_shown(app)
+            assert [r for r in rows if r[1].startswith("pin")] == [LEFTOVER], rows
+            await app.screen._dispatch("pin:clear")
+            await workers_done(pilot)
+            assert cleared == [app.switcher]
+            assert menu_title(app) == "menu"
+
+    async def test_a_submenu_that_cannot_be_asked_still_offers_the_clear(
+        self, tmp_path, monkeypatch
+    ):
+        package = types.SimpleNamespace(menu_root=lambda _sw: ("Cloud", "cloud"))
+        self._state(monkeypatch, lambda: package, wired=True)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await app.screen._dispatch("pin-menu")
+            assert menu_title(app) == "menu \u203a cloud"
+            assert menu_rows_shown(app) == [LEFTOVER, ("\u2190 back", "back")]
+
+    @UNUSABLE
+    async def test_the_auto_view_mounts_with_no_switch(
+        self, tmp_path, monkeypatch, fake_engine, package
+    ):
+        from claude_swap.settings import set_setting
+        from claude_swap.tui.autoview import AutoScreen
+
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
+        self._state(monkeypatch, package)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(200, 40)) as pilot:
+            await settle(pilot)
+            await app.push_screen(AutoScreen())
+            await settle(pilot)
+            screen = app.screen
+            assert not {"c", "d", "o"} & set(screen.active_bindings)
+            summary = screen.query_one("#auto-summary", Static).render().plain
+            assert "dynamic" in summary
+            for text in ("cache-aware", "desktop follows", "connectors follow pin"):
+                assert text not in summary
