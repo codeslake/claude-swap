@@ -2068,7 +2068,10 @@ class TestTheTuiSurfaceSurvivesTheSplit:
         """
         import types
 
+        from cswap_pin import proxy
+
         from claude_swap.tui import dashboard
+        from tests.test_tui_pin import use_package
 
         # `app` is a read-only Textual property, so patch it on the class.
         monkeypatch.setattr(
@@ -2077,9 +2080,9 @@ class TestTheTuiSurfaceSurvivesTheSplit:
             property(lambda self: types.SimpleNamespace(switcher=object(), snapshot=None)),
             raising=False,
         )
-        # With the extra present; what stands without it is
+        # With the package present; what stands without it is
         # tests/test_tui_pin.py::TestWithoutThePackagesSurface.
-        monkeypatch.setattr(dashboard.pin, "pinned_email", lambda sw: None)
+        use_package(monkeypatch, proxy)
         screen = object.__new__(dashboard.DashboardScreen)
         ids = [action for _label, action in screen._root_entries()]
         assert "pin-menu" in ids, (

@@ -1006,7 +1006,7 @@ def _live_impl() -> ModuleType | None:
 
 
 def is_available() -> bool:
-    """Whether a pin surface should be shown at all."""
+    """Whether a usable pin package is here; the switcher asks."""
     return _live_impl() is not None
 
 

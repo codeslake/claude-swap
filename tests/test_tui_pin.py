@@ -219,8 +219,7 @@ class TestThePinTuiSurface:
             def live_remote_control_sessions(self):
                 return []
 
-        real = (pin.is_available, pin._impl, pin.clear_wiring, pin.pinned_email)
-        pin.is_available = lambda: True
+        real = (pin._impl, pin.clear_wiring, pin.pinned_email)
         pin._impl = lambda: _Impl()
         pin.clear_wiring = lambda *a, **k: called.append("clear_wiring") or True
         pin.pinned_email = lambda _sw: None
@@ -241,7 +240,7 @@ class TestThePinTuiSurface:
                 )
                 assert app.is_running
         finally:
-            pin.is_available, pin._impl, pin.clear_wiring, pin.pinned_email = real
+            pin._impl, pin.clear_wiring, pin.pinned_email = real
 
     async def test_a_failed_pin_op_is_raised_and_a_good_one_is_a_toast(self, tmp_path):
         """Asserted on `_run_pin_op`, the seam between pin.py's verdict and the
@@ -618,9 +617,7 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
 
         So drive a snapshot through the app and assert the rebuild happened.
         """
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "is_available", lambda: False)
+        use_package(monkeypatch, None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
@@ -1070,6 +1067,51 @@ class TestCswapDrawsWhatThePackageNames:
                               {"severity": "warning"})]
             await pilot.press("t")
             assert screen._adjusting, "the package took over a key cswap binds"
+
+    async def test_the_auto_views_keys_follow_the_switches_each_redraw_shows(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        from textual.widgets._footer import FooterKey
+
+        from claude_swap.settings import set_setting
+        from claude_swap.tui.autoview import AutoScreen
+
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
+        use_package(monkeypatch, None)
+        app = self._app(tmp_path)
+        async with app.run_test(size=(200, 40)) as pilot:
+            await settle(pilot)
+            await app.push_screen(AutoScreen())
+            await settle(pilot)
+            screen = app.screen
+            summary = screen.query_one("#auto-summary", Static)
+
+            async def redraw(status):
+                app.refresh_status = status
+                await pilot.pause()
+                await pilot.pause()
+                return [k.description for k in screen.query(FooterKey)]
+
+            own = ["Go live / dry-run", "Threshold", "Strategy", "Back", "Theme"]
+            assert await redraw("one") == own
+
+            use_package(monkeypatch, proxy)
+            assert await redraw("two") == [
+                "Go live / dry-run", "Threshold", "Strategy", "Cache-aware",
+                "Desktop follows", "Connectors follow pin", "Back", "Theme",
+            ]
+            assert "cache-aware off" in summary.render().plain
+
+            bound = screen._bindings
+            await pilot.press("c")
+            assert "cache-aware on" in summary.render().plain
+            await redraw("three")
+            assert screen._bindings is bound, "an unchanged offer was rebound"
+
+            use_package(monkeypatch, None)
+            assert await redraw("four") == own
+            assert not {"c", "d", "o"} & set(screen.active_bindings)
+            assert "cache-aware" not in summary.render().plain
 
 
 def _no_package():

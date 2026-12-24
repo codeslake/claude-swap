@@ -4569,6 +4569,16 @@ PIN_TOGGLES = [
 ]
 
 
+@pytest.fixture
+def real_pin(monkeypatch):
+    """Hand cswap the installed pin package: on Windows `pin._impl` raises
+    before it looks for one, though the module imports there."""
+    from cswap_pin import proxy
+    from tests.test_tui_pin import use_package
+
+    use_package(monkeypatch, proxy)
+
+
 def _next_best_text(snap, active, settings, width=None, engine=None, state=None):
     """The "Next best" panel's rendered text, with no app and no pilot.
 
@@ -4808,6 +4818,7 @@ class TestAutoScreen:
             assert app.threshold_pct == 90.0
             assert fake._poll_inputs_override is None
 
+    @pytest.mark.usefixtures("real_pin")
     async def test_c_toggles_cache_aware_under_dynamic_and_persists_it(
         self, tmp_path, fake_engine
     ):
@@ -4856,6 +4867,7 @@ class TestAutoScreen:
             await pilot.press("c")
             assert not (tmp_path / "settings.json").exists()
 
+    @pytest.mark.usefixtures("real_pin")
     async def test_c_flips_the_files_current_value_not_the_mount_time_one(
         self, tmp_path, fake_engine
     ):
@@ -5021,60 +5033,6 @@ class TestAutoScreen:
             screen.action_cycle_strategy()
             assert screen._settings.strategy == "best"
 
-    @pytest.mark.usefixtures("quick_pilot")
-    async def test_strategy_cycle_refreshes_a_strategy_gated_footer(
-        self, tmp_path, fake_engine
-    ):
-        from textual import events
-        from textual.binding import Binding
-        from textual.widgets import Footer
-        from textual.widgets._footer import FooterKey
-
-        from claude_swap.tui.autoview import AutoScreen
-
-        class GatedScreen(AutoScreen):
-            # no shipped binding gates on strategy; this stands in for one
-            BINDINGS = [Binding("c", "probe", "Probe")]
-
-            def check_action(self, action, parameters):
-                if action == "probe":
-                    return self._settings.strategy == "dynamic"
-                return super().check_action(action, parameters)
-
-            def action_probe(self) -> None:
-                pass
-
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 24)) as pilot:
-            await app.push_screen(GatedScreen())
-            await settle(pilot)
-
-            def footer_keys() -> list[str]:
-                footer = app.screen.query_one(Footer)
-                return [k.key for k in footer.query(FooterKey)]
-
-            async def footer_shows_c(shown: bool) -> bool:
-                # The footer recomposes after the next refresh, which
-                # settle() does not wait for; poll it, bounded.
-                for _ in range(200):
-                    if ("c" in footer_keys()) is shown:
-                        return True
-                    await pilot.pause()
-                return False
-
-            assert await footer_shows_c(False), footer_keys()  # consume-first
-            # Keys posted as the driver posts them: the action is synchronous
-            # and the footer poll is the wait, so no idle waits.
-            app.post_message(events.Key("s", "s"))  # -> dynamic
-            assert await footer_shows_c(True), footer_keys()
-            assert app.screen._settings.strategy == "dynamic"
-            app.post_message(events.Key("s", "s"))  # -> best
-            assert await footer_shows_c(False), footer_keys()
-            assert app.screen._settings.strategy == "best"
-
     async def test_threshold_adjust_escape_exits_mode_not_screen(
         self, tmp_path, fake_engine
     ):
@@ -5126,6 +5084,7 @@ class TestAutoScreen:
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
 
+    @pytest.mark.usefixtures("real_pin")
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES)
     async def test_pin_toggle_flips_the_files_value_and_shows_it(
         self, tmp_path, fake_engine, key, json_key, field, text
@@ -5162,6 +5121,7 @@ class TestAutoScreen:
 
     # One key: every switch goes through one action, so the failed-save branch
     # is the same code for `o`; the `o` mapping is the flip case's press.
+    @pytest.mark.usefixtures("real_pin")
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES[:1])
     async def test_pin_toggle_reports_a_failed_save_and_keeps_the_old_state(
         self, tmp_path, fake_engine, monkeypatch, key, json_key, field, text

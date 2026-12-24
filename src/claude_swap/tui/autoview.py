@@ -396,6 +396,10 @@ class AutoScreen(Screen):
         # value the screen reverts to on exit, and the one `view_switches` is
         # asked about, not the session copy.
         self._configured_strategy: str | None = None
+        # The screen's own keys, and the (key, label, group) of each switch
+        # bound beside them.
+        self._own_bindings: BindingsMap | None = None
+        self._offered: list[tuple] = []
         # The bar the engine's last poll leaves the ACTIVE at (the primary's 99
         # under `dynamic`, not 97); dropped on a session setting change.
         self._switch_bar: float | None = None
@@ -427,7 +431,7 @@ class AutoScreen(Screen):
         # The weekly line is not session-adjustable, so this is only the same
         # sync-to-the-file correction; nothing to restore on unmount.
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
-        self._bind_switches()
+        self._own_bindings = self._bindings
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
@@ -461,19 +465,24 @@ class AutoScreen(Screen):
         return pin._ask(
             "view_switches", self.app.switcher, self._configured_strategy) or []
 
-    def _bind_switches(self) -> None:
+    def _bind_switches(self, switches: list) -> None:
         """Bind each switch's key, in the footer right after `s` (group
         "strategy") or right before Back (group "end"). A key cswap binds is
         not overwritten."""
-        taken = {*self._bindings.key_to_bindings, *self.app._bindings.key_to_bindings}
+        offered = [tuple(row[:3]) for row in switches]
+        if offered == self._offered:
+            return
+        self._offered = offered
+        own = self._own_bindings.key_to_bindings
+        taken = {*own, *self.app._bindings.key_to_bindings}
         added: dict[str, dict] = {"strategy": {}, "end": {}}
-        for key, label, group, _text, _flip in self._view_switches():
+        for key, label, group in offered:
             new = BindingsMap([Binding(key, f"toggle_switch({key!r})", label)])
             added["strategy" if group == "strategy" else "end"].update(
                 (k, v) for k, v in new.key_to_bindings.items() if k not in taken)
         # The footer follows the order of this map.
         keys: dict[str, list[Binding]] = {}
-        for key, bound in self._bindings.key_to_bindings.items():
+        for key, bound in own.items():
             if key == "escape":
                 keys.update(added["end"])
             keys[key] = bound
@@ -580,9 +589,6 @@ class AutoScreen(Screen):
         value = _STRATEGY_CYCLE[(current + 1) % len(_STRATEGY_CYCLE)]
         self._settings = replace(self._settings, strategy=value)
         self._switch_bar = None
-        # A binding may be gated on strategy; the footer reads check_action
-        # only on refresh.
-        self.refresh_bindings()
         self.app.threshold_pct = proactive_switch_bar_pct(
             value, self._settings.threshold
         )
@@ -626,7 +632,9 @@ class AutoScreen(Screen):
         text.append(f" · {self._settings.strategy}")
         if self._settings.strategy != self._configured_strategy:
             text.append(" (session)", style=palette.muted)
+        # One ask feeds the texts and the keys, so they cannot disagree.
         switches = self._view_switches()
+        self._bind_switches(switches)
         for _key, _label, group, words, _flip in switches:
             if group == "strategy":
                 text.append(f" · {words}")
