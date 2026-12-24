@@ -40,14 +40,14 @@ menubar = ["rumps>=0.4.0"]
 # carry outright -- and every caller reads None as the behaviour it had
 # before the seam existed, so no command fails or answers wrong without them.
 #
-# 0.1.439 is where the pin reports a burst of overloads to
-# `autoswitch.report_reply`. An older release raises nothing and says nothing:
-# the engine reads no trace of its own, so an overloaded account is never left.
+# 0.1.440 is where the pin has `client_ssl_context`. Below it cswap uses the
+# default TLS context, which does not trust the pin's CA, so in a pinned shell
+# the usage, profile, plan and policy-limits reads fail TLS verification.
 #
 # NO `; sys_platform != 'win32'` MARKER (proposed twice): the dev group
 # installs this so the seam test runs on Windows too, and a marker makes that
 # test decorative instead of red.
-pin = ["cswap-pin>=0.1.439"]
+pin = ["cswap-pin>=0.1.440"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"

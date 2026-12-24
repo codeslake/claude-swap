@@ -3603,6 +3603,19 @@ class TestThePinAwareContextWithoutAnAnswerFromThePin:
             oauth._default_ssl_context.cache_clear()
 
 
+def test_the_installed_pin_answers_the_context_handed_out(monkeypatch):
+    proxy = pytest.importorskip("cswap_pin.proxy")
+    from claude_swap import pin
+
+    # `_impl` refuses on Windows before it looks for the package.
+    monkeypatch.setattr(pin, "_live_impl", lambda: proxy)
+    theirs = proxy.client_ssl_context()
+
+    assert theirs.verify_mode == ssl.CERT_REQUIRED
+    assert theirs.check_hostname
+    assert oauth._pin_aware_ssl_context() is theirs
+
+
 class TestInvalidGrantTaxonomy:
     """M3: the permanent invalid_grant verdict requires an RFC 6749 §5.2
     parse — top-level error == "invalid_grant" in the JSON body. Substring
