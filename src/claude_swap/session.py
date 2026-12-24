@@ -1371,6 +1371,20 @@ class SessionManager:
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
         if pre_creds and self._has_refresh_token(pre_creds):
+            # With a session running the gate does not check the profile, so
+            # an unreadable identity is judged here, before anything is posted.
+            if (
+                not is_session_stale(session_dir)
+                and session_identity_unreadable(session_dir)
+                and not profile_is_quiescent(session_dir)
+            ):
+                with FileLock(
+                    self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT
+                ):
+                    self._resolve_expecting(account_num, identity)
+                    self._keep_profile_login(
+                        session_dir, account_num, email, org_uuid
+                    )
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
             )
@@ -1423,8 +1437,9 @@ class SessionManager:
                     f"re-add it: cswap --add-account --slot {account_num}"
                 )
             if outcome.error == "invalid_grant":
-                # The token endpoint refused the stored login, and the gate
-                # found nothing newer in the profile to post instead. Seeding
+                # The token endpoint refused the stored login, and, when no
+                # session is live, the gate found nothing newer in the
+                # profile to post instead. Seeding
                 # the profile with that login would replace whatever it holds
                 # with one claude cannot use either, so the run stops here
                 # and leaves the profile as it is.
@@ -1677,6 +1692,13 @@ class SessionManager:
                 )
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
+            except Exception as e:
+                raise SessionError(
+                    f"Account-{account_num}: the session profile holds a newer "
+                    "login than the stored one, and saving it to the slot "
+                    f"failed ({e}). The profile is left as it is. Fix that and "
+                    "run this again."
+                ) from e
             if adopted:
                 return
             if adopted is not None:
@@ -1697,23 +1719,30 @@ class SessionManager:
             )
         ):
             return
-        # Storing a new login retires the profile. `login` cannot do that for
-        # a slot added from a token.
-        remedy = f"cswap login {account_num}"
-        if not self._has_refresh_token(
-            switcher.read_account_credentials(account_num, email) or ""
-        ):
-            remedy = (
-                f"cswap add-token --slot {account_num} --email {email} "
-                "with a new token"
-            )
+        remedy = self._sign_in_remedy(
+            account_num, email,
+            switcher.read_account_credentials(account_num, email) or "",
+        )
+        sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
             f"Account-{account_num}'s session profile may hold a newer login "
             "than the stored one, and it could not be saved: "
             f"{session_dir / '.claude.json'} cannot be read, or a Claude Code "
             "session is running in the profile. It is not written over. Exit "
             "any session in it and run this again. If it stops here again, "
-            f"sign in again: {remedy}"
+            f"sign in again: {remedy}{session_details(sessions)}"
+        )
+
+    @staticmethod
+    def _sign_in_remedy(account_num: str, email: str, stored: str) -> str:
+        """The command that stores a new login for a slot holding ``stored``,
+        which retires its session profile. `login` cannot do that for a slot
+        added from a token."""
+        if SessionManager._has_refresh_token(stored):
+            return f"cswap login {account_num}"
+        return (
+            f"cswap add-token --slot {account_num} --email {email} "
+            "with a new token"
         )
 
     @staticmethod
@@ -1812,7 +1841,14 @@ class SessionManager:
                 except ValueError:
                     existing = None
                 if not isinstance(existing, dict):
-                    atomic_write_bytes(kept, raw)
+                    try:
+                        atomic_write_bytes(kept, raw)
+                    except OSError as e:
+                        raise SessionError(
+                            f"{config_path} is not a JSON object, and it could "
+                            f"not be copied to keep it: {e}. Fix its "
+                            "permissions, or move it away, then retry."
+                        ) from e
                     self._logger.warning(keeping)
                     existing = {}
 
@@ -1873,6 +1909,10 @@ class SessionManager:
             # copy over a busy mount. A squatting directory survives instead,
             # warned about by name every launch.
             if child.name == MCP_DISPLACED_STASH and not child.is_symlink():
+                continue
+            # A broken `.claude.json` that `_bootstrap` kept: the only copy
+            # of the profile's projects and settings.
+            if child.name.startswith(".claude.json.unreadable"):
                 continue
             # `sessions/` IS THE LIVENESS LEDGER, and `scan_sessions` reads
             # nothing else. Taking it makes `profile_is_quiescent` answer

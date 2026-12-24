@@ -25815,6 +25815,54 @@ class TestConsumeGate:
         assert result.credentials is None
         assert result.error == "live-store-unreadable"
 
+    @pytest.mark.parametrize("owner", ["signed-out", "ids", "another-backup"])
+    def test_an_unreadable_live_identity_holds_back_only_where_it_decides(
+        self, temp_home: Path, sample_sequence_data: dict, owner: str,
+    ):
+        """An empty live store, the login's own ids and a stored copy of it
+        each settle whose it is without ``.claude.json``."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        (temp_home / ".claude.json").write_text("not json")
+        login = {"accessToken": "sk-live", "refreshToken": "rt-live",
+                 "expiresAt": 9999999999000}
+        if owner == "ids":
+            login["accountUuid"] = "uuid-2"
+        live = json.dumps({"claudeAiOauth": login})
+        if owner == "another-backup":
+            s._write_account_credentials("2", "account2@example.com", live)
+        if owner != "signed-out":
+            get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+            get_credentials_path().write_text(live)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert result.error is None
+
+    def test_a_live_key_of_another_shape_holds_nothing_back(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Only a JSON object cut short is a write under way. A key without the
+        usual prefix is a whole credential, and holds no refresh token."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+        get_credentials_path().write_text("gateway-key-0001")
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert result.error is None
+
     def test_gate_survives_a_roster_read_that_raises_after_the_lock_releases(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -29904,6 +29952,37 @@ class TestActiveSlotStrikeParity:
             assert "email=unknown" in lines[0]
         else:
             assert lines == [], f"expected no line in the steady state, got {lines}"
+
+    @pytest.mark.parametrize("degraded", [True, False])
+    def test_an_expired_login_held_off_the_fetch_is_logged_only_when_degraded(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, degraded: bool,
+    ):
+        """A pass that does not fetch the active slot reports its expired
+        login. It was ignored only if the read was degraded, and then one line
+        says so, however many passes see it."""
+        import logging
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live, backup = (json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{n}", "refreshToken": f"rt-{n}",
+            "expiresAt": 1000}}) for n in ("live", "backup"))
+        s._write_account_credentials("2", "b@example.com", backup)
+        s._record_active_verdict(ActiveCredentials(live, False, degraded))
+        info = [(2, "b@example.com", "", "", True, live, "")]
+
+        with patch.object(s, "current_account_number", return_value="2"), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._collect_usage_entries(info, fetch=set())
+            s._collect_usage_entries(info, fetch=set())
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "ignored: degraded read" in r.getMessage()
+        ]
+        assert len(lines) == (1 if degraded else 0), lines
 
     def test_active_strike_healed_by_absent_backup_not_unreadable(
         self, temp_home: Path, mock_claude_config: Path,
