@@ -12849,10 +12849,6 @@ class _ParsingPin:
         return 7
 
 
-class _Panic(BaseException):
-    """What a broken Rust binding raises at import: not an Exception."""
-
-
 def _give_pin(monkeypatch, package):
     """Make `_impl` answer `package`, or raise it."""
     from claude_swap import pin
