@@ -42,12 +42,15 @@ def _fast_default_lock_timeout(monkeypatch):
     import time
     import types
 
-    from claude_swap import claude_locks
+    from claude_swap import claude_locks, pin
 
     monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.05)
     monkeypatch.setattr(claude_locks, "time", types.SimpleNamespace(
         monotonic=time.monotonic, time=time.time,
         sleep=lambda s: time.sleep(s / 10)))
+    # The pauses between a dead port's connects, likewise: every dead-wiring
+    # case would pay them. A case about the pauses sets its own.
+    monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
 
 
 class _Panic(BaseException):
@@ -57,8 +60,8 @@ class _Panic(BaseException):
 def _pinwiring():
     """The module the wiring helpers actually live in: `claude_swap.pin`.
 
-    The detectors -- `_certdir`, `_port_of_config`,
-    `_port_answers`, `_dead_wired_configs` --
+    The detectors -- `_certdir`, `_wiring`,
+    `_dead_ports`, `_undo_dead` --
     decide WHETHER `clear_wiring` runs, and
     `clear_wiring` is in cswap precisely because
     the case it exists for is the package being
@@ -80,7 +83,7 @@ def _cfg(tmp_path, name, port=None, *, marker=True):
     """A `.claude.json` under its own dir: wired to `port`, or unwired.
 
     Module-level because three classes had near-identical copies and the ONE
-    detail that must not drift is the marker list — `_wire_mark_of` returns
+    detail that must not drift is the marker list: the reader answers
     None for an empty list by design, so `"_cswapPinWiredKeys": []` is not a
     wired config at all. A fixture that wrote `[]` while its docstring claimed
     "carries the marker" made every test built on it assert about a config the
@@ -578,28 +581,24 @@ class TestLaunchIsNeverBlocked:
     def test_an_undo_that_panics_does_not_stop_the_launch(
         self, tmp_path, monkeypatch
     ):
-        """A too old package still reads its own daemon record for the undo."""
         import types
 
         import claude_swap.paths as paths
         from claude_swap import pin
 
-        def read_daemon_state(certdir):
-            asked.append(certdir)
+        def write(path, data):
+            asked.append(path)
             raise _Panic("boom")
 
         asked = []
         cfg = TestTheWiringCanAlwaysBeRemoved()._wired(tmp_path)
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace(
-            read_daemon_state=read_daemon_state))
-        switcher = types.SimpleNamespace(backup_dir=tmp_path)
-        (tmp_path / "pin-proxy").mkdir()
-        (tmp_path / "pin-proxy" / "proxy.json").write_text("{}")
+        monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace())
+        switcher = types.SimpleNamespace(backup_dir=tmp_path, _write_json=write)
         env = {"A": "1"}
         assert pin.wire_launch_env(switcher, env) is env
-        assert asked, "the package's reader was never asked"
+        assert asked == [cfg], "the undo never ran"
 
     @pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
     @pytest.mark.parametrize("where", ["_impl", "launch_env", "the undo"])
@@ -615,7 +614,7 @@ class TestLaunchIsNeverBlocked:
 
         if where == "the undo":
             monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace())
-            monkeypatch.setattr(pin, "_dead_wired_configs", _stop)
+            monkeypatch.setattr(pin, "_undo_dead", _stop)
         else:
             monkeypatch.setattr(pin, "_impl", _stop if where == "_impl" else (
                 lambda: types.SimpleNamespace(launch_env=_stop)))
@@ -644,10 +643,11 @@ class TestLaunchIsNeverBlocked:
 
         sw = types.SimpleNamespace(backup_dir=tmp_path)
 
-        # Idle: nothing wired, nothing recorded -> no heal at all. This runs on
-        # EVERY launch, and the status line already calls heal on a timer.
+        # Idle: nothing wired, nothing recorded -> no repair at all. This runs
+        # on EVERY launch.
         healed = []
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: healed.append(1) or (False, ""))
+        monkeypatch.setattr(pin, "_ask", lambda name, *a, **k: healed.append(name))
+        monkeypatch.setattr(pin, "_undo_dead", lambda *a: healed.append("undo"))
         monkeypatch.setattr(pin, "_wiring_present", lambda s: False)
         monkeypatch.setattr(pin, "_pinned_email_now", lambda s: None)
         assert pin.run(sw, None, ensure=True) == 0
@@ -656,26 +656,17 @@ class TestLaunchIsNeverBlocked:
         # Wired: it must actually repair, or the assertion above is satisfied
         # by an ensure that never heals anything.
         monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: healed.append(1) or (True, "Restored"))
         assert pin.run(sw, None, ensure=True) == 0
-        assert healed == [1], "a wired config was not healed"
+        assert healed == ["heal_pin", "undo"], "a wired config was not healed"
 
     def test_ensure_re_reads_rather_than_trusting_heal(self, tmp_path, monkeypatch):
         """CASE D, one level in: the CALLER must not trust the return value.
 
-        The host-a outage's fourth disaster path was an old cswap that
-        REJECTED `--heal` — exit 2, the call made, the rejection unread, and
-        the machine stranded for days. `pin-ensure` answers it by RE-READING
-        the config afterwards instead of believing the command.
-
-        The same shape exists inside the package, because `heal` is allowed
-        to be wrong: it calls into `cswap_pin`, a PEER on its own release
-        schedule, and this module's standing rule is that a verdict comes
-        from the state and not from a call. A heal that returns
+        The package is a peer on its own release schedule, and a verdict comes
+        from the state and not from a call. A `heal_pin` that returns
         (True, "Restored") while the wiring still names a dead port must not
         end the launch hook's work.
         """
-        import socket
         import types
 
         from claude_swap import pin
@@ -695,10 +686,11 @@ class TestLaunchIsNeverBlocked:
         )
         # A LYING heal: reports success, changes nothing. Exactly what an old
         # cswap's rejected --heal looks like from the caller's side.
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: (True, "Restored the cloud pin"))
+        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace(
+            heal_pin=lambda s, **_k: (True, "Restored the cloud pin")))
 
         assert pin.run(sw, None, ensure=True) == 0
-        assert not bool(pin._dead_wired_configs(sw)), (
+        assert not pin._wiring_present(sw), (
             "ensure believed a heal that changed nothing — the config still "
             "names a dead port and every session started after this launch "
             "inherits it, which is disaster path D"
@@ -709,7 +701,7 @@ class TestLaunchIsNeverBlocked:
     ):
         """A FAILED UNWIRE MUST NOT READ AS A REMOVED WIRING.
 
-        `_clear_wiring_locked` writes through `switcher._write_json`, and that
+        `clear_wiring` writes through `switcher._write_json`, and that
         write is the whole operation: the proxy vars are still in the file
         until it lands. Every existing test hands it a stub that writes
         successfully, so the failure path — a read-only home, a full disk, a
@@ -742,7 +734,7 @@ class TestLaunchIsNeverBlocked:
                 paths, "get_default_global_config_path", lambda: cfg
             )
             sw = types.SimpleNamespace(backup_dir=tmp_path, _write_json=writer)
-            ok = pin.clear_wiring(sw)
+            ok = pin.clear_wiring(sw) == {}
             still = json.loads(cfg.read_text(encoding="utf-8"))
             return ok, "HTTPS_PROXY" in (still.get("env") or {})
 
@@ -797,39 +789,30 @@ class TestLaunchIsNeverBlocked:
 
         seen = {}
 
-        def _spy(switcher, timeout=None, only=None):
+        def _spy(switcher, timeout=None, *, only=None, before=None):
             seen["timeout"] = timeout
-            seen["only"] = only
+            seen["only"] = list(only)
             # Behave like a lock we cannot take: burn the budget we were
-            # given, then report nothing removed.
+            # given, then report everything left.
             time.sleep(min(timeout or pin_locks.DEFAULT_TIMEOUT_S, 1.5))
-            return False
+            return only
 
         from claude_swap import claude_locks as pin_locks
 
-        # THE PROBE IS THE OTHER HALF OF THE SAME BUDGET, and it was the half
-        # that shipped unbudgeted: `wire_launch_env` passes `_LAUNCH_PROBE_S`
-        # and this site passed nothing, so the probe fell back to its 2.0s
-        # default on the very path that exists to never block. Wrapped, not
-        # replaced — the elapsed assertion below has to keep measuring the
-        # real connect.
-        # ON `_dead_wired_configs`, which is what this site now asks. It is
-        # the question this site asks, and the same probe, so the budget
-        # under test is unchanged. The list is the
-        # staleness verdict: it is empty when
-        # there is nothing to clear, so one spy
-        # on this name sees the probe budget
-        # that this site passes.
-        real_dead = pin._dead_wired_configs
+        # THE PROBE IS THE OTHER HALF OF THE SAME BUDGET: a site that passes
+        # none falls back to 2.0s on the path that exists to never block.
+        # Wrapped, not replaced: the elapsed assertion below has to keep
+        # measuring the real connect.
+        real_dead = pin._dead_ports
 
-        def _dead_spy(switcher, connect_timeout=2.0):
+        def _dead_spy(ports, connect_timeout):
             seen["probe"] = connect_timeout
-            return real_dead(switcher, connect_timeout=connect_timeout)
+            return real_dead(ports, connect_timeout)
 
-        monkeypatch.setattr(pin, "_dead_wired_configs", _dead_spy)
+        monkeypatch.setattr(pin, "_dead_ports", _dead_spy)
         monkeypatch.setattr(pin, "clear_wiring", _spy)
         monkeypatch.setattr(pin, "_LAUNCH_LOCK_BUDGET_S", 0.05)
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: (True, "Restored"))
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
 
         sw = types.SimpleNamespace(
             backup_dir=tmp_path,
@@ -869,13 +852,11 @@ class TestLaunchIsNeverBlocked:
     ):
         """No socket on the `--ensure` path may carry the 2.0s default.
 
-        The sibling test above stubs `heal`, so it sees only the probe `run`
-        makes after it: the one INSIDE `heal` (with no package, one per wired
-        config) is out of its sight. Counting `settimeout` instead of wall
-        clock is what shows both: a refusing port and a black-holing one arm
-        the same budgets and only the second pays them, so a Linux runner
-        cannot tell them apart by elapsed time. Windows already proved the
-        difference is real.
+        The sibling test above spies on the dead check alone. Counting
+        `settimeout` instead of wall clock sees every socket the path opens: a
+        refusing port and a black-holing one arm the same budgets and only the
+        second pays them, so a Linux runner cannot tell them apart by elapsed
+        time.
 
         `heal` keeps its 2.0s default for the hand-run `--heal`; the launch
         path passes its own budget, the way `wire_launch_env` always has.
@@ -890,10 +871,10 @@ class TestLaunchIsNeverBlocked:
 
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        # No package: `heal` cannot restart, so it takes the branch that
-        # probes and then unwires — the longest path a launch can walk.
+        # No package: the path probes and then unwires, the longest a launch
+        # can walk.
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
-        monkeypatch.setattr(pin, "clear_wiring", lambda s, timeout=None: False)
+        monkeypatch.setattr(pin, "clear_wiring", lambda s, timeout=None, **_k: {})
 
         armed = []
         real = socket.socket.settimeout
@@ -926,16 +907,17 @@ class TestLaunchIsNeverBlocked:
         sw = types.SimpleNamespace(backup_dir=tmp_path)
         monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
 
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: (True, "Restored the cloud pin"))
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setattr(pin, "_undo_dead", lambda *a: {})
         pin.run(sw, None, ensure=True)
         assert capsys.readouterr().out == "", "a launch hook printed"
 
-        def _boom(_s, **_k):
-            raise RuntimeError("heal exploded")
+        def _boom(*_a):
+            raise RuntimeError("the undo exploded")
 
-        monkeypatch.setattr(pin, "heal", _boom)
+        monkeypatch.setattr(pin, "_undo_dead", _boom)
         assert pin.run(sw, None, ensure=True) == 0, (
-            "a raising heal made --ensure exit nonzero; an rc hook "
+            "a raising undo made --ensure exit nonzero; an rc hook "
             "propagating that fails the launch it was protecting"
         )
 
@@ -943,18 +925,18 @@ class TestLaunchIsNeverBlocked:
     def test_ensure_swallows_a_panic_and_lets_an_interrupt_pass(
         self, tmp_path, monkeypatch, capsys, raised
     ):
-        """The dead check `run` makes after `heal`: a Rust panic is no
-        `Exception`, and unswallowed it fails the launch."""
+        """The dead check `run` makes after asking the package: a Rust panic
+        is no `Exception`, and unswallowed it fails the launch."""
         import types
 
         from claude_swap import pin
 
-        def _dead(_s, **_k):
+        def _dead(*_a):
             raise raised()
 
         monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: (False, ""))
-        monkeypatch.setattr(pin, "_dead_wired_configs", _dead)
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setattr(pin, "_undo_dead", _dead)
         sw = types.SimpleNamespace(backup_dir=tmp_path)
 
         if raised is _Panic:
@@ -1086,7 +1068,7 @@ class TestTheWiringCanAlwaysBeRemoved:
 
         cfg = self._wired(tmp_path)
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        assert clear_wiring(ClaudeAccountSwitcher()) is True
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
         env = json.loads(cfg.read_text())["env"]
         assert "CSWAP_PIN_PORT" not in env
         assert env["UNRELATED"] == "keep me"
@@ -1123,7 +1105,7 @@ class TestTheWiringCanAlwaysBeRemoved:
         link.symlink_to(real)
         monkeypatch.setattr(paths, "get_global_config_path", lambda: link)
 
-        assert clear_wiring(ClaudeAccountSwitcher()) is True
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
 
         assert link.is_symlink(), (
             "the clear replaced the symlink with a regular file — the next "
@@ -1148,7 +1130,7 @@ class TestTheWiringCanAlwaysBeRemoved:
 
         It is the same load-bearing property as `test_clear_wiring_works_
         without_the_extra` — an uninstalled pin must not strand a wiring — and
-        it would fail silently the same way: `clear_wiring` returns False, the
+        it would fail silently the same way: `clear_wiring` finds nothing, the
         proxy vars stay, and every launch dials a dead port.
         """
         import claude_swap.paths as paths
@@ -1171,10 +1153,7 @@ class TestTheWiringCanAlwaysBeRemoved:
             "_cswapPinWiredKeysSaved": {"HTTPS_PROXY": "http://127.0.0.1:9901"},
         }))
 
-        assert clear_wiring(ClaudeAccountSwitcher()) is True, (
-            "the host could not see a wiring the current pin wrote — an "
-            "uninstalled pin would strand it"
-        )
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
         env = json.loads(cfg.read_text())["env"]
         assert "CSWAP_PIN_PORT" not in env
         assert env["UNRELATED"] == "keep me"
@@ -1189,18 +1168,12 @@ class TestTheWiringCanAlwaysBeRemoved:
     ):
         """The config is CLEAN; only the bookkeeping is stuck.
 
-        `_clear_wiring_locked` returns `_clear_ledger(path)` AFTER the config
-        write succeeded. So an unwritable `pin-wiring/` (root-owned parent,
-        read-only mount, full disk) makes it report False over a config that
-        no longer carries the wiring at all — and `_wire_mark_of` then keeps
-        finding the stale sidecar marker, so `_wiring_present` stays True and
-        every re-run answers "could not be removed, re-run once it frees up".
-        Advice that can never come true, over a user who is not stranded.
-
-        `_clear_ledger`'s docstring argues this return prevents a phantom
-        SUCCESS. It does; it substitutes a permanent phantom FAILURE, which is
-        the same defect with the sign flipped. The message has to separate
-        "your launches still dial a dead port" from "our receipt is stale".
+        The receipt is emptied AFTER the config write. With `pin-wiring/`
+        unwritable (root-owned parent, read-only mount, full disk) the stale
+        receipt keeps reading as wired, and a failure verdict would answer
+        "re-run once it frees up" forever over a user who is not stranded. The
+        message has to separate "your launches still dial a dead port" from
+        "our receipt is stale".
         """
         import claude_swap.paths as paths
         from claude_swap.pin import _ledger_path, clear_wiring
@@ -1269,22 +1242,10 @@ class TestTheWiringCanAlwaysBeRemoved:
     def test_heal_judges_the_env_block_too_not_only_the_marker(
         self, tmp_path, monkeypatch
     ):
-        """`heal` and `clear_pin` both
-        ask `env_keys_survive`, which
-        reads the env block. A survivor
-        test on the MARKER
-        (`_wire_mark_of`) would see a
-        survivor after a clear that
-        rewrote the config but could not
-        rewrite the sidecar, and answer
-        "could not be removed" over a
-        machine whose launches are
-        already fine.
-
-        It self-corrects on the NEXT invocation (`_port_of_config` then reads
-        no port and the leftover-receipt sentence takes over), so the cost is
-        one wrong verdict. One wrong verdict in the machine-readable channel
-        is what this file keeps paying for.
+        """`heal` reads what the undo says is left, and that comes from the env
+        block. A survivor test on the receipt would see one after a clear that
+        rewrote the config but could not rewrite the receipt, and answer
+        "could not be removed" over a machine whose launches are already fine.
         """
         import claude_swap.paths as paths
         from claude_swap import pin
@@ -1327,65 +1288,17 @@ class TestTheWiringCanAlwaysBeRemoved:
         )
         assert changed is True, (changed, message)
 
-    def test_no_sidecar_is_not_the_same_answer_as_a_cleared_one(
-        self, tmp_path, monkeypatch
-    ):
-        """ABSENT and EMPTIED are different receipts and must stay different.
-
-        `--clear` writes `{_cswapPinWiredKeys: []}`, and that says "the
-        sidecar was cleared" — which suppresses a marker the clear itself
-        emptied. A sidecar that was never written says nothing at all, so a
-        config marker still has to be found and removed.
-
-        Asserted through `_saved_of`, because that is where the two answers
-        actually diverge. Measured on every sidecar/config pair: with a usable
-        config marker both receipts agree, and a test written that way passes
-        even with absence and a clear treated identically.
-        The difference shows only in what gets RESTORED: a receipt's `Saved`
-        values are returned, and absence carries nothing.
-        """
-        import claude_swap.paths as paths
-        from claude_swap.pin import _WIRE_MARK, _ledger_path, _saved_of
-
-        cfg = tmp_path / ".claude.json"
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        raw = {"env": {"HTTPS_PROXY": f"http://127.0.0.1:{_dead_port()}"}}
-
-        side = _ledger_path(cfg)
-        side.parent.mkdir(parents=True, exist_ok=True)
-        side.unlink(missing_ok=True)
-        assert _saved_of(raw, cfg) == {}, (
-            "a sidecar that was never written produced displaced values — "
-            "absence was read as a receipt when it is the lack of one, and a "
-            "clear would restore a hop this machine never had"
-        )
-
-        # The one shape that IS a receipt, same config underneath.
-        side.write_text(json.dumps({
-            _WIRE_MARK: [], f"{_WIRE_MARK}Saved": {"HTTPS_PROXY": "http://127.0.0.1:9901"},
-        }))
-        assert _saved_of(raw, cfg) == {"HTTPS_PROXY": "http://127.0.0.1:9901"}
-
     def test_an_emptied_sidecar_does_not_blind_us_to_an_older_pins_wiring(
         self, tmp_path, monkeypatch
     ):
         """A clear must not make the OTHER receipt location unreadable.
 
-        An older `cswap-pin` writes the
-        receipt into the config key, and
-        `_wire_mark_of` keeps reading it
-        there. `--clear` writes an EMPTY
-        sidecar. Read as the final
-        answer, that sidecar would hide
-        a wiring the older package
-        writes afterwards from every
-        recovery path:
-        `_wiring_present`,
-        `_dead_wired_configs`,
-        `clear_wiring` and `heal` would
-        all report nothing while
-        `.claude.json` names a proxy
-        port.
+        An older `cswap-pin` writes the receipt into the config key, and the
+        reader keeps reading it there. `--clear` writes an EMPTY sidecar. Read
+        as the final answer, that sidecar would hide a wiring the older package
+        writes afterwards from every recovery path: `_wiring_present`,
+        `clear_wiring` and `heal` would all report nothing while
+        `.claude.json` names a proxy port.
 
         The rule: an empty sidecar answers for the SIDECAR, not for the
         config. Only when neither location has a marker is the answer "not
@@ -1415,11 +1328,7 @@ class TestTheWiringCanAlwaysBeRemoved:
             "_cswapPinWiredKeysSaved": {"HTTPS_PROXY": "http://127.0.0.1:9901"},
         }))
 
-        assert clear_wiring(ClaudeAccountSwitcher()) is True, (
-            "an emptied sidecar hid a wiring the config plainly carries — "
-            "every recovery path reports healthy while sessions dial a dead "
-            "port"
-        )
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
         env = json.loads(cfg.read_text())["env"]
         assert "CSWAP_PIN_PORT" not in env
         assert env["UNRELATED"] == "keep me"
@@ -1432,10 +1341,10 @@ class TestTheWiringCanAlwaysBeRemoved:
 
         Same shape as the test above — emptied sidecar, older cswap-pin wires
         into the config only — but asking what gets RESTORED rather than
-        whether the wiring is found. `_wire_mark_of` falls through to the
-        config here; `_saved_of` has to fall through with it. Reading the
-        marker from one receipt and the values from the other restores one
-        wiring's values over another wiring's keys, which is worse than
+        whether the wiring is found. The keys come from the config here, so
+        the displaced values must too. Reading the marker from one receipt and
+        the values from the other restores one wiring's values over another
+        wiring's keys, which is worse than
         restoring nothing: it writes a proxy address that was never there.
 
         The sidecar deliberately carries a DIFFERENT saved value, so a
@@ -1467,7 +1376,7 @@ class TestTheWiringCanAlwaysBeRemoved:
             "_cswapPinWiredKeysSaved": {"HTTPS_PROXY": "http://127.0.0.1:9901"},
         }))
 
-        assert clear_wiring(ClaudeAccountSwitcher()) is True
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
         env = json.loads(cfg.read_text())["env"]
         assert env["HTTPS_PROXY"] == "http://127.0.0.1:9901", (
             "the sidecar's saved value was restored over the config's keys — "
@@ -1482,8 +1391,9 @@ class TestTheWiringCanAlwaysBeRemoved:
         cfg = tmp_path / ".claude.json"
         cfg.write_text(json.dumps({"env": {"UNRELATED": "keep me"}}))
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        assert clear_wiring(ClaudeAccountSwitcher()) is False
-        assert json.loads(cfg.read_text())["env"] == {"UNRELATED": "keep me"}
+        before = cfg.read_bytes()
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
+        assert cfg.read_bytes() == before
 
     def test_clear_also_reaches_the_default_profile_from_inside_a_session(
         self, tmp_path, monkeypatch
@@ -1502,7 +1412,7 @@ class TestTheWiringCanAlwaysBeRemoved:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: session)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: default)
 
-        assert clear_wiring(ClaudeAccountSwitcher()) is True
+        assert clear_wiring(ClaudeAccountSwitcher()) == {}
         for cfg in (session, default):
             assert "_cswapPinWiredKeys" not in json.loads(cfg.read_text()), (
                 f"{cfg.parent.name} left wired — its sessions still dial a dead port"
@@ -1554,9 +1464,8 @@ class TestTheWiringCanAlwaysBeRemoved:
                 f"{cfg.name} under {cfg.parent.name} was never attempted with "
                 "the budget spent — a slow first path silently leaves the "
                 f"second config wired. attempted={attempted}")
-        assert changed is True, (
-            "both configs were wired and free, and the clear reported nothing "
-            "removed")
+        assert changed == {}, (
+            "both configs were wired and free, and the clear left something")
         for cfg in (session, default):
             assert "_cswapPinWiredKeys" not in json.loads(cfg.read_text()), (
                 f"{cfg} still carries the wiring after a clear that says it "
@@ -1647,9 +1556,9 @@ class TestTheWiringCanAlwaysBeRemoved:
             "the free default profile was starved by the contended session "
             "lock — its lock was never even attempted"
         )
-        assert changed is True, (
+        assert list(changed) == [session], (
             "the free default profile was starved by the contended session "
-            "lock — clear_wiring reported nothing removed"
+            "lock"
         )
         assert "_cswapPinWiredKeys" not in json.loads(default.read_text()), (
             "the uncontended config was never attempted"
@@ -1725,7 +1634,8 @@ class TestTheWiringCanAlwaysBeRemoved:
             session_lock.rmdir()
             default_lock.rmdir()
 
-        assert not changed, "fixture invalid: nothing should have been removed"
+        assert list(changed) == [session, default], (
+            "fixture invalid: nothing should have been removed")
         assert len(shares) == 2, "fixture invalid: both configs must be attempted"
         # Fair share: half the total, at most. 0.75 sits between that (0.2s
         # here, less by the microseconds already spent) and the doubled
@@ -1800,7 +1710,7 @@ class TestTheWiringCanAlwaysBeRemoved:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         old = os.umask(0o022)
         try:
-            assert clear_wiring(ClaudeAccountSwitcher()) is True
+            assert clear_wiring(ClaudeAccountSwitcher()) == {}
         finally:
             os.umask(old)
         assert not _stat.S_IMODE(cfg.stat().st_mode) & 0o077
@@ -2319,9 +2229,9 @@ class TestSafeRedaction:
 class TestTheTwoWiringPredicatesAgree:
     """"Is it wired" is asked in two places, and they must not disagree.
 
-    ``_wiring_present`` gates the launch path and the TUI row;
-    ``_clear_wiring_locked`` decides whether there is anything to remove. One
-    accepted any truthy marker, the other required a non-empty list — so a
+    ``_wiring_present`` gates the launch path and the TUI row; the undo
+    decides whether there is anything to remove. One accepted any truthy
+    marker, the other required a non-empty list, so a
     malformed marker satisfied the first and not the second, and `--clear`
     reported "could not remove the wiring, re-run once it frees up" forever:
     nothing contended, nothing converging.
@@ -2339,7 +2249,8 @@ class TestTheTwoWiringPredicatesAgree:
         return cfg
 
     @pytest.mark.parametrize(
-        "mark", ["NOT-A-LIST", [], {}, 7], ids=["str", "empty", "dict", "int"]
+        "mark", ["NOT-A-LIST", [], {}, 7, [{"a": 1}, 7]],
+        ids=["str", "empty", "dict", "int", "no-names"]
     )
     def test_a_malformed_marker_is_not_wired_to_either(
         self, tmp_path, monkeypatch, mark
@@ -2348,13 +2259,15 @@ class TestTheTwoWiringPredicatesAgree:
 
         from claude_swap import pin
 
-        self._cfg(tmp_path, monkeypatch, mark)
+        cfg = self._cfg(tmp_path, monkeypatch, mark)
+        before = cfg.read_bytes()
         sw = types.SimpleNamespace(backup_dir=tmp_path)
         assert pin._wiring_present(sw) is False, (
             f"{mark!r} reads as wired, but clear_wiring cannot remove it — "
             "the clear never converges"
         )
-        assert pin.clear_wiring(sw) is False
+        assert pin.clear_wiring(sw) == {}
+        assert cfg.read_bytes() == before
 
     def test_a_real_marker_is_wired_to_both(self, tmp_path, monkeypatch):
         import types
@@ -2363,7 +2276,7 @@ class TestTheTwoWiringPredicatesAgree:
 
         self._cfg(tmp_path, monkeypatch, ["HTTPS_PROXY"])
         # _write_json is what the REAL switcher writes through; a stub
-        # without it makes clear_wiring return False for a reason that has
+        # without it makes clear_wiring leave the wiring for a reason that has
         # nothing to do with the marker (the loop swallows the AttributeError).
         sw = types.SimpleNamespace(
             backup_dir=tmp_path,
@@ -2372,7 +2285,7 @@ class TestTheTwoWiringPredicatesAgree:
             ),
         )
         assert pin._wiring_present(sw) is True
-        assert pin.clear_wiring(sw) is True
+        assert pin.clear_wiring(sw) == {}
         assert pin._wiring_present(sw) is False, "the clear did not converge"
 
 
@@ -2576,7 +2489,7 @@ class TestPurgeDoesNotStrandTheWiring:
     ):
         """SIDECAR-ERA WIRING, where the receipt keys are not in the config.
 
-        `_wire_mark_of` reads the receipt from the config OR the sidecar, so a
+        The reader takes the receipt from the config OR the sidecar, so a
         wiring the CURRENT pin wrote — receipt in
         `<backup>/pin-wiring/<sha>.json`, nothing but env vars in the config —
         counts as wired. When the unwire then fails, advice to
@@ -2979,11 +2892,12 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
-                patch.object(pin_mod, "clear_wiring", return_value=False):
+                patch.object(pin_mod, "clear_wiring",
+                             return_value={"cfg": ["HTTPS_PROXY"]}):
             ok, msg = pin_mod.clear_pin(s)
 
         assert pin_mod._pinned_email_now(s) is not None, (
-            "DEFECT: clear_wiring returned False having removed nothing, but "
+            "DEFECT: clear_wiring left the wiring, having removed nothing, but "
             "the record was dropped anyway"
         )
         assert not ok
@@ -3219,8 +3133,8 @@ class TestAClearThatCouldNotUnspliceSaysSo:
             "_cswapPinWiredKeys": ["HTTPS_PROXY"],
             "oauthAccount": {"emailAddress": pinned,
                              "accountUuid": "uuid-3"}}))
-        # THE SIDECAR is what `wired_config_paths` reads after the config's
-        # own marker is popped, so the stale branch needs it to survive.
+        # THE SIDECAR is what still reads as wired after the config's own
+        # marker is popped, so the stale branch needs it to survive.
         led = pin_mod._ledger_path(cfg)
         led.parent.mkdir(parents=True, exist_ok=True)
         led.write_text(json.dumps({"_cswapPinWiredKeys": ["HTTPS_PROXY"]}))
@@ -3230,7 +3144,7 @@ class TestAClearThatCouldNotUnspliceSaysSo:
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
-                patch.object(pin_mod, "_clear_ledger", lambda _p: False):
+                patch.object(pin_mod, "_empty_ledger", lambda _s, _p: None):
             ok, msg = pin_mod.clear_pin(s)
 
         after = (json.loads(cfg.read_text()).get("oauthAccount") or {})
@@ -4122,7 +4036,7 @@ class TestAnActionReportedDoneMustReReadWhatItChanged:
             "def _impl_factory(): return _I()\n"
         )
         # Make clear_wiring a no-op so the wiring survives, as a held lock does.
-        impl += "pin.clear_wiring = lambda *a, **k: False\n"
+        impl += "pin.clear_wiring = lambda *a, **k: {'cfg': ['HTTPS_PROXY']}\n"
         r, cfg, _ = self._cli(tmp_path, impl)
         assert "Unpinned" not in r.stdout, r.stdout
         assert "Could not remove" in r.stdout, r.stdout + r.stderr[-300:]
@@ -4223,9 +4137,10 @@ class TestTheVerdictIsSharedNotDuplicated:
                 (s.backup_dir / "settings.json").write_text("{}")
 
         monkeypatch.setattr(pin, "_impl", lambda: _I())
-        # The lock is contended, so clear_wiring skips the path and returns
-        # False — indistinguishable from "nothing to remove" by its return.
-        monkeypatch.setattr(pin, "clear_wiring", lambda *a, **k: False)
+        # The lock is contended, so clear_wiring skips the path and answers
+        # that the key is left.
+        monkeypatch.setattr(
+            pin, "clear_wiring", lambda *a, **k: {cfg: ["HTTPS_PROXY"]})
         ok, msg = pin.clear_pin(sw)
         assert not ok, msg
         assert "wiring" in msg, msg
@@ -4437,9 +4352,9 @@ class TestHealADeadPin:
             )
         )
         # _write_json is what the REAL switcher writes the config through; a
-        # stub without it makes _clear_wiring_locked raise AttributeError,
-        # which clear_wiring swallows into a bare False — so the unwire never
-        # happens and the test reads it as "nothing was wired".
+        # stub without it makes the write raise AttributeError, which
+        # clear_wiring logs and skips, so the unwire never happens and the
+        # test reads it as a wiring that cannot be removed.
         return (
             types.SimpleNamespace(
                 backup_dir=backup,
@@ -4474,18 +4389,17 @@ class TestHealADeadPin:
         self, tmp_path, monkeypatch
     ):
         """The verdict must come from the unwire's own result, not from having
-        reached the call. A contended `.claude.json` lock makes clear_wiring
-        return False with the wiring INTACT — reporting "sessions fall back"
-        there tells the user the outage is over while every session is still
-        dialling the dead port, which is the failure this whole path exists to
-        end. (This is the mutation the file-content assertions do not catch:
-        `clear_wiring(...) or True` leaves them all green.)"""
+        reached the call. A contended `.claude.json` lock leaves the wiring
+        INTACT: reporting "sessions fall back" there tells the user the outage
+        is over while every session is still dialling the dead port, which is
+        the failure this whole path exists to end."""
         from claude_swap import pin
 
         sw, cfg = self._sw(tmp_path)
         self._paths(monkeypatch, cfg)
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
-        monkeypatch.setattr(pin, "clear_wiring", lambda *a, **k: False)
+        monkeypatch.setattr(
+            pin, "clear_wiring", lambda *a, **k: {cfg: ["HTTPS_PROXY"]})
         changed, msg = pin.heal(sw)
         assert not changed, msg
         assert "fall back" not in msg, msg
@@ -4730,13 +4644,10 @@ class TestHealADeadPin:
     def test_heal_does_not_claim_success_over_a_PARTIAL_unwire(
         self, tmp_path, monkeypatch
     ):
-        """`clear_wiring` returns True when ANY of the two configs changed —
-        `heal` trusted that bool instead of re-reading, so with the session
-        config's lock held (contended) and the default config free, the
-        default cleared, `clear_wiring` returned True for that one change,
-        and `heal` reported success while the SESSION config still named a
-        dead port. `clear_pin` gets this right by re-reading
-        `_wiring_present`; `heal` must do the same.
+        """One of two configs clearing is not success: with the session
+        config's lock held and the default config free, the default clears
+        while the SESSION config still names a dead port, and `heal` must say
+        so.
 
         TWO DISTINCT CONFIG FILES, not `_sw`'s single-file fixture: every
         existing heal test points both `get_global_config_path` and
@@ -4932,30 +4843,16 @@ class TestHealNeverTearsDownAServingPin:
     ):
         """THE SIBLING CALL SITE, and it is the worse of the two.
 
-        `heal` and `run(ensure=True)` both ask a MACHINE-WIDE verdict
-        (is any wired config's own port dead), while `clear_wiring`
-        with no `only` is a machine-wide ACT. Guarding only `heal`
-        leaves the
-        identical defect on the path that runs from an rc hook before EVERY
-        hand-launched `claude`, where it is worse in two ways: nothing
-        re-wires afterwards what it stripped, and every launch pays it
-        again.
+        `heal` and `run(ensure=True)` both act on a per-config verdict, while
+        `clear_wiring` with no `only` is a machine-wide ACT. This path runs
+        from an rc hook before EVERY hand-launched `claude`, where unwiring
+        the live config is worse in two ways: nothing re-wires afterwards what
+        it stripped, and every launch pays it again.
 
-        Kept beside its sibling on purpose. The two guards can drift apart:
-        a grep for
-        `clear_wiring(` finds both, a reading of one diff finds one.
-
-        THE DEAD CONFIG'S LOCK IS HELD, and that is what makes this test reach
-        the branch rather than describe it. Without contention `heal` runs
-        FIRST inside the same `--ensure` call, clears the dead config itself,
-        and the verdict is empty by the time the branch below it is asked,
-        so the test with no lock never reaches that branch and proves
-        nothing. With the lock held, `heal` cannot clear it, the verdict
-        is still stale, and the machine-wide clear below it reaches the
-        config whose lock is FREE: the live one. That is not a contrived
-        state — the file documents Claude Code holding
-        `.claude.json.lock` through a routine credential refresh as the
-        common case.
+        THE DEAD CONFIG'S LOCK IS HELD, so the dead one cannot be cleared and
+        a machine-wide clear would reach only the config whose lock is FREE:
+        the live one. That is not a contrived state: Claude Code holds
+        `.claude.json.lock` through a routine credential refresh.
         """
         from claude_swap import pin
 
@@ -5007,13 +4904,9 @@ class TestHealNeverTearsDownAServingPin:
     def test_every_clear_wiring_call_site_narrows_to_the_dead_set(self):
         """THE GUARD FOR THE MISS ITSELF, not for a fourth call site.
 
-        The defect is a machine-wide act on a
-        per-config verdict. Three callers act
-        on that verdict, `heal`,
-        `run(ensure=True)` and
-        `wire_launch_env`, on the heal and
-        LAUNCH paths, and each must pass
-        `only=`.
+        The defect is a machine-wide act on a per-config verdict. `heal`,
+        `run(ensure=True)` and `wire_launch_env` act on that verdict, through
+        `_undo_dead`, which must pass `only=`.
 
         Writing a third near-identical behavioural test would guard the site
         that exists today. This guards the RULE, so a fourth site cannot be
@@ -5192,18 +5085,18 @@ class TestHealNeverTearsDownAServingPin:
         0`); `tests/test_pin.py:2579,2586` mention "Could not heal" only in
         prose explaining a DIFFERENT fixture where this arm is NOT reached.
 
-        `_dead_wired_configs` — the first call inside that block, and the one
-        that reads the configs — is made to raise directly, the narrowest way
-        to land in `heal`'s bottom `except`. The port passed to the fixture is
-        never dialled: the mock raises before it would ever be read.
+        `_undo_dead`, the first call inside that block, and the one that reads
+        the configs, is made to raise directly, the narrowest way to land in
+        `heal`'s bottom `except`. The port passed to the fixture is never
+        dialled: the mock raises before it would ever be read.
         """
         from claude_swap import pin
 
         sw, cfg = self._wired_to(tmp_path, 0)
         self._paths(monkeypatch, cfg)
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
-        monkeypatch.setattr(_pinwiring(), "_dead_wired_configs",
-            lambda switcher, **_k: (_ for _ in ()).throw(RuntimeError("disk gone")),
+        monkeypatch.setattr(_pinwiring(), "_undo_dead",
+            lambda *_a: (_ for _ in ()).throw(RuntimeError("disk gone")),
         )
 
         changed, msg = pin.heal(sw)
@@ -5267,9 +5160,10 @@ class TestHealNeverTearsDownAServingPin:
             monkeypatch.setattr(
                 paths, "get_default_global_config_path", lambda: cfg_dead
             )
-            assert pin._dead_wired_configs(sw) == [cfg_dead], (
+            assert pin._undo_dead(sw, 2.0, None) == {}, (
                 "a live session config masked a dead default config"
             )
+            assert list(pin.wired_env_keys(sw)) == [cfg_live]
         finally:
             srv.close()
 
@@ -5294,7 +5188,7 @@ class TestHealNeverTearsDownAServingPin:
             monkeypatch.setattr(
                 paths, "get_default_global_config_path", lambda: cfg_bare
             )
-            assert pin._dead_wired_configs(sw) == []
+            assert pin._undo_dead(sw, 2.0, None) is None
         finally:
             srv.close()
 
@@ -5351,7 +5245,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
     """`_wiring_present` keys on the MARKER; the port probe reads only
     `CSWAP_PIN_PORT`. A config carrying the marker and no port is therefore
     "wired" with nothing to probe. Unwiring on that pair would
-    remove the wiring against a live proxy, so `_dead_wired_configs` does not list it.
+    remove the wiring against a live proxy, so the dead check leaves it.
 
     Today's writer always emits `CSWAP_PIN_PORT`, so this is not reachable
     through it. But the seam's own stated threat model is that the package is a
@@ -5393,7 +5287,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
 
         assert pin._wiring_present(sw) is True, "fixture is not wired"
-        assert bool(pin._dead_wired_configs(sw)) is False, (
+        assert pin._undo_dead(sw, 2.0, None) is None, (
             "a wiring whose port cannot be read was called stale — the next "
             "launch would tear down a pin that may be perfectly live"
         )
@@ -5438,8 +5332,8 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
 
             # The premise: without this the assertion below could pass because
             # the fixture never built the masking shape.
-            assert pin._port_of_config(good) == live, "nothing to mask with"
-            assert _pinwiring()._port_of_config(bad) is None, "the bad port reads fine"
+            assert pin._wiring(good)[2] == live, "nothing to mask with"
+            assert _pinwiring()._wiring(bad)[2] is None, "the bad port reads fine"
 
             changed, message = pin.heal(sw)
 
@@ -5454,8 +5348,8 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
     def test_heal_does_not_tear_down_a_marker_with_no_port(
         self, tmp_path, monkeypatch
     ):
-        """`_dead_wired_configs` refuses to call this shape stale (the test
-        above), and `heal` unwires only what that list names. Unwiring on
+        """The dead check refuses to call this shape stale (the test above),
+        and `heal` unwires only what it calls dead. Unwiring on
         `_wiring_present` alone would tear down the very config the guard
         declares must not be touched, and `heal` must not get that wrong:
         `cswap pin --ensure` runs it unattended before a hand-launched
@@ -5479,7 +5373,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
 
         assert pin._wiring_present(sw) is True, (
             "heal tore down a wiring whose port could not be read — the "
-            "same inference _dead_wired_configs exists to forbid"
+            "same inference the dead check exists to forbid"
         )
         # NOT ACTING IS NOT A REASON TO REPORT THE ALL-CLEAR. Refusing to
         # condemn this shape is right — "I cannot tell" is not "it is dead" —
@@ -5498,596 +5392,14 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
         )
 
 
-class TestADaemonRecordCorroboratesAOneShotProbe:
-    """`_dead_wired_configs` condemned a wiring on ONE loopback miss, no
-    corroboration. A daemon draining requests under load can miss the
-    `_LAUNCH_PROBE_S`-budgeted connect and still be alive, so the guard also
-    asks the daemon's own record (`pin-proxy/proxy.json`, written by
-    cswap-pin's `write_daemon_state`: ``{port, pid, fingerprint}``) before it
-    condemns -- a pid that is still alive survives a single dead probe.
-    """
-
-    def _sw(self, tmp_path):
-        import types
-
-        backup = tmp_path / "b"
-        backup.mkdir()
-        (backup / "settings.json").write_text(json.dumps({}))
-        return types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-
-    def _record(self, sw, **fields):
-        certdir = sw.backup_dir / "pin-proxy"
-        certdir.mkdir(parents=True, exist_ok=True)
-        (certdir / "proxy.json").write_text(json.dumps(fields), encoding="utf-8")
-
-    def test_a_confirmed_alive_daemon_survives_a_dead_probe(
-        self, tmp_path, monkeypatch
-    ):
-        """T1, the defect: an alive pid behind the record must not be
-        deleted on the port miss alone."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, port=dead, pid=os.getpid(), fingerprint="fp")
-
-        assert bool(pin._dead_wired_configs(sw)) is False, (
-            "a wired config whose daemon record names a pid that is alive "
-            "was condemned on one dead probe alone"
-        )
-
-    def test_a_live_daemon_on_a_different_port_does_not_spare_this_config(
-        self, tmp_path, monkeypatch
-    ):
-        """THE SPARE IS MACHINE-WIDE otherwise: an alive pid recorded behind
-        port A must not excuse a config wired to a different, dead port B --
-        a rewire that lost `.claude.json.lock` mid-heal can leave B stranded
-        while a respawned daemon on A is what the record actually names."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead_b = _dead_port()
-        live_a = _dead_port()
-        while live_a == dead_b:
-            live_a = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead_b)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, port=live_a, pid=os.getpid(), fingerprint="fp")
-
-        assert bool(pin._dead_wired_configs(sw)) is True, (
-            "a config wired to a dead port the daemon's record never named "
-            "was spared because SOME other port's daemon is alive"
-        )
-
-    def test_ensure_leaves_the_env_wired_when_the_daemon_record_is_alive(
-        self, tmp_path, monkeypatch
-    ):
-        """T1, end to end through the launch path: `--ensure` must not strip
-        `HTTPS_PROXY` out from under a daemon its own record says is alive."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, port=dead, pid=os.getpid(), fingerprint="fp")
-        monkeypatch.setattr(pin, "heal", lambda s, **_k: (False, "Nothing to heal"))
-
-        assert pin.run(sw, None, ensure=True) == 0
-        after = json.loads(cfg.read_text(encoding="utf-8"))
-        assert after["env"].get("HTTPS_PROXY") == f"http://127.0.0.1:{dead}", (
-            "--ensure stripped a wiring whose daemon record shows the pid "
-            f"alive: {after!r}"
-        )
-
-    def test_a_dead_pid_behind_the_record_is_still_healed(
-        self, tmp_path, monkeypatch
-    ):
-        """T2, heal's contract, stays green: a record whose pid is gone is
-        exactly as dead as no record at all."""
-        import subprocess
-        import sys
-
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        self._record(sw, port=dead, pid=proc.pid, fingerprint="fp")
-
-        monkeypatch.setattr(pin, "_live_impl", lambda: None)  # package removed
-        changed, message = pin.heal(sw)
-        assert changed, message
-        assert message == (
-            "Removed a cloud pin wiring whose proxy was gone. sessions "
-            "fall back to the proxy they had before the pin"
-        ), message
-
-    def test_an_unreadable_record_fails_closed(self, tmp_path, monkeypatch):
-        """T3: a record mid-rewrite (truncated JSON) must never read as
-        'no daemon' -- unreadable is not the same claim as absent."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        certdir = sw.backup_dir / "pin-proxy"
-        certdir.mkdir(parents=True, exist_ok=True)
-        (certdir / "proxy.json").write_text("{truncated", encoding="utf-8")
-
-        assert bool(pin._dead_wired_configs(sw)) is False, (
-            "an unreadable daemon record was read as proof of death"
-        )
-
-    def test_a_broken_impl_falls_back_and_still_heals(
-        self, tmp_path, monkeypatch
-    ):
-        """`impl.read_daemon_state` missing (a version-skewed or
-        half-upgraded cswap-pin install -- pin.py carries NO runtime version
-        floor, on purpose) must not turn a healable dead wiring into a loud
-        `heal` failure. It must fall back to the same literal JSON read the
-        "package not installed" case already takes -- the USER-VISIBLE
-        behaviour is `heal` still clearing the dead wiring, not merely that
-        some internal call doesn't raise."""
-        import subprocess
-        import sys
-        import types
-
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
-        proc.wait()
-        self._record(sw, port=dead, pid=proc.pid, fingerprint="fp")
-        # No `read_daemon_state` attribute at all -- exactly what an
-        # incompatible/partially-upgraded cswap-pin install looks like.
-        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace())
-
-        changed, message = pin.heal(sw)
-        assert changed, message
-        assert message == (
-            "Removed a cloud pin wiring whose proxy was gone. sessions "
-            "fall back to the proxy they had before the pin"
-        ), message
-
-    def test_no_record_at_all_is_still_condemned(self, tmp_path, monkeypatch):
-        """The common case (no package, no daemon ever spawned) must keep
-        working exactly as before: no record is not corroboration."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-
-        assert bool(pin._dead_wired_configs(sw)) is True, (
-            "a wired config with no daemon record at all was not condemned"
-        )
-
-    def test_a_second_read_of_the_port_going_stale_does_not_strand_the_config(
-        self, tmp_path, monkeypatch
-    ):
-        """The narrowing filter must not call `_port_of_config` a SECOND
-        time instead of reusing the value the first read (which builds
-        `dead`) already captured. Claude Code rewrites `.claude.json`
-        routinely, so if the file changes between the two reads and the
-        second one comes back `None`, `None != rec_port` reads as "still
-        dead" and strips a wiring the daemon's own record shows alive on
-        its recorded port -- the exact stranding this guard exists to
-        prevent."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        port = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", port)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, port=port, pid=os.getpid(), fingerprint="fp")
-
-        real = pin._port_of_config
-        calls = {"n": 0}
-
-        def _flaky(path):
-            calls["n"] += 1
-            return real(path) if calls["n"] == 1 else None
-
-        monkeypatch.setattr(pin, "_port_of_config", _flaky)
-
-        assert bool(pin._dead_wired_configs(sw)) is False, (
-            "a config wired to the daemon's own recorded, alive port was "
-            "condemned because a SECOND read of its port came back None"
-        )
-
-    def test_an_alive_pid_with_no_port_in_the_record_spares_everything(
-        self, tmp_path, monkeypatch
-    ):
-        """`_corroborating_daemon_port` returns `_SPARE_ALL` for a
-        record with an alive pid but a missing or out-of-range
-        port, and `_dead_wired_configs` then spares the whole
-        machine (`[]`). That is the deliberate fail-closed
-        direction: deleting a live wiring is the destructive
-        one."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        sw = self._sw(tmp_path)
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, pid=os.getpid())  # alive pid, no "port" key at all
-
-        assert pin._dead_wired_configs(sw) == [], (
-            "an alive-pid record with no port must spare everything, not "
-            "narrow to nothing and condemn a wiring the record cannot rule out"
-        )
-
-    @contextlib.contextmanager
-    def _across_a_pid_namespace(self, tmp_path, monkeypatch, health):
-        """The cross-namespace shape: the daemon's pid is invisible here
-        (`_pid_is_alive` says dead, on every OS) while its port serves
-        `/health` as `health` (None: nothing serves). One missed connect is
-        simulated with `_port_answers`. Yields (switcher, config path,
-        recorded port)."""
-        import http.server
-        import threading
-
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        class _H(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                data = json.dumps(health).encode()
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def log_message(self, *a):
-                pass
-
-        srv = None
-        if health is None:
-            port = _dead_port()
-        else:
-            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
-            threading.Thread(
-                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
-            ).start()
-            port = srv.server_address[1]
-        sw = self._sw(tmp_path)
-        cfg = _cfg(tmp_path, "cfgdir", port)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        self._record(sw, port=port, pid=os.getpid(), fingerprint="fp")
-        monkeypatch.setattr(pin, "_pid_is_alive", lambda pid: False)
-        monkeypatch.setattr(pin, "_port_answers", lambda *a, **k: False)
-        try:
-            yield sw, cfg, port
-        finally:
-            if srv is not None:
-                srv.shutdown()
-                srv.server_close()
-
-    def test_a_pid_this_namespace_cannot_see_is_alive_when_health_names_it(
-        self, tmp_path, monkeypatch
-    ):
-        """The defect: ESRCH on the recorded pid is not proof of death
-        while the recorded port's /health answers as that pid."""
-        from claude_swap import pin
-
-        with self._across_a_pid_namespace(
-            tmp_path, monkeypatch, {"pin_proxy": True, "pid": os.getpid()}
-        ) as (sw, _cfg_path, port):
-            assert pin._corroborating_daemon_port(sw) == port
-            assert pin._dead_wired_configs(sw) == []
-
-    def test_ensure_leaves_the_env_wired_when_health_names_the_recorded_pid(
-        self, tmp_path, monkeypatch
-    ):
-        """End to end: `--ensure` must not strip the wiring of a
-        daemon in another pid namespace that answers as its recorded pid."""
-        from claude_swap import pin
-
-        with self._across_a_pid_namespace(
-            tmp_path, monkeypatch, {"pin_proxy": True, "pid": os.getpid()}
-        ) as (sw, cfg, port):
-            monkeypatch.setattr(pin, "heal", lambda s, **_k: (False, "Nothing to heal"))
-            assert pin.run(sw, None, ensure=True) == 0
-            after = json.loads(cfg.read_text(encoding="utf-8"))
-            assert (after.get("env") or {}).get("HTTPS_PROXY") == f"http://127.0.0.1:{port}", (
-                f"--ensure stripped a wiring /health vouches for: {after!r}"
-            )
-
-    @pytest.mark.parametrize(
-        "health",
-        [
-            pytest.param(None, id="nothing-serves"),
-            pytest.param(
-                {"pin_proxy": True, "pid": os.getpid() + 1},
-                id="answers-as-another-pid",
-            ),
-            pytest.param({"pin_proxy": True}, id="names-no-pid"),
-            pytest.param({"pid": os.getpid()}, id="not-the-pins-health"),
-        ],
-    )
-    def test_an_unseen_pid_is_dead_when_health_does_not_name_it(
-        self, tmp_path, monkeypatch, health
-    ):
-        """With no /health answer as the recorded pid, the ESRCH is
-        read as death and the wiring is condemned."""
-        from claude_swap import pin
-
-        with self._across_a_pid_namespace(tmp_path, monkeypatch, health) as (
-            sw, cfg, _port,
-        ):
-            assert pin._corroborating_daemon_port(sw) is None
-            assert pin._dead_wired_configs(sw) == [cfg]
-
-
-class TestPidIsAliveIsPortableAcrossOS:
-    """`os.kill(pid, 0)` is a pure liveness probe on POSIX. On Windows the
-    same call is NOT a probe -- signal 0 there IS `CTRL_C_EVENT`, so
-    `os.kill(pid, 0)` calls `GenerateConsoleCtrlEvent`, which BROADCASTS a
-    console-control event to the whole console process group. Reproduced on
-    `test-windows`: calling it with this process's own pid inside
-    an xdist worker that IS the console's process-group leader took the
-    whole pytest run down with a stray `KeyboardInterrupt` mid-run. Windows
-    goes through `OpenProcess` instead, and this class pins that `os.kill`
-    is never reached on that branch.
-    """
-
-    def _fake_kernel32(
-        self, monkeypatch, *, open_returns, last_error=0,
-        exit_code=259, get_exit_code_succeeds=True,  # 259 == STILL_ACTIVE
-    ):
-        """Fakes the `WinDLL("kernel32", use_last_error=True)` handle, not
-        `ctypes.windll.kernel32`: a bare `windll` handle reads `GetLastError`
-        through an intervening ctypes attribute lookup that can clobber the
-        thread's real error value between the failing call and the read, so
-        production goes through `use_last_error=True` + `ctypes.get_last_error()`
-        instead, and the fake must be reachable the same way or it would pin
-        the very shape it exists to catch.
-        """
-        import ctypes
-
-        calls = {"open": [], "close": [], "exit_code": []}
-
-        class _Kernel32:
-            def OpenProcess(self, access, inherit, pid):
-                calls["open"].append((access, inherit, pid))
-                return open_returns
-
-            def CloseHandle(self, handle):
-                calls["close"].append(handle)
-                return 1
-
-            def GetExitCodeProcess(self, handle, out):
-                calls["exit_code"].append(handle)
-                if not get_exit_code_succeeds:
-                    return 0
-                out._obj.value = exit_code
-                return 1
-
-        def _win_dll(name, use_last_error=False):
-            assert use_last_error is True, (
-                "production must call WinDLL(..., use_last_error=True): a "
-                "bare `windll` handle reads GetLastError through an "
-                "intervening ctypes attribute lookup that can clobber the "
-                "thread's real error value between the failing call and "
-                "the read"
-            )
-            return _Kernel32()
-
-        monkeypatch.setattr(ctypes, "WinDLL", _win_dll, raising=False)
-        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_error, raising=False)
-        return calls
-
-    def _no_os_kill(self, monkeypatch):
-        def _boom(*a, **k):
-            raise AssertionError("os.kill must not be called on the Windows branch")
-        monkeypatch.setattr(os, "kill", _boom)
-
-    def test_a_still_active_handle_is_alive(self, monkeypatch):
-        import sys
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(sys, "platform", "win32")
-        calls = self._fake_kernel32(monkeypatch, open_returns=1234, exit_code=259)
-        self._no_os_kill(monkeypatch)
-
-        assert pin._pid_is_alive(999) is True
-        assert calls["close"] == [1234], "the opened handle was never closed"
-
-    def test_an_open_handle_to_an_already_exited_process_is_dead(
-        self, monkeypatch
-    ):
-        """THE REGRESSION: a terminated process's kernel object stays
-        resident, and `OpenProcess` keeps succeeding, for as long as ANY
-        handle to it is held -- including this test's own `subprocess.Popen`,
-        which never closes its handle after `.wait()`. `_pid_is_alive` read
-        that open as "alive" and made `test_a_dead_pid_behind_the_record_is_
-        still_healed` fail on real `test-windows` CI (a genuinely
-        exited pid, `changed` came back False, "Nothing to heal"). A
-        successful open with an exit code other than STILL_ACTIVE must read
-        as dead.
-        """
-        import sys
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(sys, "platform", "win32")
-        self._fake_kernel32(monkeypatch, open_returns=1234, exit_code=0)
-        self._no_os_kill(monkeypatch)
-
-        assert pin._pid_is_alive(999) is False
-
-    def test_access_denied_still_means_alive(self, monkeypatch):
-        import sys
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(sys, "platform", "win32")
-        self._fake_kernel32(monkeypatch, open_returns=0, last_error=5)
-        self._no_os_kill(monkeypatch)
-
-        assert pin._pid_is_alive(999) is True, (
-            "ERROR_ACCESS_DENIED means the process exists — must fail closed"
-        )
-
-    def test_a_pid_windows_cannot_open_at_all_is_dead(self, monkeypatch):
-        import sys
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(sys, "platform", "win32")
-        self._fake_kernel32(monkeypatch, open_returns=0, last_error=87)
-        self._no_os_kill(monkeypatch)
-
-        assert pin._pid_is_alive(999) is False
-
-    def test_an_unreadable_exit_code_fails_closed(self, monkeypatch):
-        import sys
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(sys, "platform", "win32")
-        self._fake_kernel32(
-            monkeypatch, open_returns=1234, get_exit_code_succeeds=False
-        )
-        self._no_os_kill(monkeypatch)
-
-        assert pin._pid_is_alive(999) is True, (
-            "GetExitCodeProcess failing must not read as confirmed dead"
-        )
-
-
-class TestPidIsAliveIsRangeChecked:
-    """`_pid_is_alive`'s own docstring is "Never raises" -- `_port_of_config`
-    range-checks a value before it reaches `socket.connect` for exactly this
-    reason, and this copy dropped that. `pid=0` is not "no pid": on POSIX
-    `os.kill(0, 0)` signals the CALLER's own process group, which is always
-    alive, so a corrupt record naming pid 0 would spare every dead wiring
-    forever. A pid outside the platform's range (`10**30`) makes `os.kill`
-    raise `OverflowError`, not `OSError` -- uncaught by every branch here,
-    and by `heal`'s own try/except too, which reports "Could not heal the
-    cloud pin" and leaves the stranding wiring in place.
-    """
-
-    def test_pid_zero_never_reaches_os_kill(self, monkeypatch):
-        def _boom(*a, **k):
-            raise AssertionError(
-                "os.kill must not be called for pid 0 -- it signals the "
-                "caller's own process group, not 'process 0'"
-            )
-        monkeypatch.setattr(os, "kill", _boom)
-
-        from claude_swap import pin
-
-        assert pin._pid_is_alive(0) is True, (
-            "an out-of-range pid is unknowable, not confirmed dead -- fail closed"
-        )
-
-    def test_a_pid_beyond_the_platform_range_does_not_raise(self):
-        from claude_swap import pin
-
-        assert pin._pid_is_alive(10**30) is True, (
-            "a pid outside the platform's range must fail closed, not raise"
-        )
-
-    def test_heal_survives_an_out_of_range_pid_in_the_daemon_record(
-        self, tmp_path, monkeypatch
-    ):
-        """End to end: `heal` must not surface `OverflowError` as 'Could not
-        heal the cloud pin'. An out-of-range pid fails closed exactly like an
-        unreadable one (`TestADaemonRecordCorroboratesAOneShotProbe`'s T3),
-        so the record still corroborates and `heal` reports the same
-        all-clear it would for any other unfalsifiable record."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        import types
-
-        backup = tmp_path / "b"
-        backup.mkdir()
-        (backup / "settings.json").write_text(json.dumps({}))
-        sw = types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-        dead = _dead_port()
-        cfg = _cfg(tmp_path, "cfgdir", dead)
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
-        certdir = backup / "pin-proxy"
-        certdir.mkdir(parents=True, exist_ok=True)
-        (certdir / "proxy.json").write_text(
-            json.dumps({"port": dead, "pid": 10**30, "fingerprint": "fp"}),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(pin, "_live_impl", lambda: None)  # package removed
-
-        changed, message = pin.heal(sw)
-        assert message == "Nothing to heal", (
-            f"an OverflowError from an out-of-range recorded pid was surfaced as: {message!r}"
-        )
-        assert changed is False, message
-
-
 class TestTheDeadPortCanBeInTheOtherConfig:
-    """A dead wiring in the OTHER config must be reachable: the verdict of
-    `_dead_wired_configs` reads every config, not
-    only THIS process's own.
+    """A dead wiring in the OTHER config must be reachable: the dead check
+    reads every config, not only THIS process's own.
 
-    The process that heals is normally the one whose
-    own config is unwired, so a verdict that stops at
-    "my own config names no port" leaves a dead
-    wiring in the other config in place.
-
-    The shape under test, with both path getters pointed
-    at tmp files: the session config (this process's
-    own) unwired, and the default config wired to a dead
-    port.
-
-        _dead_wired_configs   lists the default config
-        heal()                clears its wiring
-
-    A live port in the other config is the other
-    direction: nothing is stale then, and
-    `_dead_wired_configs` is empty.
-
-    Each direction has its own case below, and
-    none of them needs the pin package.
+    The process that heals is normally the one whose own config is unwired, so
+    a verdict that stops at "my own config names no port" leaves a dead wiring
+    in the other config in place. A live port in the other config is the other
+    direction: nothing is dead then. Neither case needs the pin package.
     """
 
     def _sw(self, tmp_path):
@@ -6101,27 +5413,6 @@ class TestTheDeadPortCanBeInTheOtherConfig:
         return types.SimpleNamespace(
             backup_dir=backup,
             _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-
-    def test_a_dead_port_in_the_other_config_is_reachable(
-        self, tmp_path, monkeypatch
-    ):
-        """THE REGRESSION. The process's own config names no port (nothing
-        to say), the OTHER config names a genuinely dead one — the guard
-        must still see it, not bail out on "I cannot tell about MY config"."""
-        from claude_swap import pin
-        import claude_swap.paths as paths
-
-        cfg_own = _cfg(tmp_path, "session", marker=False)
-        dead = _dead_port()
-        cfg_other = _cfg(tmp_path, "default", dead)
-
-        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg_own)
-        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg_other)
-
-        assert bool(pin._dead_wired_configs(None)) is True, (
-            "a dead port in the OTHER config is unreachable when this "
-            "process's own config has no opinion — it must still be healed"
         )
 
     def test_heal_clears_a_dead_wiring_that_lives_only_in_the_other_config(
@@ -6168,7 +5459,7 @@ class TestTheDeadPortCanBeInTheOtherConfig:
             monkeypatch.setattr(
                 paths, "get_default_global_config_path", lambda: cfg_other
             )
-            assert bool(pin._dead_wired_configs(None)) is False, (
+            assert pin._undo_dead(None, 2.0, None) is None, (
                 "a live port in the other config was read as stale"
             )
         finally:
@@ -6178,22 +5469,9 @@ class TestTheDeadPortCanBeInTheOtherConfig:
 class TestTheGuardIsPerConfigNotPerMachine:
     """A portless config does not mask a dead port in another config.
 
-    `_dead_wired_configs` lists every wired config
-    whose own port is not answering. A config whose
-    wiring names no port adds nothing to that list
-    and takes nothing from it.
-
-    So a dead default beside a portless session
-    config is listed all the same, and the
-    verdict for the machine is stale.
-
-    The test below drives `_dead_wired_configs`
-    directly, on two real config files: one with
-    the marker and no port, one with the marker
-    and a port that nothing serves.
-
-    It asserts that the verdict is not empty: the
-    dead port stays reachable.
+    The dead check judges every wired config by its own port. A config whose
+    wiring names no port is not judged, so a dead default beside a portless
+    session config is still undone.
     """
 
     def _wired_no_port(self, tmp_path, name):
@@ -6201,8 +5479,8 @@ class TestTheGuardIsPerConfigNotPerMachine:
         a portless session config takes, here on ONE of two configs, not the
         only one.
 
-        The marker list must be NON-EMPTY: `_wire_mark_of` returns None for
-        an empty list BY DESIGN, so `"_cswapPinWiredKeys": []` is not wired
+        The marker list must be NON-EMPTY: an empty list is no wiring
+        BY DESIGN, so `"_cswapPinWiredKeys": []` is not wired
         at all: this config would not even satisfy
         `_wiring_present`, which makes it a config the caller
         would never look at twice, not the "carries the
@@ -6235,9 +5513,8 @@ class TestTheGuardIsPerConfigNotPerMachine:
     ):
         """Session config with the marker and no port ("I cannot
         tell"), default config wired to a port that is CONFIRMED
-        DEAD: `_dead_wired_configs` lists the default config, so the
-        verdict is not empty. The portless session is no opinion,
-        never a counter-vote. A verdict that stopped at it would
+        DEAD: the default config is undone. The portless session is no
+        opinion, never a counter-vote. A verdict that stopped at it would
         leave the dead port behind it unreachable.
         """
         from claude_swap import pin
@@ -6245,11 +5522,15 @@ class TestTheGuardIsPerConfigNotPerMachine:
 
         cfg_session = self._wired_no_port(tmp_path, "session")
         cfg_default = self._wired_with_port(tmp_path, "default", _dead_port())
+        sw = types.SimpleNamespace(
+            backup_dir=tmp_path,
+            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
+        )
 
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg_session)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg_default)
 
-        assert bool(pin._dead_wired_configs(None)) is True, (
+        assert pin._undo_dead(sw, 2.0, None) == {}, (
             "a confirmed-dead port in the default config must make the "
             "guard fire, even though the session's own config has no "
             "opinion, otherwise that dead port is unreachable"
@@ -6260,18 +5541,14 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
     """A dead port with no
     `_cswapPinWiredKeys`
     marker is not cswap's to
-    condemn. `_port_of_config`
-    asks `_wire_mark_of`
-    before it reads
-    `CSWAP_PIN_PORT`, so an
-    unmarked config (a foreign
-    `CSWAP_PIN_PORT`, or a
-    `cswap-pin` that stops
-    writing the marker) offers
-    no port
-    to `_dead_wired_configs`.
-    Removing that check must
-    fail here.
+    condemn. The reader answers
+    None for an unmarked config
+    (a foreign `CSWAP_PIN_PORT`,
+    or a `cswap-pin` that stops
+    writing the marker), so it
+    offers no port to the dead
+    check. Removing that rule
+    must fail here.
     """
 
     def _sw(self, tmp_path):
@@ -6299,8 +5576,8 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
 
     def test_a_dead_port_with_no_marker_is_not_stale(self, tmp_path, monkeypatch):
         """`_wiring_present` is False (no marker anywhere) — there is nothing
-        of cswap's to condemn, so `_dead_wired_configs` must say so too, even
-        though a dead port sits in that file."""
+        of cswap's to condemn, so the dead check must say so too, even though
+        a dead port sits in that file."""
         from claude_swap import pin
         import claude_swap.paths as paths
 
@@ -6313,19 +5590,11 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
         assert pin._wiring_present(None) is False, (
             "fixture invalid: a marker exists somewhere"
         )
-        # THE PORT IS FILTERED AT THE SOURCE, not one scope up.
-        # `_port_of_config` asks `_wire_mark_of` before it reads
-        # CSWAP_PIN_PORT, so an unmarked config has no port to offer any
-        # consumer, and a FOREIGN dead port cannot make the verdict True
-        # while cswap's own marked wiring is serving. A guard held only by
-        # `_dead_wired_configs` would leave `_port_of_config` offering that
-        # port to every other reader.
-        assert pin._port_of_config(cfg_other) is None, (
-            "an unmarked config still offers its port to every consumer — "
-            "the marker guard has to hold at the read, not only in the one "
-            "caller that remembered to ask"
-        )
-        assert bool(pin._dead_wired_configs(None)) is False, (
+        # THE PORT IS FILTERED AT THE SOURCE: the reader answers nothing for
+        # an unmarked config, so a FOREIGN dead port cannot count while
+        # cswap's own marked wiring is serving.
+        assert pin._wiring(cfg_other) is None
+        assert pin._undo_dead(None, 2.0, None) is None, (
             "a config with no _cswapPinWiredKeys marker was condemned as "
             "stale wiring — nothing here is cswap's to remove"
         )
@@ -6392,7 +5661,7 @@ class TestOneConfigIsOneOpinion:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
 
-        assert pin._dead_wired_configs(None) == [cfg], (
+        assert list(pin._each_config()) == [cfg], (
             "one config read through both getters produced more than one "
             "opinion"
         )
@@ -6426,7 +5695,7 @@ class TestOneConfigIsOneOpinion:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: paths_[0])
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: paths_[1])
 
-        assert pin._dead_wired_configs(None) == paths_, (
+        assert list(pin._each_config()) == paths_, (
             "two distinct configs did not produce two opinions — a dead "
             "default config would hide behind a live session one"
         )
@@ -6544,10 +5813,10 @@ class TestNoFixtureNamesARealDaemonPort:
 
 
 class TestHealSurvivesAMalformedPinPort:
-    """`_port_of_config` answers None for a port outside 1-65535. Without that
-    check, `socket.connect` raises `OverflowError`, not `OSError`, outside
-    0-65535, past the probe's `except OSError`, and `heal` answers "Could not
-    heal the cloud pin" instead of naming the config that holds the bad port.
+    """The reader answers no port outside 1-65535. Without that check,
+    `socket.connect` raises `OverflowError`, not `OSError`, outside 0-65535,
+    past the probe's `except OSError`, and `heal` answers "Could not heal the
+    cloud pin" instead of naming the config that holds the bad port.
 
     `heal` catches everything, so exit 0 alone proves nothing: the message is
     asserted, at the `pin.run(..., heal_only=True)` level the status line calls
@@ -6588,7 +5857,7 @@ class TestHealSurvivesAMalformedPinPort:
 
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
 
-        assert pin._port_of_config(cfg) is None
+        assert pin._wiring(cfg)[2] is None
         assert pin.run(sw, None, heal_only=True) == 0
         out = capsys.readouterr().out
         assert "no readable CSWAP_PIN_PORT" in out and str(cfg) in out, out
@@ -6639,17 +5908,16 @@ class TestTheSiblingGettersGuardTheirPathGettersToo:
         )
         # Must not raise: a config this call cannot even locate is "nothing
         # to remove there", not a crash.
-        assert pin.clear_wiring(sw, timeout=0.1) is False
+        assert pin.clear_wiring(sw, timeout=0.1) == {}
 
     def test_an_unresolvable_path_is_logged_not_silently_dropped(
         self, tmp_path, monkeypatch, caplog
     ):
         """A getter that raises is "no opinion" about ONE config — correct —
-        but `clear_wiring`'s collector swallowed that exception with a bare
-        ``except Exception: continue`` and no record of it anywhere. That
-        makes "could not even be LOCATED" and "located, nothing wired" the
-        same silence from outside — and `clear_wiring`'s bool is a claim
-        about every path it REACHED, not that every path was reachable.
+        but a walk that swallows that exception with no record makes "could
+        not even be LOCATED" and "located, nothing wired" the same silence
+        from outside, and `clear_wiring`'s answer is a claim about every
+        path it REACHED, not that every path was reachable.
         Skipping is correct; the missing record is the bug.
         """
         import logging
@@ -6688,8 +5956,8 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     turns "1 line ever" into "1 line per tick" — through the real
     CLI, 0 -> 6 lines over 6 ticks. So those walks record at DEBUG.
 
-    `clear_wiring` is the exception and warns: `heal` reaches it only through
-    `_dead_wired_configs`, so it is gated rather than per-tick. Dropping it to
+    `clear_wiring` is the exception and warns: `heal` reaches it only when a
+    wired port is dead, so it is gated rather than per-tick. Dropping it to
     DEBUG with the others is the overcorrection
     `TestTheSelfLimitingCallSiteStillWarns` exists to catch.
 
@@ -6698,7 +5966,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     the BOTTOM of `clear_wiring` (`TestTheLockFailureThatStrandsTheWiringIsNamed`),
     added for exactly the shape this one cannot reach. This getter record's
     job is the narrower one: a config that could not be LOCATED is missing
-    from `paths`, and `clear_wiring`'s bool only ever claimed to cover the
+    from `paths`, and `clear_wiring`'s answer only ever claims to cover the
     paths it REACHED.
     """
 
@@ -6713,10 +5981,10 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     @pytest.mark.parametrize(
         "name, call",
         [
-            ("clear_wiring", lambda pin, sw: pin.clear_wiring(sw, timeout=0.1) is False),
+            ("clear_wiring", lambda pin, sw: pin.clear_wiring(sw, timeout=0.1) == {}),
             ("_wiring_present", lambda pin, sw: pin._wiring_present(None) is False),
-            ("_dead_wired_configs",
-             lambda pin, sw: pin._dead_wired_configs(None) == []),
+            ("_undo_dead",
+             lambda pin, sw: pin._undo_dead(None, 0.1, None) is None),
         ],
     )
     def test_the_call_site_leaves_a_debug_record(
@@ -6742,10 +6010,10 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         ), f"{name} swallowed an unresolvable getter with no record at all"
 
     # The walks `heal` runs UNCONDITIONALLY, on every tick. `clear_wiring` is
-    # absent: `heal` reaches it only through `_dead_wired_configs`. Keyed on
-    # `record.funcName`, which `stacklevel=3` sets to the function that walks
+    # absent: `heal` reaches it only over a dead port. Keyed on
+    # `record.funcName`, which `stacklevel=2` sets to the function that walks
     # `_each_config`; a line number moves with every edit of `pin.py`.
-    _PER_TICK_SITES = ("_dead_wired_configs", "wired_config_paths")
+    _PER_TICK_SITES = ("_undo_dead", "wired_env_keys")
 
     def _heal(self, tmp_path, monkeypatch, caplog, *, wired, removable=True):
         """One `heal` tick with an unresolvable `Path.home()`, wired or not.
@@ -6791,13 +6059,12 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         per_tick = [r for r in records if r.funcName in self._PER_TICK_SITES]
         # NOT VACUOUS. An origin filter that matches nothing passes for free,
         # which is precisely how the level-only version of this test passed:
-        # with nothing wired, `_dead_wired_configs` is empty and `heal` never
-        # calls `clear_wiring` at all, so the assertion below was never once
+        # with nothing wired, `heal` never calls `clear_wiring` at all, so the assertion below was never once
         # applied to the call site whose level it was written to pin.
         # THE TWO WAYS THIS FILTER GOES EMPTY ARE DIFFERENT BUGS, and the
         # message names both. "never reached them" is the vacuous-fixture case
         # this assertion exists for. But add ONE frame between a call site and
-        # `_log_unresolvable`'s `log` call and `stacklevel=3` names the shared
+        # `_each_config`'s `log` call and `stacklevel=2` names the shared
         # walk instead of the consumer: every record still fires, the filter
         # still empties, and a message naming only the first sends the reader
         # looking for a fixture fault that is not there. With that frame added:
@@ -6809,7 +6076,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
             f"{self._PER_TICK_SITES}, so the level assertion below proves "
             + (
                 "nothing — the getters DID log, but the records are "
-                "attributed elsewhere: `_log_unresolvable`'s `stacklevel=3` "
+                "attributed elsewhere: `_each_config`'s `stacklevel=2` "
                 "no longer names the consumer (a frame added in between?). "
                 if emitted
                 else "nothing — this tick never reached them. "
@@ -6923,7 +6190,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         # reads in the log, so a format change that made the two
         # indistinguishable there fails here too. `lineno` WOULD also separate
         # them — and it separates
-        # the getter sites too: `stacklevel=3` moves `lineno` to the consumer
+        # the getter sites too: `stacklevel=2` moves `lineno` to the consumer
         # just as it moves `funcName`, giving three distinct values. It is
         # rejected for being BRITTLE, not blind: a line number moves with every
         # edit of `pin.py`, comments included.
@@ -6955,7 +6222,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
             expected.append(("clear_wiring", "unwire", logging.WARNING))
         assert loud == expected, (
             "a tick with work to do must warn only from `clear_wiring`'s own "
-            "two sites, gated behind `_dead_wired_configs` — the getter one for "
+            "two sites, gated behind the dead check: the getter one for "
             "a config that could not be LOCATED, and (when the removal fails) "
             "the lock one, which is what names WHY the wiring could not be "
             f"removed. Expected: {expected}. Got: {loud}"
@@ -7044,7 +6311,7 @@ class TestClearWiringDoesNotLockTheSameFileTwice:
 
         changed = pin.clear_wiring(ClaudeAccountSwitcher(), timeout=2.0)
 
-        assert changed is True
+        assert changed == {}
         lock_dir = cfg.parent / (cfg.name + ".lock")
         assert attempted.count(lock_dir) == 1, (
             f"the SAME config file was locked {attempted.count(lock_dir)} "
@@ -7150,29 +6417,13 @@ class TestTheWarningDoesNotFireOnEveryTick:
 
 
 class TestTheSelfLimitingCallSiteStillWarns:
-    """`clear_wiring` is the ONE
-    call site that warns. `heal`
-    reaches it only through
-    `_dead_wired_configs`, which is
-    empty ONCE THE REMOVAL
-    SUCCEEDS, so it logs once and
-    goes quiet. The per-tick
-    getters stay at DEBUG. At DEBUG
-    here too, a config
-    `clear_wiring` could not LOCATE
-    would be skipped with nothing
-    above DEBUG in the log to say
-    so.
-
-    THE SELF-LIMITATION IS CONDITIONAL, and it is the condition the WARNING
-    exists to explain. Through the real CLI, 10 ticks each: nothing
-    wired 0 lines; stale and removed on tick 1, 1 line; stale and UNREMOVABLE
-    (read-only config dir) 10 lines and still wired — 6.06 MiB/day at 147 B a
-    line, the `PermissionError` shape, since a read-only dir with no lock dir
-    fails at `mkdir` (`pin.py` carries both rows and the derivation). Kept at
-    WARNING anyway: that is a genuinely broken machine, and telling the user
-    nothing is the worse failure. `clear_wiring`'s own call site carries the
-    arithmetic.
+    """`clear_wiring` is the ONE call site that warns. `heal` reaches it only
+    over a dead port, which is gone once the removal succeeds, so it logs once
+    and goes quiet. The per-tick getters stay at DEBUG. At DEBUG here too, a
+    config `clear_wiring` could not LOCATE would be skipped with nothing above
+    DEBUG in the log to say so. A wiring that cannot be removed keeps warning,
+    on purpose: that is a broken machine, and telling the user nothing is the
+    worse failure.
     """
 
     def test_clear_wiring_warns_when_it_cannot_resolve_a_config(
@@ -7205,7 +6456,7 @@ class TestTheSelfLimitingCallSiteStillWarns:
         ]
         assert warned, (
             "clear_wiring logged below WARNING — this call site is gated "
-            "behind _dead_wired_configs so it cannot churn, and it is the only "
+            "behind the dead check so it cannot churn, and it is the only "
             "record that a config was never even LOCATED (the lock WARNING "
             "below it covers the different case of one that was located and "
             "could not be unwired)"
@@ -7347,7 +6598,7 @@ class TestTheLockFailureThatStrandsTheWiringIsNamed:
         # the lock was the thing that failed. Deleting the
         # `os.mkdir` above: `1 failed, 133 passed` — the message assertion
         # still passed, because `sw` has no `_write_json` and
-        # `_clear_wiring_locked` raised `AttributeError` INSIDE the lock and
+        # the write raised `AttributeError` INSIDE the lock and
         # landed in `clear_wiring`'s per-path `except Exception`, with
         # `proper_lockfile`
         # never once refused. `proper_lockfile` `rmdir`s in a `finally`
@@ -7622,8 +6873,7 @@ class TestAnUnreadableSidecarIsNotAnAbsentOne:
     two readers ask questions an empty dict answers the same way. True, and it
     is only half the story. Current cswap-pin writes the receipt ONLY to the
     sidecar, so an unreadable one (root-owned parent, read-only mount, a
-    truncated file — all states `_clear_ledger`'s own docstring treats as
-    reachable) makes a live wiring invisible to every recovery path at once:
+    truncated file, all reachable) makes a live wiring invisible to every recovery path at once:
     `_wiring_present` False, `heal` "Nothing to heal", `--ensure` a no-op, and
     `purge` printing "Removed: Cloud pin wiring" — while `.claude.json` still
     names a dead HTTPS_PROXY that every hand-launched `claude` dials.
@@ -8948,7 +8198,7 @@ class TestNoNameIsDefinedTwiceInThisModule:
     """A second `def` of the same name silently wins, and nothing notices.
 
     Splitting the wiring subsystem out left FOUR forwarding shims
-    (`_each_config`, `_ledger_path`, `_wire_mark_of`, `_log_unresolvable`)
+    (`_each_config`, `_ledger_path` and their readers)
     near the top of pin.py while restoring `clear_wiring` put the real
     implementations back further down. Python keeps the LAST definition, so
     the shims never ran -- and the whole suite stayed green, because both
@@ -9413,8 +8663,8 @@ class TestTheUnspliceOnAnAmbiguousAddress:
 
 class TestTheDetectorSurvivesThePackageBeingGone:
     """`clear_wiring` is in cswap because the case it exists for is the package
-    being broken or gone -- and it only ever runs on what `_dead_wired_configs`
-    returns. So that verdict has to be reachable without the extra, or the
+    being broken or gone -- and on the heal and launch paths it only runs on
+    what the dead check finds. So that verdict has to be reachable without the extra, or the
     guarantee is decoration.
 
     It was not, for one commit. The detectors were moved into `cswap_pin` and
@@ -9423,7 +8673,7 @@ class TestTheDetectorSurvivesThePackageBeingGone:
     behind by a dead install then pointed every new session at a port nothing
     serves, and the one command that could remove it could not see it.
 
-    THE CONTROL IS THE WHOLE TEST. An empty list is the correct answer when
+    THE CONTROL IS THE WHOLE TEST. None is the correct answer when
     nothing is wired AND the answer a silently-degraded shim gives, so a dead
     port being found proves nothing on its own. The live port on the same path
     must come back clean, or a detector that says "dead" to everything passes.
@@ -9461,6 +8711,9 @@ class TestTheDetectorSurvivesThePackageBeingGone:
         class _SW:
             backup_dir = tmp_path
 
+            def _write_json(self, path, data):
+                path.write_text(json.dumps(data))
+
         def wire(port):
             cfg.write_text(json.dumps({
                 "env": {"HTTPS_PROXY": f"http://127.0.0.1:{port}",
@@ -9469,20 +8722,20 @@ class TestTheDetectorSurvivesThePackageBeingGone:
             }))
 
         wire(1)                      # nothing serves port 1
-        dead = pin._dead_wired_configs(_SW(), connect_timeout=0.2)
-        assert [p.name for p in dead] == ["claude.json"], (
-            "with the package gone the detector went blind, so `cswap pin "
-            "--clear` cannot see the wiring it exists to remove")
+        assert pin._undo_dead(_SW(), 0.2, None) == {}, (
+            "with the package gone the detector went blind, so nothing can see "
+            "the wiring it exists to remove")
+        assert json.loads(cfg.read_text()) == {}
 
         srv = socket.socket()
         try:
             srv.bind(("127.0.0.1", 0))
             srv.listen(1)
             wire(srv.getsockname()[1])
-            live = pin._dead_wired_configs(_SW(), connect_timeout=1.0)
+            live = pin._undo_dead(_SW(), 1.0, None)
         finally:
             srv.close()
-        assert live == [], (
+        assert live is None, (
             "a SERVING wiring was reported dead; unwiring it would unpin a "
             f"healthy session: {live}")
 
@@ -9586,9 +8839,8 @@ class TestAnUnreadableConfigIsNotACleanOne:
     stranded user gets. A config that cannot be read still has its env block,
     and "I could not open it" rendering as "it is clean" sends them away.
 
-    THIS PINS THE CONTRACT ITSELF: `_env_of_config` reads an
-    unreadable config as None, never as the `{}` that a config with no
-    env block gives, and `env_keys_survive` counts that None as
+    THIS PINS THE CONTRACT ITSELF: an unreadable config is never read as the
+    config with no env block, and `env_keys_survive` counts it as
     surviving.
     """
 
@@ -9655,6 +8907,246 @@ def _answering(answer):
         return answer
 
     return types.SimpleNamespace(heal_pin=heal_pin, calls=calls)
+
+
+class TestTheUndo:
+    """`clear_wiring`, `heal` and the launch with no package: what each config's
+    own env and receipt say, and three connects before a port is dead."""
+
+    MARK = "_cswapPinWiredKeys"
+
+    def _config(self, temp_home, port=None, *, env=None, receipt=None,
+                mine=None, name=".claude.json"):
+        """A config wired over ``mine``, its receipt where the pin writes it."""
+        from claude_swap.pin import _ledger_path
+
+        port = port or _dead_port()
+        cfg = temp_home / name
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"env": env if env is not None else {
+            "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+            "CSWAP_PIN_PORT": str(port)}}))
+        side = _ledger_path(cfg)
+        side.parent.mkdir(parents=True, exist_ok=True)
+        side.write_text(json.dumps(receipt if receipt is not None else {
+            self.MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+            f"{self.MARK}Saved": mine or {}}))
+        return cfg, side
+
+    def _switcher(self):
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        return ClaudeAccountSwitcher()
+
+    def _connects(self, monkeypatch, *, misses):
+        """``misses`` refused connects, then answers. Returns (tries, pauses)."""
+        import socket
+        import time
+
+        from claude_swap import pin
+
+        tries, pauses = [], []
+
+        class _Conn:
+            def close(self):
+                pass
+
+        def connect(address, timeout=None):
+            tries.append(address[1])
+            if len(tries) <= misses:
+                raise ConnectionRefusedError()
+            return _Conn()
+
+        monkeypatch.setattr(socket, "create_connection", connect)
+        monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 1.0)
+        # The config lock naps through the same call, always for less.
+        monkeypatch.setattr(
+            time, "sleep", lambda s: s >= 1.0 and pauses.append(s))
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        return tries, pauses
+
+    @pytest.mark.parametrize("misses", [0, 1, 2])
+    def test_a_daemon_that_answers_by_the_third_connect_is_left(
+            self, temp_home, monkeypatch, misses):
+        from claude_swap import pin
+
+        cfg, _side = self._config(temp_home)
+        before = cfg.read_bytes()
+        tries, pauses = self._connects(monkeypatch, misses=misses)
+
+        assert pin.heal(self._switcher()) == (False, "Nothing to heal")
+        assert cfg.read_bytes() == before
+        assert len(tries) == misses + 1
+        assert pauses == [1.0] * misses
+
+    def test_three_failed_connects_unwire(self, temp_home, monkeypatch):
+        from claude_swap import pin
+
+        cfg, side = self._config(temp_home, mine={"HTTPS_PROXY": "http://mine:1"})
+        tries, pauses = self._connects(monkeypatch, misses=3)
+
+        changed, _msg = pin.heal(self._switcher())
+
+        assert changed
+        assert json.loads(cfg.read_text()) == {
+            "env": {"HTTPS_PROXY": "http://mine:1"}}
+        assert json.loads(side.read_text()) == {self.MARK: []}
+        assert (len(tries), pauses) == (3, [1.0, 1.0])
+
+    def test_two_dead_ports_share_the_two_pauses(
+            self, temp_home, monkeypatch):
+        from claude_swap import paths, pin
+
+        first, _ = self._config(temp_home)
+        second, _ = self._config(temp_home, name="session/.claude.json")
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: second)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: first)
+        tries, pauses = self._connects(monkeypatch, misses=99)
+
+        assert pin.heal(self._switcher())[0]
+        assert (len(tries), pauses) == (6, [1.0, 1.0])
+        assert not pin._wiring_present(None)
+
+    def test_a_live_recorded_pid_does_not_spare_a_dead_port(
+            self, temp_home, monkeypatch):
+        from claude_swap import pin
+
+        port = _dead_port()
+        cfg, _side = self._config(temp_home, port)
+        sw = self._switcher()
+        certdir = pin._certdir(sw)
+        certdir.mkdir(parents=True, exist_ok=True)
+        (certdir / "proxy.json").write_text(
+            json.dumps({"port": port, "pid": os.getpid()}))
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
+
+        assert pin.heal(sw)[0]
+        assert json.loads(cfg.read_text()) == {}
+
+    def test_the_receipts_port_stands_for_a_config_that_lost_its_own(
+            self, temp_home, monkeypatch):
+        from claude_swap import pin
+
+        port = _dead_port()
+        cfg, _side = self._config(
+            temp_home, port, env={"HTTPS_PROXY": f"http://127.0.0.1:{port}"},
+            receipt={self.MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"], "port": port,
+                     "config": "/somewhere/else/.claude.json"})
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
+
+        assert pin.heal(self._switcher())[0]
+        assert json.loads(cfg.read_text()) == {}
+
+    @pytest.mark.parametrize("env", [
+        pytest.param({"HTTPS_PROXY": "http://mine:1"}, id="restored"),
+        pytest.param({}, id="empty"),
+    ])
+    def test_a_stale_receipt_over_a_clean_env_is_left_alone(
+            self, temp_home, monkeypatch, env):
+        from claude_swap import pin
+
+        cfg, _side = self._config(
+            temp_home, env=env,
+            receipt={self.MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+                     f"{self.MARK}Saved": {"HTTPS_PROXY": "http://mine:1"}
+                     if env else {}, "port": _dead_port()})
+        before = cfg.read_bytes()
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
+
+        changed, msg = pin.heal(self._switcher())
+
+        assert not changed and "left alone" in msg, msg
+        assert cfg.read_bytes() == before
+
+    @pytest.mark.parametrize("port", [0, 65536, -1, "x", 1e999, None])
+    def test_an_out_of_range_port_is_no_port(self, temp_home, port):
+        from claude_swap import pin
+
+        cfg, _side = self._config(temp_home, env={"CSWAP_PIN_PORT": port,
+                                                  "HTTPS_PROXY": "x"})
+
+        assert pin._wiring(cfg)[2] is None
+
+    def test_the_undo_answers_what_is_left(self, temp_home):
+        from claude_swap import claude_locks, pin
+
+        cfg, _side = self._config(temp_home)
+        sw = self._switcher()
+
+        with claude_locks.proper_lockfile(
+                cfg.parent / (cfg.name + ".lock"), timeout=0):
+            held = pin.clear_wiring(sw, timeout=0)
+
+        assert held == {cfg: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}
+        assert pin.clear_wiring(sw) == {}
+        assert json.loads(cfg.read_text()) == {}
+
+    def test_an_unreadable_config_counts_as_left(self, temp_home):
+        from claude_swap import pin
+
+        cfg, _side = self._config(temp_home)
+        before = pin.wired_env_keys()
+        cfg.write_text("not json")
+
+        assert pin.clear_wiring(self._switcher(), before=before) == {
+            cfg: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}
+
+    def test_the_undo_never_reads_another_receipt(self, temp_home):
+        from claude_swap import pin
+
+        _cfg_path, side = self._config(temp_home)
+        other = side.with_name("0000000000000000.json")
+        other.write_text(json.dumps({
+            self.MARK: ["HTTPS_PROXY"], "port": _dead_port(),
+            "config": str(temp_home / "elsewhere.json")}))
+        before = other.read_bytes()
+
+        assert pin.clear_wiring(self._switcher()) == {}
+        assert other.read_bytes() == before
+
+    def test_a_receipt_that_cannot_be_emptied_is_success_named_once(
+            self, temp_home, monkeypatch, caplog):
+        from claude_swap import pin
+
+        cfg, side = self._config(temp_home)
+        sw = self._switcher()
+        write = sw._write_json
+
+        def refuse_the_receipt(path, data):
+            if path == side:
+                raise OSError("read-only")
+            write(path, data)
+
+        monkeypatch.setattr(sw, "_write_json", refuse_the_receipt)
+
+        with caplog.at_level("WARNING", logger="claude-swap"):
+            assert pin.clear_wiring(sw) == {}
+        assert json.loads(cfg.read_text()) == {}
+        assert [r for r in caplog.records if str(side) in r.getMessage()]
+        assert len(caplog.records) == 1
+
+    def test_a_receipt_the_package_emptied_still_reports_the_env(
+            self, temp_home, monkeypatch):
+        """The keys were read before the package was asked, so a True over an
+        emptied receipt and a wired env is not taken."""
+        from claude_swap import pin
+        from tests.test_tui_pin import use_package
+
+        cfg, side = self._config(temp_home)
+        sw = self._switcher()
+        use_package(monkeypatch, _clearing(
+            (True, "x"),
+            drops=lambda: side.write_text(json.dumps({self.MARK: []}))))
+        before = cfg.read_bytes()
+
+        ok, msg = pin.clear_pin(sw)
+
+        assert (ok, msg) == (
+            False, "Could not remove the wiring; re-run once it frees up")
+        assert cfg.read_bytes() == before
 
 
 class TestHealAsksThePackageOnce:
@@ -11676,36 +11168,6 @@ class TestThePinStateVerb:
                 tmp_path, monkeypatch, record=left == "record",
                 wired_port=live.getsockname()[1] if left == "wiring" else None)
             assert self._state(sw, capsys)[0] == word
-
-
-class TestTheHealthProbeGoesDirect:
-    def test_bypasses_the_environments_proxy_settings(self, monkeypatch):
-        """A loopback health check must not be routed through `http_proxy`: a
-        host's proxy chain has no reason to exempt 127.0.0.1, and a probe of
-        our own daemon redirected through it would read a live daemon as
-        dead."""
-        import io
-        import urllib.request
-
-        from claude_swap import pin
-
-        calls = []
-
-        def _build_opener(*handlers):
-            calls.append(handlers)
-
-            class _Opener:
-                def open(self, url, timeout=None):
-                    return io.BytesIO(b'{"pin_proxy": true, "pid": 7}')
-
-            return _Opener()
-
-        monkeypatch.setattr(urllib.request, "build_opener", _build_opener)
-        assert pin._health_pid(4242, 1.0) == 7
-        assert any(
-            isinstance(h, urllib.request.ProxyHandler) and h.proxies == {}
-            for h in calls[0]
-        ), f"no empty ProxyHandler passed to build_opener: {calls[0]}"
 
 
 class TestAPinKeepsTheTierItsAccountHas:

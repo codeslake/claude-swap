@@ -14,35 +14,25 @@ per-operation token selector, so splitting auth per operation inside a single
 session means intercepting the requests. That interception lives in a separate
 package (``cswap-pin``, installed via the ``pin`` extra) rather than here.
 
-Built on ``cswap-pin`` (an optional extra). This module is import-safe without
-it by design — the helpers below are pure and unit-testable in CI, and the
-dependency is imported lazily inside the entry points, exactly as
-:mod:`claude_swap.menubar` does with ``rumps``.
+This module is cswap's side of it, a connector: it finds the package, asks it,
+and reads cswap's own pin record. What it does by itself is what must work when
+the package cannot be asked: undo the wiring the package left in
+``.claude.json``, and name the right account while a config is under a pin.
+
+Import-safe without ``cswap-pin``: the dependency is imported lazily inside the
+entry points, exactly as :mod:`claude_swap.menubar` does with ``rumps``.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from types import ModuleType
 
-from claude_swap.exceptions import ClaudeSwitchError, ConfigError
+from claude_swap.exceptions import ClaudeSwitchError
 
 _logger = logging.getLogger("claude-swap")
-
-# `clear_wiring` stays here rather than in the optional package: the wiring it
-# removes strands every new session on a dead port, and the case it exists for
-# is that package being broken or gone.
-
-
-# The wiring detectors stay here with the remover they drive. In the package
-# they answered "nothing is wired" whenever the extra was absent, which is
-# exactly when `clear_wiring` must still run. None of it is pin policy: path
-# arithmetic on cswap's backup dir, a read of cswap's own config, a loopback
-# connect.
-
 
 def _certdir(switcher):
     """Where the pin keeps its own files. The ONLY spelling of this path.
@@ -55,315 +45,307 @@ def _certdir(switcher):
     return Path(switcher.backup_dir) / "pin-proxy"
 
 
-def _port_answers(port: int, connect_timeout: float) -> bool:
-    """Does a loopback connect to ``port`` succeed? Never raises."""
-    import socket
+# -- the wiring, and its undo -------------------------------------------------
+# The pin writes its proxy into the `env` block of `.claude.json`, which Claude
+# Code applies at boot, so a wiring naming a dead port strands every new
+# session. The case to undo it in is the package being broken or gone: the undo
+# and everything that decides whether it runs live here and ask it for nothing.
+#
+# A receipt says which env keys the pin wrote and what they displaced: a file
+# of the config's own under the account store, or, from an older pin, two keys
+# inside the config. Both are read.
 
-    # `socket.socket()` itself raises OSError on fd exhaustion, so it is
-    # inside the try; `sock` is bound first for `finally`.
-    sock = None
-    try:
-        sock = socket.socket()
-        sock.settimeout(connect_timeout)
-        sock.connect(("127.0.0.1", port))
-    except OSError:
-        return False
-    finally:
-        if sock is not None:
-            sock.close()
-    return True
+_WIRE_MARK = "_cswapPinWiredKeys"
+
+# What the launch path waits for a config lock and for one connect: far below
+# the human defaults. A lock it gives up on is tried by the next launch.
+_LAUNCH_LOCK_BUDGET_S = 0.5
+_LAUNCH_PROBE_S = 0.2
+
+# A port is dead when this many connects in a row fail, this far apart: a busy
+# or restarting daemon answers by the last, and unwiring a live one unpins the
+# machine.
+_DEAD_PROBES = 3
+_DEAD_PROBE_GAP_S = 1.0
 
 
-def _port_of_config(path) -> int | None:
-    """The pin port ONE config file names, or None when it names none, is
-    unreadable, or malformed.
+def _each_config(level: int = logging.DEBUG):
+    """Both global configs, in read order, de-duplicated.
 
-    RANGE-CHECKED HERE: `socket.connect` raises `OverflowError`, not `OSError`,
-    outside 0-65535, so a value out of range is no port.
+    A getter can raise (``Path.home()`` with HOME unset and no passwd entry),
+    and ``heal`` promises never to: a config that cannot be located has no
+    opinion, and never abandons the other. Only `clear_wiring` raises ``level``
+    to WARNING, since its answer claims only the paths it reached; the other
+    walks run on every tick, where a warning would bury the log.
     """
+    from claude_swap.paths import (
+        get_default_global_config_path,
+        get_global_config_path,
+    )
 
+    seen = set()
+    for get in (get_global_config_path, get_default_global_config_path):
+        try:
+            path = get()
+        except Exception as exc:  # noqa: BLE001 (unresolvable: no opinion)
+            # `stacklevel=2` names the walk's consumer, not this generator.
+            _logger.log(level, "%s could not be resolved: %s",
+                        get.__name__, exc, stacklevel=2)
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        yield path
+
+
+def _read_config(path) -> "dict | None":
+    """One config's content, None when it cannot be read as a JSON object."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        # Only a port THIS tool wired: a ``CSWAP_PIN_PORT`` with no marker
-        # was put there by something else and its liveness says nothing about
-        # ours. Through ``_wire_mark_of`` so "names a port" and "is wired"
-        # stay the same question everywhere.
-        if _wire_mark_of(raw, path) is None:
-            return None
-        env = raw.get("env") or {}
-        port = int(env.get("CSWAP_PIN_PORT") or 0)
-    except Exception:  # noqa: BLE001 — unreadable/unwired: no opinion
-        return None
-    return port if 0 < port <= 65535 else None
-
-
-def _pid_is_alive(pid: int) -> bool:
-    """Is a process actually running with this pid? Never raises.
-
-    NOT `os.kill(pid, 0)` unconditionally: on POSIX signal 0 is a pure
-    liveness probe, but on Windows `os.kill`'s signal argument is not a
-    signal number at all -- 0 there IS `CTRL_C_EVENT`, so `os.kill(pid, 0)`
-    calls `GenerateConsoleCtrlEvent`, which BROADCASTS a real console-control
-    event to the whole console process group rather than checking anything.
-    Called with this process's own pid inside a CI worker that IS the
-    console's process group leader, that took down the entire pytest run
-    with a stray `KeyboardInterrupt` -- reproduced on `test-windows`.
-    Windows instead asks the OS to open a handle: access denied
-    (the pid exists, we may not query it) means alive, and a pid nothing
-    can open at all means gone.
-
-    OPENING IS NOT ENOUGH, EITHER: a terminated process's kernel object
-    stays resident -- and `OpenProcess` keeps succeeding for it -- for as
-    long as ANY handle to it is still held, including one this same test
-    process's own `subprocess.Popen` never closed after `.wait()`. That
-    read a genuinely-exited pid as alive and reproduced the T2 regression
-    on `test-windows` the run after the broadcast fix. So a
-    successful open is followed by `GetExitCodeProcess`: only `STILL_ACTIVE`
-    means the process itself, not merely its handle, is still running.
-
-    RANGE-CHECKED FIRST, like `_port_of_config` range-checks a port before it
-    reaches `socket.connect`: pid 0 is not "no pid" -- on POSIX `os.kill(0, 0)`
-    signals the CALLER's own process group, which is always alive, not the
-    process this call means to ask about. A pid outside the platform's range
-    (e.g. `10**30`) makes `os.kill` raise `OverflowError`, not `OSError`,
-    which would break this docstring's own "never raises" promise.
-    """
-    import sys
-
-    if pid <= 0 or pid > 2**31 - 1:
-        return True  # out of range: not a probeable pid, fail closed
-
-    if sys.platform == "win32":
-        import ctypes
-
-        # `use_last_error=True` + `ctypes.get_last_error()`, not the bare
-        # `ctypes.windll` handle's `GetLastError()`: an intervening ctypes
-        # attribute lookup between the failing call and reading the error can
-        # clobber the real thread error, turning an ACCESS_DENIED (alive)
-        # into a false "dead" that unwires a live pin.
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        STILL_ACTIVE = 259
-        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if not handle:
-            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED: exists, alive
-        try:
-            exit_code = ctypes.c_ulong()
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
-                return True  # cannot tell: fail closed
-            return exit_code.value == STILL_ACTIVE
-        finally:
-            kernel32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except OSError:
-        return True  # PermissionError and anything else: fail closed
-    return True
-
-
-# Sentinel: the record corroborates SOMETHING but not a single port, so the
-# whole machine is spared -- the conservative default whenever a
-# caller cannot narrow. Distinct from `None` (nothing to protect at all).
-_SPARE_ALL = object()
-
-
-def _corroborating_daemon_port(_switcher, timeout: float = 1.0):
-    """A currently-alive recorded daemon's port, when its record says so.
-
-    Corroborates a dead loopback PROBE against the daemon's own state file
-    (``pin-proxy/proxy.json``, written by cswap-pin's ``write_daemon_state``
-    as ``{port, pid, fingerprint}``): a daemon draining requests under load
-    can miss a single budgeted connect and still be alive, and a launch-path
-    probe must not be the sole judge of that. Goes through the package's own
-    ``read_daemon_state`` when it is importable, rather than parsing
-    ``proxy.json`` a second time here -- a rename of the file or its keys
-    inside cswap-pin is then caught in the one place that changes with it.
-    Falls back to the same literal read when the package is not importable
-    (e.g. removed after the daemon it left behind was spawned): the record
-    is still plain JSON, and a leftover daemon must stay detectable without
-    the package installed.
-
-    Returns ``None`` when there is nothing to protect a wiring with (no
-    record at all, or a pid dead here that /health does not answer as) --
-    freely condemn. Returns `_SPARE_ALL` when a record exists but cannot be
-    narrowed to one port (unreadable, no usable pid, or an alive pid with no
-    valid port) -- the conservative machine-wide spare. Otherwise the
-    port a confirmed-alive daemon actually serves.
-
-    PID REUSE AFTER A REBOOT (a surviving record naming a pid the OS later
-    hands to an unrelated process) is a known, carried gap: three passes at
-    corroborating it against the record's mtime each broke on the wall
-    clock -- boot time is recomputed live, and a laptop's NTP correction
-    after sleep moves it without the daemon restarting. None of the three
-    ever varied WHETHER something got condemned on this signal alone (never
-    did); only the BREADTH of the spare moved, between the recorded port
-    and the whole machine. The real fix is stamp-vs-stamp (the daemon's own
-    recorded process start time against a fresh read of it, not
-    wall-clock-derived), which is not built
-    here.
-    """
-    try:
-        certdir = _certdir(_switcher)
-    except Exception:  # noqa: BLE001 — no switcher to ask: nothing to corroborate with
-        return None
-    record_path = certdir / "proxy.json"
-    if not record_path.exists():
-        return None  # the common case: no package, nothing ever spawned
-    impl = _live_impl()
-    # `getattr`, not a bare attribute access: a SYMBOL check, not a bet on
-    # cswap-pin's exception types. `read_daemon_state` missing (a
-    # version-skewed or half-upgraded install -- pin.py carries NO runtime
-    # version floor on purpose) falls back to the same literal read `impl is
-    # None` already takes, instead of raising `AttributeError` into `heal`'s
-    # handler and turning a healable dead wiring into a loud failure.
-    reader = getattr(impl, "read_daemon_state", None) if impl is not None else None
-    try:
-        if reader is not None:
-            state = reader(certdir)
-        else:
-            state = json.loads(record_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
     except (OSError, ValueError):
-        # present but unreadable (a race on the read, truncated/non-JSON
-        # bytes) -- fail closed.
-        return _SPARE_ALL
-    if not isinstance(state, dict):
-        return _SPARE_ALL
-    try:
-        pid = int(state["pid"])
-    except (KeyError, TypeError, ValueError):
-        return _SPARE_ALL
-    try:
-        port = int(state["port"])
-    except (KeyError, TypeError, ValueError):
-        port = 0
-    in_range = 0 < port <= 65535
-    # ESRCH is also what a live daemon in ANOTHER pid namespace reads as (the
-    # pin on the host, sessions in a container): its own /health is the witness.
-    if not _pid_is_alive(pid) and not (in_range and _health_pid(port, timeout) == pid):
         return None
-    return port if in_range else _SPARE_ALL
+    return raw if isinstance(raw, dict) else None
 
 
-def _dead_wired_configs(_switcher, connect_timeout: float = 2.0) -> list:
-    """Every wired config whose OWN port is not answering -- and no more.
+def _ledger_path(config_path):
+    """The receipt for ``config_path``, under the account store.
 
-    Per config: clearing every wired config for one dead port would unpin the
-    sessions of a config that is serving. Empty is "nothing to remove". A dead
-    PORT is not on its own a dead DAEMON, so
-    :func:`_corroborating_daemon_port` is asked before this condemns.
+    One per config, named by the path's hash: a `cswap run` from a session
+    terminal wires that session's copy, and a shared receipt would put one
+    config's displaced values back into the other.
     """
-    # Both guards are enforced one scope down, in `_port_of_config`: an
-    # unmarked foreign port must not make this list non-empty, and "I cannot
-    # read the port" is not "the port is dead". Either would have the launch
-    # path tear down a wiring whose proxy may be live.
-    # (path, port) pairs, so the narrowing filter below reuses the port THIS
-    # read captured rather than reading the config a second time -- Claude
-    # Code rewrites `.claude.json` routinely, and a second read landing on a
-    # rewritten/truncated file would silently re-strand the exact wiring this
-    # guard exists to protect.
-    dead = [
-        (path, port)
-        for path in _each_config()
-        if (port := _port_of_config(path)) and not _port_answers(port, connect_timeout)
-    ]
-    # Only asked when the probe already condemns something: an idle machine
-    # (nothing dead) never touches the daemon record.
-    if dead:
-        # THE SPARE MUST NOT BE MACHINE-WIDE EITHER: one recorded pid alive
-        # says nothing about a config wired to a DIFFERENT port. Narrowed to
-        # the port the record actually names; an unreadable/portless record
-        # keeps the conservative machine-wide spare (`_SPARE_ALL`).
-        rec_port = _corroborating_daemon_port(_switcher, connect_timeout)
-        if rec_port is _SPARE_ALL:
-            return []
-        if rec_port is not None:
-            dead = [(path, port) for path, port in dead if port != rec_port]
-    return [path for path, _port in dead]
+    import hashlib
+
+    from claude_swap.paths import get_backup_root
+
+    key = hashlib.sha256(str(config_path).encode("utf-8")).hexdigest()[:16]
+    return get_backup_root() / "pin-wiring" / f"{key}.json"
 
 
-def clear_wiring(switcher, timeout: float | None = None, only=None,
-                 unsplice=None) -> bool:
-    """Remove a pin wiring from the global config. True when it removed one.
+def _read_ledger(config_path) -> dict:
+    """The receipt's content, ``{}`` when there is none to read."""
+    try:
+        path = _ledger_path(config_path)
+    except Exception as exc:  # noqa: BLE001 (no backup root means no pin)
+        _logger.debug("no pin receipt path for %s: %r", config_path, exc)
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}  # every machine never pinned: silent
+    except Exception as exc:  # noqa: BLE001
+        # Present and unreadable hides a LIVE wiring from heal, purge and
+        # --ensure at once, so the operator hears about it.
+        _logger.warning(
+            "%s exists but could not be read (%s), so it is treated as no pin "
+            "receipt. If a pin IS wired, heal/purge/--ensure will all report "
+            "nothing to do while the env block still names its proxy.",
+            path, exc)
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
-    ``only`` narrows it to the given config paths. The default -- every wired
-    config -- is what ``cswap pin --clear`` means and must not change: leaving
-    one config wired is the stranding this function exists to prevent.
-    ``heal`` is the caller that needs less, because its trigger is per-config
-    (see :func:`_dead_wired_configs`) while its remedy was not.
 
-    The pin writes its proxy address into ``.claude.json``'s env block and
-    records which keys it wrote in ``_cswapPinWiredKeys``; this reads that
-    marker and puts the file back. Only keys the pin recorded are touched and
-    anything it displaced is restored, so a proxy the user set beforehand comes
-    back rather than being lost with ours. It touches no proxy, no daemon and
-    no credential.
+def _survivors(raw: dict, keys: dict) -> list:
+    """The ``keys`` still in ``raw``'s env with a value a clear would not put
+    back."""
+    env = raw.get("env")
+    # A dict or nothing: `key in "a string"` is a substring test.
+    env = env if isinstance(env, dict) else {}
+    return [k for k, old in keys.items() if k in env and env[k] != old]
 
-    It has to be here rather than in the optional package because the failure
-    it prevents is that package being GONE: the env block is applied at boot,
-    so a wiring naming a dead port makes every hand-launched ``claude`` dial it
-    forever, and only code that does not need the package can remove it.
+
+def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] | None":
+    """The pin wiring one config carries, or None.
+
+    ``(keys, displaced, port)``: ``{env key: the value a clear puts back, or
+    None}``, everything the wiring displaced, and the port it names. Keys and
+    displaced values come from ONE place, the config's receipt or, when that
+    names no keys, the marker inside the config. The port is the env block's
+    own, else the receipt's while a wired key is still in the env.
     """
-    from claude_swap.claude_locks import proper_lockfile
+    if raw is None:
+        raw = _read_config(path)
+        if raw is None:
+            return None
+    receipt = _read_ledger(path)
+    for source in (receipt, raw):
+        mark = source.get(_WIRE_MARK)
+        # A list naming no key is no wiring: it cannot say what is the pin's.
+        mark = [k for k in mark if isinstance(k, str)] \
+            if isinstance(mark, list) else []
+        if mark:
+            break
+    else:
+        return None
+    saved = source.get(f"{_WIRE_MARK}Saved")
+    saved = saved if isinstance(saved, dict) else {}
+    # A displaced block naming CSWAP_PIN_PORT is itself a pin wiring, not the
+    # user's: none of it counts as put back.
+    put_back = {} if "CSWAP_PIN_PORT" in saved else saved
+    keys = {k: put_back.get(k) for k in mark}
+    env = raw.get("env")
+    port = env.get("CSWAP_PIN_PORT") if isinstance(env, dict) else None
+    if port is None and _survivors(raw, keys):
+        port = receipt.get("port")
+    # Range-checked here: a connect outside 1-65535 raises no OSError.
+    try:
+        port = int(port)
+    except (TypeError, ValueError, OverflowError):
+        port = 0
+    return keys, saved, port if 0 < port <= 65535 else None
 
-    # Both configs: `CLAUDE_CONFIG_DIR` is set in the child's env, so a run
-    # from a normal terminal wires ~/.claude.json while one from a session
-    # terminal wires that session's copy. WARNING here only -- the return bool
-    # is a claim about every path REACHED, never that every path was
-    # reachable, so a config that could not be located has to leave a record.
+
+def wired_env_keys(_switcher=None) -> dict:
+    """``{config path: {env key: value a clear puts back, or None}}`` for every
+    wired config. Read BEFORE anything unwires: afterwards no receipt says which
+    keys were wired. The values can hold a proxy password, so they never go
+    into a message or a log.
+    """
+    return {path: found[0] for path in _each_config() if (found := _wiring(path))}
+
+
+def _wiring_present(_switcher) -> bool:
+    """Does either config still carry a pin wiring?"""
+    return bool(wired_env_keys(_switcher))
+
+
+def env_keys_survive(before: dict) -> dict:
+    """``{config path: the keys still in its env}`` for what `wired_env_keys`
+    read, empty when nothing is left.
+
+    Asks the env block, not the receipt: a receipt can be emptied over an env
+    that stays, and the env is what strands a launch. A config that cannot be
+    read counts as left.
+    """
+    left = {}
+    for path, keys in before.items():
+        raw = _read_config(path)
+        if raw is None:
+            left[path] = list(keys)
+        elif still := _survivors(raw, keys):
+            left[path] = still
+    return left
+
+
+def clear_wiring(switcher, timeout: float | None = None, *, only=None,
+                 before: "dict | None" = None, unsplice=None) -> dict:
+    """The undo: put each config back to what it was before the pin wired it.
+
+    Returns ``{config path: keys still in its env}``, empty when nothing is
+    left. It touches no proxy, no daemon and no credential: only keys the pin
+    recorded, restoring what they displaced, so a proxy set beforehand comes
+    back.
+
+    ``only`` narrows it to those configs; ``before`` is a `wired_env_keys` read
+    taken earlier, whose keys are checked too; ``unsplice`` is
+    ``(pinned, identity)`` and puts ``identity`` back into a config that still
+    names the pinned account, in the same write, since identity and env block
+    share one file and one lock. ``timeout`` is the TOTAL lock wait.
+    """
+    import time
+
+    from claude_swap.claude_locks import DEFAULT_TIMEOUT_S, proper_lockfile
+
+    # Read before anything is written: afterwards no receipt names the keys.
+    wired = {**wired_env_keys(switcher), **(before or {})}
     paths = list(_each_config(logging.WARNING))
     if only is not None:
-        # BY RESOLVED PATH, not by identity: the caller got its list from
-        # `_each_config` too, but a getter that resolves through a symlink or
-        # a different Path flavour would silently filter everything out — and
-        # an empty `paths` here is a clear that removes nothing while
-        # reporting the same False as "there was nothing to remove".
-        wanted = {str(p) for p in only}
-        paths = [p for p in paths if str(p) in wanted]
+        paths = [p for p in paths if p in only]
+        wired = {p: keys for p, keys in wired.items() if p in only}
 
-    # One lock per path: the shared config lock derives its directory from
-    # get_global_config_path(), so a single lock around the loop leaves the
-    # other file unprotected. ``timeout`` is a TOTAL, not per-file -- passing
-    # it to each acquisition makes the worst case a multiple of the configs.
-    import time as _time
-
-    # An UNTIMED call still gets a total. Leaving `None` lets each config
-    # independently wait the lock's own default, so `cswap pin --clear` with
-    # both locks held freezes for 2x that (18.18s against a 9s default) — the
-    # same multiple-of-the-configs shape, on the branch with no timeout.
-    if timeout is None:
-        from claude_swap.claude_locks import DEFAULT_TIMEOUT_S
-
-        timeout = DEFAULT_TIMEOUT_S
-    deadline = _time.monotonic() + timeout
-    changed = False
+    deadline = time.monotonic() + (DEFAULT_TIMEOUT_S if timeout is None else timeout)
     for i, path in enumerate(paths):
-        # Every path is attempted even with the budget gone: a zero share is
-        # not a skip, because `proper_lockfile` tries `os.mkdir` before it
-        # checks its deadline, so a free lock is still taken instantly.
-        left = max(0.0, deadline - _time.monotonic())
-        # Fair share of what remains, not all of it: one contended config
-        # would otherwise consume the whole budget and the next path -- whose
-        # lock may be free -- is never tried. Each share is carved out of
-        # `left`, so the running total can never exceed `timeout`.
-        share = left / (len(paths) - i)
+        # A share of what is left, so a held config cannot starve a free one;
+        # a free lock is taken even with nothing left.
+        share = max(0.0, deadline - time.monotonic()) / (len(paths) - i)
         try:
-            with proper_lockfile(
-                path.parent / (path.name + ".lock"), timeout=share
-            ):
-                if _clear_wiring_locked(switcher, path, unsplice):
-                    changed = True
+            with proper_lockfile(path.parent / (path.name + ".lock"), timeout=share):
+                raw = _read_config(path)
+                if raw is None:
+                    continue
+                found = _wiring(path, raw)
+                # THE PINNED NAME: left spliced with no record of a pin, the
+                # config is read literally and the next switch backs the live
+                # credential up under the pinned account's slot.
+                current = raw.get("oauthAccount")
+                unspliced = bool(
+                    unsplice and unsplice[1] and isinstance(current, dict)
+                    and _config_names_the_pin(switcher, current, unsplice[0]))
+                if unspliced:
+                    raw["oauthAccount"] = unsplice[1]
+                if found:
+                    keys, saved, _port = found
+                    env = raw.get("env")
+                    env = {k: v for k, v in env.items() if k not in keys} \
+                        if isinstance(env, dict) else {}
+                    env.update(saved)
+                    # Both places: a marker left in the config would claim a
+                    # wiring that is gone.
+                    raw.pop(_WIRE_MARK, None)
+                    raw.pop(f"{_WIRE_MARK}Saved", None)
+                    if env:
+                        raw["env"] = env
+                    else:
+                        raw.pop("env", None)
+                if found or unspliced:
+                    # The switcher's writer: atomic and 0600, and this file
+                    # can hold credentials.
+                    switcher._write_json(path, raw)
+                if found:
+                    # The config first, then the receipt. EMPTIED, not deleted:
+                    # a missing one would let a marker a failed write left in
+                    # the config bring the wiring back.
+                    _empty_ledger(switcher, path)
         except Exception as exc:  # noqa: BLE001
-            # A lock we cannot take skips THIS file, never the other one.
-            # Say which and why: this is the only record naming what stopped
-            # the unwire. WARNING for both reachable kinds -- the exception
-            # type does not separate transient from permanent.
+            # Skips THIS file, never the other one.
             _logger.warning("%s could not be unwired: %s", path, exc)
-            continue
-    return changed
+    return env_keys_survive(wired)
+
+
+def _empty_ledger(switcher, config_path) -> None:
+    """Record "not wired" in the receipt. A failure is logged, not raised: the
+    config is clean already."""
+    try:
+        receipt = _ledger_path(config_path)
+    except Exception:  # noqa: BLE001 (no backup root means no receipt)
+        return
+    try:
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        switcher._write_json(receipt, {_WIRE_MARK: []})
+    except Exception as exc:  # noqa: BLE001
+        _logger.warning(
+            "%s could not be emptied (%s), so cswap keeps reading %s as wired",
+            receipt, exc, config_path)
+
+
+def _dead_ports(ports: set, connect_timeout: float) -> set:
+    """Those of ``ports`` no connect reaches in `_DEAD_PROBES` rounds."""
+    import socket
+    import time
+
+    for attempt in range(_DEAD_PROBES):
+        if not ports:
+            break
+        if attempt:
+            time.sleep(_DEAD_PROBE_GAP_S)
+        for port in list(ports):
+            try:
+                socket.create_connection(
+                    ("127.0.0.1", port), timeout=connect_timeout).close()
+            except OSError:
+                continue
+            ports.discard(port)
+    return ports
+
+
+def _undo_dead(switcher, connect_timeout: float,
+               lock_timeout: float | None) -> "dict | None":
+    """Undo the wirings whose own port is dead; a live or portless one stays.
+    None when none is dead, else what `clear_wiring` answers."""
+    ports = {path: w[2] for path in _each_config() if (w := _wiring(path))}
+    dead = _dead_ports({p for p in ports.values() if p}, connect_timeout)
+    only = [path for path, port in ports.items() if port in dead]
+    return clear_wiring(switcher, lock_timeout, only=only) if only else None
 
 
 def _config_address(oauth) -> str:
@@ -443,322 +425,6 @@ def _config_names_the_pin(switcher, current: dict, pinned) -> bool:
     return (current.get("organizationUuid") or "") == (pinned[1] or "")
 
 
-def _clear_wiring_locked(switcher, path, unsplice=None) -> bool:
-    """The read-modify-write of :func:`clear_wiring`, under its lock.
-
-    ``unsplice`` is ``(pinned_email, identity)`` and only ``clear_pin``'s
-    undo passes it. It rides this function because the
-    identity and the env block live in the same file under the same lock,
-    and a second locked pass over both configs would be a second budget.
-    """
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(raw, dict):
-        return False
-
-    # THE PACKAGE'S HALF OF THE PIN, ON THE PATH WHERE THERE IS NO PACKAGE.
-    # Left spliced, the config names the pinned account while nothing
-    # records a pin, so `_live_login_identity` has no pin to un-splice
-    # against and returns it literally -- and the next switch backs the live
-    # credential up under that account's slot key.
-    #
-    # DECIDE ON THE ACCOUNT, NOT ON THE DICT, and only for a config that is
-    # actually spliced. `identity_for_config` may answer a three-key roster
-    # synthesis, so a whole-dict compare is never equal against a file
-    # Claude Code maintains -- and rewriting on that verdict replaces one
-    # cswap never spliced (the per-session config, which only the package
-    # writes an identity into) and drops the fields CC owns there.
-    unspliced = False
-    if unsplice:
-        pinned, identity = unsplice
-        current = raw.get("oauthAccount")
-        if identity and isinstance(current, dict) and _config_names_the_pin(
-            switcher, current, pinned
-        ):
-            raw["oauthAccount"] = identity
-            unspliced = True
-
-    ours = _wire_mark_of(raw, path)
-    if ours is None:
-        # No wiring of ours, but the splice is still ours to undo.
-        if unspliced:
-            try:
-                switcher._write_json(path, raw)
-            except (OSError, ConfigError):
-                pass
-        return False  # nothing of ours in there
-
-    env = raw.get("env")
-    env = dict(env) if isinstance(env, dict) else {}
-    saved = _saved_of(raw, path)
-    for key in ours:
-        env.pop(key, None)
-    env.update(saved)
-
-    # BOTH LOCATIONS, always. The receipt may live in either (see
-    # `_wire_mark_of`), and clearing only the one we read from leaves the other
-    # claiming a wiring whose proxy vars are already gone — which every
-    # "is it wired" caller then believes.
-    raw.pop(_WIRE_MARK, None)
-    raw.pop(f"{_WIRE_MARK}Saved", None)
-    if env:
-        raw["env"] = env
-    else:
-        raw.pop("env", None)
-
-    try:
-        # The switcher's own writer, not a second one: it already validates the
-        # JSON it produced and chmods the TEMP file so the rename is the atomic
-        # commit. This file can hold ``primaryApiKey`` and inline MCP
-        # credentials, so a hand-rolled write here would be a second place for
-        # that 0600 to drift out of agreement with switcher.py.
-        switcher._write_json(path, raw)
-    except (OSError, ConfigError):
-        return False
-    # After the config write, never before: this is the receipt for what the
-    # config still holds, and dropping it first then failing the config write
-    # leaves the proxy vars unremovable except by hand. Gated on the sidecar
-    # too, or `_wiring_present` reads the survivor and never converges.
-    return _clear_ledger(path)
-
-
-def _each_config(level: int = logging.DEBUG):
-    """Both global configs, in read order, de-duplicated, guards applied.
-
-    THE GETTER ITSELF CAN RAISE, which is why this is one function rather than
-    three loops. ``get_default_global_config_path`` calls ``Path.home()``,
-    which raises ``RuntimeError`` when HOME is unset and the uid has no
-    ``/etc/passwd`` entry (the rootless-container shape). ``heal`` promises
-    never to raise, and walks the configs through here.
-
-    A config this cannot even LOCATE has no opinion -- a fact about ONE config,
-    never a reason to abandon the other.
-
-    ``level`` is the caller's, and only ``clear_wiring`` raises it to WARNING.
-
-    De-duplicated because the two getters return the SAME path whenever
-    ``CLAUDE_CONFIG_DIR`` is unset.
-    """
-    from claude_swap.paths import (
-        get_default_global_config_path,
-        get_global_config_path,
-    )
-
-    seen = set()
-    for get in (get_global_config_path, get_default_global_config_path):
-        try:
-            path = get()
-        except Exception as exc:  # noqa: BLE001 — unresolvable: no opinion
-            _log_unresolvable(get, exc, level)
-            continue
-        if path in seen:
-            continue
-        seen.add(path)
-        yield path
-
-
-def _clear_ledger(config_path) -> bool:
-    """Record "not wired" in the sidecar. Never raises; SAYS whether it wrote.
-
-    THE RETURN IS LOAD-BEARING, and discarding it made `--clear` permanently
-    non-converging. The config write could succeed while this one failed (an
-    unwritable pin-wiring dir, a full disk, a root-owned parent) and
-    `_clear_wiring_locked` still returned True. The sidecar then kept a
-    non-empty marker over a config that was already clean, so `_wiring_present`
-    stayed true forever: every re-run re-injected the recorded values, failed
-    the same way, and answered "re-run once it frees up" — advice that could
-    never come true. The TUI kept showing a phantom cloud-account row on top.
-
-    WRITES AN EMPTY MARKER rather than deleting the file. `_wire_mark_of`
-    treats a sidecar that says "not wired" as the answer FOR THE SIDECAR and
-    stops there when the config carries no marker of its own; a DELETED
-    sidecar is a miss, so unlinking would let an old config key that a failed
-    earlier write left behind resurrect a wiring this call just removed.
-
-    It does NOT silence a marker in the config: that is a receipt this clear
-    never saw, and reading the empty sidecar as an answer for BOTH locations
-    made an older cswap-pin's wiring invisible to every recovery path.
-    """
-    path = None
-    try:
-        path = _ledger_path(config_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({_WIRE_MARK: []}), encoding="utf-8")
-        # 0600 BEFORE the rename, like every other writer in this store. The
-        # ambient umask put this file at 0644 next to the package's 0600 ones
-        # in the same directory. The contents are key NAMES, not secrets, so
-        # this is consistency rather than exposure — but a store where the
-        # mode depends on which component wrote last is one someone will
-        # eventually read the wrong way.
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
-        return True
-    except Exception:  # noqa: BLE001 — the config write is what matters
-        if path is not None:
-            try:
-                path.with_name(f"{path.name}.{os.getpid()}.tmp").unlink()
-            except OSError:
-                pass
-        return False
-
-
-def _nonempty_mark(raw: object) -> list | None:
-    """The receipt ``raw`` carries, only when it is a NON-EMPTY list.
-
-    The single spelling of "this mapping claims a wiring". Two readers of the
-    same marker once disagreed -- one accepted any truthy value, the other
-    required a non-empty list -- so a malformed marker satisfied one and not
-    the other and `--clear` never converged.
-    """
-    if not isinstance(raw, dict):
-        return None
-    mark = raw.get(_WIRE_MARK)
-    return mark if isinstance(mark, list) and mark else None
-
-
-def _saved_from(raw: object) -> dict:
-    """The displaced values ``raw`` records, or ``{}``."""
-    if not isinstance(raw, dict):
-        return {}
-    saved = raw.get(f"{_WIRE_MARK}Saved")
-    return dict(saved) if isinstance(saved, dict) else {}
-
-
-def _saved_of(raw: object, config_path=None) -> dict:
-    """What the wiring displaced, from wherever the receipt lives.
-
-    Same read-both rule as :func:`_wire_mark_of`, and it must stay paired with
-    it: reading the marker from the sidecar and the displaced values from the
-    config would restore one wiring's values over another's keys.
-    """
-    if config_path is not None:
-        side = _read_ledger(config_path)
-        # Paired with the MARKER, not merely with the sidecar's existence:
-        # `_wire_mark_of` falls through to the config when the sidecar is empty
-        # and the config carries a marker of its own, and taking the sidecar's
-        # values there writes a proxy address that was never set.
-        if _WIRE_MARK in side and not (
-            _nonempty_mark(side) is None and _nonempty_mark(raw) is not None
-        ):
-            return _saved_from(side)
-    return _saved_from(raw)
-
-
-def _wire_mark_of(raw: object, config_path=None) -> list | None:
-    """The marker THIS module wrote, or None. The single reader.
-
-    The "read both locations" rule is written HERE, once, so every caller gets
-    it without knowing the receipt moved; :func:`_nonempty_mark` holds the
-    shape test both locations are judged by.
-    """
-    if config_path is not None:
-        side = _read_ledger(config_path)
-        ours = _nonempty_mark(side)
-        if ours:
-            return ours
-        # An empty sidecar answers for the SIDECAR, not for the config. A
-        # wiring written by an older cswap-pin carries a config key and no
-        # sidecar; treating the empty sidecar as final made it invisible to
-        # every recovery path while `.claude.json` still named a proxy port.
-        # What it does rule out is resurrecting the receipt the clear emptied.
-        if _WIRE_MARK in side and _nonempty_mark(raw) is None:
-            return None
-    return _nonempty_mark(raw)
-
-
-def _ledger_path(config_path):
-    """The sidecar receipt for ``config_path``, under the account store.
-
-    KEYED BY CONFIG PATH, because there are two configs. `cswap run` from a
-    normal terminal wires `~/.claude.json`; from inside a session terminal it
-    wires that session's `CLAUDE_CONFIG_DIR` copy. One sidecar for both would
-    have the second wiring's receipt overwrite the first's, and unwiring would
-    then restore the wrong displaced values into the wrong file — worse than
-    the config key it replaces, which at least travelled WITH its config.
-    """
-    import hashlib
-
-    from claude_swap.paths import get_backup_root
-
-    key = hashlib.sha256(str(config_path).encode("utf-8")).hexdigest()[:16]
-    return get_backup_root() / "pin-wiring" / f"{key}.json"
-
-
-def _read_ledger(config_path) -> dict:
-    """The sidecar receipt, or an empty one when there is none to read.
-
-    ``{}`` rather than ``None``: ABSENT and UNREADABLE answer every question a
-    caller asks the same way an empty dict does — ``_WIRE_MARK in {}`` is
-    False and ``{}.get()`` is None, so neither reader has a reason to
-    test for a distinction
-    between the two.
-
-    What still differs, and must, is ``{_WIRE_MARK: []}``: that is `--clear`'s
-    receipt, and it answers FOR THE SIDECAR: a config with no marker of its own
-    reads as not wired. Absence answers nothing.
-    """
-    # RESOLVING THE PATH IS ITSELF A RAISING CALL — `_ledger_path` goes through
-    # `get_backup_root()`, which raises with no HOME. A receipt whose PATH
-    # cannot be resolved is a machine with no backup root, i.e. no pin —
-    # genuinely absent, so it answers like absent, at debug rather than in
-    # silence.
-    try:
-        path = _ledger_path(config_path)
-    except Exception as exc:  # noqa: BLE001 — no backup root means no pin
-        _logger.debug("no pin receipt path for %s: %r", config_path, exc)
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        # THE ORDINARY STATE. Every machine that was never pinned lands here,
-        # so it must stay silent or the warning below is noise on every launch
-        # and the next reader deletes it.
-        return {}
-    except Exception as exc:  # noqa: BLE001 — see below
-        # Present-and-unreadable is not absent, even though both answer the
-        # readers with `{}`. cswap-pin writes the receipt only here, so an
-        # unreadable sidecar makes a LIVE wiring invisible to heal, purge and
-        # --ensure at once. The return stays `{}`; what changes is that the
-        # operator hears about it.
-        _logger.warning(
-            "%s exists but could not be read (%s), so it is treated as no pin "
-            "receipt. If a pin IS wired, heal/purge/--ensure will all report "
-            "nothing to do while the env block still names its proxy.",
-            path, exc)
-        return {}
-    return raw if isinstance(raw, dict) else {}
-
-
-def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> None:
-    """Record a path getter's raise, every time it happens. DEBUG by default.
-
-    THE LEVEL IS THE CALLER'S, and only `clear_wiring` passes WARNING. No cap.
-
-    A once-per-PROCESS cap cannot suppress anything here: `heal` runs as a
-    fresh short-lived process per tick, so the cap's lifetime IS one tick.
-
-    DEBUG is the default because a `heal` walks the configs on EVERY tick,
-    whatever the wiring state; warning from there costs ~4.2MB/day and
-    overwrites the whole 4MB rotating history in under a day. DEBUG keeps the
-    record without paying for it every tick.
-
-    `clear_wiring` overrides to WARNING because it is gated by
-    `_dead_wired_configs`, and because a config that could not be LOCATED is the
-    one fact its return value cannot carry: the bool is a claim about every
-    path it REACHED. Why a wiring could not be REMOVED is a different record —
-    the lock WARNING at the bottom of `clear_wiring`.
-    """
-    # `stacklevel=3` attributes the record to the consumer --
-    # `_dead_wired_configs` / `wired_config_paths` / `clear_wiring` -- not to
-    # the shared `_each_config` generator, so the per-tick walks can be told
-    # from the gated one. Three frames, not two, because the traversal is
-    # shared.
-    _logger.log(level, "%s could not be resolved: %s", get.__name__, exc, stacklevel=3)
-
-
 # THE ABSENCE MESSAGE STAYS HERE. It tells a user how to install the
 # package, so it is the one thing that must read correctly when the
 # package is missing —
@@ -818,9 +484,7 @@ def wire_launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
     # No answer from the package, which says nothing about the daemon: undo
     # only the wirings whose own port is dead.
     try:
-        dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
-        if dead:
-            clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
+        _undo_dead(switcher, _LAUNCH_PROBE_S, _LAUNCH_LOCK_BUDGET_S)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001
@@ -1325,37 +989,6 @@ def pin_is_applying(switcher) -> bool | None:
     return not state.get("unpinnable")
 
 
-# -- launch integration ------------------------------------------------------
-
-
-# -- wiring removal ----------------------------------------------------------
-#
-# This half deliberately does NOT live in the optional package.
-
-_WIRE_MARK = "_cswapPinWiredKeys"
-
-# The launch path calls this on every `cswap run`, so its lock wait has to be
-# bounded by something far below the 9s default: a user who never installed
-# the pin must not wait on Claude Code's config lock at all, and one who did
-# must not wait long. Nothing is lost by giving up — an unremoved wiring is
-# retried on the next launch, and the caller fails open either way.
-#
-# `claude_locks.proper_lockfile` checks its deadline and then sleeps a jittered
-# `0.25 + random() * 0.25`, so one acquisition can run past its budget by that
-# sleep. 0.5s is the budget requested, not a measured ceiling; `clear_wiring`
-# carves it into per-path shares so an overrun on one contended config still
-# leaves a free one its attempt.
-_LAUNCH_LOCK_BUDGET_S = 0.5
-
-# The same reasoning for the SERVING probe on that path. A refused connect on
-# loopback comes back in microseconds, so this only ever bites on a port that
-# accepts nothing and answers nothing — a firewall rule, a half-dead daemon —
-# and there a 2s default would blow the launch budget four times over on the
-# probe alone. Guessing "not serving" after 0.2s costs at worst one unwire the
-# next launch redoes; guessing wrong the other way costs a stalled launch.
-_LAUNCH_PROBE_S = 0.2
-
-
 def _pin_cleared_path(backup_root):
     """This host's "cleared the pin" marker, beside settings.json."""
     return backup_root / "pin-cleared"
@@ -1392,9 +1025,8 @@ def _raw_pin_record(switcher) -> tuple[str, str] | None:
     # non-string `pinnedEmail` is truthy all the way down to the one consumer
     # that calls `.casefold()` on it -- raising out of `clear_pin` AFTER the
     # record and the wiring are gone, so a clear that fully succeeded exits 1
-    # blaming the optional package. `_port_of_config` fixed the identical
-    # class at its own source for the same reason: treat it as "no opinion"
-    # here and every downstream reader inherits the fix.
+    # blaming the optional package. Read as "no opinion" here and every
+    # downstream reader inherits that.
     if not isinstance(email, str) or not email:
         return None
     # `or ""` to match the WRITER. cswap_pin.save_pin always writes
@@ -1512,143 +1144,6 @@ def _clear_pin_record(switcher, everywhere: bool = False) -> None:
         pass
 
 
-# -- where the receipt lives -------------------------------------------------
-# The pin writes proxy vars into `.claude.json`'s `env` block and needs a
-# receipt saying WHICH keys are its own, so unwiring restores exactly what it
-# displaced and touches nothing else.
-#
-# The env block cannot move: Claude Code reads it at boot, so that file IS the
-# interface. The receipt can move: it is bookkeeping only cswap reads,
-# while `.claude.json` is the user's file. READ BOTH, WRITE NEW: a cswap-pin
-# that keeps the receipt in the config key must keep working, so
-# this is two readers and one writer, not a migration with a cutover.
-
-
-def _wiring_present(_switcher) -> bool:
-    """Does either config still carry a pin wiring?
-
-    The companion to :func:`clear_wiring`'s return value, which cannot answer
-    this: it returns False both for "there was nothing to remove" and for "the
-    lock was contended so this path was skipped", and only the second is a
-    failure. Read without a lock — a stale read here costs a re-run, while
-    waiting on the same lock that just failed costs the command.
-
-    ``_switcher`` is unused: both configs resolve from ``claude_swap.paths``.
-    Kept so call sites read like :func:`clear_wiring`'s.
-    """
-    # ONE TRAVERSAL, in `wired_config_paths`. The getter-raises guard, the de-
-    # dup and the unreadable-is-not-wired rule all live there now; see that
-    # function for why `heal` cannot afford a raise to escape.
-    return bool(wired_config_paths(_switcher))
-
-
-def wired_env_keys(_switcher=None) -> dict:
-    """``{config path: {env key: value a clear puts back, or None}}``, for the
-    keys each receipt names. Read BEFORE a clear.
-
-    A wiring that displaced a value takes its key and a clear puts the value
-    back there, so the name alone cannot tell the two apart. A displaced block
-    naming ``CSWAP_PIN_PORT`` is itself a pin wiring, not the user's: none of
-    it counts as put back. The values can hold a proxy password, so they never
-    go into a message or a log.
-
-    THE MARKER CANNOT ANSWER "DID IT SURVIVE", because the marker is one of
-    the things a clear removes. `purge` asked `wired_config_paths` afterwards
-    and got an empty list for two opposite reasons: the wiring really went, or
-    the RECEIPT went and left the wiring behind. On a sidecar-era wiring
-    (receipt in ``<backup>/pin-wiring/<sha>.json``, nothing but env vars in
-    the config) with an unwritable config dir, the second is what happens —
-    `clear_pin` clears the writable sidecar, the config then reads as unwired,
-    and purge printed "Removed: Cloud pin wiring" with no warning while
-    ``HTTPS_PROXY`` and ``CSWAP_PIN_PORT`` still named a dead port. Measured.
-
-    So the survivor question has to key on what the receipt NAMED, captured
-    while the receipt still exists. This is that capture; `env_keys_survive`
-    is the matching read afterwards.
-    """
-    keys = {}
-    for path in wired_config_paths(_switcher):
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — unreadable: nothing to promise about
-            continue
-        mark = _wire_mark_of(raw, path)
-        if mark:
-            saved = _saved_of(raw, path)
-            if "CSWAP_PIN_PORT" in saved:
-                saved = {}
-            keys[path] = {key: saved.get(key) for key in mark}
-    return keys
-
-
-def _env_of_config(path) -> "dict | None":
-    """The ``env`` block one config names, ``{}`` if it has none, None if the
-    file cannot be read.
-
-    The three are distinct for `env_keys_survive`: "I cannot check it" must not
-    render as "it is clean" in the one message a purged user still gets.
-    """
-    try:
-        env = json.loads(path.read_text(encoding="utf-8")).get("env")
-    except Exception:  # noqa: BLE001 — unreadable: no opinion
-        return None
-    # A DICT OR NOTHING. A hand-edited `"env": "HTTPS_PROXY"` makes the
-    # caller's `n in env` a SUBSTRING test, which reports a survivor over a
-    # config that has no env block at all — the opposite failure to the one
-    # above, and out of the same message.
-    return env if isinstance(env, dict) else {}
-
-
-def env_keys_survive(before: dict) -> dict:
-    """``{config path: the keys still in its env}``, for what `wired_env_keys`
-    captured. Empty when every clear did what it said.
-
-    ASKS THE ENV BLOCK, not the marker — the marker is gone by now either way,
-    and the env block is the thing that actually strands a launch. A config
-    that has become unreadable counts as surviving: "I cannot check it" must
-    not render as "it is clean" in the one message a purged user still gets.
-
-    A key survives when it is in env with a value other than the one a clear
-    puts back.
-    """
-    left = {}
-    for path, put_back in before.items():
-        env = _env_of_config(path)
-        if env is None:
-            left[path] = list(put_back)   # unreadable is not clean
-            continue
-        still = [n for n, old in put_back.items() if n in env and env[n] != old]
-        if still:
-            left[path] = still
-    return left
-
-
-def wired_config_paths(_switcher=None) -> list:
-    """Every config that still carries OUR marker, in read order.
-
-    :func:`_wiring_present` answers "is any of them wired" and throws away
-    WHICH — fine for a gate, wrong for a message. `purge` printed
-    ``get_global_config_path()`` after asking that gate, so when the survivor
-    was the OTHER config the user was sent to a file that was already clean
-    while the wiring that strands them sat in one they were never told about.
-    After a purge the record, cert dir and daemon state are gone, so hand
-    editing is the only cure left and naming the wrong file is the whole
-    failure.
-
-    Same traversal, same guards, same de-dup as ``_wiring_present`` — it is
-    now written once here and that predicate reads this.
-    """
-    wired = []
-    for path in _each_config():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — unreadable/absent is not "wired"
-            continue
-        if _wire_mark_of(raw, path) is not None:
-            wired.append(path)
-    return wired
-
-
 # -- command -----------------------------------------------------------------
 
 
@@ -1700,11 +1195,9 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         or (record(switcher) is None and not env_keys_survive(before))
     ):
         return answer
-    cleared = clear_wiring(
-        switcher, unsplice=(pinned, back_to) if pinned and back_to else None)
-    # THE ENV BLOCK, NOT THE MARKER: a receipt that cannot be rewritten leaves
-    # the marker over a config that is already clean.
-    survivors = env_keys_survive(before)
+    survivors = clear_wiring(
+        switcher, before=before,
+        unsplice=(pinned, back_to) if pinned and back_to else None)
     # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
     # with the record kept converges on a re-run. With the record gone first, a
     # re-run still finds the receipt but has no name to take out of the config.
@@ -1728,7 +1221,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         return False, f"Could not remove {what}; re-run once it frees up"
     # Asked before the stale-receipt ending, which must not swallow it.
     left_spliced = bool(pinned and _config_still_names(pinned[0], back_to))
-    stale = wired_config_paths(switcher)
+    stale = wired_env_keys(switcher)
     if stale:
         # Nothing dials a dead port any more; only the bookkeeping is stuck, and
         # a re-run cannot rewrite a directory it may not write. Name the file.
@@ -1749,7 +1242,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             "logged-in account. Switch to the account you want, so new "
             "sessions stop being owned by the old one"
         )
-    if not cleared and pinned is None:
+    if not before and pinned is None:
         return True, "No cloud account pinned"
     return True, "Unpinned the cloud account"
 
@@ -1772,15 +1265,9 @@ def heal(
     # No usable answer, which says nothing about the daemon: undo only the
     # wirings whose own port is dead.
     try:
-        dead = _dead_wired_configs(switcher, connect_timeout=connect_timeout)
-        if dead:
-            # Re-read off the env block, for the dead configs alone: the others
-            # stay wired on purpose.
-            wanted = {str(d) for d in dead}
-            before = {p: keys for p, keys in wired_env_keys(switcher).items()
-                      if str(p) in wanted}
-            clear_wiring(switcher, timeout=lock_timeout, only=dead)
-            if not env_keys_survive(before):
+        left = _undo_dead(switcher, connect_timeout, lock_timeout)
+        if left is not None:
+            if not left:
                 return True, (
                     "Removed a cloud pin wiring whose proxy was gone. "
                     "sessions fall back to the proxy they had before the pin")
@@ -1792,8 +1279,8 @@ def heal(
                 "`cswap pin --heal --debug` for the reason (a held config "
                 "lock and a config directory you cannot write both land here)")
         # Left alone, since it may be serving, but never reported healthy.
-        unread = [p for p in wired_config_paths(switcher)
-                  if _port_of_config(p) is None]
+        unread = [p for p in _each_config()
+                  if (found := _wiring(p)) and found[2] is None]
         if unread:
             return False, (
                 "A cloud pin wiring or receipt names no readable "
@@ -1804,36 +1291,6 @@ def heal(
     except BaseException as exc:  # noqa: BLE001 (a Rust panic is no Exception)
         return False, f"Could not heal the cloud pin ({_safe(exc)})"
     return False, "Nothing to heal"
-
-
-def _health_bytes(port: int, timeout: float) -> bytes:
-    """One loopback GET /health body. Raises whatever the round trip raises."""
-    import urllib.request
-
-    # A LOOPBACK CALL, ROUTED DIRECT. `urlopen`'s default opener reads
-    # `http_proxy`/`no_proxy` from the environment on every call, and a host
-    # wired through a corporate/cache proxy has no reason to exempt
-    # 127.0.0.1 -- probing our OWN daemon must not be redirected through it.
-    # `_port_answers` avoids the same trap by using a raw socket instead.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
-        return resp.read()
-
-
-def _health_pid(port: int, timeout: float) -> int | None:
-    """The pid the PIN's own `/health` on ``port`` says answered, or None.
-
-    Only a body marked ``"pin_proxy": True`` counts: any other listener that
-    happens to answer ``{"pid": N}`` on that port is no witness for the pin.
-    """
-    try:
-        data = json.loads(_health_bytes(port, timeout).decode())
-    except Exception:  # noqa: BLE001 (unreachable or malformed: no witness)
-        return None
-    if not isinstance(data, dict) or data.get("pin_proxy") is not True:
-        return None
-    pid = data.get("pid")
-    return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
 def run(
@@ -1862,14 +1319,12 @@ def run(
         try:
             if not _wiring_present(switcher) and _pinned_email_now(switcher) is None:
                 return 0
-            heal(switcher, connect_timeout=_LAUNCH_PROBE_S,
+            _ask("heal_pin", switcher, connect_timeout=_LAUNCH_PROBE_S,
                  lock_timeout=_LAUNCH_LOCK_BUDGET_S)
-            # Not `heal`'s word for it: "restored" over a dead port must not
-            # leave the wiring. Same budgets, so a held config lock waits for
-            # the next launch.
-            dead = _dead_wired_configs(switcher, connect_timeout=_LAUNCH_PROBE_S)
-            if dead:
-                clear_wiring(switcher, timeout=_LAUNCH_LOCK_BUDGET_S, only=dead)
+            # Not the package's word for it: "restored" over a dead port must
+            # not leave the wiring. One pass, so a dead port costs its pauses
+            # once; a held config lock waits for the next launch.
+            _undo_dead(switcher, _LAUNCH_PROBE_S, _LAUNCH_LOCK_BUDGET_S)
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:  # noqa: BLE001 (a launch must never fail on the pin)
