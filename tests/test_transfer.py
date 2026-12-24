@@ -317,7 +317,7 @@ class TestImportUnderTheLock:
                 lock.release()
             return not free
 
-        def creds(*args, **kwargs):  # the build passes its attestation
+        def creds(*args, **kwargs):
             held.append(is_held())
             if other.ident is None:
                 other.start()
@@ -2157,9 +2157,7 @@ class TestImportClearsDeadTokenQuarantine:
             "organizationName": "",
         }})
         s._store._write_active_credentials_file(live)
-        s._write_account_credentials(
-            "2", "bob@example.com", newer_backup, attributed=True
-        )
+        s._write_account_credentials("2", "bob@example.com", newer_backup)
         s._usage_store.record(
             {"2": FetchRecord(
                 error="invalid_grant",
@@ -2560,7 +2558,7 @@ class TestForceOverwriteNarratesTheStrikeClear:
         # HEALED: the backup was rewritten to the new generation (Keychain
         # write, since the Keychain is currently usable) -- the struck
         # fingerprint now matches nothing.
-        s._write_account_credentials("2", "bob@example.com", new_gen, attributed=True)
+        s._write_account_credentials("2", "bob@example.com", new_gen)
         assert s.current_account_number() != "2"  # genuinely idle
 
         out = temp_home / "bob.cswap"

@@ -239,7 +239,7 @@ class TestAdoptStashedLoginForSlot:
         (temp_home / ".claude" / ".credentials.json").write_text(live)
         healthy = _creds("rt-backup-healthy")
         # setup standing in for the slot's own prior backup, as #210 bf3c9bac attests its own seeds.
-        switcher._write_account_credentials("2", "owner@example.com", healthy, attributed=True)
+        switcher._write_account_credentials("2", "owner@example.com", healthy)
         entry_id = self._stash(switcher)
         _strike(switcher, creds=live)
         assert switcher.current_account_number() == "2", "premise: slot 2 active"
@@ -1686,7 +1686,7 @@ class TestWhatAnAdoptRefuses:
                 switcher._write_json(switcher.sequence_file, data)
             else:
                 switcher._write_account_credentials(
-                    "2", "owner@example.com", written, attributed=True)  # a new login
+                    "2", "owner@example.com", written)
             yield
 
         monkeypatch.setattr(

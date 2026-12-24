@@ -505,34 +505,12 @@ class _StoreHost(Protocol):
     def _get_sequence_data(self) -> dict | None: ...
 
 
-#: Backs ``CredentialStore._in_attribution_read``. One store is shared by the
-#: TUI's worker threads (``switcher.py``'s ``self._store = CredentialStore(self)``,
-#: ``tui/app.py``'s ``run_worker(thread=True)`` groups), and
-#: ``_build_accounts_info`` reaches this seam UNLOCKED — so a plain instance
-#: attribute one thread clears is a mark another thread is still relying on,
-#: and can be left stuck True by whichever thread's own restore runs last.
-_ATTRIBUTION_READ = threading.local()
-
-
 class CredentialStore:
     """Owns the active and per-account backup credential stores.
 
     One store per switcher: the capability cache is per-process, learned from real
     ``security`` calls, and a fresh process re-evaluates from scratch.
     """
-
-    @property
-    def _in_attribution_read(self) -> bool:
-        """True while THIS THREAD is inside a write-path verification read.
-
-        Thread-local rather than an instance attribute — see
-        ``_ATTRIBUTION_READ`` above for why an instance flag is unsafe here.
-        """
-        return getattr(_ATTRIBUTION_READ, "active", False)
-
-    @_in_attribution_read.setter
-    def _in_attribution_read(self, value: bool) -> None:
-        _ATTRIBUTION_READ.active = bool(value)
 
     def __init__(self, host: _StoreHost):
         self._host = host
@@ -2473,13 +2451,9 @@ class CredentialStore:
         # and its config record have to follow to the slot's own number.
         writes = getattr(self._host, "_login_writes", None)
         if (
-            self._in_attribution_read
-            or getattr(self._host, "read_only", False)
+            getattr(self._host, "read_only", False)
             or getattr(writes, "value", None) == "none"
         ):
-            # This read was taken to verify a slot's lineage, not to serve a
-            # caller — the converge write below would re-enter the write
-            # path that asked for the read. See `_in_attribution_read`.
             return value
         try:
             # Routed through `_write_account_credentials` (not the raw
@@ -2775,79 +2749,8 @@ class CredentialStore:
         # the single-thread case was never actually safe either.
         return "", bool(failed)
 
-    def _check_attribution(
-        self, account_num: str, email: str, credentials: str, attributed: bool,
-    ) -> None:
-        """Raise unless a populated slot's stored lineage is preserved or
-        attested. Shared by ``_write_account_credentials`` and by any other
-        guarded entry point that reaches a backend writer directly (the
-        macOS-keyring-to-security migration's Keychain-only write) — see
-        ``_write_account_credentials``'s docstring for what the guard means.
-
-        Reads with ``_read_account_credentials_direct`` — this slot's own
-        key, never a renumber-fallback sweep for the same
-        email under a DIFFERENT slot number, which would make a genuinely
-        empty destination slot look populated by a same-email leftover
-        parked elsewhere. The unreadable-vs-absent distinction is kept via
-        this read's own ``failed`` list: the plain read returns ``""`` for
-        an UNREADABLE populated slot (a locked/denied Keychain, an EIO'd
-        ``.enc``) exactly as it does for a genuinely absent one, and
-        treating those alike disables the guard on any host where a
-        process can't read its own Keychain (ssh/launchd on macOS) —
-        precisely where the incident this guard exists for lives.
-        Unreadable is "cannot verify", which refuses like a
-        mismatch, not "empty", which would permit like an absent slot.
-
-        Marks ``self._in_attribution_read`` around the read, as a signal to
-        a nested read that it is for verification only. Nothing in this
-        package acts on the attribute: the guard sets it and restores the
-        value it found, so that a read which does act on it can skip a write
-        back into the slot this guard's caller is already writing, from
-        inside the read that verifies it.
-        """
-        prev_in_attribution_read = getattr(self, "_in_attribution_read", False)
-        self._in_attribution_read = True
-        try:
-            failed: list = []
-            existing = self._read_account_credentials_direct(
-                account_num, email, failed
-            )
-            unreadable = bool(failed) and not existing
-        finally:
-            self._in_attribution_read = prev_in_attribution_read
-        if unreadable and not attributed:
-            self._host._logger.error(
-                "Refusing to write Account-%s-%s's backup: the existing "
-                "backup could not be read to verify it, and nothing "
-                "attributed this write to this slot. Retry once it is "
-                "readable, or run: cswap add --slot %s",
-                account_num, email, account_num,
-            )
-            raise CredentialWriteError(
-                f"Refusing write into Account-{account_num} ({email}): its "
-                "stored backup is unreadable, so its lineage cannot be "
-                "verified and no attribution was given"
-            )
-        if existing and not attributed and (
-            oauth.credential_fingerprint(existing)
-            != oauth.credential_fingerprint(credentials)
-        ):
-            self._host._logger.error(
-                "Refusing to write Account-%s-%s's backup: the new credential "
-                "does not match what is already stored there, and nothing "
-                "attributed it to this slot. If this account's login "
-                "changed, run: cswap add --slot %s",
-                account_num, email, account_num,
-            )
-            raise CredentialWriteError(
-                f"Refusing cross-identity write into Account-{account_num} "
-                f"({email}): the stored backup's lineage does not match the "
-                "new credential and no attribution was given"
-            )
-
     def _write_account_credentials(
-        self, account_num: str, email: str, credentials: str,
-        *, attributed: bool = False,
+        self, account_num: str, email: str, credentials: str
     ) -> bool:
         """Write account credentials to backup (pure I/O — no session invalidation).
 
@@ -2867,29 +2770,11 @@ class CredentialStore:
         Raises on a file-write failure **before** returning, so the switcher wrapper
         runs ``_post_backup_write`` exactly once and only after a successful write.
 
-        THE ATTRIBUTION GUARD, the single chokepoint every backup writer routes
-        through (directly, or via the switcher's ``_write_account_credentials``
-        wrapper). A write that would REPLACE a *populated* slot's stored backup
-        with a different OAuth lineage is refused unless the caller passes
-        ``attributed=True`` — an explicit attestation that it independently
-        confirmed the new bytes belong to *this* ``(account_num, email)`` slot
-        (a uuid-verified identity resolution, or a structural move/rotation of
-        that same account's own record). Absence of evidence is not a match:
-        an empty slot has nothing stored to contradict, so a first-ever write
-        (add, add-token, import, migrate) is never refused by this alone — but
-        a POPULATED slot with no attestation and a differing lineage is,
-        fail-closed, because writing the wrong identity into a slot is worse
-        than writing nothing (the incident this guard exists for: an
-        unverified switch-time claim once wrote one account's live bytes
-        under another account's key, and the pin later consumed the wrong
-        slot's grant and forced a re-login inside its 30-day window).
-
         Before overwriting, the current generation is retained as a ``.prev`` file
         (one generation, best-effort): a refresh token exists in exactly one place,
         giving a misclassified overwrite a best-effort chance of recovery without
         a /login.
         """
-        self._check_attribution(account_num, email, credentials, attributed)
         retained = self._retain_previous_backup(account_num, email, credentials)
         if self._backup_fits_keychain(
             self._backup_username(account_num, email), credentials

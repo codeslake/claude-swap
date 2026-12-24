@@ -1471,6 +1471,10 @@ class SessionManager:
                     "stored login is another account's. Sign in again: "
                     f"cswap login {account_num}"
                 ),
+                "foreign-lineage": (
+                    "stored login is another account's. Sign in again: "
+                    f"cswap login {account_num}"
+                ),
                 "stash-unreadable": (
                     "stored login may be spent: a login set aside by an "
                     "earlier refresh may be waiting, and it cannot be read. "

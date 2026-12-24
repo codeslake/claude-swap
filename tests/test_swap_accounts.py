@@ -33,10 +33,9 @@ def _refuse_write(self, num, email, creds, **kw):
 def _gen(num: str, generation: str) -> str:
     """OAuth credential JSON for slot ``num``'s ``generation`` (e.g.
     "gen1"/"gen2"). Successive generations for the same slot share one
-    ``refreshToken`` (a routine refresh) so the attribution guard's
-    fingerprint comparison treats them as the same lineage, needing no
-    attestation -- an opaque bare string has no refresh token at all and
-    reads as a foreign identity instead.
+    ``refreshToken`` (a routine refresh), so they read as one lineage -- an
+    opaque bare string has no refresh token at all and reads as a foreign
+    identity instead.
     """
     return json.dumps({"claudeAiOauth": {
         "accessToken": f"{generation}-{num}", "refreshToken": f"rt-{num}",

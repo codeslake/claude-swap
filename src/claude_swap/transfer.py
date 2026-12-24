@@ -606,13 +606,8 @@ def import_accounts(
         )
         if existing_slot is not None and not new_login:
             added = data["accounts"][target_num].get("added") or added
-        # attributed=True: `target_num` is either a fresh/empty slot, or
-        # `entry["email"]`'s OWN existing slot (matched by identity above),
-        # overwritten only under explicit `--force` or the identity-guarded
-        # dead-token auto-heal — never a different account's slot.
         switcher._write_account_credentials(
-            target_num, entry["email"], entry["creds_text"], attributed=True,
-            keep_tier=False,
+            target_num, entry["email"], entry["creds_text"], keep_tier=False
         )
         # Before any step that can fail: the same import run again sees the
         # same login and would keep the old stamp.
