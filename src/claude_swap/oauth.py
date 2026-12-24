@@ -412,8 +412,8 @@ ERROR_NOTES = {
         "refreshes once another account is switched to"
     ),
     "foreign-lineage": (
-        "this slot's stored grant is confirmed another account's — a switch "
-        "restores the slot's own backup"
+        "this slot's stored login is confirmed another account's: log in to "
+        "this slot's account, then run `cswap add --slot` with its number"
     ),
     "stash-write-failed": (
         "this slot's saved successor could not be written back: fix "
@@ -449,10 +449,8 @@ class RefreshOutcome:
       token is dead and re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
-    - ``"foreign-lineage"`` — the caller's own ``condemned`` check confirmed
-      these bytes are a different slot's grant; refused before any network
-      call. Not a strike-worthy verdict about THIS slot's credential — the
-      next pass re-reads and, if the slot's own bytes changed, may proceed.
+    - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
+      bytes are another slot's grant; nothing was sent and nothing is struck
     - ``"transient"`` — network/server error; the token may still be valid
 
     ``token_account`` is the account identity the token endpoint optionally
@@ -859,13 +857,12 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
     "organizationUuid"}`` (plus ``"subscriptionType"`` / ``"rateLimitTier"``
-    when the response names them) or None on any failure — callers treat None as
-    "unresolvable", never as an error. The identity oracle is strictly
-    advisory (a switch proceeds pre-fix on None), so the boundary is strict
-    the other way: a response counts as resolved only when it carries a
-    non-empty string ``account.uuid`` — a response without a usable uuid,
-    including a schema change that renames it, is None, keeping that drift
-    on the fail-open path rather than silently degrading switches.
+    when the response names them) or None on any failure: callers treat None as
+    "unresolvable", never as an error. On None a switch judges the live
+    login by its bytes, and stashes it when that settles nothing. A response
+    counts as resolved only when it carries a non-empty string
+    ``account.uuid``: one without a usable uuid, including after a schema
+    change that renames it, is None.
     ``email``/``organizationUuid`` are optional (str-or-None); a uuid-only
     response *does* resolve, and classification decides whether such partial
     evidence is sufficient for each decision. Must not be called while any
@@ -1681,14 +1678,19 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). Used and limit are both needed to render
+        # the spend line, so when either is null skip just the spend entry;
+        # five_hour/seven_day go through unchanged. /api/oauth/usage sends
+        # utilization null beside a set limit when nothing is spent yet
+        # (used_credits 0.0, monthly_limit 7500, seen 2026-12-07), so a null
+        # utilization is worked out from the other two.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
+        if used_credits is not None and monthly_limit is not None:
             try:
+                if utilization is None:
+                    utilization = float(used_credits) / float(monthly_limit) * 100
                 spend_entry: dict = {
                     "used": float(used_credits) / 100,
                     "limit": float(monthly_limit) / 100,
@@ -1699,7 +1701,7 @@ def build_usage_result(data: dict) -> dict | None:
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
                 result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, ZeroDivisionError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
 
     # Per-model weekly limits live in the newer ``limits`` array as

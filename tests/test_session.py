@@ -251,9 +251,7 @@ def refresh_rotates(monkeypatch):
     def fake_gate(self, account_num: str, email: str, snapshot: str):
         from claude_swap import oauth as oauth_mod
         calls.append(snapshot)
-        self._write_account_credentials(
-            account_num, email, ROTATED_CREDS, attributed=True
-        )
+        self._write_account_credentials(account_num, email, ROTATED_CREDS)
         return oauth_mod.RefreshOutcome(ROTATED_CREDS, None)
 
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -533,7 +531,7 @@ class TestBootstrap:
         stamped = json.loads(CREDS)
         stamped["claudeAiOauth"].update(accountUuid="a", organizationUuid="o")
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stamped), attributed=True
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stamped)
         )
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "consume_backup_grant",
@@ -630,6 +628,46 @@ class TestBootstrap:
         )
         assert not (session_dir / ".credentials.json").exists()
 
+    def test_a_session_is_not_seeded_from_another_accounts_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setitem(
+            seeded_switcher._probe_verdicts,
+            seeded_switcher._lineage_key(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, oauth.credential_fingerprint(CREDS)
+            ),
+            False,
+        )
+
+        with pytest.raises(SessionError, match="another account"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_gate_that_refuses_a_foreign_grant_seeds_no_session(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        """The gate can find the grant foreign only when it is about to post
+        it (a fresher copy than the slot's own), and answers
+        ``foreign-lineage``."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "foreign-lineage"
+            ),
+        )
+
+        with pytest.raises(SessionError, match="another account"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_bootstrap_checks_the_login_it_copies(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
@@ -644,10 +682,8 @@ class TestBootstrap:
                 "expiresAt": 9999999999999,
             }
         })
-        # attributed=True: the fixture moves the slot to a new generation
-        # on purpose, which the unattributed-write guard would refuse.
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, fresh, attributed=True
+            ACCOUNT_NUM, ACCOUNT_EMAIL, fresh
         )
         seeded_switcher._write_credentials(fresh)
         monkeypatch.setattr(
@@ -915,7 +951,7 @@ class TestBootstrap:
             seeded_switcher._write_account_credentials(
                 ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
                     "accessToken": "stored-access", "expiresAt": 1,
-                }}), attributed=True,
+                }}),
             )
         else:
             monkeypatch.setattr(
@@ -961,7 +997,7 @@ class TestBootstrap:
             seeded_switcher._write_account_credentials(
                 ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
                     "accessToken": "stored-access", "expiresAt": 1,
-                }}), attributed=True,
+                }}),
             )
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
@@ -1184,9 +1220,7 @@ class TestBootstrap:
         token_creds = json.dumps(
             {"claudeAiOauth": {"accessToken": "sk-ant-oat01-x", "expiresAt": 0}}
         )
-        seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, token_creds, attributed=True
-        )
+        seeded_switcher._write_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL, token_creds)
         refresh_calls = []
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "consume_backup_grant",
@@ -1338,7 +1372,6 @@ class TestBootstrap:
             ACCOUNT_NUM, ACCOUNT_EMAIL,
             json.dumps({"claudeAiOauth": {"accessToken": "sk-new",
                                           "refreshToken": "rt-new"}}),
-            attributed=True,  # the test seeds this slot itself; #210 refuses an unattested new lineage
         )
 
         assert (session_dir / ".credentials.json").exists(), (
@@ -2278,7 +2311,6 @@ class TestBootstrap:
                     }
                 }
             ),
-            attributed=True,
         )
         assert session_mod.is_session_stale(session_dir)
         token_endpoint.refresh_in_profile(session_dir)
@@ -2506,7 +2538,7 @@ class TestBootstrap:
         seed = session_dir / ".credentials.json"
         if retired_by == "new-login":
             seeded_switcher._write_account_credentials(
-                ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
+                ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
             )
         else:
             seed.unlink()
@@ -4759,7 +4791,7 @@ def one_email_two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
         OTHER_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, OTHER_ORG_UUID)
     )
     seeded_switcher._write_account_credentials(
-        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_login("personal"), attributed=True
+        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_login("personal")
     )
     seeded_switcher._write_account_config(
         ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, "")
@@ -5363,7 +5395,7 @@ class TestGuards:
         block_real_keychain.set_password(service, account, "stale")
 
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
 
         assert not (session_dir / ".credentials.json").exists()
@@ -5410,7 +5442,7 @@ class TestGuards:
         session_mod.mark_session_stale(session_dir)
 
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
@@ -5441,7 +5473,7 @@ class TestGuards:
         monkeypatch.setattr(macos_keychain, "get_password", locked)
 
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
 
         assert session_mod.is_session_stale(session_dir)
@@ -5583,7 +5615,7 @@ class TestGuards:
         try:
             with caplog.at_level(logging.WARNING, logger="claude-swap"):
                 seeded_switcher._write_account_credentials(
-                    ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
+                    ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
                 )
         finally:
             if not marker_lands:
@@ -5618,14 +5650,9 @@ class TestGuards:
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         # Unexpired, so the read-only request is made; an expired copy under
-        # a live session is not requested at all. attributed=True: this is
-        # test setup standing in for the slot's own prior rotation, exactly
-        # like every other ROTATED_CREDS seed in this file — the fork's
-        # write-attribution guard (absent upstream, where this line
-        # originated) refuses an unattested cross-lineage overwrite of a
-        # populated slot otherwise.
+        # a live session is not requested at all.
         seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True,
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
         )
         make_live(session_dir)
         seen: dict[str, bool] = {}
@@ -8635,9 +8662,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
 
         # The gate rotates the backup, exactly as the real one does.
         def fake_gate(self, num, email, snapshot):
-            self._write_account_credentials(
-                num, email, ROTATED_CREDS, attributed=True,
-            )
+            self._write_account_credentials(num, email, ROTATED_CREDS)
             return oauth.RefreshOutcome(ROTATED_CREDS, None)
 
         monkeypatch.setattr(
@@ -8689,9 +8714,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         )
 
         def fake_gate(self, num, email, snapshot):
-            self._write_account_credentials(
-                num, email, ROTATED_CREDS, attributed=True,
-            )
+            self._write_account_credentials(num, email, ROTATED_CREDS)
             return oauth.RefreshOutcome(ROTATED_CREDS, None)
 
         monkeypatch.setattr(

@@ -58,6 +58,7 @@ from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USA
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.transfer import FORMAT_VERSION, import_accounts
 from claude_swap.switcher import (
@@ -124,13 +125,17 @@ def _blind_quarantine(h, num, email, reason="identity-conflict"):
         h.engine._quarantine(num, email, reason)
 
 
-class EngineHarness(_DigestEngineHarness):
-    """#321's harness (tests/_digest_harness.py) plus `set_active`, which #199's cases call, and `seed(attributed=)`, which #210's cases pass; that harness predates both."""
+def _live_session(pid: int) -> ClaudeSession:
+    return ClaudeSession(
+        pid=pid, session_id="s", cwd="/", started_at=0,
+        kind="interactive", entrypoint="cli",
+    )
 
-    def seed(
-        self, num: int, email: str, *, expires_at: int | None = None,
-        attributed: bool = False,
-    ) -> None:
+
+class EngineHarness(_DigestEngineHarness):
+    """#321's harness (tests/_digest_harness.py) plus `set_active`, which #199's cases call; that harness predates it."""
+
+    def seed(self, num: int, email: str, *, expires_at: int | None = None) -> None:
         oauth_blob: dict = {
             "accessToken": f"sk-{num}",
             "refreshToken": f"rt-{num}",
@@ -138,8 +143,7 @@ class EngineHarness(_DigestEngineHarness):
         if expires_at is not None:
             oauth_blob["expiresAt"] = expires_at
         self.switcher._write_account_credentials(
-            str(num), email, json.dumps({"claudeAiOauth": oauth_blob}),
-            attributed=attributed,
+            str(num), email, json.dumps({"claudeAiOauth": oauth_blob})
         )
         self.switcher._write_account_config(
             str(num),
@@ -3837,7 +3841,7 @@ class TestABareLoginHealsItsSlotThroughTheEngineTick:
         # defect this whole class is about).
         h.switcher._write_account_credentials("2", "n@example.com", json.dumps(
             {"claudeAiOauth": {"accessToken": "sk-wrong", "refreshToken": "rt-wrong"}}
-        ), attributed=True)
+        ))
         assert h.active_number() == 1, "premise: an unrelated account is active"
 
         # A bare /login as slot N's OWN roster identity -- no cswap add, no
@@ -3880,7 +3884,7 @@ class TestABareLoginHealsItsSlotThroughTheEngineTick:
         h.switcher._write_account_credentials("3", "p@example.com", json.dumps(
             {"claudeAiOauth": {"accessToken": "sk-3-old", "refreshToken": "rt-3-old",
                                "refreshTokenExpiresAt": 1_000_000}}
-        ), attributed=True)
+        ))
         assert h.active_number() == 1
 
         # A bare /login: label says slot 2, but the live bytes (a LATER
@@ -5887,6 +5891,94 @@ class TestFreshening:
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
 
+    def test_live_session_registered_after_freshen_is_stopped_under_state_lock(
+        self, temp_home
+    ):
+        """A `cswap run` session claimed between _freshen_target and _perform
+        must be caught by the recheck inside _state_lock() instead of being
+        activated as the default login (issue #508)."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        lock_held_at_recheck: list[bool] = []
+        in_lock = False
+        real_state_lock = h.engine._state_lock
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracking_state_lock():
+            nonlocal in_lock
+            with real_state_lock():
+                in_lock = True
+                try:
+                    yield
+                finally:
+                    in_lock = False
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        calls = 0
+
+        # _freshen_target and the recheck both read the profile through
+        # scan_live_sessions.
+        def racing_scan(session_dir: Path):
+            nonlocal calls
+            if session_dir != target_dir:
+                return [], 0
+            calls += 1
+            if calls == 1:
+                assert not in_lock  # pre-lock check in _freshen_target
+                return [], 0
+            lock_held_at_recheck.append(in_lock)
+            return [_live_session(4242)], 0
+
+        with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
+             patch("claude_swap.session.scan_live_sessions", side_effect=racing_scan), \
+             patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert lock_held_at_recheck == [True]
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert not h.state().get("lastSwitchAt")
+        no_switches = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert any(
+            e.reason == "live-session" and e.detail == "account 2"
+            for e in no_switches
+        )
+
+    def test_live_session_recheck_blocks_at_limit_escape(self, temp_home):
+        """Unlike cooldown, the live-session guard under _state_lock() applies
+        to at-limit escapes too so dual refresh-token ownership is prevented."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        scans = iter([([], 0), ([_live_session(9001)], 0)])
+
+        with patch(
+            "claude_swap.session.scan_live_sessions",
+            side_effect=lambda d: next(scans) if d == target_dir else ([], 0),
+        ), patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+
 
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
@@ -6010,7 +6102,6 @@ class TestQuarantineLifecycle:
             json.dumps({"claudeAiOauth": {
                 "accessToken": "sk-recovered", "refreshToken": "rt-recovered",
             }}),
-            attributed=True,
         )
         data = harness.switcher._get_sequence_data()
         data["accounts"]["2"]["added"] = "2099-01-01T00:00:00Z"
@@ -6366,7 +6457,6 @@ class TestQuarantineLifecycle:
             json.dumps({
                 "claudeAiOauth": {"accessToken": "sk-2b", "refreshToken": "rt-2b"},
             }),
-            attributed=True,
         )
         harness.events.clear()
         outcome = harness.tick_with_usage({
@@ -6441,7 +6531,6 @@ class TestDryRunAndNoOp:
         h.switcher._write_account_credentials(
             "2", "b@example.com",
             json.dumps({"claudeAiOauth": {"accessToken": "n", "refreshToken": "n"}}),
-            attributed=True,
         )
         h.events.clear()
         h.engine = h._make_engine(dry_run=True)
@@ -7203,7 +7292,6 @@ class TestTokenIdentity:
                 "accessToken": "sk-2-dead", "refreshToken": "rt-2-dead",
                 "expiresAt": 0,
             }}),
-            attributed=True,
         )
 
         def refresh(creds, **_kw):
@@ -14313,8 +14401,7 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            # attributed: a prior case's switch backed its live login into slot 1.
-            h.seed(1, "a@example.com", attributed=True)
+            h.seed(1, "a@example.com")
             h.seed(2, "b@example.com")
             # Each case shares `temp_home`'s sequence.json with the ones
             # before it in this loop, so a prior case's switch can leave
@@ -14412,8 +14499,7 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, peer_reset, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            # attributed: a prior case's switch backed its live login into slot 1.
-            h.seed(1, "a@example.com", attributed=True)
+            h.seed(1, "a@example.com")
             h.seed(2, "b@example.com")
             # Each case shares `temp_home`'s sequence.json with the ones
             # before it in this loop, so a prior case's switch can leave
@@ -19797,7 +19883,7 @@ class TestSettleWiring:
         # prior collect pass leaves. Attributed: this is slot 2's own
         # (b@example.com's) login, not a foreign identity.
         h.switcher._write_account_credentials(
-            "2", "b@example.com", login, attributed=True,
+            "2", "b@example.com", login,
         )
         h.switcher._write_credentials(login)
         (h.temp_home / ".claude.json").write_text(json.dumps({
@@ -19928,7 +20014,7 @@ class TestSettleWiring:
             # slot 2's own (z@example.com's) login.
             collected["ran"] = True
             h.switcher._write_account_credentials(
-                "2", "z@example.com", login, attributed=True,
+                "2", "z@example.com", login,
             )
             if restored_by == "the-collect":
                 h.switcher._settle_login_restore()
@@ -19977,13 +20063,12 @@ class TestSettleWiring:
         h.switcher._write_account_credentials(
             "2", "b@example.com",
             h.switcher._read_account_credentials("3", "c@example.com"),
-            attributed=True,  # slot 3 holds this grant too
         )
         h.make_live("a@example.com", 1)
 
         def _restore_then_switch_by_hand(current, *args, **kwargs):
             h.switcher._write_account_credentials(
-                "2", "b@example.com", login, attributed=True
+                "2", "b@example.com", login
             )
             h.switcher._write_credentials(login)
             (h.temp_home / ".claude.json").write_text(json.dumps({
@@ -20178,7 +20263,7 @@ class TestSettleWiring:
             # N's own backup adopts the live login mid-collect. Attributed:
             # this is slot 2's own (z@example.com's) login.
             h.switcher._write_account_credentials(
-                "2", "z@example.com", login, attributed=True,
+                "2", "z@example.com", login,
             )
             return {}
 
@@ -23792,7 +23877,7 @@ class TestQuarantineRecordedBlind:
         real_write = harness.switcher._write_account_credentials
         seen: list[dict] = []
 
-        def write_then_tick(num, email, creds, **kwargs):  # the build passes its attestation
+        def write_then_tick(num, email, creds, **kwargs):
             real_write(num, email, creds, **kwargs)
             seen.append(_release_pass(harness))
 
@@ -23811,7 +23896,7 @@ class TestQuarantineRecordedBlind:
         """A restore asks the ledger too, with no engine pass in between."""
         _bar_blind(harness)
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _oauth_creds("new"), attributed=True
+            "2", "b@example.com", _oauth_creds("new")
         )
         assert "2" in _release_pass(harness), "premise: bound to the new login"
         data = harness.switcher._get_sequence_data()
@@ -23830,7 +23915,7 @@ class TestQuarantineRecordedBlind:
         """A `/login` can reach its slot before the `add` the notice names,
         which then sees the same login."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=int(new_login))
@@ -23875,7 +23960,7 @@ class TestQuarantineRecordedBlind:
             harness.switcher._delete_account_credentials("2", "b@example.com")
         else:
             harness.switcher._write_account_credentials(
-                "2", "b@example.com", _dated_creds("old"), attributed=True
+                "2", "b@example.com", _dated_creds("old")
             )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=int(new_login), issued=1)
@@ -23908,7 +23993,7 @@ class TestQuarantineRecordedBlind:
     ):
         """The switch writes that list again, with the stamp in it."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
         _live_as_b(harness, _dated_creds("new", sign_in=1))
@@ -23938,7 +24023,7 @@ class TestQuarantineRecordedBlind:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         live = _dated_creds("new", sign_in=1, issued=1)
         _live_as_b(harness, live)
@@ -23969,7 +24054,7 @@ class TestQuarantineRecordedBlind:
         self, harness, path
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
         live = _dated_creds("new", sign_in=1)
@@ -23994,7 +24079,7 @@ class TestQuarantineRecordedBlind:
         self, harness, new_login
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
         parked = _dated_creds("new", sign_in=int(new_login))
@@ -24016,7 +24101,7 @@ class TestQuarantineRecordedBlind:
         self, harness
     ):
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         parked = _dated_creds("new", sign_in=1)
         harness.switcher._store._write_unclaimed_credential(parked, {
@@ -24050,7 +24135,7 @@ class TestQuarantineRecordedBlind:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
         old = _dated_creds("old")
-        harness.switcher._write_account_credentials("2", "b@example.com", old, attributed=True)
+        harness.switcher._write_account_credentials("2", "b@example.com", old)
         _bar_blind(harness)
         rotated = _dated_creds("new", issued=1)
         if by == "run":
@@ -24109,7 +24194,7 @@ class TestQuarantineRecordedBlind:
         Move and swap adopt it first, and then write the account list they
         read before. A refresh copies it into the backup on its own."""
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old"), attributed=True
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
         profile_dir = harness.switcher._session_dir("2", "b@example.com")

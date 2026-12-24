@@ -11872,8 +11872,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         if slot == "4":
             s._write_account_credentials(slot, email, self._blob("orphan4", self.ENT))
         s._write_account_credentials(
-            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep,
-            attributed=True)
+            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
 
     @pytest.mark.parametrize("roster", [
@@ -11898,7 +11897,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         else:
             s.sequence_file.write_text(roster)
         incoming = self._blob("new3", self.MAX)
-        s._write_account_credentials("3", C[0], incoming, attributed=True)
+        s._write_account_credentials("3", C[0], incoming)
         stored = s._read_account_credentials("3", C[0])
         assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new3"
         assert self._tier(stored) == self.ENT
@@ -11919,7 +11918,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         monkeypatch.setattr(s, "_get_sequence_data", _unasked)
         email = {"2": B, "3": C}[slot][0]
         s._write_account_credentials(
-            slot, email, self._blob(f"new{slot}", incoming), attributed=True)
+            slot, email, self._blob(f"new{slot}", incoming))
         assert self._tier(s._read_account_credentials(slot, email)) == incoming
 
     @pytest.mark.parametrize("commit_fails", [
@@ -12118,7 +12117,7 @@ class TestTheLiveLoginsTierIsThePinsAnswer:
 
         s = self.T()._host(temp_home, monkeypatch, self.T.MAX)
         s._write_account_credentials(
-            "3", C[0], self.T._blob("old3", self.T.TEAM), attributed=True)
+            "3", C[0], self.T._blob("old3", self.T.TEAM))
         stamping = types.SimpleNamespace(
             splice_live_tier=lambda sw, c: pin._with_tier(c, self.T.MAX))
         use_package(monkeypatch, stamping)
