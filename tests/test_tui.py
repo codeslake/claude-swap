@@ -46,17 +46,6 @@ from claude_swap.usage_store import STALE_OK_S, UsageEntry
 from tests._digest_harness import _entry_for
 from tests.test_switcher import _TWO_ORGS, _managing
 
-try:
-    from cswap_pin import proxy as pin_proxy
-except Exception:  # noqa: BLE001 (an optional package)
-    pin_proxy = None
-
-#: A case that draws cswap-pin's own menu or switches. The `pin` extra's floor
-#: carries them, so at that floor it always runs.
-needs_pin_surface = pytest.mark.skipif(
-    not hasattr(pin_proxy, "menu_rows"), reason="this cswap-pin has no menu_rows"
-)
-
 
 # ---------------------------------------------------------------------------
 # Builders
@@ -4819,7 +4808,6 @@ class TestAutoScreen:
             assert app.threshold_pct == 90.0
             assert fake._poll_inputs_override is None
 
-    @needs_pin_surface
     async def test_c_toggles_cache_aware_under_dynamic_and_persists_it(
         self, tmp_path, fake_engine
     ):
@@ -4847,7 +4835,6 @@ class TestAutoScreen:
             assert load_settings(tmp_path).cache_aware is False
             assert "cache-aware off" in summary.render().plain
 
-    @needs_pin_surface
     async def test_c_follows_the_file_strategy_not_the_session_one(
         self, tmp_path, fake_engine
     ):
@@ -4869,7 +4856,6 @@ class TestAutoScreen:
             await pilot.press("c")
             assert not (tmp_path / "settings.json").exists()
 
-    @needs_pin_surface
     async def test_c_flips_the_files_current_value_not_the_mount_time_one(
         self, tmp_path, fake_engine
     ):
@@ -5140,7 +5126,6 @@ class TestAutoScreen:
             await pilot.pause()
             assert screen._settings.threshold == 40.0  # spec's lower bound
 
-    @needs_pin_surface
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES)
     async def test_pin_toggle_flips_the_files_value_and_shows_it(
         self, tmp_path, fake_engine, key, json_key, field, text
@@ -5177,7 +5162,6 @@ class TestAutoScreen:
 
     # One key: every switch goes through one action, so the failed-save branch
     # is the same code for `o`; the `o` mapping is the flip case's press.
-    @needs_pin_surface
     @pytest.mark.parametrize("key, json_key, field, text", PIN_TOGGLES[:1])
     async def test_pin_toggle_reports_a_failed_save_and_keeps_the_old_state(
         self, tmp_path, fake_engine, monkeypatch, key, json_key, field, text

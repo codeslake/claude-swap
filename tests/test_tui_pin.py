@@ -31,7 +31,6 @@ from tests.test_tui import (
     fake_engine,  # noqa: F401 (a fixture)
     make_account,
     make_app,
-    needs_pin_surface,
     settle,
 )
 
@@ -124,14 +123,12 @@ class TestThePinTuiSurface:
             menu.index = target
 
             # The extra becomes available: a row is inserted ABOVE the cursor.
-            use_package(monkeypatch, types.SimpleNamespace(
-                menu_root=lambda _sw: ("Cloud account", "cloud account")))
+            use_package(monkeypatch, proxy)
             await app.screen.refresh_root_menu()
             items = list(menu.query(MenuItem))
             assert "pin-menu" in [it.action_id for it in items]
             assert items[menu.index].action_id == "remove-menu"
 
-    @needs_pin_surface
     async def test_a_failing_pin_does_not_kill_the_dashboard(
         self, tmp_path, monkeypatch
     ):
@@ -289,8 +286,7 @@ class TestThePinTuiSurface:
         app._start_action; these two did not, and nothing asserted it, so the
         next edit would reintroduce the freeze silently.
         """
-        use_package(monkeypatch, types.SimpleNamespace(
-            menu_action=lambda *_a: ("pin cloud", lambda: (True, ""))))
+        use_package(monkeypatch, proxy)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         started = []
@@ -554,7 +550,6 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
     who uninstalled the extra had a wired config and no visible way out.
     """
 
-    @needs_pin_surface
     @pytest.mark.parametrize("wired, recorded", [(True, False), (False, True)])
     async def test_the_submenu_offers_the_clear_whichever_half_survived(
         self, tmp_path, monkeypatch, wired, recorded
@@ -687,7 +682,6 @@ class TestAnOrphanedRecordDoesNotHideItsOwnRemoval:
                 f"with a removable record still on disk: {actions}"
             )
 
-    @needs_pin_surface
     async def test_the_pin_menu_title_says_why_slot_order_stays(self, tmp_path, monkeypatch):
         """The submenu lists accounts in slot order on purpose: you pick
 
