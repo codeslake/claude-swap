@@ -125,7 +125,8 @@ class AutoSwitchSettings:
     # proposed 3 never passed its acceptance rule.
     alternation_chunk_pct: float = 20.0
     # `dynamic` + pin only: the pin keeps warm sessions on their account and
-    # keep-alives idle ones. Read by the pin, never by the engine's switching.
+    # keep-alives idle ones. Read by the pin; the engine learns of it only by
+    # asking the pin whether it holds conversations across a switch.
     cache_aware: bool = False
 
 

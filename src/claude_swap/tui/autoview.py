@@ -575,7 +575,7 @@ class AutoScreen(Screen):
 
     def action_toggle_cache_aware(self) -> None:
         # Persisted, unlike `t`: the pin is another process and reads the
-        # file. Nothing for the engine to apply (it never reads this).
+        # file. Nothing to hand to the engine, which asks the pin.
         value = not load_settings(self.app.switcher.backup_dir).cache_aware
         try:
             set_setting(
