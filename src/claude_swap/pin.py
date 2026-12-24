@@ -1558,9 +1558,13 @@ def _safe(exc: object) -> str:
     """
     import re
 
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 (a renderer must not raise over its own input)
+        text = type(exc).__name__
     # scheme://userinfo@host  ->  scheme://***@host. Anchored on "://" so an
     # ordinary email address in a message is left alone.
-    return re.sub(r"(?<=://)[^/\s@]+@", "***@", str(exc))
+    return re.sub(r"(?<=://)[^/\s@]+@", "***@", text)
 
 
 def _config_still_names(email: str, instead_of: "dict | None") -> bool:

@@ -11870,6 +11870,28 @@ class TestAskSwallowsThePackagesOwnExceptions:
             "None (no live impl in the test environment either) and the "
             "case would prove nothing about the swallow")
 
+    def test_a_raise_that_cannot_be_printed_is_swallowed_too(
+        self, monkeypatch, caplog
+    ):
+        import logging
+        import types
+
+        from claude_swap import pin
+
+        class Unprintable(Exception):
+            def __str__(self):
+                raise RuntimeError("no text")
+
+        def boom():
+            raise Unprintable
+
+        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace(
+            client_ssl_context=boom))
+        with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            assert pin.client_ssl_context() is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "client_ssl_context failed: Unprintable"]
+
 
 class TestThePinFlagsAreMutuallyExclusive:
     """`cswap pin` takes exactly one of NUM|EMAIL / --clear / --heal /
