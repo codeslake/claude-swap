@@ -58,6 +58,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _credential_object,
     _drop_stamped_ids,
     looks_like_api_key,
     looks_like_session_key,
@@ -627,14 +628,9 @@ def _same_directory(left: Path, right: Path) -> bool:
 
 
 def _half_written(live: str) -> bool:
-    """Whether live credential text is neither an API key nor a JSON object: a
-    write under way, or a broken file. It does not say what Claude Code holds."""
-    if not live.strip() or looks_like_api_key(live):
-        return False
-    try:
-        return not isinstance(json.loads(live), dict)
-    except ValueError:
-        return True
+    """Whether live credential text opens a JSON object and does not parse as
+    one: a write under way. It does not say what Claude Code holds."""
+    return live.lstrip().startswith("{") and _credential_object(live) is None
 
 
 #: How long a switch may spend asking the policy question.
@@ -4809,14 +4805,11 @@ class ClaudeAccountSwitcher:
                 # renewing this account's login.
                 signed_out = not (live_oauth or {}).get("refreshToken")
                 try:
-                    # For the raise alone: an unreadable config defers even
-                    # where the ids decide.
-                    self._live_identity_matches(email, org_uuid, strict=True)
                     live_is_this_account = (
                         not signed_out
                         and self._live_login_is_slots(
                             live_creds, account_num, email, org_uuid,
-                            ask_backups=True,
+                            ask_backups=True, strict=True,
                         )
                     )
                 except ConfigError:
@@ -5238,7 +5231,7 @@ class ClaudeAccountSwitcher:
         True on an exact match. False when ``credentials`` carry no refresh
         token, or the live store was read and holds another credential or
         none. None when the live store could not be read for certain: a read
-        error, an unreadable Keychain, text that does not parse
+        error, an unreadable Keychain, a JSON object cut short
         (``_half_written``), or a Keychain failure that a fallback file
         covered, whose bytes may be an older generation than the one Claude
         Code holds. Never raises.
@@ -6463,7 +6456,7 @@ class ClaudeAccountSwitcher:
 
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str, *,
-        ask_backups: bool = False,
+        ask_backups: bool = False, strict: bool = False,
     ) -> bool:
         """Whether the live store, as just read under the lock, is still slot
         ``account_num``'s: the check of the locked refresh and of the
@@ -6485,7 +6478,8 @@ class ClaudeAccountSwitcher:
         before it, as ``_active_slot`` does: this slot's holding the login makes
         it this slot's, and one other slot's alone makes it that one's. A login
         without ids that no backup holds is that of the slot it is the own
-        rotation of (``_slot_of_rotated_login``).
+        rotation of (``_slot_of_rotated_login``). With ``strict`` a config that
+        has to decide and cannot be read raises ``ConfigError``.
         """
         ids = self._login_ids_without_pin_stamp(self._store._without_stripped_ids(live))
         if ids:
@@ -6509,7 +6503,7 @@ class ClaudeAccountSwitcher:
                 owner = self._slot_of_rotated_login(accounts, live, cached=False)
                 if owner is not None:
                     return owner == str(account_num)
-        return self._live_identity_matches(email, org_uuid)
+        return self._live_identity_matches(email, org_uuid, strict=strict)
 
     def _is_default_login_from_another_profile(
         self, email: str, org_uuid: str
@@ -12208,6 +12202,8 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
             )
             if expired and not held:
                 sentinels[num] = USAGE_TOKEN_EXPIRED
+                if self._active_read_degraded:
+                    self._log_ignored_degraded_login(num, info[1], info[5])
             elif active_oauth and not expired and not self._active_read_degraded:
                 # Adoption otherwise rides the fetch path alone (via
                 # `_fetch_active_usage`'s success branch), so the same gate

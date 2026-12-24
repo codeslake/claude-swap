@@ -1025,6 +1025,59 @@ class TestBootstrap:
             assert token_endpoint.posted == ["stored-refresh"]
         assert profile.read_text() == held
 
+    def test_a_broken_config_that_cannot_be_copied_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text("{broken")
+        monkeypatch.setattr(
+            session_mod, "atomic_write_bytes",
+            MagicMock(side_effect=OSError("disk full")),
+        )
+
+        with pytest.raises(SessionError, match="not be copied to keep it: disk full"):
+            manager.setup_session("2", share=False)
+
+        assert config.read_text() == "{broken"
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_newer_login_that_cannot_be_saved_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "consume-busy"
+            ),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        profile = session_dir / ".credentials.json"
+        profile.write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": ACCOUNT_EMAIL, "organizationUuid": ORG_UUID,
+        }}))
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid", lambda *a, **k: False
+        )
+        monkeypatch.setattr(
+            seeded_switcher._store, "_write_account_credentials",
+            MagicMock(side_effect=OSError("disk full")),
+        )
+
+        with pytest.raises(
+            SessionError, match=r"saving it to the slot failed \(disk full\)"
+        ):
+            manager.setup_session("2", share=False)
+
+        assert profile.read_text() == ROTATED_CREDS
+
     def test_an_unreadable_backup_leaves_the_profiles_keychain_login(
         self, manager, seeded_switcher, auth_status_tracks_seed,
         block_real_keychain, monkeypatch,

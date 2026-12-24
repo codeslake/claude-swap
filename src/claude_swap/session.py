@@ -1691,6 +1691,13 @@ class SessionManager:
                 )
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
+            except Exception as e:
+                raise SessionError(
+                    f"Account-{account_num}: the session profile holds a newer "
+                    "login than the stored one, and saving it to the slot "
+                    f"failed ({e}). The profile is left as it is. Fix that and "
+                    "run this again."
+                ) from e
             if adopted:
                 return
             if adopted is not None:
@@ -1826,7 +1833,14 @@ class SessionManager:
                 except ValueError:
                     existing = None
                 if not isinstance(existing, dict):
-                    atomic_write_bytes(kept, raw)
+                    try:
+                        atomic_write_bytes(kept, raw)
+                    except OSError as e:
+                        raise SessionError(
+                            f"{config_path} is not a JSON object, and it could "
+                            f"not be copied to keep it: {e}. Fix its "
+                            "permissions, or move it away, then retry."
+                        ) from e
                     self._logger.warning(keeping)
                     existing = {}
 
