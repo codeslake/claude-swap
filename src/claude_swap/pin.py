@@ -1541,9 +1541,13 @@ def _safe(exc: object) -> str:
     """
     import re
 
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 (a renderer must not raise over its own input)
+        text = type(exc).__name__
     # scheme://userinfo@host  ->  scheme://***@host. Anchored on "://" so an
     # ordinary email address in a message is left alone.
-    return re.sub(r"(?<=://)[^/\s@]+@", "***@", str(exc))
+    return re.sub(r"(?<=://)[^/\s@]+@", "***@", text)
 
 
 def _config_still_names(email: str, instead_of: "dict | None") -> bool:
@@ -1820,7 +1824,9 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             **({"everywhere": everywhere}
                if _takes(impl.apply_pin, "everywhere") else {}))
         _unsplice = False
-    except Exception:  # noqa: BLE001 — this command must work when the pin does not
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
         # WHOSE WRITE CAN BE LOST RUNS LAST. Killed here, the worst case is
         # record-live + wiring-gone: the next `--clear` re-triggers this same
         # fallback and the record drops once `survivors` reads empty (below).

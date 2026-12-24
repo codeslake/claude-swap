@@ -983,13 +983,16 @@ class TestLaunchIsNeverBlocked:
         traceback is the worst outcome for the command whose job is to work
         when things are already broken.
         """
+        from cswap_pin import proxy
+
         from claude_swap import cli, pin
 
         def _boom(*_a, **_k):
             raise ClaudeSwitchError("store is unwritable")
 
         monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setattr(pin, "_impl", _ParsingPin)
+        # `_impl` refuses on Windows before it looks for the package.
+        monkeypatch.setattr(pin, "_impl", lambda: proxy)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", _boom)
 
         with pytest.raises(SystemExit) as exc:
@@ -5920,9 +5923,10 @@ class TestANoteMustNotFailTheAction:
         def _boom(*_a, **_k):
             raise ValueError(leaky)
 
-        pkg = _ParsingPin()
-        pkg.command = _boom
-        monkeypatch.setattr("claude_swap.pin._impl", lambda: pkg)
+        from cswap_pin import proxy
+
+        monkeypatch.setattr(proxy, "command", _boom)
+        monkeypatch.setattr("claude_swap.pin._impl", lambda: proxy)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: object())
         monkeypatch.setattr(cli, "_guard_root", lambda s: None)
         with pytest.raises(SystemExit) as exc:
@@ -11353,6 +11357,28 @@ class TestAskSwallowsThePackagesOwnExceptions:
             "None (no live impl in the test environment either) and the "
             "case would prove nothing about the swallow")
 
+    def test_a_raise_that_cannot_be_printed_is_swallowed_too(
+        self, monkeypatch, caplog
+    ):
+        import logging
+        import types
+
+        from claude_swap import pin
+
+        class Unprintable(Exception):
+            def __str__(self):
+                raise RuntimeError("no text")
+
+        def boom():
+            raise Unprintable
+
+        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace(
+            client_ssl_context=boom))
+        with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            assert pin.client_ssl_context() is None
+        assert [r.getMessage() for r in caplog.records] == [
+            "client_ssl_context failed: Unprintable"]
+
 
 @pytest.mark.skipif(
     sys.platform == "win32",
@@ -13092,9 +13118,9 @@ def _pin_exit(capsys, argv):
 
 class TestTheVerbsCswapKeeps:
     """`--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` answer
-    with the package present, absent or raising."""
+    with the package present, absent, raising or panicking."""
 
-    PACKAGES = ("present", "absent", "raising")
+    PACKAGES = ("present", "absent", "raising", "panicking")
 
     def _host(self, monkeypatch, package):
         import types
@@ -13105,7 +13131,51 @@ class TestTheVerbsCswapKeeps:
                 apply_pin=lambda *a, **k: None),
             "absent": ClaudeSwitchError("not installed"),
             "raising": RuntimeError("cryptography is broken"),
+            "panicking": _Panic("the binding panicked"),
         }[package])
+
+    def _wired_and_recorded(self):
+        """A config wired over the user's own proxy, and a pin record. Returns
+        (config, record file, the proxy a clear puts back)."""
+        from claude_swap import paths
+
+        cfg = paths.get_global_config_path()
+        record = paths.get_backup_root() / "settings.json"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "a@b.c"}}))
+        return cfg, record, _wired_over_a_user_proxy(cfg)
+
+    @pytest.mark.parametrize("breaks", ["import", "apply_pin"])
+    def test_clear_removes_the_pin_past_a_panicking_package(
+            self, temp_home, monkeypatch, capsys, breaks):
+        import types
+
+        def apply_pin(*a, **k):
+            raise _Panic("the binding panicked")
+
+        _give_pin(monkeypatch, {
+            "import": _Panic("the binding panicked"),
+            "apply_pin": types.SimpleNamespace(apply_pin=apply_pin),
+        }[breaks])
+        cfg, record, put_back = self._wired_and_recorded()
+
+        assert _pin_exit(capsys, ["--clear"]) == (
+            0, "Unpinned the cloud account\n", "")
+        assert json.loads(cfg.read_text())["env"] == {
+            **put_back, "UNRELATED": "keep me"}
+        assert "pinnedEmail" not in record.read_text()
+
+    @pytest.mark.parametrize("stop, code", [
+        (KeyboardInterrupt(), 130), (SystemExit(3), 3)], ids=["ctrl-c", "exit"])
+    def test_a_clear_told_to_stop_removes_nothing(
+            self, temp_home, monkeypatch, capsys, stop, code):
+        _give_pin(monkeypatch, stop)
+        cfg, record, _ = self._wired_and_recorded()
+        before = cfg.read_text(), record.read_text()
+
+        assert _pin_exit(capsys, ["--clear"])[0] == code
+        assert (cfg.read_text(), record.read_text()) == before
 
     @pytest.mark.parametrize("package", PACKAGES)
     @pytest.mark.parametrize("argv, out", [
@@ -13129,6 +13199,19 @@ class TestTheVerbsCswapKeeps:
         detail = ("the pin's reason" if package == "present"
                   else "nothing wired, nothing recorded")
         assert _pin_exit(capsys, ["--state"]) == (0, "OK\n", f"{detail}\n")
+
+    @pytest.mark.parametrize("flag", [
+        "--clear", "--heal", "--ensure", "--state", "--get_certdir"])
+    def test_a_verb_given_twice_is_the_verb(
+            self, temp_home, monkeypatch, capsys, flag):
+        from claude_swap import cli
+
+        self._host(monkeypatch, "absent")
+        monkeypatch.setattr(
+            cli, "_pin_package", lambda *a: pytest.fail("asked the package"))
+        once = _pin_exit(capsys, [flag])
+        assert once[0] == 0
+        assert _pin_exit(capsys, [flag, flag]) == once
 
     @pytest.mark.parametrize("argv, on", [
         (["--clear"], {"clear"}),
@@ -13257,8 +13340,9 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         }[package])
 
     @pytest.mark.parametrize("package", PACKAGES)
-    @pytest.mark.parametrize("argv", [["--get_port"], ["--debug", "--get_port"]],
-                             ids=" ".join)
+    @pytest.mark.parametrize("argv", [
+        ["--get_port"], ["--debug", "--get_port"], ["--get_port", "--get_port"],
+    ], ids=" ".join)
     def test_get_port_is_silent(self, monkeypatch, capsys, package, argv):
         self._host(monkeypatch, package)
         assert _pin_exit(capsys, argv) == (1, "", "")
@@ -13267,13 +13351,30 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
     @pytest.mark.parametrize("flag", ["-h", "--help"])
     def test_help_lists_cswaps_verbs_and_names_the_extra(
             self, monkeypatch, capsys, package, flag):
+        from claude_swap import pin
+
         self._host(monkeypatch, package)
         code, out, err = _pin_exit(capsys, [flag])
         assert (code, err) == (0, "")
         for text in ("--clear", "--everywhere", "--heal", "--ensure", "--state",
-                     "--get_certdir", "'pin' extra", "claude-swap[pin]"):
+                     "--get_certdir"):
             assert text in out, text
         assert "--set_port" not in out
+        why = {
+            "absent": pin._install_hint(),
+            "without-the-names": pin._install_hint(),
+            "raising": "installed but not usable: cryptography is broken",
+            "panicking": "installed but not usable: the binding panicked",
+        }[package]
+        assert f"needs the 'pin' extra.\n{why}\n" in out, out
+
+    def test_help_on_windows_says_the_pin_is_not_available(
+            self, monkeypatch, capsys):
+        monkeypatch.setattr(sys, "platform", "win32")
+        code, out, err = _pin_exit(capsys, ["-h"])
+        assert (code, err) == (0, "")
+        assert "not available on Windows" in out, out
+        assert "claude-swap[pin]" not in out, out
 
     @pytest.mark.parametrize("package", ["absent", "without-the-names"])
     @pytest.mark.parametrize("argv", [["2"], [], ["--set_port", "5"], ["--cl"]],
@@ -13286,9 +13387,26 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         assert _pin_exit(capsys, argv) == (
             1, "", f"Error: {pin._install_hint()}\n")
 
+    @pytest.mark.parametrize("package, why", [
+        ("raising", "cryptography is broken"),
+        ("panicking", "the binding panicked"),
+    ])
+    @pytest.mark.parametrize("argv", [
+        ["2"], [], ["--set_port", "5"], ["--desktop", "on"],
+        ["--connectors", "off"],
+    ], ids=" ".join)
     def test_the_rest_says_a_raising_package_is_not_usable(
-            self, monkeypatch, capsys):
-        self._host(monkeypatch, "raising")
-        code, out, err = _pin_exit(capsys, ["2"])
+            self, monkeypatch, capsys, package, why, argv):
+        self._host(monkeypatch, package)
+        code, out, err = _pin_exit(capsys, argv)
         assert (code, out) == (1, "")
-        assert "installed but not usable: cryptography is broken" in err, err
+        assert f"installed but not usable: {why}" in err, err
+        assert "`cswap pin --clear` still works" in err, err
+
+    def test_a_ctrl_c_during_the_packages_import_cancels(
+            self, monkeypatch, capsys):
+        _give_pin(monkeypatch, KeyboardInterrupt())
+        # `--get_port`: the verb a swallowed Ctrl-C would answer in silence.
+        code, out, err = _pin_exit(capsys, ["--get_port"])
+        assert (code, err) == (130, "")
+        assert "Operation cancelled" in out, out

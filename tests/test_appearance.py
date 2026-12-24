@@ -321,31 +321,19 @@ class TestCliShouldProbe:
         differently.
         """
         for argv in (["pin", "--ensure"], ["pin", "--get_port"],
-                     ["pin", "--get_certdir"]):
+                     ["pin", "--get_certdir"], ["pin", "--print-shell-prefix-path"]):
             assert appearance.cli_should_probe(argv, colors_enabled=True) is False, argv
 
-    def test_the_other_script_flags_are_the_packages(self, monkeypatch):
-        """Asked of the package only for a `pin` argv that cswap's own flags
-        do not already answer: the others must not pay for its import."""
-        import types
-
+    def test_the_answer_never_asks_the_pin_package(self, monkeypatch):
+        """It is read before dispatch, outside every handler: an import there
+        could raise, hang or be interrupted."""
         from claude_swap import pin
 
         asked = []
-        package = types.SimpleNamespace(
-            SCRIPT_FLAGS=frozenset({"--print-shell-prefix-path"}))
-        monkeypatch.setattr(pin, "_live_impl", lambda: asked.append(1) or package)
-        consumed = appearance.pin_invocation_is_script_consumed
-        for argv in (["pin", "--ensure"], ["pin", "--get_port"],
-                     ["pin", "--get_certdir"], ["list"],
-                     ["auto", "--print-shell-prefix-path"]):
-            consumed(argv)
+        for name in ("_impl", "_live_impl"):
+            monkeypatch.setattr(pin, name, lambda name=name: asked.append(name))
+        assert not appearance.pin_invocation_is_script_consumed(["pin", "2"])
         assert asked == []
-        assert consumed(["pin", "--print-shell-prefix-path"])
-        assert not consumed(["pin", "2"])
-
-        monkeypatch.setattr(pin, "_live_impl", lambda: None)
-        assert not consumed(["pin", "--print-shell-prefix-path"])
 
     def test_an_interactive_pin_still_probes(self):
         """The control, and the reason the rule keys on the FLAG not on `pin`:
