@@ -327,14 +327,12 @@ class TestCliShouldProbe:
     def test_the_other_script_flags_are_the_packages(self, monkeypatch):
         """Asked of the package only for a `pin` argv that cswap's own flags
         do not already answer: the others must not pay for its import."""
-        import types
+        from cswap_pin import proxy
 
         from claude_swap import pin
 
         asked = []
-        package = types.SimpleNamespace(
-            SCRIPT_FLAGS=frozenset({"--print-shell-prefix-path"}))
-        monkeypatch.setattr(pin, "_live_impl", lambda: asked.append(1) or package)
+        monkeypatch.setattr(pin, "_live_impl", lambda: asked.append(1) or proxy)
         consumed = appearance.pin_invocation_is_script_consumed
         for argv in (["pin", "--ensure"], ["pin", "--get_port"],
                      ["pin", "--get_certdir"], ["list"],

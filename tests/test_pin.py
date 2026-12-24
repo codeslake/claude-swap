@@ -982,13 +982,16 @@ class TestLaunchIsNeverBlocked:
         traceback is the worst outcome for the command whose job is to work
         when things are already broken.
         """
+        from cswap_pin import proxy
+
         from claude_swap import cli, pin
 
         def _boom(*_a, **_k):
             raise ClaudeSwitchError("store is unwritable")
 
         monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setattr(pin, "_impl", _ParsingPin)
+        # `_impl` refuses on Windows before it looks for the package.
+        monkeypatch.setattr(pin, "_impl", lambda: proxy)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", _boom)
 
         with pytest.raises(SystemExit) as exc:
@@ -6015,9 +6018,10 @@ class TestANoteMustNotFailTheAction:
         def _boom(*_a, **_k):
             raise ValueError(leaky)
 
-        pkg = _ParsingPin()
-        pkg.command = _boom
-        monkeypatch.setattr("claude_swap.pin._impl", lambda: pkg)
+        from cswap_pin import proxy
+
+        monkeypatch.setattr(proxy, "command", _boom)
+        monkeypatch.setattr("claude_swap.pin._impl", lambda: proxy)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: object())
         monkeypatch.setattr(cli, "_guard_root", lambda s: None)
         with pytest.raises(SystemExit) as exc:
