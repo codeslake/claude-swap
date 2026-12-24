@@ -3785,8 +3785,8 @@ class AutoSwitchEngine:
         self._emit(
             ConfigWarningEvent(
                 message="another LIVE auto-switch engine is already running "
-                        "on this machine — this one is watching only "
-                        "(dry-run)"
+                        "on this machine: this one is watching only "
+                        "(dry-run) and takes over when that one exits"
             )
         )
 

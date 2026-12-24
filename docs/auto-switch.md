@@ -42,7 +42,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 ## Holding an account out of rotation
 
-To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target — with the caveat that a RUNNING auto-switch leaves a disabled account on its next tick, so an explicit switch onto one sticks only while auto is stopped. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
+To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target, with the caveat that a RUNNING auto-switch leaves a disabled account on its next tick, so an explicit switch onto one sticks only while auto is stopped. Except under `dynamic`, that move picks its target as an at-limit escape does. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 
 A slot whose stored login has passed its end is also skipped by automatic selection until it is logged in again with `cswap login <num>`; the live slot is not dropped for it.
 
@@ -58,19 +58,19 @@ A setup-token account (`cswap add-token`) has a Fable row only with `usage.fable
 
 ## Accounts with no 5-hour window
 
-When the usage API reports no `five_hour` window for an account (verified Ultra accounts have no 5-hour limit), cswap judges it on its 7-day window and any `--model` window alone and shows no 5h row. A setup-token read through the rate-limit headers (`usage.headerProbe`) is judged the same way when its response carries no 5-hour headers at all; a 5-hour header without a usable utilization fails the reading instead.
+When the usage API reports no `five_hour` window for an account (verified Ultra accounts have no 5-hour limit), cswap judges it on its 7-day window and any `--model` window alone and shows no 5h row. A 5-hour window that is not running (nothing used in it) shows no 5h row either. A setup-token read through the rate-limit headers (`usage.headerProbe`) is judged the same way when its response carries no 5-hour headers at all; a 5-hour header without a usable utilization fails the reading instead.
 
 ## Usage polling
 
-Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
+Usage polling is adaptive: the active account and every account whose poll is due, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s). One machine starts at most 28 usage checks of an account in an hour, and an account whose organization has no plan to read is asked once a day.
 
 ## When something fails
 
-It fails safe: if a usage check errors it keeps trusting the last-known numbers, for a bounded time, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message). An active account whose usage cannot be read because the network is unreachable is held too, for up to 30 minutes: no server answered, so nothing was learned about the account. A check that fails for another reason meanwhile counts as usual, and after those 30 minutes so does this one.
+It fails safe: if a usage check errors it keeps trusting the last-known numbers, up to six minutes after the last good reading, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message). An active account whose usage cannot be read because the network is unreachable is held too, for up to 30 minutes: no server answered, so nothing was learned about the account. A check that fails for another reason meanwhile counts as usual, and after those 30 minutes so does this one.
 
 The active account is the exception while its usage checks are being rate-limited (a 429). It is the one being used, so its last-known numbers only show how far it had got: enough to act on once they reach a switch line (under `dynamic`, its wall: about 97% used, 99% for the primary, draining or not, or the account's own `cswap threshold`), not enough to stay on. Once they are more than five minutes old the check reports `active-usage-stale`, and after `autoswitch.unhealthyTicks` such checks (about eight minutes after the last good reading by default) it moves, once the cooldown allows, to an account it has just read with at least the hysteresis margin of room under every one of its lines (under `dynamic`, any room short of that account's wall, since a `dynamic` fleet sits between its line and its wall by design; with `--model` it retries on 5h/7d alone when no account qualifies with the model window). While no account qualifies it stays and reports `no-verified-target`, naming each account its own line rules out. When every other account is spent it waits for the earliest reset, as a fully exhausted fleet does, and does not re-read a spent account before that account's own poll falls due. An ordinary switch straight back to the account it just left (a `dynamic` rotation or expiring-window pull included) waits until that account's usage has been read again. One refused check is enough to start this, so an account that was fine can be left early. A 429 the proxy relayed on the active account marks it full instead, and that mark is not blind: it fails over at once.
 
-A login cswap set aside for an account (see `cswap unclaimed`) is stored back by itself once that account's refresh token has died, when it can be told to be that account's. cswap drops a set-aside login by itself once it has expired, or once the account already stores it or a later renewal of the same sign-in, and not because a later sign-in exists. Otherwise an account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
+A login cswap set aside for an account (see `cswap unclaimed`) is stored back by itself once that account's refresh token has died, when it can be told to be that account's. cswap drops a set-aside login by itself once it has expired, or once the account already stores it or a later renewal of the same sign-in, and not because a later sign-in exists. Otherwise an account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own, unless the export's refresh token has expired too (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
 ## Running alongside Claude Code
 
@@ -95,6 +95,14 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
 ```
+
+## One live engine per machine
+
+Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one runs dry-run, says so, and takes over when the first exits. A `cswap auto --once` that would have switched while another engine is live does not switch and exits `2`.
+
+## Decision log
+
+`cswap config set autoswitch.decisionLog true` writes each event of the live engine, with its reason, to `autoswitch-decisions.log` in the backup directory (rotated at 1 MB, two old files kept). It is off by default.
 
 ## Defaults
 

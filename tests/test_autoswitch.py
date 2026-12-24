@@ -15186,6 +15186,15 @@ class TestLiveLock:
         # The winner is untouched.
         assert harness.engine.dry_run is False
 
+    def test_the_demotion_notice_names_the_takeover(self, harness):
+        second = harness._make_engine()
+        said: list = []
+        second.on_event = said.append
+
+        second._announce_demotion()
+
+        assert "takes over when that one exits" in said[0].message
+
     def test_a_demoted_engine_does_not_switch(self, harness):
         second = harness._make_engine()
         events: list = []
