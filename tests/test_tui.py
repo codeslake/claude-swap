@@ -10686,17 +10686,29 @@ async def test_next_best_shows_a_header_readings_only_window(tmp_path, fake_engi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "seven", "failures"),
-    [("all", 90.0, 0), ("Fable,Opus", 90.0, 0), ("all", 90.0, 1), (None, None, 0)],
-    ids=["all", "two-models", "failed-poll", "no-7d"],
+    ("model", "five", "seven", "fable", "failures"),
+    [
+        ("all", 95.0, 90.0, 20.0, 0),
+        ("Fable,Opus", 95.0, 90.0, 20.0, 0),
+        ("all", 20.0, 10.0, 95.0, 0),
+        ("Fable,Opus", 20.0, 10.0, 95.0, 0),
+        ("all", 95.0, 90.0, 20.0, 1),
+        (None, 20.0, None, 95.0, 0),
+        (None, 95.0, None, 20.0, 0),
+    ],
+    ids=[
+        "all", "two-models", "all-high-model", "two-models-high-model",
+        "failed-poll", "unset-high-model", "no-7d",
+    ],
 )
 async def test_next_best_shows_what_an_incomplete_header_reading_holds(
-    tmp_path, fake_engine, model, seven, failures
+    tmp_path, fake_engine, model, five, seven, fable, failures
 ):
-    """The engine decides on none of it, so it ranks last, yet its 5h and 7d are
-    drawn, and a model window below its limit yields to them."""
+    """The engine decides on none of it, so it ranks last, yet its 5h, 7d and
+    configured model windows are drawn. Any other model window below its limit
+    yields to them."""
     entry = dataclasses.replace(
-        _header_entry(95.0, seven, 20.0), consecutive_failures=failures
+        _header_entry(five, seven, fable), consecutive_failures=failures
     )
     rows, _ = await _next_best_screen([
         make_account(1, active=True, entry=make_entry(95.0, 20.0)),
@@ -10704,9 +10716,28 @@ async def test_next_best_shows_what_an_incomplete_header_reading_holds(
         make_account(3, entry=make_entry(30.0, 10.0)),
     ], tmp_path, 160, model=model)
     assert list(rows) == [3, 2], rows
-    figures = r"5h\S+:\s*95%" + (r" · 7d\S+:\s*90%" if seven else "")
+    figures = rf"5h\S+:\s*{five:.0f}%" + (rf" · 7d\S+:\s*{seven:.0f}%" if seven else "")
+    if model:
+        figures += rf" · Fable\(⟳\S+\):\s*{fable:.0f}%"
     assert re.search(figures, rows[2]), rows[2]
-    assert "Fable" not in rows[2] and "usage unknown" not in rows[2], rows[2]
+    assert ("Fable" in rows[2]) is bool(model), rows[2]
+    assert "usage unknown" not in rows[2], rows[2]
+    assert ("usage out of date" in rows[2]) is bool(failures), rows[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failures", [0, 1])
+async def test_next_best_marks_a_spend_only_row_after_a_failed_poll(
+    tmp_path, fake_engine, failures
+):
+    entry = dataclasses.replace(
+        make_entry(None, None, spend=_SPENT_BUDGET), consecutive_failures=failures
+    )
+    rows, _ = await _next_best_screen([
+        make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+        make_account(2, entry=entry),
+    ], tmp_path, 160)
+    assert "$$ 95%" in rows[2], rows[2]
     assert ("usage out of date" in rows[2]) is bool(failures), rows[2]
 
 

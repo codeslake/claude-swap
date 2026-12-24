@@ -185,7 +185,8 @@ class CandidateRow:
     login_short: Text = field(default_factory=Text)
     note: bool = False  # usage is free text (a sentinel note): it sizes no column
     # `usage` for a narrow panel: with the spend's amounts given up, then with only
-    # the windows the engine decides on (or the account's one figure). Empty keeps `usage`.
+    # the windows the engine decides on (a row with none keeps its other
+    # figures). Empty keeps `usage`.
     usage_short: Text = field(default_factory=Text)
     usage_lean: Text = field(default_factory=Text)
 
@@ -223,7 +224,7 @@ def render_candidate_rows(
     this order it gives up: the login, to its short form; the email slot, cut
     to a shared width no narrower than EMAIL_FLOOR; the long status texts for
     their short ones, and the spend's amounts; the spend beside windows and the
-    model windows the engine does not decide on; the login; last, the note
+    windows the engine does not decide on; the login; last, the note
     itself, cut to the room left.
     A form given up stays given up at every narrower width: the email slot
     keeps the width its cut left it and takes back no room a later step frees.
@@ -832,8 +833,9 @@ class AutoScreen(Screen):
         # sentinel). `engine_windows` are the ones the engine decides on, so
         # the row's notes read them alone; `row_windows` adds figures it does not
         # decide on, read off the whole reading even where a header one is too
-        # incomplete for it: a 5h or 7d always, a model window at its limit
-        # always, and one below it only on a row with no other figure.
+        # incomplete for it: a 5h, 7d or configured model window always, as is
+        # a model window at its limit, and any other one only on a row with no
+        # other figure.
         engine_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_windows: dict[str, list[tuple[str, float, str | None]]] = {}
         row_spend: dict = {}
@@ -855,9 +857,10 @@ class AutoScreen(Screen):
             # With no source, no window is withheld: what the engine will not decide on is still a figure.
             whole = {**last_good, "source": None} if isinstance(last_good, dict) else None
             others = [w for w in oauth.relevant_windows(whole, ("all",)) if w[0] not in names]
+            configured = {label for label, _, _ in oauth.relevant_windows(whole, models)}
             kept = [
                 w for w in others
-                if w[0] in _ACCOUNT_WINDOWS
+                if w[0] in configured
                 or (w[1] >= 100 and not oauth.window_reset_passed({"resets_at": w[2]}, now))
             ]
             if decided or kept or spend is not None:
@@ -1144,7 +1147,7 @@ class AutoScreen(Screen):
             if (
                 acc.usage.consecutive_failures
                 and acc.usage.sentinel is None
-                and (binding is not None or windows)
+                and (binding is not None or drawn)
                 and not no_plan
             ):
                 status["stale"] = Text("usage out of date", style=palette.sev_warn)
