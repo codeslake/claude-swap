@@ -3102,6 +3102,31 @@ class TestOrderedAccounts:
         assert order == ["1", "2", "4", "3"], order
         assert order[1:] == _autoview_order(snap, "1", _ORDER_SETTINGS)
 
+    @pytest.mark.parametrize(
+        "ahead_s, expected", [(600.0, ["3", "2"]), (-1.0, ["2", "3"])]
+    )
+    def test_the_account_a_burst_moved_off_lists_last_while_the_bar_runs(
+        self, ahead_s, expected
+    ):
+        """The state file's `overloadFrom` is barred until `overloadUntil`, on
+        the list and on "Next best" alike, with no engine to ask."""
+        snap = AccountsSnapshot(
+            accounts=[
+                make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+                make_account(2, entry=make_entry(5.0, 5.0)),
+                make_account(3, entry=make_entry(40.0, 40.0)),
+            ],
+            active_number="1", taken_at=0.0,
+        )
+        state = {"overloadFrom": "2", "overloadUntil": time.time() + ahead_s}
+        order = tui_data.ordered_accounts(
+            snap, _ORDER_SETTINGS, time.time(), state=state
+        )
+        assert order[1:] == expected, order
+        assert _autoview_order(snap, "1", _ORDER_SETTINGS, state=state) == expected
+        text = _autoview_text(snap, "1", _ORDER_SETTINGS, state=state)
+        assert ("barred after an overload" in text) == (ahead_s > 0), text
+
 
 class TestRankSwitchReasons:
     """`reasons_out` names why the engine's own pass dropped a candidate."""
@@ -4544,7 +4569,7 @@ PIN_TOGGLES = [
 ]
 
 
-def _next_best_text(snap, active, settings, width=None, engine=None):
+def _next_best_text(snap, active, settings, width=None, engine=None, state=None):
     """The "Next best" panel's rendered text, with no app and no pilot.
 
     `width` is the panel box (the screen's less 4); None leaves the rows
@@ -4556,7 +4581,7 @@ def _next_best_text(snap, active, settings, width=None, engine=None):
         return SimpleNamespace(size=SimpleNamespace(width=width))
 
     v = AutoScreen.__new__(AutoScreen)
-    v._settings, v._engine = settings, engine
+    v._settings, v._engine, v._engine_state = settings, engine, state
     app = MagicMock(current_theme=CSWAP_DARK)
     with patch.object(AutoScreen, "app", property(lambda s: app)), patch.object(
         AutoScreen, "query_one", query_one
@@ -5545,6 +5570,7 @@ class TestAutoScreen:
         assert _refusal_words("no headroom left") == ("no headroom left", "no headroom")
         assert _refusal_words("weekly reset not sooner") == ("weekly reset comes later", "later reset")
         assert _refusal_words(None) == ("not picked", "skipped")
+        assert _refusal_words("barred after an overload") == ("barred after an overload", "overload")
         for text in (
             "usage unreadable", "usage overdue for refresh", "last read 1h 5m ago, rate-limited until 20:00", "last fetch failed",
             "rate-limited until 20:00", "http-500, retry at 20:00", "no poll before 20:00",
@@ -9122,28 +9148,24 @@ class TestNextBestFollowsTheTick:
         assert _next_best_order(snap, "1", h.settings)[0] == picked
 
     def test_an_overloaded_active_is_ranked_as_the_tick_ranks_it(
-        self, temp_home, tmp_path, monkeypatch
+        self, temp_home
     ):
         """A 5xx burst on the active is the engine's `overloaded` trigger: no
         landing bar, so the tight sooner-resetting 2 is a legal pick (and the
         tick's), where under the active's own below-line consume-first trigger
         it would be barred and noted."""
-        from claude_swap import autoswitch
         from claude_swap.autoswitch import TickOutcome
-        from tests.test_autoswitch import _trace_line
+        from tests.test_autoswitch import _report_on
 
         fleet = {"1": (40, 100), "2": (85, 10), "3": (10, 50)}
         h, snap, entries = _engine_and_snapshot(
             temp_home, {"strategy": "consume-first"}, fleet
         )
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-        # The baseline tick reads no reset, so consume-first holds on it.
+        # The first tick reads no reset, so consume-first holds on it.
         quiet = {n: {"five_hour": {"pct": 10.0}} for n in fleet}
         assert h.tick_with_usage(quiet) is TickOutcome.NO_ACTION
         assert h.engine.overloaded_account is None
-        trace.write_bytes(b"".join(_trace_line(529) for _ in range(5)))
+        _report_on(h, 1)
         assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert h.state()["leftTrigger"] == "overloaded"
         assert h.engine.overloaded_account == "1"
@@ -9156,24 +9178,20 @@ class TestNextBestFollowsTheTick:
         assert "too little room" in _next_best_text(snap, "1", h.settings)
 
     def test_an_overloaded_active_the_tick_does_not_rank_claims_no_order(
-        self, temp_home, tmp_path, monkeypatch
+        self, temp_home
     ):
-        """The burst is read before the tick's own gates: an API-key active the
+        """The report is read before the tick's own gates: an API-key active the
         engine may not leave returns `active-api-key` whatever it read, so the
         panel names no pick on the burst alone."""
-        from claude_swap import autoswitch
         from claude_swap.autoswitch import TickOutcome
-        from tests.test_autoswitch import _trace_line
+        from tests.test_autoswitch import _report_on
 
         fleet = {"1": USAGE_API_KEY, "2": (85, 10), "3": (10, 50)}
         h, snap, entries = _engine_and_snapshot(
             temp_home, {"strategy": "consume-first"}, fleet
         )
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-        assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION  # the baseline
-        trace.write_bytes(b"".join(_trace_line(529) for _ in range(5)))
+        assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION  # control
+        _report_on(h, 1)
         assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)][-1] == "active-api-key"
         assert h.engine.overloaded_account == "1"
@@ -9383,16 +9401,15 @@ class TestNextBestFollowsTheTick:
         assert "u2@x.invalid" in _next_best_text(snap, "1", h.settings).splitlines()[1]
 
     def test_an_overloaded_priority_active_is_ranked_as_the_tick_ranks_it(
-        self, temp_home, tmp_path, monkeypatch
+        self, temp_home
     ):
         """A 5xx burst on the active is the tick's `overloaded` trigger, under
         which the active is no rank to defend (the engine passes
         `active_in_rotation` false): the tier-0 peers are legal picks even
         against a tier-100 active, where the panel that read the active as
         enabled would list nobody."""
-        from claude_swap import autoswitch
         from claude_swap.autoswitch import TickOutcome
-        from tests.test_autoswitch import _trace_line
+        from tests.test_autoswitch import _report_on
 
         fleet = {"1": (40, 100), "2": (30, 10), "3": (20, 50)}
         settings = {
@@ -9404,13 +9421,10 @@ class TestNextBestFollowsTheTick:
             dataclasses.replace(a, policy=AccountPolicy(priority=100 if a.number == "1" else 0))
             for a in snap.accounts
         ))
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-        # The baseline: a healthy tier-100 active under its line stays put.
+        # Control: a healthy tier-100 active under its line stays put.
         assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
         assert "no candidate qualifies" in _next_best_text(snap, "1", h.settings), "premise: no peer outranks the active"
-        trace.write_bytes(b"".join(_trace_line(529) for _ in range(5)))
+        _report_on(h, 1)
         assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert h.state()["leftTrigger"] == "overloaded"
         picked = str(h.active_number())
@@ -10372,6 +10386,12 @@ def _left_out_fleet(case):
     if case == "refused":
         rows["2"] = _next_best_entry(5.0, 10.0, days=4, refused_until=time.time() + 800)
         return rows, {}, "barred after an API refusal"
+    if case in ("burst", "refused-in-a-burst"):
+        state = {"overloadFrom": "2", "overloadUntil": time.time() + 800}
+        if case == "burst":
+            return rows, state, "barred after an overload"
+        rows["2"] = _next_best_entry(5.0, 10.0, days=4, refused_until=time.time() + 800)
+        return rows, state, "barred after an API refusal"
     if case == "quarantined":
         state = {"quarantine": {"2": {"email": "user2@example.com", "reason": "identity-conflict"}}}
         return rows, state, "quarantined, its login needs a repair"
@@ -10411,7 +10431,11 @@ async def _next_best_shown(tmp_path, rows, strategy="dynamic", state={}):
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("quick_pilot")
 @pytest.mark.parametrize(
-    "case", ["refused", "quarantined", "just-left", "dead-login", "spend-only"]
+    "case",
+    [
+        "refused", "burst", "refused-in-a-burst", "quarantined", "just-left",
+        "dead-login", "spend-only",
+    ],
 )
 async def test_next_best_leaves_out_what_the_tick_leaves_out(tmp_path, fake_engine, case):
     rows, state, words = _left_out_fleet(case)
@@ -10427,26 +10451,39 @@ async def test_next_best_leaves_out_what_the_tick_leaves_out(tmp_path, fake_engi
 async def test_next_best_calls_usage_out_of_date_only_after_a_failed_poll(
     tmp_path, fake_engine, failures, stale
 ):
-    """A refused probe just read backs off with no failure: its figures are current."""
+    """A refused probe just read backs off with no failure: its figures are current.
+    A burst's bar is read on the row either way, long and short."""
     rows = {
         "1": _next_best_entry(95.0, 30.0),
         "2": _next_best_entry(
             10.0, 10.0, backoff_until=time.time() + 600, consecutive_failures=failures
         ),
     }
-    shown = await _next_best_shown(tmp_path, rows, strategy="best")
-    assert ("usage out of date" in _row_of(shown, "2")) is stale, shown
+    state = {"overloadFrom": "2", "overloadUntil": time.time() + 800}
+    shown = await _next_best_shown(tmp_path, rows, strategy="best", state=state)
+    row = _row_of(shown, "2")
+    assert ("usage out of date" in row) is stale, shown
+    assert "barred after an overload" in row, shown
+    narrow, _ = await _next_best_screen(list(_next_best_snap(rows).accounts), tmp_path, 80)
+    assert narrow[2].endswith("stale · overload" if stale else " overload"), narrow[2]
+    assert "barred" not in narrow[2] and ("stale" in narrow[2]) is stale, narrow[2]
 
 
-def test_next_best_leaves_out_an_account_the_engine_holds_for_a_5xx_burst():
-    rows, _state, words = _left_out_fleet("refused")
-    rows["2"] = _next_best_entry(5.0, 10.0, days=4)
+@pytest.mark.parametrize("case", ["burst", "refusal-run-out"])
+def test_next_best_leaves_out_an_account_the_engine_holds_for_a_5xx_burst(case):
+    """A refusal leaves the engine's bar too, set at the switch, so it outlives the
+    row's `refused_until`; only a burst writes `overloadFrom`."""
+    rows, state, words = _left_out_fleet("burst")
+    if case == "refusal-run-out":
+        state, words = {}, "barred after an API refusal"
     engine = SimpleNamespace(
         _overload_backoff={"2": time.time() + 900}, _last_probe_cooldown=None,
         overloaded_account=None,
     )
     settings = AutoSwitchSettings(strategy="dynamic")
-    shown = _next_best_text(_next_best_snap(rows), "1", settings, engine=engine)
+    shown = _next_best_text(
+        _next_best_snap(rows), "1", settings, engine=engine, state=state
+    )
     assert words in _row_of(shown, "2"), shown
 
 

@@ -110,6 +110,7 @@ _REFUSAL_WORDS = {
     "no headroom left": ("no headroom left", "no headroom"),
     "quarantined": ("quarantined, its login needs a repair", "quarantined"),
     "barred after an API refusal": ("barred after an API refusal", "barred"),
+    "barred after an overload": ("barred after an overload", "overload"),
     "its login is dead": ("its login is dead", "dead login"),
 }
 _UNREADABLE_OPENINGS = ("usage unreadable", "usage overdue", "last read ", "last fetch failed", "rate-limited until", "no poll before")
@@ -814,7 +815,7 @@ class AutoScreen(Screen):
             probe_cooldown=engine._last_probe_cooldown if engine is not None else None,
             state=state,
             reasons_out=reasons,
-            # The engine's own verdict, a 5xx burst read off the pin's trace that no snapshot carries
+            # The engine's own verdict, from a report no snapshot carries
             overloaded=engine is not None and active_number is not None
             and getattr(engine, "overloaded_account", None) == active_number,
             hold_out=hold,

@@ -45,7 +45,6 @@ import json
 import logging
 import math
 import random
-import re
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -112,6 +111,9 @@ LIVE_LOCK_FILENAME = ".auto-live.lock"
 REPORT_WAIT_S = 30.0
 REPORT_ANSWER_POLL_S = 0.1
 REPORT_POLL_S = 1.0
+# Error bursts come many a second: for this long after one was answered, the
+# next gets the same answer, and a held one rewrites its time no more often.
+BURST_REPEAT_S = 60.0
 
 _logger = logging.getLogger("claude-swap")
 
@@ -1351,126 +1353,21 @@ def candidate_is_untrustworthy(entry: UsageEntry | None, now: float) -> bool:
 
 MESSAGE_ERROR_SAMPLE = 5
 MESSAGE_ERROR_SHARE = 0.5
-# Per-tick cap on how many trace bytes `_message_error_burst` reads -- named
-# so the test exercising the cap can shrink it instead of writing >1 MiB of
-# fixture traffic to exercise the same code path.
-TRACE_READ_CAP_BYTES = 1024 * 1024
-# The request paths that run a model, the ones whose 529s count.
-_MODEL_CALL_ROUTE = re.compile(
-    rb"/v1/messages(/threads/[^/]+/messages|/evaluate_safeguards)?"
-)
 
 # How long the account just escaped for `overloaded` is barred from being a
 # landing spot again, so alternation does not rotate straight back into it
 # before the provider's outage clears. 15 minutes: long enough to outlast a
 # short blip, short enough that a fleet with nowhere else to go is not parked
-# for an hour on one account's turn.
+# for an hour on one account's turn. It is also how long the engine stays after
+# a move made on a reported burst (`overloadUntil` in the state file): a second
+# burst that soon says the provider is down, not the account. After that move
+# the bar lasts as long as the bursts keep the time open.
 OVERLOAD_BACKOFF_S = 900.0
 
 
 def _is_error_burst(errors: int, calls: int) -> bool:
     """Whether server errors are enough of the calls to read as overloaded."""
     return calls >= MESSAGE_ERROR_SAMPLE and errors >= calls * MESSAGE_ERROR_SHARE
-
-
-def _trace_path(switcher: ClaudeAccountSwitcher) -> Path | None:
-    """The pin's request trace file, or None when there is nothing to read.
-
-    ponytail: talks to ``cswap_pin.proxy`` directly instead of through a
-    ``claude_swap.pin`` adapter -- this file has no such adapter yet, and
-    this is the only caller. No ``invalidate_caches()`` call: `importlib`'s
-    own `FileFinder` re-stats its directory's mtime on every `import_module`,
-    so a pin installed into an already-scanned site-packages after start-up
-    is found on the very next tick without it.
-
-    FIRST CEILING: a pin too old to expose ``trace_target`` at all returns
-    None here, before `_message_error_burst` ever runs. Measured: this
-    fork's own venv carries ``cswap_pin-0.1.143``, which has no
-    ``trace_target`` -- the ``except Exception`` above catches the
-    resulting ``AttributeError`` and every tick reads a no-op.
-    """
-    try:
-        proxy = importlib.import_module("cswap_pin.proxy")
-        target = proxy.trace_target(Path(switcher.backup_dir) / "pin-proxy")
-        return Path(target) if target else None
-    except Exception as exc:  # noqa: BLE001 -- the `cswap-pin` package, if importable, must not break a tick
-        _logger.debug("cswap_pin.proxy.trace_target unavailable: %s", exc)
-        return None
-
-
-def _message_error_burst(
-    path: Path | None, since: int | None
-) -> tuple[int, int, int] | None:
-    """Server-error share on model-call routes since byte offset ``since``.
-
-    Returns ``(server_errors, calls, new_offset)`` counted over trace bytes
-    written after ``since``, or None when there is nothing to read: no trace
-    target armed (``path`` is None), or the file could not be read. Never
-    raises -- every OSError path returns None, so this diagnostic can never
-    break a tick. ``path`` is resolved once per tick by the caller (via
-    `_trace_path`), not here.
-
-    ``since=None`` (no baseline yet) and a rotated (shorter) file both
-    answer ``(0, 0, <current size>)``: zero calls counted is what makes the
-    caller decide nothing on either, using the exact same check it uses for
-    "not enough samples yet" -- no separate first-read flag needed.
-
-    A single tick reads at most ``TRACE_READ_CAP_BYTES``. ``new_offset`` is
-    where THAT read stopped, not the file's current size, so a tick whose
-    window grew past the cap defers the remainder to the next tick instead
-    of skipping it -- the offset never jumps past bytes this call never
-    looked at.
-
-    Never double-counted: each byte the cap admits lands in exactly one
-    tick's ``chunk``. A line straddling the cap boundary is dropped
-    entirely, not counted on either side -- and that can also MANUFACTURE a
-    fire, not only suppress one: dropping a straddling 200 removes a call
-    from the denominator too, so 3 errors on 7 calls (no fire, 43%) reads as
-    3 on 6 (fire, 50%) with one fewer healthy line counted.
-    """
-    if path is None:
-        return None
-    try:
-        size = path.stat().st_size
-        if since is None or size < since:
-            return (0, 0, size)
-        with path.open("rb") as f:
-            f.seek(since)
-            chunk = f.read(min(size - since, TRACE_READ_CAP_BYTES))
-    except OSError:
-        return None
-    calls = server_errors = 0
-    for line in chunk.split(b"\n"):
-        if b"<- HTTP/1.1 " not in line:
-            continue
-        try:
-            route = line.split(b"POST ", 1)[1].split(b" ", 1)[0].split(b"?", 1)[0]
-        except IndexError:
-            continue
-        # Only model-call routes count, matched whole and never by prefix:
-        # `/v1/messages/count_tokens` is a high-volume route the pin logs the
-        # same way but runs no model, so its traffic must not fill the sample.
-        if not _MODEL_CALL_ROUTE.fullmatch(route):
-            continue
-        try:
-            status = int(line.split(b"<- HTTP/1.1 ", 1)[1].split(b" ", 1)[0])
-        except (ValueError, IndexError):
-            continue
-        calls += 1
-        if status == 529:
-            # ponytail: only 529 counts here, not the wider 500/502 a naive
-            # ">= 500" read would also catch -- the pin answers its OWN
-            # egress failures on this route with a synthesized 503, so
-            # ">= 500" would fire on a LOCAL network fault. Honest ceiling:
-            # a genuine provider 500/502 storm does not fire this trigger.
-            #
-            # SECOND, INVISIBLE CEILING: this parse is a hand-copied contract
-            # with the pin's trace format -- too old or too new writes a
-            # line this parser never matches, and `calls=0` then reads like
-            # an idle fleet. Measured minimum: cswap-pin 0.1.148 is the
-            # first release whose response line carries method and path.
-            server_errors += 1
-    return (server_errors, calls, since + len(chunk))
 
 
 def no_peer_refusal(
@@ -1565,17 +1462,14 @@ def _overload_bar_releases(trigger: str) -> bool:
 
     Only on an escape. ``proactive``, ``consume-first`` and ``priority``
     already read an empty ranking as the correct outcome, not a stall to
-    retry out of; and
-    releasing on a SECOND ``overloaded`` fire walks the whole fleet one
-    switch every two ticks (each fire bars the account it lands on next, so
-    the next fire finds everyone barred and would release right back).
+    retry out of; and releasing on ``overloaded`` would send the move straight
+    back onto an account just escaped.
 
-    That "next fire finds everyone barred" claim assumes a peer to walk to.
-    At two usable accounts there is none: the "peer" a second ``overloaded``
-    fire needs IS the one just barred, so that tick emits
-    ``no-qualifying-candidate`` BLOCKED until the bar clears instead --
-    bounded by OVERLOAD_BACKOFF_S and self-clearing, so the wait is correct
-    even though the walk above never happens there.
+    A second ``overloaded`` fire while a bar stands is a refusal, or a burst
+    after a refusal (`_overload_held` answers a second burst). With two usable
+    accounts the only peer is then the barred one, so that tick emits
+    ``no-qualifying-candidate`` BLOCKED until the bar clears, at most
+    ``OVERLOAD_BACKOFF_S`` after the last burst.
 
     ONE predicate for every such release arm -- `_rank`'s OAuth bar and the
     api-key last-resort fallback in `_tick_inner` both call this rather than
@@ -2912,10 +2806,30 @@ def _stamp(entry: object, key: str = "at") -> float | None:
     return value if isinstance(value, (int, float)) else None
 
 
+def _overload_held(state: Mapping, now: float) -> bool:
+    """Whether a reported burst is not acted on at ``now``. A time further ahead
+    than one runs was written before the clock was set back."""
+    until = _stamp(state, "overloadUntil")
+    return (
+        until is not None
+        and now < until <= now + OVERLOAD_BACKOFF_S + CLOCK_SLACK_S
+    )
+
+
+def _overload_left(state: Mapping, now: float) -> dict[str, float]:
+    """The bar on the account a burst moved off: until `overloadUntil`, while
+    `_overload_held`."""
+    left = state.get("overloadFrom")
+    if not isinstance(left, str) or not _overload_held(state, now):
+        return {}
+    return {left: state["overloadUntil"]}
+
+
 def _open_report(state: dict, now: float) -> dict | None:
     """The state's ``report`` that no engine has answered, while it is at most
     ``REPORT_WAIT_S`` old. A kind no newer than the last answer has been heard,
-    so it is dropped."""
+    and a burst during `_overload_held` is not acted on, so either is
+    dropped."""
     report = state.get("report")
     at, answered = _stamp(report), _stamp(state.get("reportAnswer"))
     if at is None or now - at > REPORT_WAIT_S:
@@ -2926,6 +2840,8 @@ def _open_report(state: dict, now: float) -> dict | None:
         kind_at = _stamp(report, "kindAt")
         if kind_at is not None and kind_at <= answered:
             return {**report, "kind": None}
+    if report.get("kind") == "overload" and _overload_held(state, now):
+        return {**report, "kind": None}
     return report
 
 
@@ -2951,6 +2867,24 @@ def _ask_live_engine(
         with FileLock(backup_dir / STATE_LOCK_FILENAME):
             state = _read_state_file(path)
             now = clock()
+            if kind == "overload" and _overload_held(state, now):
+                until = now + OVERLOAD_BACKOFF_S
+                if until - state["overloadUntil"] >= BURST_REPEAT_S:
+                    state["overloadUntil"] = until
+                    atomic_write_json(path, state)
+                return {"until": until}
+            report, answer = state.get("report"), state.get("reportAnswer")
+            kind_at, answered = _stamp(report, "kindAt"), _stamp(answer)
+            if (
+                kind == "overload"
+                and kind_at is not None
+                and answered is not None
+                and kind_at <= answered
+                and 0 <= now - answered < BURST_REPEAT_S
+                and report.get("kind") == "overload"
+                and report.get("number") == number
+            ):
+                return answer
             unheard = _open_report(state, now) or {}
             # Above both times held, so a wall clock that stepped back neither
             # closes this report nor lets an old answer answer it.
@@ -3012,6 +2946,16 @@ def report_reply(
     usable one; else when to look again (None when nothing says). A refusal or
     burst is acted on at most once and is not retried, so the caller reports
     each one it relays, whatever ``until`` says.
+
+    A burst less than ``BURST_REPEAT_S`` after the engine answered one on the
+    same slot gets that answer again, and the engine is not asked.
+
+    After a move made on a burst, a further burst within ``OVERLOAD_BACKOFF_S``
+    of the last one is not acted on: the provider is down, not the account.
+    ``until`` is then when the next one would be, if none comes before it.
+    That quiet time can end up to ``BURST_REPEAT_S`` sooner: its stored end is
+    rewritten only once it has moved that far. Until it ends, the account left
+    stays out of ordinary moves.
 
     Its presence is the capability probe.
     """
@@ -3337,16 +3281,10 @@ def left_account_recovered(
         # on_a_healthy_baseline` for why `overloaded` gets the same
         # exemption.
         #
-        # DECLARED CEILING: this exemption reads `leftTrigger`, PERSISTED
-        # in state.json, but the bar actually protecting an `overloaded`
-        # departure is `_overload_backoff` -- engine-lifetime only, never
-        # persisted (see `_message_trace_key`'s comment in
-        # `__init__` for the same split). An engine restart inside the
-        # 900s window loses that in-memory bar and finds this exemption
-        # still in force, `leftTrigger` having survived the restart --
-        # so nothing bars an immediate flap back onto the account just
-        # left. Bounded by OVERLOAD_BACKOFF_S and overwritten by the
-        # next real departure; not fixed here.
+        # An `overloaded` departure's own bar is not this record's, and both
+        # kinds outlive a restart: a refusal's is the row's `refused_until`, a
+        # burst's is in `_overload_backoff`, which every tick fills again from
+        # `overloadFrom` while `_overload_held`.
         return True
     h = headroom.get(barred)
     left_headroom = state.get("leftHeadroom")
@@ -3705,36 +3643,14 @@ class AutoSwitchEngine:
         # The outage hold's own start, under the same cap: neither hold uses up
         # the other's time.
         self._network_hold_since: float | None = None
-        # Byte offset into the pin's trace the last tick read up to. None
-        # until the first successful read takes its baseline; see
-        # `_message_error_burst`.
-        self._message_trace_offset: int | None = None
-        # The (trace PATH, active account) pair the offset above was
-        # baselined against. The pin's trace-to file can be re-armed at a
-        # different path mid-run, and a `size < since` check alone misses
-        # that when the newly-armed file is BIGGER than the old offset --
-        # exactly the re-arm that matters. A switch re-baselines the same
-        # way -- ENGINE (once, via `_perform`), hand (`cswap switch`), or
-        # TUI, all read back here as the same `current` -- so bytes the OLD
-        # account's traffic wrote never carry onto whichever account a
-        # later tick finds active.
-        self._message_trace_key: tuple[Path | None, str | None] | None = None
-        # The previous tick's own (server_errors, calls), summed with this
-        # tick's to evaluate MESSAGE_ERROR_SAMPLE/MESSAGE_ERROR_SHARE over a
-        # bounded two-tick window instead of one tick alone -- a burst
-        # spread across a tick boundary must still be seen. Cleared
-        # whenever the offset re-baselines (see `tick()`), so a stale count
-        # never combines with a fresh account's or a fresh file's.
-        self._message_error_carry: tuple[int, int] | None = None
         # Account number -> the epoch when an `overloaded` departure's backoff
-        # clears; see `OVERLOAD_BACKOFF_S` and `_perform`. Engine-lifetime,
-        # not persisted -- like `_message_trace_offset` above, which the
-        # trigger already depends on for the same scope.
+        # clears; see `OVERLOAD_BACKOFF_S` and `_perform`. Not persisted: each
+        # tick restores a burst's from `overloadFrom`/`overloadUntil`.
         self._overload_backoff: dict[str, float] = {}
-        # The account the last tick found overloaded, else None: a 5xx burst is
-        # read off the pin's trace, which no snapshot carries, so the "Next
-        # best" panel asks the engine. The number, not a flag: after a switch
-        # the new active is not the overloaded one.
+        # The account the last tick found overloaded, else None: that comes
+        # from a report, which no snapshot carries, so the "Next best" panel
+        # asks the engine. The number, not a flag: after a switch the new
+        # active is not the overloaded one.
         self.overloaded_account: str | None = None
         # The `report_reply` report this tick acts on, and the newest one taken
         # up; only `run_loop` sets them.
@@ -4552,46 +4468,10 @@ class AutoSwitchEngine:
         if self._tick_settled:
             return TickOutcome.NO_ACTION
 
-        # Read once, ahead of the trace block below, which needs THIS
-        # tick's value to tell a switched-away account from the one the
-        # last tick's offset/carry were baselined against.
         current = self.switcher.current_account_number()
 
-        # Read the pin's trace for a 5xx burst FIRST, before any early return
-        # below: `no-active-account` and `active-api-key` can each hold for
-        # hours, and this call needs no fact those returns would gate.
-        current_trace_path = _trace_path(self.switcher)
-        # A re-arm at a different path re-baselines too, same as `since is
-        # None`: `_message_error_burst`'s own `size < since` check never
-        # catches a re-arm onto a pre-existing LARGER file. A switch away
-        # re-baselines the same way -- see `_message_trace_key`'s comment
-        # in `__init__`.
-        trace_key = (current_trace_path, current)
-        key_changed = trace_key != self._message_trace_key
-        self._message_trace_key = trace_key
-        effective_since = (
-            None
-            if key_changed
-            else self._message_trace_offset
-        )
-        overload_burst = _message_error_burst(current_trace_path, effective_since)
-        is_overloaded = False
-        overload_detail = ""
-        if overload_burst is not None:
-            server_errors, calls, new_offset = overload_burst
-            rebaselined = (
-                effective_since is None or new_offset < effective_since
-            )
-            self._message_trace_offset = new_offset
-            carry_errors, carry_calls = (
-                (0, 0) if rebaselined else (self._message_error_carry or (0, 0))
-            )
-            self._message_error_carry = (server_errors, calls)
-            window_errors = server_errors + carry_errors
-            window_calls = calls + carry_calls
-            is_overloaded = _is_error_burst(window_errors, window_calls)
-        # A reported refusal or error burst on the active account counts as the
-        # trace's burst does, on this one tick.
+        # A reported refusal or error burst on the active account makes it
+        # overloaded, on this one tick.
         report = self._report or {}
         reported = ""
         if report.get("number") == current:
@@ -4599,7 +4479,8 @@ class AutoSwitchEngine:
                 reported = "the API refused requests on it"
             elif report.get("kind") == "overload":
                 reported = "reported server errors"
-        is_overloaded = is_overloaded or bool(reported)
+        is_overloaded = bool(reported)
+        overload_detail = ""
         self.overloaded_account = current if is_overloaded else None
 
         # A tick with no managed active account keeps the current context;
@@ -4634,6 +4515,11 @@ class AutoSwitchEngine:
                     )
                 )
             return TickOutcome.NO_ACTION
+
+        # Held bursts move `overloadUntil` on: the account left for the burst
+        # stays barred that long, whatever moved since and whichever engine.
+        if state.get("overloadFrom") not in (None, current):
+            self._overload_backoff.update(_overload_left(state, self.clock()))
 
         current_email = self.switcher.account_email(current)
         active_ref = _ref(current, current_email) if current_email else {
@@ -4998,9 +4884,7 @@ class AutoSwitchEngine:
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "overloaded"
-            overload_detail = (
-                reported or f"{window_errors}/{window_calls} 5xx on /v1/messages"
-            )
+            overload_detail = reported
         elif active_capped is not None:
             # A CAP IS NOT A LINE: no strategy, cooldown, hysteresis or
             # no-return bar relaxes it, and "every peer is walled" is no
@@ -7665,8 +7549,8 @@ class AutoSwitchEngine:
         At-limit, proactive, and ordinary unknown-usage failover selection
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition. Neither ``disabled-active`` nor ``overloaded``
-        implies it (a disabled active, or one the trace's own 5xx burst is
-        escaping, can each read comfortably below the band), so both are
+        implies it (a disabled active, or one a report is escaping, can each
+        read comfortably below the band), so both are
         named explicitly in ``escalate`` below rather than arriving through a
         headroom condition (the deliberate exception: an owned-and-expired
         active is excluded above, so a post-idle-hold failover can run
@@ -8078,6 +7962,11 @@ class AutoSwitchEngine:
                 self._overload_backoff[str(state["lastSwitchFrom"])] = (
                     self.clock() + OVERLOAD_BACKOFF_S
                 )
+            # A refusal shares the trigger and is the account's own, so only a
+            # reported burst starts this.
+            if trigger == "overloaded" and (self._report or {}).get("kind") == "overload":
+                state["overloadUntil"] = self.clock() + OVERLOAD_BACKOFF_S
+                state["overloadFrom"] = str(state["lastSwitchFrom"])
             # What the pin reads (`last_engine_switch`); `leftTrigger` stays the gate's.
             state["lastSwitchTrigger"] = logged_trigger or trigger
             # Per-account "last touched" epoch: the outgoing account
@@ -8138,10 +8027,6 @@ class AutoSwitchEngine:
             # (or the next tick's) can go on mutating in place.
             self._last_probe_cooldown = _numeric_probe_cooldown(probe_cooldown)
             atomic_write_json(self.state_path, state)
-
-        # No explicit `_message_trace_offset` reset here: the switch changes
-        # `current`, and `_tick_inner` re-baselines off that on the very
-        # next tick -- see `_message_trace_key`'s comment in `__init__`.
 
         warnings = list(result.get("warnings", []))
         # A SWITCH CHANGES THE DEFAULT LOGIN AND NOTHING ELSE. A session-mode

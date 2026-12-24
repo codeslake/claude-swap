@@ -89,14 +89,9 @@ def _usage(pct: float, resets_at: str | None = None) -> dict:
     return {"five_hour": window, "seven_day": {"pct": 0.0}}
 
 
-def _trace_line(status: int, path: str = "/v1/messages?beta=true") -> bytes:
-    """One line of the pin's request trace, as `_message_error_burst`
-    (autoswitch.py) parses it. Module-level so every test that fabricates
-    trace content shares one spelling of the format."""
-    return (
-        f"[c1]     <- HTTP/1.1 {status} unknown  POST {path}  "
-        "ua=claude-cli/2.1.278 (external, cli)\n"
-    ).encode()
+def _report_on(h, number: int, kind: str = "overload") -> None:
+    """Hand the engine a report, as `run_loop` does ahead of a tick."""
+    h.engine._report = {"number": str(number), "kind": kind}
 
 
 def _left_blind_state(h, left: int, landed_on: int) -> None:
@@ -5435,7 +5430,7 @@ class TestApiKeyAccounts:
         ]
 
     def test_the_overload_bar_applies_to_an_api_key_landing_too(
-        self, temp_home, tmp_path, monkeypatch
+        self, temp_home
     ):
         """The overload backoff recorded for an api-key departure must also
         bar that account from being chosen through the api-key LAST-RESORT
@@ -5454,21 +5449,15 @@ class TestApiKeyAccounts:
         h.set_active(2)
         h.engine.settings = replace(h.engine.settings, strategy="best")
 
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")  # armed, empty -- the first tick's baseline
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-
         outcome = h.tick_with_usage({
             "1": _usage(10.0), "2": "api key", "4": "api key",
         })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick
+        assert outcome is TickOutcome.NO_ACTION  # control: nothing reported
 
-        # A 529 burst on the active api-key account (2) escapes it to the
+        # A reported burst on the active api-key account (2) escapes it to the
         # OAuth account (1) -- the only candidate that outranks the
         # api-key last-resort -- and bars account 2 for OVERLOAD_BACKOFF_S.
-        trace.write_bytes(
-            b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200])
-        )
+        _report_on(h, 2)
         outcome = h.tick_with_usage({
             "1": _usage(10.0), "2": "api key", "4": "api key",
         })
@@ -5492,7 +5481,7 @@ class TestApiKeyAccounts:
         )
 
     def test_the_overload_bar_release_for_api_key_is_scoped_too(
-        self, temp_home, tmp_path, monkeypatch
+        self, temp_home
     ):
         """The api-key last-resort fallback's own bar-release arm
         (`ordered = unbarred_api_key or api_key_candidates`) is scoped like
@@ -5512,18 +5501,12 @@ class TestApiKeyAccounts:
         h.set_active(2)
         h.engine.settings = replace(h.engine.settings, strategy="best")
 
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")  # armed, empty -- the first tick's baseline
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-
         outcome = h.tick_with_usage({"1": _usage(10.0), "2": "api key"})
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick
+        assert outcome is TickOutcome.NO_ACTION  # control: nothing reported
 
-        # A 529 burst on the active api-key account (2) escapes it to the
+        # A reported burst on the active api-key account (2) escapes it to the
         # only OAuth candidate (1), and bars account 2 for OVERLOAD_BACKOFF_S.
-        trace.write_bytes(
-            b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200])
-        )
+        _report_on(h, 2)
         outcome = h.tick_with_usage({"1": _usage(10.0), "2": "api key"})
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 1
@@ -18219,7 +18202,7 @@ class TestDisabledActiveGateCollectorAndTrigger:
         assert outcome is TickOutcome.SWITCHED
 
     def test_overloaded_escalates_the_candidate_fetch_before_choosing(
-        self, harness, tmp_path, monkeypatch
+        self, harness
     ):
         """Same hazard as `disabled-active` above, for `overloaded`.
 
@@ -18229,9 +18212,6 @@ class TestDisabledActiveGateCollectorAndTrigger:
         rows up to CANDIDATE_MAX_INTERVAL_S old -- an account this tick
         never fetched.
         """
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")  # armed, empty -- the first tick's baseline
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
         harness.engine.settings = replace(harness.engine.settings, strategy="best")
 
         entries = {
@@ -18244,11 +18224,9 @@ class TestDisabledActiveGateCollectorAndTrigger:
             harness.switcher, "usage_entries_by_account", return_value=entries
         ):
             outcome = harness.engine.tick()
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick, arms the trace
+        assert outcome is TickOutcome.NO_ACTION  # control: nothing reported
 
-        trace.write_bytes(
-            b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200])
-        )
+        _report_on(harness, 1)
         fetch_sets: list[set] = []
 
         def spying(*args, **kwargs):
@@ -18280,12 +18258,9 @@ class TestDisabledActiveGateCollectorAndTrigger:
         assert harness.engine._network_outage_logged is False
 
     def test_a_readable_overloaded_active_clears_the_network_line_flag(
-        self, harness, tmp_path, monkeypatch
+        self, harness
     ):
         """Same gap as the disabled arm, for `overloaded`."""
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
         harness.engine.settings = replace(harness.engine.settings, strategy="best")
         entries = {
             n: _entry_for(v, harness.clock.now)
@@ -18296,11 +18271,9 @@ class TestDisabledActiveGateCollectorAndTrigger:
         with patch.object(
             harness.switcher, "usage_entries_by_account", return_value=entries
         ):
-            harness.engine.tick()               # baseline tick, arms the trace
+            harness.engine.tick()               # control: nothing reported
             harness.engine._network_outage_logged = True
-            trace.write_bytes(
-                b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200])
-            )
+            _report_on(harness, 1)
             harness.engine.tick()
         assert [e.trigger for e in harness.events if e.kind == "switch"] == [
             "overloaded"
@@ -19601,234 +19574,21 @@ class TestTheBindingRecoveryAgreesWithWhenTheAccountIsUsable:
         assert harness.active_number() == 2
 
 
-class TestTracePath:
-    """`_trace_path` talks to the optional `cswap_pin` extra directly
-    (`cswap_pin.proxy.trace_target(certdir) -> str | None`) and is
-    monkeypatched away everywhere else in this file -- exercised here
-    directly, against a stub planted in `sys.modules`."""
-
-    @pytest.mark.parametrize("answers", [True, False])
-    def test_the_path_reflects_what_the_extra_answers(
-        self, harness, monkeypatch, answers
-    ):
-        import sys
-        import types
-
-        wanted = str(Path(harness.switcher.backup_dir) / "pin-proxy" / "trace.log")
-        stub = types.SimpleNamespace(
-            trace_target=lambda certdir: wanted if answers else None
-        )
-        monkeypatch.setitem(sys.modules, "cswap_pin.proxy", stub)
-
-        expected = Path(wanted) if answers else None
-        assert autoswitch._trace_path(harness.switcher) == expected
-
-    def test_none_when_the_extra_cannot_be_imported(self, harness, monkeypatch):
-        def _raise(name, *a, **kw):
-            raise ImportError(f"no module named {name!r}")
-
-        monkeypatch.setattr(autoswitch.importlib, "import_module", _raise)
-
-        assert autoswitch._trace_path(harness.switcher) is None
-
-
 class TestOverloadedTrigger:
-    """A 5xx burst on ``/v1/messages``, read from the pin's own request
-    trace, escapes the active account even while usage headroom reads
-    healthy -- autoswitch's headroom-only judgement never sees the
-    provider's own outage. See ``_message_error_burst`` / ``_trace_path``
-    (autoswitch.py).
+    """A reported burst of server errors escapes the active account even while
+    usage headroom reads healthy -- autoswitch's headroom-only judgement never
+    sees the provider's own outage. The burst rule itself is `report_reply`'s,
+    see `TestReportReply`.
     """
 
-    def _write_trace(self, path: Path, statuses: list[int]) -> None:
-        path.write_bytes(b"".join(_trace_line(s) for s in statuses))
-
-    def _arm(self, harness, tmp_path, monkeypatch) -> Path:
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"")  # armed, empty -- the first tick's baseline
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
-        harness.engine.settings = replace(harness.engine.settings, strategy="best")
-        return trace
-
-    @pytest.mark.parametrize(
-        "statuses, fires",
-        [
-            ([529, 529, 529, 200, 200], True),   # 3/5 = 60%, above the 50% share
-            ([200, 200, 200, 529, 529], False),  # 2/5 = 40%, same sample size
-        ],
-    )
-    def test_the_error_share_gates_the_switch(
-        self, harness, tmp_path, monkeypatch, statuses, fires
-    ):
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick, everyone healthy
-        self._write_trace(trace, statuses)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        if fires:
-            assert outcome is TickOutcome.SWITCHED
-            switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
-            assert switch.trigger == "overloaded"
-            assert switch.to_ref["number"] != 1
-            assert switch.detail == "3/5 5xx on /v1/messages", (
-                f"the decision log line must name the burst that decided it, "
-                f"not a bare trigger token -- got {switch.detail!r}"
-            )
-            assert harness.state()["leftTrigger"] == "overloaded"
-        else:
-            assert outcome is TickOutcome.NO_ACTION
-            assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-
-    def test_a_single_tick_under_the_sample_floor_never_fires_alone(
-        self, harness, tmp_path, monkeypatch
-    ):
-        """MESSAGE_ERROR_SAMPLE (5 calls) is a floor even at 100% failure --
-        no existing case pinned it (every other overload test's single-tick
-        burst already clears 5 calls). This is also the two-tick window's
-        own control: after fix 2, an isolated tick like this one is the
-        same shape as the first of a two-tick pair -- it must stay quiet on
-        its own, or the window's floor is not really 5.
-        """
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick
-
-        self._write_trace(trace, [529, 529, 529, 529])  # 4/4 = 100%, under sample
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION
-        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-
-    @pytest.mark.parametrize(
-        "errors_per_tick, fires",
-        [
-            (2, True),   # 2/3 + 2/3 -> 4/6 = 66%, clears both sum thresholds
-            (1, False),  # 1/3 + 1/3 -> 2/6 = 33%, sample clears but share doesn't
-        ],
-    )
-    def test_a_burst_spread_across_two_ticks_is_still_seen(
-        self, harness, tmp_path, monkeypatch, errors_per_tick, fires
-    ):
-        """A single tick under MESSAGE_ERROR_SAMPLE (5 calls) never fires
-        alone, but the incident this gate is built for averaged ~3.6 calls
-        a tick -- a real storm spread across a tick boundary must still be
-        caught. The gate sums THIS tick's (server_errors, calls) with the
-        PREVIOUS tick's, so two 3-call ticks add up to the 5-call sample.
-        """
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick
-
-        statuses = [529] * errors_per_tick + [200] * (3 - errors_per_tick)
-        with trace.open("ab") as f:
-            f.write(b"".join(_trace_line(s) for s in statuses))
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION, (
-            "a single 3-call tick must never fire alone -- it is under "
-            "MESSAGE_ERROR_SAMPLE by itself either way"
-        )
-        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-
-        with trace.open("ab") as f:
-            f.write(b"".join(_trace_line(s) for s in statuses))
-        harness.events.clear()
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        if fires:
-            assert outcome is TickOutcome.SWITCHED
-            switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
-            assert switch.trigger == "overloaded"
-        else:
-            assert outcome is TickOutcome.NO_ACTION
-            assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-
-    def test_a_rotated_trace_file_re_baselines_and_decides_nothing(
-        self, harness, tmp_path, monkeypatch
-    ):
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        self._write_trace(trace, [529] * 20)
-        # Content already sitting in the trace before the engine's first
-        # read must not be attributed to that tick.
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION
-        assert harness.engine._message_trace_offset == trace.stat().st_size
-        # Rotated: a fresh, shorter file landed at the same path.
-        self._write_trace(trace, [529, 529, 529, 200, 200])
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION
-        assert harness.engine._message_trace_offset == trace.stat().st_size
-
-    def test_a_re_arm_to_a_different_path_re_baselines_even_onto_a_larger_file(
-        self, harness, tmp_path, monkeypatch
-    ):
-        """`_trace_path` re-reads the pin's `trace-to` file every tick, so
-        the operator can re-arm it at a DIFFERENT path mid-run. `size <
-        since` alone (the rotation guard above) never catches this when the
-        newly-armed file is BIGGER than the old offset -- exactly the case
-        that matters: a small trace re-armed onto a pre-existing larger one
-        leaves `since` pointing into that other file's unrelated history,
-        and the next read counts an old 529 storm sitting there as live
-        traffic.
-        """
-        trace1 = tmp_path / "trace1.log"
-        # Five healthy lines already sitting in the FIRST trace before the
-        # engine's first read -- gives the offset a non-zero value to carry
-        # across the re-arm below (byte 0 of any file is always a valid
-        # start, so a zero offset can't expose the bug).
-        trace1.write_bytes(b"".join(_trace_line(200) for _ in range(5)))
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace1)
-        harness.engine.settings = replace(harness.engine.settings, strategy="best")
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick
-        offset_before = harness.engine._message_trace_offset
-        assert offset_before == trace1.stat().st_size
-
-        # A pre-existing, LARGER file lands at a DIFFERENT path -- the
-        # operator re-arming `trace-to` mid-run, not a rotation of the same
-        # file. Its own history (20 failing lines) predates this re-arm.
-        trace2 = tmp_path / "trace2.log"
-        trace2.write_bytes(b"".join(_trace_line(529) for _ in range(20)))
-        assert trace2.stat().st_size > offset_before, (
-            "the reproduction needs the new file bigger than the old "
-            "offset -- `size < since` alone already catches the other case"
-        )
-        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace2)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION, (
-            "a re-arm onto a different, larger trace file was read as live "
-            "traffic instead of re-baselining"
-        )
-        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-        assert harness.engine._message_trace_offset == trace2.stat().st_size
-
     def test_the_account_just_left_is_barred_until_its_backoff_elapses(
-        self, harness, tmp_path, monkeypatch
+        self, harness
     ):
-        trace = self._arm(harness, tmp_path, monkeypatch)
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         harness.tick_with_usage({
             "1": _usage(10.0), "2": _usage(5.0), "3": _usage(50.0),
         })
-        self._write_trace(trace, [529, 529, 529, 200, 200])
+        _report_on(harness, 1)
         outcome = harness.tick_with_usage({
             "1": _usage(10.0), "2": _usage(5.0), "3": _usage(50.0),
         })
@@ -19861,65 +19621,8 @@ class TestOverloadedTrigger:
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 1
 
-    def test_the_offset_re_baselines_after_a_switch_lands(
-        self, harness, tmp_path, monkeypatch
-    ):
-        """`_message_trace_offset` must read as re-baselined once a switch
-        LANDS, not leave it wherever the tick's own read stopped -- not by an
-        explicit reset in `_perform`, but by `_tick_inner`'s own account
-        check on the very next tick. A real pin
-        keeps logging while the switch is in flight (freshening, the
-        Keychain rewrite); bytes it writes in that window are the OLD
-        account's, and an offset left behind hands them to whichever account
-        the engine just moved TO -- two consecutive bursts must fire once
-        each, not twice off the same underlying traffic.
-        """
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(5.0), "3": _usage(50.0),
-        })
-        self._write_trace(trace, [529, 529, 529, 200, 200])
-
-        real_switch_to = harness.switcher.switch_to
-
-        def switch_and_log_more_traffic(identifier, json_output=False, force=False):
-            # Traffic the OLD account generated after this tick's OWN read
-            # already advanced past the burst above -- simulating a real
-            # pin still logging while the switch is in flight.
-            with trace.open("ab") as f:
-                f.write(b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200]))
-            return real_switch_to(identifier, json_output=json_output, force=force)
-
-        monkeypatch.setattr(
-            harness.switcher, "switch_to", switch_and_log_more_traffic
-        )
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(5.0), "3": _usage(50.0),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert harness.active_number() == 2
-
-        # Nothing new has happened since the switch landed. Without the
-        # re-baseline, the offset is still where the TICK's own read
-        # stopped -- before `switch_and_log_more_traffic`'s extra burst --
-        # so this tick would read those bytes as fresh and fire
-        # `overloaded` again on the account it just moved TO, though it
-        # made no calls of its own.
-        monkeypatch.setattr(harness.switcher, "switch_to", real_switch_to)
-        harness.events.clear()
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(5.0), "3": _usage(50.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION
-        assert not any(isinstance(e, SwitchEvent) for e in harness.events), (
-            "fired a second time on the account it just moved to, off bytes "
-            "the OLD account wrote during the switch -- the offset was "
-            "never re-baselined to the trace's size after landing"
-        )
-        assert harness.active_number() == 2
-
     def test_the_overload_bar_releases_when_it_would_leave_nothing(
-        self, harness, tmp_path, monkeypatch
+        self, harness
     ):
         """A 2-account fleet (account 3 disabled, out of rotation): barring
         the account just left for `overloaded` empties the candidate list
@@ -19931,9 +19634,9 @@ class TestOverloadedTrigger:
         instead when it would leave nothing.
         """
         harness.switcher.set_account_disabled("3", True)
-        trace = self._arm(harness, tmp_path, monkeypatch)
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
-        self._write_trace(trace, [529, 529, 529, 200, 200])
+        _report_on(harness, 1)
         outcome = harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
@@ -19950,41 +19653,25 @@ class TestOverloadedTrigger:
         assert harness.active_number() == 1
 
     def test_a_second_overloaded_fire_with_everything_barred_does_not_release(
-        self, harness, tmp_path, monkeypatch
+        self, harness
     ):
         """The release exercised above is right for `at-limit` (the account
         we are ON is genuinely exhausted, so parking BLOCKED helps nobody)
-        but wrong for a SECOND `overloaded` fire: a provider-wide 529 storm
-        bars whichever account it lands on next, so an unscoped release
-        walks the whole fleet -- one switch every two ticks for the entire
-        outage, each one burning a fresh-target refresh generation and
-        rewriting the default login. Staying put is correct here: an
-        account-specific 529 burst never reaches a second fire (only the
-        account it escaped is barred), so a second fire finding everyone
-        barred is provider-wide by construction and every peer is exactly
-        as bad as the one just left.
+        but wrong for a SECOND `overloaded` fire, which would walk straight
+        back onto the account just escaped.
         """
         harness.switcher.set_account_disabled("3", True)
-        trace = self._arm(harness, tmp_path, monkeypatch)
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
-        self._write_trace(trace, [529, 529, 529, 200, 200])
+        _report_on(harness, 1)
         outcome = harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
         assert harness.state()["leftTrigger"] == "overloaded"
 
-        # The tick right after a switch lands is always a re-baseline (the
-        # offset was reset to None) -- consume it before writing fresh
-        # bytes so the next burst is read as new traffic on account 2, not
-        # lumped in with the one that already fired on account 1.
-        outcome = harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
-        assert outcome is TickOutcome.NO_ACTION
-
-        # A second, distinct 529 burst -- this time on the account we just
-        # moved TO. Account 1 (the only other account) is still inside the
-        # backoff `_perform` recorded for it above.
-        with trace.open("ab") as f:
-            f.write(b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200]))
+        # A refusal on the account just moved to is the second fire. Account 1
+        # (the only other account) is still inside the backoff recorded above.
+        _report_on(harness, 2, "refused")
         outcome = harness.tick_with_usage({"1": _usage(10.0), "2": _usage(10.0)})
         assert outcome is not TickOutcome.SWITCHED, (
             "a second overloaded fire with every candidate barred released "
@@ -20000,7 +19687,7 @@ class TestOverloadedTrigger:
 
     @pytest.mark.parametrize("strategy", ["consume-first", "best"])
     def test_the_overload_bar_release_is_scoped_to_its_excluded_triggers(
-        self, harness, tmp_path, monkeypatch, strategy
+        self, harness, strategy
     ):
         """The overload-backoff release in `_rank` is scoped like every
         other bar there: `trigger not in ("proactive", "consume-first",
@@ -20014,7 +19701,6 @@ class TestOverloadedTrigger:
         `proactive` from the tuple survives the suite.
         """
         harness.switcher.set_account_disabled("3", True)
-        trace = self._arm(harness, tmp_path, monkeypatch)
         harness.engine.settings = replace(harness.engine.settings, strategy=strategy)
         now = harness.clock.now
         if strategy == "consume-first":
@@ -20046,7 +19732,7 @@ class TestOverloadedTrigger:
             control = {"1": _usage(20.0), "2": _usage(95.0)}
 
         harness.tick_with_usage(baseline)
-        self._write_trace(trace, [529, 529, 529, 200, 200])
+        _report_on(harness, 1)
         outcome = harness.tick_with_usage(escape)
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
@@ -20073,161 +19759,22 @@ class TestOverloadedTrigger:
         reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
         assert expected_reason in reasons, reasons
 
-    def test_a_hand_switch_off_engine_re_baselines_the_offset_and_carry(
-        self, harness, tmp_path, monkeypatch
+    def test_a_report_on_the_account_just_switched_away_from_moves_nothing(
+        self, harness
     ):
-        """An ENGINE-performed switch (through `_perform`) is not alone in
-        needing the trace offset and carry re-baselined. A hand `cswap switch` or a
-        TUI switch moves the live login without ever calling `_perform`; without
-        a re-baseline the carry and unread bytes would stay on the OLD account's
-        traffic and get charged to whichever account the user just chose.
-        """
-        trace = self._arm(harness, tmp_path, monkeypatch)
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION  # baseline tick, account 1 active
-
-        # A sub-floor burst on account 1 -- 2 errors on 3 calls, under
-        # MESSAGE_ERROR_SAMPLE (5) -- fires nothing on its own but leaves
-        # (2, 3) sitting in the carry for the next tick to add to.
-        self._write_trace(trace, [529, 529, 200])
-        outcome = harness.tick_with_usage({
-            "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
-        })
-        assert outcome is TickOutcome.NO_ACTION
-
-        # A hand switch -- NOT through the engine's `_perform` -- moves the
-        # live login to account 2. A real `cswap switch` moves the roster's
-        # activeAccountNumber too, so the harness must follow it here.
+        """A hand switch can land between the report and the tick that reads
+        it: the burst is not the new active's."""
+        _report_on(harness, 1)
         harness.make_live("b@example.com", 2)
         harness.set_active(2)
 
-        # One more error call on its own is also under the floor, but
-        # summed with account 1's carried (2, 3) it clears both
-        # MESSAGE_ERROR_SAMPLE and the share -- without the account-change check
-        # that burst is charged to account 2, which made one call of its own.
-        # Appended, not overwritten: the file must stay at or above the
-        # offset the previous tick's read stopped at, or the size-based
-        # rotation guard alone would already re-baseline this, masking
-        # whether the account-change check is doing the work.
-        with trace.open("ab") as f:
-            f.write(b"".join(_trace_line(s) for s in [529, 200]))
         outcome = harness.tick_with_usage({
             "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
         })
-        assert outcome is TickOutcome.NO_ACTION, (
-            "fired 'overloaded' off account 1's carried errors, one tick "
-            "after a hand switch moved the live login to account 2"
-        )
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.engine.overloaded_account is None
         assert not any(isinstance(e, SwitchEvent) for e in harness.events)
-
-
-class TestMessageErrorBurstOffsetAfterACappedRead:
-    """A tick's read of the trace is capped at 1 MiB; the offset it hands
-    back must be where THAT read stopped, not the file's current (larger)
-    size, or every byte beyond the cap is skipped forever instead of being
-    picked up on a later tick. See `_message_error_burst` (autoswitch.py)."""
-
-    def test_bytes_past_the_cap_are_read_on_a_later_tick_not_lost(
-        self, monkeypatch, tmp_path
-    ):
-        trace = tmp_path / "trace.log"
-        ok_line = _trace_line(200)
-        error_line = _trace_line(529)
-        # A couple of healthy lines push past a (monkeypatched, tiny) cap,
-        # then one error line sitting entirely beyond it -- exercises the
-        # same code path a >1 MiB fixture would, without writing one, and
-        # without duplicating the module's own cap literal.
-        padding = ok_line * 2
-        monkeypatch.setattr(autoswitch, "TRACE_READ_CAP_BYTES", len(padding) - 10)
-        trace.write_bytes(padding + error_line)
-
-        server_errors, _, offset_after_first = autoswitch._message_error_burst(
-            trace, 0
-        )
-        assert server_errors == 0  # the error line sits well past the cap
-        assert offset_after_first < trace.stat().st_size, (
-            "a capped read must not report the file's full size as read"
-        )
-
-        server_errors2, calls2, _ = autoswitch._message_error_burst(
-            trace, offset_after_first
-        )
-        assert calls2 == 1
-        assert server_errors2 == 1, (
-            "the error line beyond the first tick's cap must surface "
-            "on a later tick, not be lost because the previous tick's "
-            "offset jumped straight to the file's end -- and not "
-            "double-counted, which `>= 1` could not tell apart from `== 2`"
-        )
-
-
-class TestMessageErrorBurstMatchesTheExactRoute:
-    """`POST /v1/messages` is also a substring of `POST
-    /v1/messages/count_tokens` -- a real, high-volume route the pin logs
-    the same way. A bare substring match let a token-counting burst alone
-    satisfy MESSAGE_ERROR_SAMPLE. See `_message_error_burst` (autoswitch.py).
-    """
-
-    def test_count_tokens_traffic_is_not_counted_as_messages_traffic(
-        self, tmp_path
-    ):
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(
-            b"".join(
-                _trace_line(529, path="/v1/messages/count_tokens?beta=true")
-                for _ in range(5)
-            )
-        )
-        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
-        assert calls == 0, (
-            "counted /v1/messages/count_tokens traffic as /v1/messages -- "
-            "a route PREFIX match, not an exact one"
-        )
-        assert server_errors == 0
-
-    @pytest.mark.parametrize(
-        "route",
-        ["/v1/messages/threads/thread_1/messages", "/v1/messages/evaluate_safeguards"],
-    )
-    def test_model_call_subroutes_are_counted(self, tmp_path, route):
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(
-            b"".join(_trace_line(529, path=f"{route}?beta=true") for _ in range(5))
-        )
-        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
-        assert (server_errors, calls) == (5, 5)
-
-    @pytest.mark.parametrize(
-        "route",
-        [
-            "/v1/messages/batches",
-            "/v1/messages/threads",
-            "/v1/messages/threads/x",
-            "/v1/messages/threads//messages",
-            "/v1/messages/threads/a/b/messages",
-            "/v1/messages/threads/x/messages/y",
-            "/v1/messages/evaluate_safeguards/x",
-        ],
-    )
-    def test_other_subroutes_are_not_counted(self, tmp_path, route):
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(
-            b"".join(_trace_line(529, path=f"{route}?beta=true") for _ in range(5))
-        )
-        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
-        assert (server_errors, calls) == (0, 0)
-
-    def test_control_messages_traffic_is_still_counted(self, tmp_path):
-        """CONTROL. The exact-match fix must not stop matching the real
-        route -- without this, requiring an exact but wrong comparison
-        (e.g. against the query string too) would pass the test above."""
-        trace = tmp_path / "trace.log"
-        trace.write_bytes(b"".join(_trace_line(529) for _ in range(5)))
-        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
-        assert calls == 5
-        assert server_errors == 5
 
 
 class TestSettleWiring:
@@ -23322,10 +22869,17 @@ class TestReportReply:
         until = pytest.approx(h.clock.now + 0.03, abs=0.001)
         assert answer == {"moved": False, "until": until}
 
-    def test_refused_leaves_stays_barred_and_a_hand_switch_back_holds(self, h):
-        def decisions():
-            return sum(isinstance(e, (NoSwitchEvent, SwitchEvent)) for e in h.events)
+    @staticmethod
+    def _decisions(h):
+        return sum(isinstance(e, (NoSwitchEvent, SwitchEvent)) for e in h.events)
 
+    def _ordinary_tick(self, h):
+        """Wake the running engine with no report and wait for its decision."""
+        seen = self._decisions(h)
+        h.engine.wake()
+        self._until(lambda: self._decisions(h) > seen)
+
+    def test_refused_leaves_stays_barred_and_a_hand_switch_back_holds(self, h):
         with self._running(h.engine):
             assert self._report(h, "1", "refused") == {"moved": True, "until": None}
             assert h.active_number() == 2
@@ -23333,9 +22887,7 @@ class TestReportReply:
 
             h.make_live("a@example.com", 1)
             h.set_active(1)
-            seen = decisions()
-            h.engine.wake()
-            self._until(lambda: decisions() > seen)
+            self._ordinary_tick(h)
             assert h.active_number() == 1
             assert len(self._switches(h)) == 1
 
@@ -23345,19 +22897,302 @@ class TestReportReply:
 
         assert h.active_number() == 3  # not 1, which has more room but is barred
 
-    def test_overload_is_heard_only_once_the_burst_rule_holds(self, h):
+    @pytest.mark.parametrize("heard", [(10, 5), (5, 3)], ids=["share", "sample"])
+    def test_overload_is_heard_only_once_the_burst_rule_holds(self, h, heard):
+        calls_heard, errors_heard = heard
         with self._running(h.engine):
             for calls, errors in ((4, 4), (10, 4)):
                 answer = self._report(h, "1", "overload", calls=calls, errors=errors)
                 assert answer == {"moved": False, "until": None}
             assert "report" not in h.state()
 
-            assert self._report(h, "1", "overload", calls=10, errors=5)["moved"]
+            assert self._report(
+                h, "1", "overload", calls=calls_heard, errors=errors_heard
+            )["moved"]
 
         assert [(e.trigger, e.detail) for e in self._switches(h)] == [
             ("overloaded", "reported server errors")
         ]
         assert h.engine.overloaded_account == "1"
+
+    def test_the_installed_pin_reports_five_529s_as_an_overload(self, h, monkeypatch):
+        """No stand-in: the package the extra installs counts a model call's
+        529s and hands them to `report_reply`."""
+        from cswap_pin import proxy
+
+        heard, spawned = [], []
+        real = autoswitch.report_reply
+
+        def report_reply(switcher, number, kind, **counts):
+            real(switcher, number, kind, **counts)
+            heard.append((number, kind, counts))
+
+        monkeypatch.setattr(autoswitch, "report_reply", report_reply)
+        for name, value in (
+            ("_overload_seen", {}),
+            ("_overload_due", set()),
+            ("_overload_busy", False),
+            ("_live_account_slot", lambda: "1"),
+            ("_active_oauth_token", lambda: "live"),
+            ("_spawn_usage_header_recorder", spawned.append),
+        ):
+            monkeypatch.setattr(proxy, name, value)
+        h.engine.stop()
+        for _ in range(5):
+            proxy._note_overload(
+                b"HTTP/1.1 529 Overloaded", "/v1/messages", "Bearer live",
+                "claude-cli/2", None,
+            )
+
+        spawned[0]()
+
+        assert heard == [("1", "overload", {"errors": 5, "calls": 5})]
+
+    def _burst(self, h, number):
+        return self._report(h, number, "overload", calls=10, errors=10)
+
+    @staticmethod
+    @contextmanager
+    def _counting_ticks(engine):
+        """The ticks that carry a report: a second wake can add one without."""
+        ticks: list[int] = []
+        real = engine.tick
+
+        def tick():
+            if engine._report is not None:
+                ticks.append(1)
+            return real()
+
+        with patch.object(engine, "tick", tick):
+            yield ticks
+
+    def test_a_second_overload_after_the_move_stays_and_costs_no_tick(self, h):
+        with self._counting_ticks(h.engine) as ticks, self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            seen, until = len(ticks), h.state().get("overloadUntil")
+            for _ in range(10):
+                assert self._burst(h, "2") == {
+                    "moved": False,
+                    "until": pytest.approx(h.clock.now + OVERLOAD_BACKOFF_S, abs=0.01),
+                }
+            assert len(ticks) == seen
+
+        assert len(self._switches(h)) == 1
+        assert h.active_number() == 2
+        assert h.state()["overloadUntil"] == until  # under a minute: not rewritten
+
+    def _no_room_elsewhere(self, h):
+        self._usage_rows(h, {"2": _usage(100.0), "3": _usage(100.0)})
+
+    def test_a_storm_with_nowhere_to_go_costs_one_tick(self, h):
+        self._no_room_elsewhere(h)
+        with self._counting_ticks(h.engine) as ticks, self._running(h.engine):
+            seen = len(ticks)
+            answers = [self._burst(h, "1") for _ in range(10)]
+            assert len(ticks) == seen + 1
+
+        assert answers[0]["until"] is not None
+        assert answers == [{"moved": False, "until": answers[0]["until"]}] * 10
+        assert not self._switches(h)
+
+    def test_a_minute_later_a_burst_reaches_a_peer_that_opened_up(self, h):
+        self._no_room_elsewhere(h)
+        with self._running(h.engine):
+            assert not self._burst(h, "1")["moved"]
+            self._usage_rows(h, {"2": _usage(30.0)})
+            h.clock.advance(59)
+            assert not self._burst(h, "1")["moved"]
+            h.clock.advance(1)
+
+            assert self._burst(h, "1")["moved"]
+
+        assert h.active_number() == 2
+
+    def test_an_answered_headers_report_holds_back_no_burst(self, h):
+        with self._running(h.engine):
+            self._report(h, "1", "headers", headers=self._HEADERS)
+            assert "reportAnswer" in h.state()
+
+            assert self._burst(h, "1")["moved"]
+
+    def test_a_blocked_burst_holds_back_no_refusal(self, h):
+        self._no_room_elsewhere(h)
+        with self._running(h.engine):
+            assert not self._burst(h, "1")["moved"]
+            self._usage_rows(h, {"2": _usage(30.0)})
+
+            assert self._report(h, "1", "refused")["moved"]
+
+    def test_a_blocked_burst_holds_back_none_on_another_slot(self, h):
+        self._no_room_elsewhere(h)
+        with self._running(h.engine):
+            assert not self._burst(h, "1")["moved"]
+            h.make_live("b@example.com", 2)
+            h.set_active(2)
+            self._usage_rows(h, {"2": _usage(30.0), "3": _usage(50.0)})
+
+            assert self._burst(h, "2")["moved"]
+
+    @pytest.mark.parametrize("answered", [-1, 7200], ids=["older", "clock-set-back"])
+    def test_an_answer_not_to_the_held_burst_is_not_given_again(
+        self, h, monkeypatch, answered
+    ):
+        now = h.clock()
+        at = now + max(answered, 0)
+        report = {"at": at, "kindAt": at, "number": "1", "kind": "overload"}
+        answer = {"at": now + answered, "until": now + 9999}
+        h.engine._mutate_state(
+            lambda state: state.update(report=report, reportAnswer=answer)
+        )
+
+        self._leave(h, monkeypatch, "overload", calls=10, errors=10)
+
+        assert h.state()["report"]["at"] > at
+
+    def test_each_burst_starts_the_quiet_time_again(self, h):
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            for _ in range(2):  # the second is past the time the move set
+                h.clock.advance(OVERLOAD_BACKOFF_S * 2 / 3)
+                assert not self._burst(h, "2")["moved"]
+            h.clock.advance(OVERLOAD_BACKOFF_S + 1)
+            self._usage_rows(h, {"1": _usage(5.0), "3": _usage(50.0)})
+
+            assert self._burst(h, "2")["moved"]
+
+        assert len(self._switches(h)) == 2
+
+    @pytest.mark.parametrize("kind,trigger", [
+        ("refused", "overloaded"), ("limit", "at-limit"),
+    ])
+    def test_another_reason_still_leaves_during_that_time(self, h, kind, trigger):
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            assert self._report(  # a refusal reads neither reset nor claim
+                h, "2", kind, reset=h.clock.now + 3600, claim="five_hour"
+            )["moved"]
+
+        assert [e.trigger for e in self._switches(h)] == ["overloaded", trigger]
+
+    def test_a_refusal_departure_does_not_start_that_time(self, h):
+        with self._running(h.engine):
+            assert self._report(h, "1", "refused")["moved"]
+
+            assert self._burst(h, "2")["moved"]
+
+        assert h.active_number() == 3
+
+    def test_a_burst_left_before_the_switch_was_recorded_moves_nothing(self, h):
+        with self._counting_ticks(h.engine) as ticks, self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            seen, at = len(ticks), h.clock()
+            report = {"at": at, "kindAt": at, "number": "2", "kind": "overload"}
+            h.engine._mutate_state(lambda state: state.update(report=report))
+            self._until(lambda: h.state()["reportAnswer"]["at"] == at)
+
+            assert len(ticks) == seen + 1
+
+        assert len(self._switches(h)) == 1
+
+    def test_a_burst_not_acted_on_lends_its_kind_to_nothing(self, h, monkeypatch):
+        now = h.clock()
+        report = {"at": now, "kindAt": now, "number": "1", "kind": "overload"}
+        h.engine._mutate_state(lambda state: state.update(
+            report=report, overloadUntil=now + OVERLOAD_BACKOFF_S,
+        ))
+
+        self._leave(h, monkeypatch, "headers", headers=self._HEADERS)
+
+        assert h.state()["report"]["kind"] == "headers"
+
+    def test_a_restarted_engine_still_stays(self, h):
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+
+        with self._running(h._make_engine()):
+            assert not self._burst(h, "2")["moved"]
+
+        assert len(self._switches(h)) == 1
+
+    def _weeks_apart(self, h, *nums):
+        """Rows for ``nums`` (all by default): slot 1's week resets first, so an
+        ordinary tick prefers it."""
+        rows = {"1": (5.0, 1), "2": (30.0, 5), "3": (50.0, 6)}
+        self._usage_rows(h, {
+            n: _usage7(rows[n][0], 10.0, _iso_at(h.clock.now + rows[n][1] * 86400))
+            for n in nums or rows
+        })
+
+    def _storm(self, h, number):
+        """Held bursts on ``number`` for longer than the quiet time."""
+        for _ in range(4):
+            h.clock.advance(OVERLOAD_BACKOFF_S / 3)
+            assert not self._burst(h, number)["moved"]
+
+    @pytest.mark.parametrize("strategy", ["consume-first", "priority-consume-first"])
+    def test_a_long_storm_keeps_the_account_left_barred(self, h, strategy):
+        h.engine.settings = replace(h.engine.settings, strategy=strategy)
+        if strategy == "priority-consume-first":
+            h.switcher.set_account_priority("1", 100)
+        self._weeks_apart(h)
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            self._storm(h, "2")
+            self._weeks_apart(h)
+            self._ordinary_tick(h)
+            assert h.active_number() == 2
+
+            h.clock.advance(OVERLOAD_BACKOFF_S + 1)
+            self._weeks_apart(h)
+            self._ordinary_tick(h)
+
+        assert h.active_number() == 1
+
+    def test_a_restart_in_the_storm_does_not_go_back(self, h):
+        self._weeks_apart(h)
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+        h.clock.advance(OVERLOAD_BACKOFF_S / 2)  # past the cooldown
+        self._weeks_apart(h)
+        seen = self._decisions(h)
+
+        with self._running(h._make_engine()):  # it ticks before it sleeps
+            assert self._decisions(h) > seen
+
+        assert h.active_number() == 2
+
+    def test_an_at_limit_move_in_the_storm_keeps_the_first_account_barred(self, h):
+        self._weeks_apart(h)
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+            self._storm(h, "2")
+            self._weeks_apart(h)
+            assert self._report(
+                h, "2", "limit", reset=h.clock.now + 3600, claim="five_hour"
+            )["moved"]
+            assert h.active_number() == 3
+
+            h.clock.advance(OVERLOAD_BACKOFF_S / 2)  # past the cooldown
+            self._weeks_apart(h, "1", "3")  # 2 stays full
+            self._ordinary_tick(h)
+
+        assert h.active_number() == 3
+
+    def test_a_quiet_time_left_by_a_clock_since_set_back_does_not_hold(self, h):
+        h.engine._mutate_state(
+            lambda state: state.update(overloadUntil=h.clock.now + 7200)
+        )
+        with self._running(h.engine):
+            assert self._burst(h, "1")["moved"]
+
+    @pytest.mark.parametrize("left", [["2"], {"2": 1}], ids=["list", "dict"])
+    def test_an_overload_from_that_is_no_slot_number_bars_nobody(self, h, left):
+        h.engine._mutate_state(lambda state: state.update(
+            overloadFrom=left, overloadUntil=h.clock.now + OVERLOAD_BACKOFF_S,
+        ))
+
+        assert h.engine.tick() is not TickOutcome.ERROR
+        assert h.engine._overload_backoff == {}
 
     def test_headers_are_heard_only_when_the_reading_was_recorded(
         self, h, monkeypatch
@@ -26249,14 +26084,9 @@ class TestAnEscapeLandsWhereTheNextMoveWouldGo:
         elif trigger == "failover":
             entries["1"] = UsageEntry(consecutive_failures=9, last_error="timeout")
             h.engine._unhealthy_ticks, h.engine._health_account = 5, "1"
-        burst = None
         if trigger == "overloaded":
-            h.engine._message_trace_key, h.engine._message_trace_offset = (None, "1"), 1
-            burst = (5, 5, 9)
-        with patch.object(autoswitch, "_trace_path", return_value=None), patch.object(
-            autoswitch, "_message_error_burst", return_value=burst
-        ):
-            assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+            _report_on(h, 1)
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert _xw_switch(h).trigger == trigger
         return h.active_number()
 

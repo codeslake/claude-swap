@@ -43,6 +43,7 @@ from claude_swap.autoswitch import (
     _model_window_binds_everywhere,
     _newest_switch,
     _overload_bar_releases,
+    _overload_left,
     _read_state_file,
     _seven_day_reset_ts,
     dynamic_candidate_order,
@@ -398,11 +399,12 @@ def rank_switch_candidates(
     admission and order. THE shared computation -- ``ordered_accounts`` and
     the auto view's "Next best" panel both read off this, never a pass of
     their own. ``reasons_out``, when given, is filled with the engine's own
-    plain-words cause for each candidate the pass whose result is used dropped. ``overloaded`` is the engine's verdict that the active is on a 5xx
-    burst (`AutoSwitchEngine.overloaded_account`, a trace no snapshot carries): the trigger is the tick's `overloaded`. ``hold_out``, when given,
+    plain-words cause for each candidate the pass whose result is used dropped. ``overloaded`` is the engine's verdict that the active was reported
+    overloaded or refused (`AutoSwitchEngine.overloaded_account`, which no snapshot carries): the trigger is the tick's `overloaded`. ``hold_out``, when given,
     is filled with ``refusal``, the key of the refusal the tick emits when nobody is picked (``no_peer_refusal`` before the pass,
     ``empty_pass_refusal`` after it), for the pass-ranked strategies; absent under `dynamic`'s and the priority strategy's own passes.
-    It also gets ``switch_bar``, the used-% the active is left at. ``backoff`` is the engine's 5xx bars (`_overload_backoff`); the API's refusals are on the rows.
+    It also gets ``switch_bar``, the used-% the active is left at. ``backoff`` is the engine's 5xx bars (`_overload_backoff`); the account a burst moved off is barred from ``state``, with or without them
+    (`_overload_left`), and the API's refusals are on the rows.
     """
     reasons = {} if reasons_out is None else reasons_out
     models = parse_model_names(settings.model)
@@ -599,6 +601,8 @@ def rank_switch_candidates(
     # it, also on the unmodeled retry (`dropped`); it is the wall of the active when
     # it is the active (`_departure_wall`).
     state = state or {}
+    burst = _overload_left(state, now)
+    backoff = {**(backoff or {}), **burst}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
     barred = _barred_until(entries, backoff)
@@ -727,7 +731,13 @@ def rank_switch_candidates(
         if num in ordered or num in dead:
             continue
         if now < barred.get(num, 0.0):
-            reasons[num] = "barred after an API refusal"
+            # A refusal also leaves a `backoff`, which can outlast its `refused_until`;
+            # only the state names a burst's account. Under both, the refusal's words.
+            reasons[num] = (
+                "barred after an overload"
+                if num in burst and now >= (entries[num].refused_until or 0.0)
+                else "barred after an API refusal"
+            )
         elif num == no_return:
             reasons[num] = "just left"
         elif num not in healthy_peers:
