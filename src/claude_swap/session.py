@@ -1437,8 +1437,9 @@ class SessionManager:
                     f"re-add it: cswap --add-account --slot {account_num}"
                 )
             if outcome.error == "invalid_grant":
-                # The token endpoint refused the stored login, and the gate
-                # found nothing newer in the profile to post instead. Seeding
+                # The token endpoint refused the stored login, and, when no
+                # session is live, the gate found nothing newer in the
+                # profile to post instead. Seeding
                 # the profile with that login would replace whatever it holds
                 # with one claude cannot use either, so the run stops here
                 # and leaves the profile as it is.
@@ -1718,23 +1719,30 @@ class SessionManager:
             )
         ):
             return
-        # Storing a new login retires the profile. `login` cannot do that for
-        # a slot added from a token.
-        remedy = f"cswap login {account_num}"
-        if not self._has_refresh_token(
-            switcher.read_account_credentials(account_num, email) or ""
-        ):
-            remedy = (
-                f"cswap add-token --slot {account_num} --email {email} "
-                "with a new token"
-            )
+        remedy = self._sign_in_remedy(
+            account_num, email,
+            switcher.read_account_credentials(account_num, email) or "",
+        )
+        sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
             f"Account-{account_num}'s session profile may hold a newer login "
             "than the stored one, and it could not be saved: "
             f"{session_dir / '.claude.json'} cannot be read, or a Claude Code "
             "session is running in the profile. It is not written over. Exit "
             "any session in it and run this again. If it stops here again, "
-            f"sign in again: {remedy}"
+            f"sign in again: {remedy}{session_details(sessions)}"
+        )
+
+    @staticmethod
+    def _sign_in_remedy(account_num: str, email: str, stored: str) -> str:
+        """The command that stores a new login for a slot holding ``stored``,
+        which retires its session profile. `login` cannot do that for a slot
+        added from a token."""
+        if SessionManager._has_refresh_token(stored):
+            return f"cswap login {account_num}"
+        return (
+            f"cswap add-token --slot {account_num} --email {email} "
+            "with a new token"
         )
 
     @staticmethod
@@ -1901,6 +1909,10 @@ class SessionManager:
             # copy over a busy mount. A squatting directory survives instead,
             # warned about by name every launch.
             if child.name == MCP_DISPLACED_STASH and not child.is_symlink():
+                continue
+            # A broken `.claude.json` that `_bootstrap` kept: the only copy
+            # of the profile's projects and settings.
+            if child.name.startswith(".claude.json.unreadable"):
                 continue
             # `sessions/` IS THE LIVENESS LEDGER, and `scan_sessions` reads
             # nothing else. Taking it makes `profile_is_quiescent` answer

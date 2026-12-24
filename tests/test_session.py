@@ -113,8 +113,9 @@ def _host_can_symlink(where: Path) -> bool:
 
 
 def _item_dir(profile: Path) -> Path | str:
-    r"""What a profile's Keychain item is named from. For a link that is the
-    target as ``os.readlink`` spells it, which on Windows adds ``\\?\``."""
+    r"""What a profile's Keychain item is named from. For a link to an absolute
+    target that is the target as ``os.readlink`` spells it, which on Windows
+    adds ``\\?\``."""
     return os.readlink(profile) if profile.is_symlink() else profile
 
 
@@ -1021,6 +1022,9 @@ class TestBootstrap:
         if case == "ahead-and-unnamed":
             assert token_endpoint.posted == []
             assert ".claude.json" in str(raised.value)
+            sessions = session_mod.scan_live_sessions(session_dir)[0]
+            which = session_mod.session_details(sessions)
+            assert which and which in str(raised.value)
         else:
             assert token_endpoint.posted == ["stored-refresh"]
         assert profile.read_text() == held
@@ -1044,6 +1048,27 @@ class TestBootstrap:
 
         assert config.read_text() == "{broken"
         assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_kept_config_survives_the_sweep_of_a_rejected_profile(
+        self, manager, seeded_switcher, token_endpoint, monkeypatch,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text("{broken")
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda *a, **k: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+
+        with pytest.raises(SessionError):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+        assert (session_dir / ".claude.json.unreadable").read_text() == "{broken"
 
     def test_a_newer_login_that_cannot_be_saved_stops_the_launch(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
@@ -2287,10 +2312,6 @@ class TestBootstrap:
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
 
 
-# ---------------------------------------------------------------------------
-# validation strictness
-# ---------------------------------------------------------------------------
-
     def _signed_in_profile(
         self, switcher, monkeypatch, login: str, probe_failures: int
     ) -> Path:
@@ -3031,6 +3052,23 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
             seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
 
         assert self._login_state(seeded_switcher) == before
+
+    def test_a_switch_that_cannot_name_the_profile_names_a_sign_in(
+        self, seeded_switcher
+    ):
+        self._sign_in_account_1(seeded_switcher)
+        session_dir = TestRelocationReadsTheProfile._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        (session_dir / ".claude.json").write_text("not json")
+
+        with pytest.raises(SwitchError, match=f"cswap login {ACCOUNT_NUM}"):
+            seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+
+# ---------------------------------------------------------------------------
+# validation strictness
+# ---------------------------------------------------------------------------
 
 
 class TestIsSessionValid:

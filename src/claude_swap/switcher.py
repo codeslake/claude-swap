@@ -5946,8 +5946,9 @@ class ClaudeAccountSwitcher:
     def _read_slot_profile(
         self, account_num: str, email: str, org_uuid: str
     ) -> str | None:
-        """The session profile's login, read strictly for the refresh gate and
-        the switch, which would otherwise send or activate the stored one.
+        """The session profile's login, read strictly for the refresh gate, the
+        switch, a swap or move and the save before a session seed, which would
+        otherwise send, activate or copy the stored one.
 
         Raises ``CredentialReadError`` when the Keychain item cannot be read and
         may hold a newer login than that. It answers None instead for a profile
@@ -6035,8 +6036,19 @@ class ClaudeAccountSwitcher:
                 "against it just now. Relocating the backup would carry a "
                 "consumed generation and lose the fresh one. Re-login inside "
                 f"the profile ('cswap run {account_num}', then /login) so its "
-                f"identity is rewritten, then retry {action}."
+                "identity is rewritten, or, if that run stops at the profile, "
+                f"sign in again: {self._sign_in_command(account_num, email)}. "
+                f"Then retry {action}."
             )
+
+    def _sign_in_command(self, account_num: str, email: str) -> str:
+        """The command that stores a new login for the slot."""
+        from claude_swap.session import SessionManager
+
+        return SessionManager._sign_in_remedy(
+            account_num, email,
+            self.read_account_credentials(account_num, email) or "",
+        )
 
     def _delete_session_profile(self, account_num: str, email: str) -> None:
         """Remove an account's session profile dir and its keychain entry.
@@ -16679,7 +16691,10 @@ refresh_input, timeout_s=6.0, slot=account_num, condemned=_condemned,
                         "activating it would fail with invalid_grant on its "
                         "first refresh. Re-login inside the profile "
                         f"('cswap run {target_account}', then /login) so its "
-                        "identity is rewritten, or switch to another account."
+                        "identity is rewritten (if that run stops at the "
+                        "profile, sign in again: "
+                        f"{self._sign_in_command(target_account, pre_email)}), "
+                        "or switch to another account."
                     )
 
         # Switch-time liveness guard, pre-lock: confirm the
