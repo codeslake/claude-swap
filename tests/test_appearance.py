@@ -321,37 +321,31 @@ class TestCliShouldProbe:
         differently.
         """
         for argv in (["pin", "--ensure"], ["pin", "--get_port"],
-                     ["pin", "--get_certdir"], ["pin", "--print-shell-prefix-path"]):
+                     ["pin", "--get_certdir"]):
             assert appearance.cli_should_probe(argv, colors_enabled=True) is False, argv
 
-    def test_every_script_consumed_pin_flag_is_listed(self):
-        """THE LIST GOES STALE THE FIRST TIME A FLAG IS ADDED, and it did:
-        `--get_certdir` prints a bare path for `D=$(cswap pin --get_certdir)`,
-        the identical contract to `--get_port`, and was missing here — so the
-        one command whose purpose is answering instantly while somebody
-        diagnoses a dead pin sat in cbreak for a second first.
+    def test_the_other_script_flags_are_the_packages(self, monkeypatch):
+        """Asked of the package only for a `pin` argv that cswap's own flags
+        do not already answer: the others must not pay for its import."""
+        import types
 
-        Derived from the parser rather than retyped, so a flag added later
-        fails this instead of quietly joining the ones that probe.
-        """
-        import inspect
-        import re
+        from claude_swap import pin
 
-        from claude_swap import cli
+        asked = []
+        package = types.SimpleNamespace(
+            SCRIPT_FLAGS=frozenset({"--print-shell-prefix-path"}))
+        monkeypatch.setattr(pin, "_live_impl", lambda: asked.append(1) or package)
+        consumed = appearance.pin_invocation_is_script_consumed
+        for argv in (["pin", "--ensure"], ["pin", "--get_port"],
+                     ["pin", "--get_certdir"], ["list"],
+                     ["auto", "--print-shell-prefix-path"]):
+            consumed(argv)
+        assert asked == []
+        assert consumed(["pin", "--print-shell-prefix-path"])
+        assert not consumed(["pin", "2"])
 
-        # READ OUT OF THE SOURCE, because the pin parser is built inside the
-        # command function and there is no factory to call. A regex over that
-        # one function's text is enough: every flag is a literal there.
-        src = inspect.getsource(cli._pin_command)
-        flags = sorted(set(re.findall(r'"(--get_[a-z_]+)"', src)))
-        assert len(flags) >= 2, (
-            f"the scan found {flags}; it is meant to see every --get_* flag "
-            "on `cswap pin` and a scan that finds one proves nothing")
-        for opt in flags:
-            assert appearance.cli_should_probe(
-                ["pin", opt], colors_enabled=True) is False, (
-                f"{opt} prints a bare value for a script to read and still "
-                "puts the terminal into cbreak for a second first")
+        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        assert not consumed(["pin", "--print-shell-prefix-path"])
 
     def test_an_interactive_pin_still_probes(self):
         """The control, and the reason the rule keys on the FLAG not on `pin`:

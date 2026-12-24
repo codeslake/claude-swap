@@ -946,16 +946,15 @@ class TestLaunchIsNeverBlocked:
         # simulation does not take: a NON-root `--ensure` also exits 0 in
         # silence, so the assertions below would be describing the ordinary
         # path under the name of the root one. The control is the sibling
-        # command that MUST refuse — if `cswap pin` still runs happily here,
-        # nothing about this process looks like root and nothing below means
-        # anything.
+        # command that MUST refuse: if `cswap pin --state` still runs happily
+        # here, nothing about this process looks like root and nothing below
+        # means anything.
         with contextlib.suppress(SystemExit):
-            cli._pin_command([])
-        # ON THE MESSAGE, NOT THE EXIT CODE. Exit 1 does NOT discriminate:
-        # measured with the euid patch reverted, plain `cswap pin` still
-        # exited 1 for an unrelated reason, so an exit-code premise passes
-        # against a root simulation that never took. The guard's own line is
-        # the only thing that says this process looks like root.
+            cli._pin_command(["--state"])
+        # ON THE MESSAGE, NOT THE EXIT CODE. Exit 1 does NOT discriminate: a
+        # command can exit 1 for an unrelated reason, so an exit-code premise
+        # passes against a root simulation that never took. The guard's own
+        # line is the only thing that says this process looks like root.
         assert "as root" in capsys.readouterr().err, (
             "the guard did not print for the command that SHOULD print, so "
             "an empty stderr below is not evidence of silence — the root "
@@ -971,33 +970,29 @@ class TestLaunchIsNeverBlocked:
             f"err={captured.err!r}"
         )
 
+    @pytest.mark.parametrize("argv", [["--state"], ["2"]])
     def test_a_store_that_cannot_be_built_is_rendered_not_raised(
-        self, tmp_path, monkeypatch, capsys
+        self, tmp_path, monkeypatch, capsys, argv
     ):
         """THE OTHER HALF OF THE SAME HANDLER, and it fails the opposite way.
 
-        The construction `try` exists for `--ensure`'s silence promise, so its
-        handler is `except (Exception, SystemExit): if ensure: exit 0; raise`.
-        For every OTHER invocation that `raise` is the whole behaviour — and
-        the `except ClaudeSwitchError` that renders `Error: …` sits on the
-        SECOND try, which only wraps `pin_run`. So the exact failures the
-        comment above it names (migration collision, unwritable store) reach
-        the user as a traceback from `cswap pin` while `cswap run` prints one
-        line for the identical fault.
-
-        A traceback is the worst outcome for the command whose job is to work
+        The construction `try` exists for `--ensure`'s silence promise. For
+        every other invocation the failures it can meet (migration collision,
+        unwritable store) are one line, as `cswap run` prints them: a
+        traceback is the worst outcome for the command whose job is to work
         when things are already broken.
         """
-        from claude_swap import cli
+        from claude_swap import cli, pin
 
         def _boom(*_a, **_k):
             raise ClaudeSwitchError("store is unwritable")
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(pin, "_impl", _ParsingPin)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", _boom)
 
         with pytest.raises(SystemExit) as exc:
-            cli._pin_command(["2"])
+            cli._pin_command(argv)
         assert exc.value.code == 1, exc.value.code
         err = capsys.readouterr().err
         # The premise and the assertion in one: the rendered line has to carry
@@ -3784,14 +3779,9 @@ class TestClearRunsWithTheExtraGone:
         one silent-drift risk: rename it there and `--clear` stops finding
         wirings while still reporting 'No cloud account pinned'.
 
-        The port setting is the same shape of agreement in the other
-        direction: cswap WRITES `settings.json` from `--set_port` and
-        `proxy.configured_port` is what carries it to `bind()`. Both live here
-        because both are "two installed packages agreeing", and neither can be
-        checked at all without the extra.
+        Both checks here are "two installed packages agreeing", and neither can
+        be made at all without the extra.
         """
-        import types
-
         # A HARD IMPORT, never `importorskip`: a skip hides this test. Under
         # `importorskip` it reports "skipped" on every job on every
         # platform wherever the extra is missing: `uv sync --locked` installs
@@ -3820,18 +3810,6 @@ class TestClearRunsWithTheExtraGone:
         assert pin._ledger_path(probe) == proxy._ledger_path(probe), (
             "cswap and cswap-pin disagree about where the wiring receipt "
             "lives, so each writes a sidecar the other cannot find"
-        )
-
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        sw = types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-        assert pin.run(sw, None, set_port=44444) == 0
-        assert proxy.configured_port(backup / "pin-proxy") == 44444, (
-            "the package could not read the port cswap just set — the two "
-            "sides of --set_port have drifted apart"
         )
 
     def test_the_installed_package_carries_the_pin_cleared_marker_contract(self, tmp_path):
@@ -4457,7 +4435,7 @@ class TestTheCliRendersABrokenPackageHonestly:
             from claude_swap import pin
             # A broken package ROOT: _impl re-raises the underlying ImportError
             # on purpose, and nothing between there and the shell rendered it.
-            pin.run = lambda *a, **k: (_ for _ in ()).throw(
+            pin._impl = lambda: (_ for _ in ()).throw(
                 ImportError("No module named 'cryptography'", name="cryptography"))
             from claude_swap import cli
             sys.argv = ["cswap", "pin", "2"]
@@ -4659,17 +4637,6 @@ class TestSetShowAndRepinAreThePackagesToRun:
             True, "the package's verdict")
         assert pkg.calls == [("set_pin", sw, "a@example.com", "org", "2")]
 
-    def test_run_hands_the_show_and_set_arms_to_pin_run(self, monkeypatch, tmp_path):
-        import types
-
-        from claude_swap import pin
-
-        pkg = self._fake(monkeypatch)
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-        assert pin.run(sw, None) == 7
-        assert pin.run(sw, "2") == 7
-        assert pkg.calls == [("pin_run", sw, None), ("pin_run", sw, "2")]
-
     def test_run_still_reaches_the_shared_clear_and_never_apply_pin(self):
         import ast
         import inspect
@@ -4681,7 +4648,7 @@ class TestSetShowAndRepinAreThePackagesToRun:
         calls = [n.func for n in ast.walk(run) if isinstance(n, ast.Call)]
         names = {f.id for f in calls if isinstance(f, ast.Name)}
         attrs = {f.attr for f in calls if isinstance(f, ast.Attribute)}
-        assert "clear_pin" in names and "pin_run" in attrs, (names, attrs)
+        assert "clear_pin" in names, (names, attrs)
         assert "apply_pin" not in attrs, (
             "run() calls apply_pin directly: the verdict is back in two places")
 
@@ -4714,7 +4681,7 @@ class TestSetShowAndRepinAreThePackagesToRun:
         from claude_swap import pin
 
         s, seen = self._real(monkeypatch, temp_home)
-        assert pin.run(s, "1") == 0
+        assert pin._impl().pin_run(s, "1") == 0
         out = capsys.readouterr().out
         assert "Pinned" in out and f"Account-1 ({SHARED_PIN_EMAIL})" in out, out
         assert seen[0]["accountUuid"] == "uuid-personal", seen
@@ -4736,17 +4703,10 @@ class TestSetShowAndRepinAreThePackagesToRun:
             raise RuntimeError("dial via http://user:hunter2@proxy.example:8118")
 
         monkeypatch.setattr(proxy, "apply_pin", refuse)
-        assert pin.run(s, "1") == 1
+        assert pin._impl().pin_run(s, "1") == 1
         cap = capsys.readouterr()
         assert "http://***@proxy.example:8118" in cap.out + cap.err, cap
         assert "hunter2" not in cap.out + cap.err, cap
-
-
-# (run kwarg and --flag, settings key, PinSettings field, printed label)
-PIN_SWITCH_FLAGS = [
-    ("desktop", "desktopFollows", "desktop_follows", "Desktop follows"),
-    ("connectors", "connectorsFollowPin", "connectors_follow_pin", "Connectors follow pin"),
-]
 
 
 class TestHealADeadPin:
@@ -5008,15 +4968,12 @@ class TestHealADeadPin:
         # being forwarded, this fails on the signature
         # rather than passing on a default that
         # happens to match.
-        def _run(switcher, account, *, clear, heal_only, get_port, get_certdir,
-                 set_port, ensure, state, print_shell_prefix_path, everywhere,
-                 desktop, connectors):
+        def _run(switcher, account, *, clear, heal_only, get_certdir, ensure,
+                 state, everywhere):
             seen.update(
                 account=account, clear=clear, heal_only=heal_only,
-                get_port=get_port, get_certdir=get_certdir,
-                set_port=set_port, ensure=ensure, state=state,
-                print_shell_prefix_path=print_shell_prefix_path, everywhere=everywhere,
-                desktop=desktop, connectors=connectors,
+                get_certdir=get_certdir, ensure=ensure, state=state,
+                everywhere=everywhere,
             )
             return 0
 
@@ -5137,60 +5094,9 @@ class TestHealADeadPin:
         )
         assert seen == {
             "account": None, "clear": False, "heal_only": True,
-            "get_port": False, "get_certdir": False, "set_port": None,
-            "ensure": False, "state": False, "print_shell_prefix_path": False,
-            "everywhere": False, "desktop": None, "connectors": None,
+            "get_certdir": False, "ensure": False, "state": False,
+            "everywhere": False,
         }
-
-    def test_get_port_answers_only_a_serving_pin(self, tmp_path, monkeypatch):
-        """`--get_port` exists so consumers stop reading our files.
-
-        Measured against an external tool that updates Claude Code: it opens
-        `pin-proxy/proxy.json` at TWO hardcoded paths and parses our schema,
-        because a pinned session's HTTPS_PROXY names the pin's own dynamic
-        port and without that number every pinned session is reported as
-        bypassing the cache proxy. Nothing could ASK, so our layout and schema
-        became a compatibility surface we cannot change.
-
-        Two properties, and the second is the one that makes it safe:
-        stdout is bare digits (it is read by `$(...)`, so a prefix or a "no
-        pin" sentence lands inside the caller's variable), and the port is
-        PROBED — `proxy.json` outlives a dead daemon, and answering with that
-        number reports a session as chained when it is not.
-        """
-        import socket
-        import types
-
-        from claude_swap import pin
-
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        sw = types.SimpleNamespace(backup_dir=backup)
-        record = backup / "pin-proxy" / "proxy.json"
-
-        # A dead record — the shape an unclean exit or a failed handover leaves.
-        dead = socket.socket()
-        dead.bind(("127.0.0.1", 0))
-        dead_port = dead.getsockname()[1]
-        dead.close()
-        record.write_text(json.dumps({"port": dead_port, "pid": 999}))
-        assert pin.run(sw, None, get_port=True) != 0, (
-            "a dead recorded port was reported as serving"
-        )
-
-        # ...and a live one, with the package unavailable: the caller most
-        # likely to ask is diagnosing a failure.
-        lsn = socket.socket()
-        lsn.bind(("127.0.0.1", 0))
-        lsn.listen(4)
-        port = lsn.getsockname()[1]
-        record.write_text(json.dumps({"port": port, "pid": 999}))
-        monkeypatch.setattr(pin, "_impl", lambda: (_ for _ in ()).throw(
-            ClaudeSwitchError("The cloud pin requires 'cswap-pin'")))
-        try:
-            assert pin.run(sw, None, get_port=True) == 0
-        finally:
-            lsn.close()
 
     def test_get_certdir_answers_without_a_filesystem_search(self, tmp_path):
         """The same contract as `--get_port`, for the OTHER thing consumers
@@ -5227,281 +5133,6 @@ class TestHealADeadPin:
         assert out.getvalue().strip() == str(backup / "pin-proxy"), (
             f"stdout must be the bare path and nothing else, or it lands "
             f"inside the caller's variable: {out.getvalue()!r}"
-        )
-
-    @pytest.mark.parametrize("rc, printed", [(0, "/pin-proxy/shell-prefix\n"), (1, "")])
-    def test_print_shell_prefix_path_hands_over_to_the_package(
-        self, monkeypatch, capsys, rc, printed
-    ):
-        """`--print-shell-prefix-path` is the package's `shell_prefix_main`,
-        unchanged: its rc and its stdout (a bare path, read by `$(...)`) reach
-        the caller."""
-        import types
-
-        from claude_swap import pin
-
-        def entry():
-            print(printed, end="")
-            return rc
-
-        monkeypatch.setattr(
-            pin, "_impl", lambda: types.SimpleNamespace(shell_prefix_main=entry))
-        assert pin.run(object(), None, print_shell_prefix_path=True) == rc
-        assert capsys.readouterr().out == printed
-
-    def test_print_shell_prefix_path_names_the_upgrade_when_the_package_predates_it(
-        self, monkeypatch, capsys
-    ):
-        """cswap-pin before 0.1.340 has no entry point. One stderr line that
-        says so, rc 1, and nothing on stdout for a `$(...)` to capture."""
-        import types
-
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "_impl", lambda: types.SimpleNamespace())
-        assert pin.run(object(), None, print_shell_prefix_path=True) == 1
-        out, err = capsys.readouterr()
-        assert out == ""
-        assert len(err.strip().splitlines()) == 1 and "0.1.340" in err, err
-
-    def test_set_port_persists_where_the_package_looks_for_it(
-        self, tmp_path, monkeypatch
-    ):
-        """`--set_port N` writes the pin's own settings file, not .claude.json.
-
-        THE SHAPE, not our own reader: a second copy of the parse here
-        would prove only that we are self-consistent, which two
-        components that both drifted also are. The reader that matters
-        is
-        `cswap_pin.proxy.configured_port`, since that one reaches `bind()`,
-        and it is asserted against this writer in
-        `TestClearRunsWithTheExtraGone` where the extra is installed.
-
-        Stated in raw JSON here so the check runs whether or not the extra is
-        installed.
-        """
-        import types
-
-        from claude_swap import pin
-
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        sw = types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-
-        monkeypatch.delenv("CSWAP_PIN_PORT", raising=False)
-        assert pin.run(sw, None, set_port=44444) == 0
-        # NOT in .claude.json — that file is for what Claude Code reads.
-        assert "settings.json" in os.listdir(backup / "pin-proxy")
-        # THE SHAPE THE PACKAGE PARSES: `proxy._settings_port` reads the
-        # top-level "port" key out of this file and nothing else.
-        raw = json.loads((backup / "pin-proxy" / "settings.json").read_text())
-        assert raw.get("port") == 44444, raw
-
-    def test_set_port_keeps_the_rest_of_the_settings_file(self, tmp_path):
-        """It is a SETTINGS file, so `--set_port` must not truncate it.
-
-        The next setting to land beside `port` would otherwise be erased by
-        the next `--set_port` — the kind of loss nobody notices until the
-        setting they set has quietly gone.
-
-        This checks the read-modify-write on the
-        writer that actually runs, through the
-        `--set_port` path.
-        """
-        import types
-
-        from claude_swap import pin
-
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        path = backup / "pin-proxy" / "settings.json"
-        path.write_text(json.dumps({"somethingElse": "keep me"}))
-        sw = types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-
-        assert pin.run(sw, None, set_port=43333) == 0
-        raw = json.loads(path.read_text())
-        assert raw.get("somethingElse") == "keep me", (
-            f"--set_port clobbered the rest of the settings file: {raw}"
-        )
-        assert raw.get("port") == 43333, raw
-
-        # ...and clearing removes ONLY the port.
-        assert pin.run(sw, None, set_port=0) == 0
-        raw = json.loads(path.read_text())
-        assert "port" not in raw, raw
-        assert raw.get("somethingElse") == "keep me", raw
-
-    def test_set_port_refuses_a_number_that_is_not_a_port(self, tmp_path):
-        """0 is the interesting one and it is not merely invalid.
-
-        `bind()` reads 0 as "choose one for me", so persisting it would do the
-        OPPOSITE of what a user who typed it meant, while looking like it
-        worked. 0 clears the setting instead — the one reading that cannot be
-        mistaken for a request.
-        """
-        import types
-
-        from claude_swap import pin
-
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        sw = types.SimpleNamespace(
-            backup_dir=backup,
-            _write_json=lambda p, d: p.write_text(json.dumps(d), encoding="utf-8"),
-        )
-
-        assert pin.run(sw, None, set_port=44444) == 0
-        assert pin.run(sw, None, set_port=0) == 0, "clearing must be allowed"
-        raw = json.loads((backup / "pin-proxy" / "settings.json").read_text())
-        assert "port" not in raw, f"0 was persisted as a port: {raw}"
-
-        for bad in (70000, -1):
-            assert pin.run(sw, None, set_port=bad) != 0, (
-                f"{bad} was accepted as a port"
-            )
-
-    @pytest.mark.parametrize("flag, key, field, label", PIN_SWITCH_FLAGS)
-    def test_switch_flag_writes_the_key_and_needs_no_package(
-        self, tmp_path, monkeypatch, capsys, flag, key, field, label
-    ):
-        """`--desktop on|off` and `--connectors on|off` are cswap's own file:
-        the pin reads `{"pin": {key: bool}}` out of settings.json, and the
-        switch must work in exactly the case a user is fixing the pin."""
-        import types
-
-        from claude_swap import pin
-        from claude_swap.settings import _read_raw, load_pin_settings, settings_path
-
-        def _no_package():
-            raise AssertionError(f"--{flag} resolved the cswap-pin package")
-
-        monkeypatch.setattr(pin, "_impl", _no_package)
-        monkeypatch.setattr(pin, "_live_impl", _no_package)
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-
-        assert pin.run(sw, None, **{flag: "on"}) == 0
-        assert capsys.readouterr().out.strip() == f"{label}: on"
-        assert _read_raw(settings_path(tmp_path))["pin"] == {key: True}
-        assert getattr(load_pin_settings(tmp_path), field) is True
-
-        assert pin.run(sw, None, **{flag: "off"}) == 0
-        assert capsys.readouterr().out.strip() == f"{label}: off"
-        assert getattr(load_pin_settings(tmp_path), field) is False
-
-    @pytest.mark.parametrize("flag, key, field, label", PIN_SWITCH_FLAGS)
-    def test_switch_flag_reports_an_unwritable_settings_file(
-        self, tmp_path, monkeypatch, capsys, flag, key, field, label
-    ):
-        import types
-
-        from claude_swap import pin
-        from claude_swap.settings import settings_path
-
-        settings_path(tmp_path).write_text("{not json")
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-        assert pin.run(sw, None, **{flag: "on"}) == 1
-        out, err = capsys.readouterr()
-        assert label not in out
-        assert "not valid JSON" in err, err
-
-        def _read_only(*_a, **_k):
-            raise OSError("read-only file system")
-
-        monkeypatch.setattr("claude_swap.settings.set_setting", _read_only)
-        assert pin.run(sw, None, **{flag: "off"}) == 1
-        assert "read-only file system" in capsys.readouterr().err
-
-    def test_bare_pin_also_prints_whether_each_switch_follows(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """Two lines from cswap's own settings read, after the package's status,
-        for the bare show only (a NUM|EMAIL pin does not print them)."""
-        import types
-
-        from claude_swap import pin
-        from claude_swap.settings import set_setting
-
-        def _pin_run(sw, account):
-            print("Pinned: 1 (a@b.c)")
-            return 7
-
-        pkg = types.SimpleNamespace(pin_run=_pin_run)
-        monkeypatch.setattr(pin, "_impl", lambda: pkg)
-        sw = types.SimpleNamespace(backup_dir=tmp_path)
-
-        assert pin.run(sw, None) == 7
-        assert capsys.readouterr().out.splitlines() == [
-            "Pinned: 1 (a@b.c)", "Desktop follows: off", "Connectors follow pin: off"
-        ]
-        set_setting(tmp_path, "pin.desktopFollows", "on")
-        set_setting(tmp_path, "pin.connectorsFollowPin", "on")
-        assert pin.run(sw, None) == 7
-        assert capsys.readouterr().out.splitlines() == [
-            "Pinned: 1 (a@b.c)", "Desktop follows: on", "Connectors follow pin: on"
-        ]
-        assert pin.run(sw, "2") == 7
-        assert capsys.readouterr().out == "Pinned: 1 (a@b.c)\n"
-
-    @pytest.mark.parametrize("flag", [f[0] for f in PIN_SWITCH_FLAGS])
-    def test_the_cli_takes_the_switch_flag_on_or_off_and_nothing_else(
-        self, monkeypatch, flag
-    ):
-        from claude_swap import cli
-
-        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **kw: object())
-        monkeypatch.setattr(cli, "_guard_root", lambda sw: None)
-        monkeypatch.setattr(cli, "_is_refused_root", lambda sw: False)
-        seen = []
-        monkeypatch.setattr(
-            "claude_swap.pin.run",
-            lambda sw, account, **kw: seen.append(kw[flag]) or 0)
-        for value in ("on", "off"):
-            with pytest.raises(SystemExit) as exc:
-                cli._pin_command([f"--{flag}", value])
-            assert exc.value.code == 0
-        assert seen == ["on", "off"]
-        with pytest.raises(SystemExit) as exc:
-            cli._pin_command([f"--{flag}", "maybe"])
-        assert exc.value.code == 2
-
-    def test_the_cli_forwards_the_port_flags_and_ensure(self):
-        """Both flags must be WIRED, not merely declared.
-
-        A flag that parses and is then dropped prints the pin STATUS and exits
-        0 — a caller's `$(...)` captures prose and the script behaves as
-        though a pin were serving. A correct mechanism with no caller is the
-        defect this repo keeps finding, so assert on the parse tree.
-        """
-        import ast
-        import inspect
-        import textwrap
-
-        from claude_swap import cli
-
-        tree = ast.parse(textwrap.dedent(inspect.getsource(cli._pin_command)))
-        for flag in ("--get_port", "--set_port", "--ensure"):
-            assert [
-                n for n in ast.walk(tree)
-                if isinstance(n, ast.Call)
-                and getattr(n.func, "attr", None) == "add_argument"
-                and any(
-                    isinstance(a, ast.Constant) and a.value == flag for a in n.args
-                )
-            ], f"cswap pin does not declare {flag}"
-        forwarded = {
-            kw.arg
-            for n in ast.walk(tree) if isinstance(n, ast.Call)
-            for kw in n.keywords
-        }
-        assert {"get_port", "set_port", "ensure"} <= forwarded, (
-            f"parsed but never forwarded to pin.run: "
-            f"{ {'get_port', 'set_port', 'ensure'} - forwarded }"
         )
 
     def test_a_peer_that_mutates_the_env_cannot_half_wire_a_launch(
@@ -6384,7 +6015,9 @@ class TestANoteMustNotFailTheAction:
         def _boom(*_a, **_k):
             raise ValueError(leaky)
 
-        monkeypatch.setattr("claude_swap.pin.run", _boom)
+        pkg = _ParsingPin()
+        pkg.command = _boom
+        monkeypatch.setattr("claude_swap.pin._impl", lambda: pkg)
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: object())
         monkeypatch.setattr(cli, "_guard_root", lambda s: None)
         with pytest.raises(SystemExit) as exc:
@@ -10674,9 +10307,8 @@ class TestTheDetectorSurvivesThePackageBeingGone:
 
     def test_certdir_is_a_real_path_without_the_package(self, tmp_path,
                                                         monkeypatch):
-        """`serving_port` does `_certdir(switcher) / "proxy.json"`, outside its
-        own try. A None here was a TypeError out of a function whose docstring
-        promises it works with the package absent."""
+        """Callers join onto `_certdir` with no guard of their own, so it has
+        to be a path with the package absent."""
         from pathlib import Path
 
         from claude_swap import pin
@@ -10689,8 +10321,6 @@ class TestTheDetectorSurvivesThePackageBeingGone:
         got = pin._certdir(_SW())
         assert isinstance(got, Path), f"not a path: {got!r}"
         assert got == Path(tmp_path) / "pin-proxy"
-        assert pin.serving_port(_SW()) is None, (
-            "no daemon here, so None -- but it must RETURN it, not raise")
 
 
 class TestTheRosterCanNameThePinWhenNoBackupCan:
@@ -11783,58 +11413,6 @@ class TestASourceFileIsReadAsUTF8:
         assert not flagged, "the lint would flag a correct read"
 
 
-class TestOneLoopbackProbe:
-    """`_port_answers` is documented as "The one probe, once", and its own
-    comment says two copies are two places for a timeout or an exception class
-    to drift. `serving_port` carried the second copy.
-    """
-
-    def test_serving_port_probes_through_port_answers(self, tmp_path,
-                                                      monkeypatch):
-        import json
-
-        from claude_swap import pin
-
-        (tmp_path / "pin-proxy").mkdir()
-        (tmp_path / "pin-proxy" / "proxy.json").write_text(
-            json.dumps({"port": 41234}), encoding="utf-8")
-
-        class _SW:
-            backup_dir = tmp_path
-
-        seen = []
-        monkeypatch.setattr(
-            pin, "_port_answers",
-            lambda port, timeout: seen.append((port, timeout)) or True)
-        assert pin.serving_port(_SW(), connect_timeout=0.25) == 41234
-        assert seen == [(41234, 0.25)], (
-            "serving_port opens its own socket instead of asking the module's "
-            f"one probe, so a change to _port_answers cannot reach it: {seen}")
-
-    def test_serving_port_rejects_an_out_of_range_port(self, tmp_path):
-        """The range guard is the only thing between a malformed recorded
-        port and `OverflowError` out of `_port_answers`'s own
-        `socket.connect` -- it catches only `OSError`, and `OverflowError`
-        is not one. A record naming a port outside 0-65535 must come back
-        None instead of reaching the probe."""
-        import json
-
-        from claude_swap import pin
-
-        (tmp_path / "pin-proxy").mkdir()
-        out_of_range_port = 99999
-        assert not 0 < out_of_range_port <= 65535, (
-            "premise: the port this case writes must actually be out of "
-            "range, or the assertion below is vacuous")
-        (tmp_path / "pin-proxy" / "proxy.json").write_text(
-            json.dumps({"port": out_of_range_port}), encoding="utf-8")
-
-        class _SW:
-            backup_dir = tmp_path
-
-        assert pin.serving_port(_SW()) is None
-
-
 class TestAskSwallowsThePackagesOwnExceptions:
     """`_ask` is the one seam every passthrough (`client_ssl_context`,
     `carry_live_pointers`) shares with the package. Their callers carry no
@@ -11869,90 +11447,6 @@ class TestAskSwallowsThePackagesOwnExceptions:
             "this, a patch that silently failed to bind would still see "
             "None (no live impl in the test environment either) and the "
             "case would prove nothing about the swallow")
-
-
-class TestThePinFlagsAreMutuallyExclusive:
-    """`cswap pin` takes exactly one of NUM|EMAIL / --clear / --heal /
-    --get_port / --get_certdir / --set_port / --ensure / --state /
-    --print-shell-prefix-path / --desktop / --connectors.
-
-    Every pair has to be refused, and refused with an exit code a shell can
-    branch on. A query that silently discarded an action would be
-    indistinguishable from having performed it.
-    """
-
-    ONE_OF = (["2"], ["--clear"], ["--heal"], ["--get_port"],
-              ["--get_certdir"], ["--set_port", "5"], ["--ensure"],
-              ["--state"], ["--print-shell-prefix-path"],
-              ["--desktop", "on"], ["--connectors", "on"])
-
-    def test_every_pair_is_refused(self):
-        import itertools
-
-        import pytest
-
-        from claude_swap import cli
-
-        for a, b in itertools.combinations(self.ONE_OF, 2):
-            with pytest.raises(SystemExit) as exc:
-                cli._pin_command(a + b)
-            assert exc.value.code == 2, (
-                f"{a + b} was not refused by the parser (exit "
-                f"{exc.value.code}); a discarded action reads as a performed "
-                "one")
-
-    def test_each_one_alone_still_parses(self, monkeypatch):
-        """The control: a matrix that refuses everything proves nothing."""
-        import pytest
-
-        from claude_swap import cli
-
-        monkeypatch.setattr(cli, "ClaudeAccountSwitcher",
-                            lambda **kw: object())
-        monkeypatch.setattr(cli, "_guard_root", lambda sw: None)
-        monkeypatch.setattr(cli, "_is_refused_root", lambda sw: False)
-        seen = []
-        monkeypatch.setattr(
-            "claude_swap.pin.run",
-            lambda sw, account, **kw: seen.append((account, kw)) or 0)
-        for argv in self.ONE_OF:
-            with pytest.raises(SystemExit) as exc:
-                cli._pin_command(list(argv))
-            assert exc.value.code == 0, f"{argv} was refused on its own"
-        assert len(seen) == len(self.ONE_OF), (
-            f"not every single flag reached pin.run: {seen}")
-        # Reaching `run` is not carrying the flag: only the shell-prefix argv may
-        # forward it True, so a wrong `args.` field in cli.py fails here.
-        assert [kw["print_shell_prefix_path"] for _, kw in seen] == [
-            argv == ["--print-shell-prefix-path"] for argv in self.ONE_OF]
-
-    def test_debug_combines_with_all_of_them(self):
-        """`--debug` is not one of the exclusive set and must stay usable."""
-        import argparse
-        import io
-        import contextlib
-
-        import pytest
-
-        from claude_swap import cli
-
-        for argv in self.ONE_OF:
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
-                try:
-                    cli._pin_command(list(argv) + ["--debug"])
-                except (SystemExit, argparse.ArgumentError):
-                    pass
-            assert "not allowed with" not in err.getvalue(), (
-                f"--debug was refused beside {argv}: {err.getvalue()!r}")
-
-    def test_everywhere_without_clear_is_a_usage_error(self):
-        from claude_swap import cli
-
-        for argv in (["--everywhere"], ["--heal", "--everywhere"]):
-            with pytest.raises(SystemExit) as exc:
-                cli._pin_command(argv)
-            assert exc.value.code == 2, argv
 
 
 @pytest.mark.skipif(
@@ -13641,3 +13135,255 @@ class TestPinStampDoesNotNameTheActiveSlot:
         assert pin.without_pinned_ids(s, sibling) == sibling
         assert "accountUuid" not in json.loads(
             pin.without_pinned_ids(s, stamp))["claudeAiOauth"]
+
+
+# What the package's `command` sends `run`, for the verbs cswap keeps.
+RUN_KEYWORDS = ("clear", "everywhere", "heal_only", "get_certdir", "ensure", "state")
+
+
+class _ParsingPin:
+    """A stand-in for a cswap-pin that parses and answers `cswap pin`."""
+
+    def __init__(self):
+        import types
+
+        self.parsed, self.ran = [], []
+        self.args = types.SimpleNamespace(debug=False, ensure=False)
+
+    def command_args(self, argv, *, prog):
+        self.parsed.append((list(argv), prog))
+        return self.args
+
+    def command(self, switcher, args):
+        self.ran.append((switcher, args))
+        return 7
+
+
+class _Panic(BaseException):
+    """What a broken Rust binding raises at import: not an Exception."""
+
+
+def _give_pin(monkeypatch, package):
+    """Make `_impl` answer `package`, or raise it."""
+    from claude_swap import pin
+
+    def _impl():
+        if isinstance(package, BaseException):
+            raise package
+        return package
+
+    monkeypatch.setattr(pin, "_impl", _impl)
+
+
+def _pin_exit(capsys, argv):
+    """`cswap pin <argv>` through the CLI: (exit code, stdout, stderr)."""
+    from claude_swap import cli
+
+    with pytest.raises(SystemExit) as exc:
+        cli._pin_command(list(argv))
+    out, err = capsys.readouterr()
+    return exc.value.code, out, err
+
+
+class TestTheVerbsCswapKeeps:
+    """`--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` answer
+    with the package present, absent or raising."""
+
+    PACKAGES = ("present", "absent", "raising")
+
+    def _host(self, monkeypatch, package):
+        import types
+
+        _give_pin(monkeypatch, {
+            "present": types.SimpleNamespace(
+                pin_state=lambda sw: ("OK", "the pin's reason"),
+                apply_pin=lambda *a, **k: None),
+            "absent": ClaudeSwitchError("not installed"),
+            "raising": RuntimeError("cryptography is broken"),
+        }[package])
+
+    @pytest.mark.parametrize("package", PACKAGES)
+    @pytest.mark.parametrize("argv, out", [
+        (["--ensure"], ""),
+        (["--get_certdir"], "{certdir}\n"),
+        (["--heal"], "Nothing to heal\n"),
+        (["--clear"], "No cloud account pinned\n"),
+        (["--clear", "--everywhere"], "No cloud account pinned\n"),
+    ])
+    def test_the_answer_on_a_host_with_no_pin(
+            self, temp_home, monkeypatch, capsys, package, argv, out):
+        from claude_swap import paths
+
+        self._host(monkeypatch, package)
+        out = out.format(certdir=paths.get_backup_root() / "pin-proxy")
+        assert _pin_exit(capsys, argv) == (0, out, "")
+
+    @pytest.mark.parametrize("package", PACKAGES)
+    def test_the_state_verb(self, temp_home, monkeypatch, capsys, package):
+        self._host(monkeypatch, package)
+        detail = ("the pin's reason" if package == "present"
+                  else "nothing wired, nothing recorded")
+        assert _pin_exit(capsys, ["--state"]) == (0, "OK\n", f"{detail}\n")
+
+    @pytest.mark.parametrize("argv, on", [
+        (["--clear"], {"clear"}),
+        (["--clear", "--everywhere"], {"clear", "everywhere"}),
+        (["--everywhere", "--clear"], {"clear", "everywhere"}),
+        (["--heal"], {"heal_only"}),
+        (["--debug", "--heal"], {"heal_only"}),
+        (["--ensure"], {"ensure"}),
+        (["--state"], {"state"}),
+        (["--get_certdir"], {"get_certdir"}),
+    ])
+    def test_it_calls_run_and_the_package_parses_nothing(
+            self, monkeypatch, capsys, argv, on):
+        from claude_swap import cli, pin
+
+        pkg, seen, sw = _ParsingPin(), [], object()
+        _give_pin(monkeypatch, pkg)
+        monkeypatch.setattr(pin, "run", lambda *a, **k: seen.append((a, k)) or 0)
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: sw)
+        monkeypatch.setattr(cli, "_guard_root", lambda s: None)
+
+        assert _pin_exit(capsys, argv) == (0, "", "")
+        assert seen == [((sw, None), {k: k in on for k in RUN_KEYWORDS})]
+        assert (pkg.parsed, pkg.ran) == ([], [])
+
+    def test_run_takes_the_call_the_package_makes(self):
+        """The package is not tested against this function, so this is."""
+        import inspect
+
+        from claude_swap import pin
+
+        signature = inspect.signature(pin.run)
+        signature.bind(object(), None, **dict.fromkeys(RUN_KEYWORDS, False))
+        assert set(signature.parameters) == {"switcher", "account", *RUN_KEYWORDS}
+
+    def test_ensure_leaves_the_package_unimported(self, tmp_path):
+        """It runs before every launch: with nothing wired, not even parsing
+        may import the package."""
+        import subprocess
+        from pathlib import Path
+
+        src = str(Path(__file__).resolve().parent.parent / "src")
+        home = str(tmp_path)
+        env = {
+            **{k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT")},
+            "HOME": home, "USERPROFILE": home,
+            "CLAUDE_CONFIG_DIR": str(tmp_path / ".claude"), "PYTHONPATH": src,
+        }
+        code = (
+            "import sys\n"
+            "from claude_swap import cli\n"
+            "sys.argv = ['cswap', 'pin', '--ensure']\n"
+            "try:\n"
+            "    cli.main()\n"
+            "except SystemExit as e:\n"
+            "    print(e.code, 'cswap_pin' in sys.modules)\n"
+        )
+        r = subprocess.run([sys.executable, "-c", code], env=env,
+                           capture_output=True, text=True)
+        assert r.stdout == "0 False\n", (r.stdout, r.stderr[-900:])
+
+
+class TestEverythingElseIsThePackagesVerb:
+    @pytest.mark.parametrize("argv", [
+        ["2"], [], ["--get_port"], ["--set_port", "5"], ["--desktop", "on"],
+        ["--connectors", "off"], ["--print-shell-prefix-path"], ["--cl"],
+        ["--clear", "2"], ["--clear", "--heal"], ["--everywhere"],
+        ["--heal", "--everywhere"], ["-h"], ["--no-such-flag"],
+    ], ids=" ".join)
+    def test_the_package_parses_it_and_runs_it(self, monkeypatch, capsys, argv):
+        from claude_swap import cli, pin
+
+        pkg, sw = _ParsingPin(), object()
+        _give_pin(monkeypatch, pkg)
+        monkeypatch.setattr(pin, "run", lambda *a, **k: pytest.fail("run"))
+        monkeypatch.setattr(sys, "argv", ["cswap"])
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: sw)
+        monkeypatch.setattr(cli, "_guard_root", lambda s: None)
+
+        assert _pin_exit(capsys, argv) == (7, "", "")
+        assert pkg.parsed == [(argv, "cswap pin")]
+        assert pkg.ran == [(sw, pkg.args)]
+
+    def test_the_parsers_own_exit_passes_through(self, monkeypatch, capsys):
+        def _usage_error(argv, *, prog):
+            raise SystemExit(2)
+
+        pkg = _ParsingPin()
+        pkg.command_args = _usage_error
+        _give_pin(monkeypatch, pkg)
+        assert _pin_exit(capsys, ["--set_port", "x"]) == (2, "", "")
+        assert pkg.ran == []
+
+    @pytest.mark.parametrize("argv, ensure, code", [
+        (["2"], False, 1), (["--ens"], True, 0)])
+    def test_the_root_guard_holds_on_the_packages_path(
+            self, monkeypatch, capsys, argv, ensure, code):
+        from claude_swap import cli
+
+        pkg = _ParsingPin()
+        pkg.args.ensure = ensure
+        _give_pin(monkeypatch, pkg)
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **k: object())
+        monkeypatch.setattr(cli, "_is_refused_root", lambda s: True)
+
+        got, out, err = _pin_exit(capsys, argv)
+        assert (got, out, pkg.ran) == (code, "", [])
+        assert err == "" if ensure else "as root" in err, err
+
+
+class TestTheVerbsWithoutAPackageThatAnswersThem:
+    """A package that is absent, lacks `command_args`, or raises."""
+
+    PACKAGES = ("absent", "without-the-names", "raising", "panicking")
+
+    def _host(self, monkeypatch, package):
+        import types
+
+        from claude_swap import pin
+
+        _give_pin(monkeypatch, {
+            "absent": ClaudeSwitchError(pin._install_hint()),
+            "without-the-names": types.SimpleNamespace(),
+            "raising": RuntimeError("cryptography is broken"),
+            "panicking": _Panic("the binding panicked"),
+        }[package])
+
+    @pytest.mark.parametrize("package", PACKAGES)
+    @pytest.mark.parametrize("argv", [["--get_port"], ["--debug", "--get_port"]],
+                             ids=" ".join)
+    def test_get_port_is_silent(self, monkeypatch, capsys, package, argv):
+        self._host(monkeypatch, package)
+        assert _pin_exit(capsys, argv) == (1, "", "")
+
+    @pytest.mark.parametrize("package", PACKAGES)
+    @pytest.mark.parametrize("flag", ["-h", "--help"])
+    def test_help_lists_cswaps_verbs_and_names_the_extra(
+            self, monkeypatch, capsys, package, flag):
+        self._host(monkeypatch, package)
+        code, out, err = _pin_exit(capsys, [flag])
+        assert (code, err) == (0, "")
+        for text in ("--clear", "--everywhere", "--heal", "--ensure", "--state",
+                     "--get_certdir", "'pin' extra", "claude-swap[pin]"):
+            assert text in out, text
+        assert "--set_port" not in out
+
+    @pytest.mark.parametrize("package", ["absent", "without-the-names"])
+    @pytest.mark.parametrize("argv", [["2"], [], ["--set_port", "5"], ["--cl"]],
+                             ids=" ".join)
+    def test_the_rest_gives_the_install_hint(
+            self, monkeypatch, capsys, package, argv):
+        from claude_swap import pin
+
+        self._host(monkeypatch, package)
+        assert _pin_exit(capsys, argv) == (
+            1, "", f"Error: {pin._install_hint()}\n")
+
+    def test_the_rest_says_a_raising_package_is_not_usable(
+            self, monkeypatch, capsys):
+        self._host(monkeypatch, "raising")
+        code, out, err = _pin_exit(capsys, ["2"])
+        assert (code, out) == (1, "")
+        assert "installed but not usable: cryptography is broken" in err, err

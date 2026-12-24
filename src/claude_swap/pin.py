@@ -59,11 +59,10 @@ def _certdir(switcher):
 def _port_answers(port: int, connect_timeout: float) -> bool:
     """Does a loopback connect to ``port`` succeed? The one probe, once.
 
-    Every caller needs a different SHAPE of the answer -- the machine-wide AND
+    Callers need different SHAPES of the answer -- the machine-wide AND
     (:func:`_wired_port_is_serving`), one per config
-    (:func:`_dead_wired_configs`), the port itself (:func:`serving_port`) --
-    and a second copy would be a second place for a timeout or an exception
-    class to drift.
+    (:func:`_dead_wired_configs`) -- and a second copy would be a second place
+    for a timeout or an exception class to drift.
     """
     import socket
 
@@ -2237,41 +2236,6 @@ def heal(
     return _nothing_to_heal(switcher)
 
 
-def serving_port(switcher, *, connect_timeout: float = 2.0) -> int | None:
-    """The port a live pin daemon is serving, or None. CSWAP'S OWN RECORD.
-
-    Exists because nothing could ASK, and a consumer that cannot ask reaches
-    into our data dir instead -- which makes our LAYOUT and SCHEMA a
-    compatibility surface we cannot change without breaking scripts we do not
-    own. A pinned session's ``HTTPS_PROXY`` names the pin's own dynamic port,
-    so without this number such a session reads as bypassing whatever proxy
-    sits behind it.
-
-    Read from the record rather than through the package, like
-    :func:`_pinned_email_now`: the caller most likely to need this is one
-    diagnosing a failure, which is when the package may be what is broken.
-
-    THE DAEMON'S RECORD, NOT THE CONFIG'S. "Which port is the proxy on" and
-    "which port were sessions told to use" are the same number in the healthy
-    case and deliberately not during a handover; `proxy.json` is what the
-    daemon itself publishes.
-
-    Liveness is not assumed: a recorded port whose daemon has died would send
-    the caller to an address nothing serves, so the port is probed with a
-    loopback connect, which also works with the package absent.
-    """
-    record = _certdir(switcher) / "proxy.json"
-    try:
-        port = int(json.loads(record.read_text(encoding="utf-8"))["port"])
-    except Exception:  # noqa: BLE001 — absent/unreadable/malformed: no opinion
-        return None
-    if not 0 < port <= 65535:
-        return None
-    # BUDGETED BY THE CALLER: a port that DROPs rather than refuses costs the
-    # whole timeout, which is what `_LAUNCH_PROBE_S` exists to bound.
-    return port if _port_answers(port, connect_timeout) else None
-
-
 def _health_bytes(port: int, timeout: float) -> bytes:
     """One loopback GET /health body. Raises whatever the round trip raises."""
     import urllib.request
@@ -2307,26 +2271,20 @@ def run(
     account: str | None,
     clear: bool = False,
     heal_only: bool = False,
-    get_port: bool = False,
     get_certdir: bool = False,
-    set_port: int | None = None,
     ensure: bool = False,
     state: bool = False,
     everywhere: bool = False,
-    print_shell_prefix_path: bool = False,
-    desktop: str | None = None,
-    connectors: str | None = None,
 ) -> int:
-    """Entry point for ``cswap pin``. Mirrors :func:`claude_swap.menubar.run`:
-    the optional dependency is resolved here, at call time, not at import."""
+    """The verbs of ``cswap pin`` that must work with the package broken or
+    absent. cswap's CLI and the package's ``command`` make the same call;
+    ``account`` is unused, pinning being the package's.
+    """
     from claude_swap.printer import accent, dimmed, warning
 
-    # EVERY BRANCH ABOVE `_impl()` RUNS WITHOUT THE PACKAGE, and that ordering
-    # is the contract, not an accident: `--ensure`, `--set_port`, `--desktop`,
-    # `--connectors`, `--get_port`, `--get_certdir`, `--state`, `--heal` and
-    # `--clear` are the commands a user reaches for when the pin is the broken
-    # thing. Each can be answered from cswap's own files (`--state` asks the
-    # package first, when it can answer). Only pinning itself needs the package.
+    # NOTHING HERE MAY NEED THE PACKAGE: these are the commands a user reaches
+    # for when the pin is the broken thing. Each can be answered from cswap's
+    # own files (`--state` asks the package first, when it can answer).
     if ensure:
         # The launch contract, which `--heal` deliberately does not make. An
         # rc hook calls this before EVERY `claude`, so it never fails (every
@@ -2362,78 +2320,11 @@ def run(
             pass
         return 0
 
-    if set_port is not None:
-        # WRITE THE PIN'S OWN SETTING, in the pin's own directory.
-        #
-        # 0 CLEARS RATHER THAN PERSISTS, and it is not merely out of range:
-        # `bind()` reads 0 as "choose one for me", so persisting it would do
-        # the OPPOSITE of what a user typing it meant, while looking like it
-        # worked. Clearing is the one reading that cannot be mistaken.
-        from claude_swap.printer import error
-
-        if set_port and not 0 < set_port <= 65535:
-            error(f"Not a port: {set_port}")
-            return 1
-        # Written here, not through the package: the cert dir is CSWAP's own
-        # directory and this is a plain JSON record, so requiring cswap-pin to
-        # save it would make the setting unsettable in exactly the case a user
-        # is fixing something. Read-modify-write, because it is a SETTINGS
-        # file and the next setting must not be erased by the next --set_port.
-        try:
-            d = _certdir(switcher)
-            d.mkdir(parents=True, exist_ok=True)
-            path = d / "settings.json"
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    raw = {}
-            except Exception:  # noqa: BLE001 — absent or garbage: start clean
-                raw = {}
-            if set_port:
-                raw["port"] = int(set_port)
-            else:
-                raw.pop("port", None)
-            switcher._write_json(path, raw)
-        except Exception as exc:  # noqa: BLE001
-            error(f"Could not save the port: {_safe(exc)}")
-            return 1
-        return 0
-
-    if desktop is not None or connectors is not None:
-        # cswap's own settings.json, which the pin reads per request: no restart,
-        # and no package needed to flip it.
-        from claude_swap.printer import error
-        from claude_swap.settings import set_setting
-
-        key, label, value = (
-            ("pin.desktopFollows", "Desktop follows", desktop)
-            if desktop is not None
-            else ("pin.connectorsFollowPin", "Connectors follow pin", connectors)
-        )
-        try:
-            on = set_setting(switcher.backup_dir, key, value)
-        except Exception as exc:  # noqa: BLE001: a ConfigError, or the write itself failing
-            error(f"Could not save {label.lower()}: {_safe(exc)}")
-            return 1
-        print(f"{label}: {'on' if on else 'off'}")
-        return 0
-
-    if get_port:
-        # A number on stdout and nothing else: this is read by `$(cswap pin
-        # --get_port)`, so a prefix, a colour code or a "no pin set" sentence
-        # would land INSIDE the caller's variable. Silence plus a nonzero exit
-        # lets a caller branch without string-matching.
-        p = serving_port(switcher)
-        if p is None:
-            return 1
-        print(p)
-        return 0
-
     if get_certdir:
         # The state directory is not at the same path on Darwin as on Linux,
         # and a layout that cannot be ASKED for is one every consumer has to
-        # SEARCH for. Unlike --get_port this does NOT probe: "where does this
-        # host keep it" is true whether or not a daemon is up.
+        # SEARCH for. No probe: "where does this host keep it" is true whether
+        # or not a daemon is up.
         print(_certdir(switcher))
         return 0
 
@@ -2492,27 +2383,4 @@ def run(
             if msg == "Unpinned the cloud account"
             else msg
         )
-        return 0
-
-    if print_shell_prefix_path:
-        # The package prints the path, bare, for `$(...)`. A cswap-pin before
-        # 0.1.340 lacks the entry point: name the upgrade, not an AttributeError.
-        fn = getattr(_impl(), "shell_prefix_main", None)
-        if fn is None:
-            from claude_swap.printer import error
-
-            error("The installed cswap-pin has no shell prefix: upgrade it to "
-                  "cswap-pin >= 0.1.340")
-            return 1
-        return fn()
-
-    # Show and set are the package's: it resolves the account, pins it through the
-    # one `set_pin` the TUI calls, and prints what the command prints.
-    rc = _impl().pin_run(switcher, account)  # raises ClaudeSwitchError with the install hint
-    if account is None:  # the bare show also names the switch, from our own file
-        from claude_swap.settings import load_pin_settings
-
-        loaded = load_pin_settings(switcher.backup_dir)
-        print(f"Desktop follows: {'on' if loaded.desktop_follows else 'off'}")
-        print(f"Connectors follow pin: {'on' if loaded.connectors_follow_pin else 'off'}")
-    return rc
+    return 0

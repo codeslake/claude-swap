@@ -115,51 +115,34 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-def _pin_command(argv: list[str]) -> None:
-    """Handle `cswap pin [NUM|EMAIL] [--clear]`.
+# The verbs of `cswap pin` that cswap answers itself, so that they work with the
+# pin package broken or absent. Every other command line is the package's.
+_PIN_ACTIONS = frozenset(
+    {"--clear", "--heal", "--ensure", "--state", "--get_certdir"})
 
-    Pre-dispatched like `run`/`auto`: a positional subcommand cannot coexist
-    with main()'s mutually-exclusive flag group, and `--clear` needs a parser
-    of its own. The work lives in claude_swap.pin, which is import-safe
-    without the extra — a missing 'cswap-pin' surfaces from run() as a
-    ClaudeSwitchError with the install hint, the same way menubar does.
-    """
+
+def _pin_own_parser(prog: str) -> argparse.ArgumentParser:
+    """The parser for cswap's own verbs: exact spellings only."""
     parser = argparse.ArgumentParser(
-        prog=f"{_prog_name()} pin",
+        prog=prog,
         description=(
             "Keep Remote Control and Artifacts on one account while inference "
-            "follows the account swap. Needs the 'pin' extra."
+            "follows the account swap."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  cswap pin 2          pin Remote Control / artifacts to account 2
-  cswap pin            show the current pin
-  cswap pin --clear    remove the pin (on a settings.json symlinked from a
-                       repository shared across machines: this host only)
-  cswap pin --clear --everywhere  also drop the shared pin record
-  cswap pin --heal     restart a pin proxy that died, or unwire it
-  cswap pin --get_port print the serving port (for scripts), or exit 1
-  cswap pin --get_certdir  print the cert directory (for scripts)
-  cswap pin --set_port N   serve on port N from the next start (0 = dynamic)
-  cswap pin --desktop on|off  let the Claude Desktop app's inference follow
-                       the account swap (cswap config: pin.desktopFollows)
-  cswap pin --connectors on|off  let claude.ai MCP connectors follow the pinned
-                       account (cswap config: pin.connectorsFollowPin)
-  cswap pin --ensure   repair a stale wiring before a launch (rc hooks)
-  cswap pin --state    print OK/NOT-OK/UNKNOWN and exit 0, for a monitor
-  cswap pin --print-shell-prefix-path  write the opt-in CLAUDE_CODE_SHELL_PREFIX
-                       script if missing and print its absolute path
-        """,
+        allow_abbrev=False,
     )
-    # EXACTLY ONE OF THESE. `--debug` stays outside the group; everything else
-    # is an action or a query, and a discarded one reads as a performed one.
-    one_of = parser.add_mutually_exclusive_group()
-    one_of.add_argument(
-        "account", nargs="?", metavar="NUM|EMAIL", help="Account to pin to"
+    parser.add_argument("--clear", action="store_true", help="Remove the pin")
+    parser.add_argument(
+        "--everywhere",
+        action="store_true",
+        help=(
+            "With --clear: when settings.json is a symlink shared across "
+            "machines, also drop the shared pin record. Without it --clear "
+            "unpins this host only and leaves the record for the others"
+        ),
     )
-    one_of.add_argument("--clear", action="store_true", help="Remove the pin")
-    one_of.add_argument(
+    parser.add_argument(
         "--heal",
         action="store_true",
         help=(
@@ -167,21 +150,8 @@ Examples:
             "remove the wiring so sessions fall back instead of failing"
         ),
     )
-    # A query, so consumers stop reading our files: a pinned session's
-    # HTTPS_PROXY names the pin's own dynamic port, and with no way to ask for
-    # it the on-disk layout and schema become a compatibility surface.
-    one_of.add_argument(
-        "--get_port",
-        action="store_true",
-        help=(
-            "Print the port a live pin proxy is serving, and nothing else "
-            "(exit 1 if none). For scripts: PORT=$(cswap pin --get_port)"
-        ),
-    )
-    # The same argument, for the path: the state directory is not at the same
-    # location on every platform, and what cannot be asked for gets searched
-    # for -- an unbounded `find` over a home directory in one measured case.
-    one_of.add_argument(
+    # A path the caller would otherwise search for: it differs by platform.
+    parser.add_argument(
         "--get_certdir",
         action="store_true",
         help=(
@@ -190,39 +160,10 @@ Examples:
             "daemon is running; diagnosing a dead pin is when it is asked."
         ),
     )
-    # The WRITE side. Persisted in the pin's own settings file, not in
-    # ~/.claude.json — that file is for what Claude Code reads.
-    one_of.add_argument(
-        "--set_port",
-        type=int,
-        metavar="N",
-        help=(
-            "Serve on port N from the next daemon start. 0 means dynamic: "
-            "the kernel picks the port, which is the default."
-        ),
-    )
-    # The same setting as `cswap config set pin.desktopFollows`, in cswap's own
-    # settings.json, so it also works with the cswap-pin package absent.
-    one_of.add_argument(
-        "--desktop",
-        choices=("on", "off"),
-        help=(
-            "Let the Claude Desktop app's inference follow the account swap "
-            "(on) or not (off), and print the new state"
-        ),
-    )
-    one_of.add_argument(
-        "--connectors",
-        choices=("on", "off"),
-        help=(
-            "Let claude.ai MCP connectors follow the pinned account (on) or "
-            "not (off), and print the new state"
-        ),
-    )
     # The launch hook: `--heal` prints its verdict for a human, while this is
     # called by an rc hook before every hand-launched `claude`. Silent, always
     # exit 0, free when nothing is wired.
-    one_of.add_argument(
+    parser.add_argument(
         "--ensure",
         action="store_true",
         help=(
@@ -233,7 +174,7 @@ Examples:
     # A monitor's `grep -c OK` collapses a broken pin and an unreachable host
     # into one number, so this reads with a third word rather than a nonzero
     # exit: UNKNOWN must stay distinguishable from NOT-OK. Exits 0 always.
-    one_of.add_argument(
+    parser.add_argument(
         "--state",
         action="store_true",
         help=(
@@ -241,83 +182,59 @@ Examples:
             "stdout, detail on stderr, and always exit 0."
         ),
     )
-    # Opt-in: only writes the script and prints where it is. Nothing here sets
-    # CLAUDE_CODE_SHELL_PREFIX; that stays the user's own line.
-    one_of.add_argument(
-        "--print-shell-prefix-path",
-        action="store_true",
-        help=(
-            "Write the script a user may point CLAUDE_CODE_SHELL_PREFIX at to "
-            "keep the programs Claude Code starts off the pin, if it is "
-            "missing, and print its absolute path and nothing else. Needs "
-            "cswap-pin 0.1.340 or newer."
-        ),
-    )
-    # A MODIFIER OF `--clear`, so outside the group. Alone it would be a
-    # discarded flag, and a discarded flag reads as a performed action.
-    parser.add_argument(
-        "--everywhere",
-        action="store_true",
-        help=(
-            "With --clear: when settings.json is a symlink shared across "
-            "machines, also drop the shared pin record. Without it --clear "
-            "unpins this host only and leaves the record for the others"
-        ),
-    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
-    args = parser.parse_args(argv)
-    if args.everywhere and not args.clear:
-        parser.error("--everywhere only applies to --clear")
+    return parser
 
-    from claude_swap.pin import run as pin_run
 
-    # `--ensure` promises silence and exit 0, and the promise has to cover
-    # everything it runs, not only `pin_run`. Both lines below sit outside that
-    # function: `_guard_root` raises SystemExit, which passes through every
-    # handler here, and a switcher that cannot be constructed raises
-    # ClaudeSwitchError into the printing handler. In a bare-metal root shell
-    # that meant an error line on every launch, and under `set -e` it aborted
-    # the rc file. The promise is about FAILURE, not output.
+def _pin_own_verb(switcher: ClaudeAccountSwitcher, args: argparse.Namespace) -> int:
+    """The call the package's `command` makes for the same verbs."""
+    from claude_swap.pin import run
+
+    return run(
+        switcher,
+        None,
+        clear=args.clear,
+        everywhere=args.everywhere,
+        heal_only=args.heal,
+        get_certdir=args.get_certdir,
+        ensure=args.ensure,
+        state=args.state,
+    )
+
+
+def _pin_package(argv: list[str], prog: str):
+    """The pin package's `command_args` and `command`.
+
+    Without them `--get_port` stays silent (a script reads it), help lists
+    cswap's own verbs, and everything else raises.
+    """
+    from claude_swap.pin import _impl, _install_hint
+
     try:
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
-        # And the print, not only the exit: `_guard_root` calls `error()`
-        # BEFORE `sys.exit(1)` and a handler can only catch the second half.
-        # Ask the same question instead of running the printing guard.
-        if args.ensure and _is_refused_root(switcher):
-            sys.exit(0)
-        _guard_root(switcher)
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 — SystemExit is the point
-        # NOT BaseException: a Ctrl-C during construction must still reach the
-        # user as one, even under a flag that promises never to fail.
-        if args.ensure:
-            sys.exit(0)
-        # Render what the siblings render: the `except ClaudeSwitchError` that
-        # prints `Error: ...` wraps only `pin_run`, so the faults above left
-        # `cswap pin` as a traceback while `cswap run` printed one line for the
-        # same cause. SystemExit passes through untouched -- it carries its own
-        # exit code and was raised by a guard that already printed.
-        if isinstance(exc, ClaudeSwitchError):
-            error(f"Error: {exc}")
-            sys.exit(1)
+        impl = _impl()
+        pair = getattr(impl, "command_args", None), getattr(impl, "command", None)
+        if None in pair:
+            raise ClaudeSwitchError(_install_hint())
+    except KeyboardInterrupt:
         raise
+    except BaseException:  # noqa: BLE001 (a broken binding is not an Exception)
+        if [token for token in argv if token != "--debug"] == ["--get_port"]:
+            sys.exit(1)
+        if "-h" in argv or "--help" in argv:
+            parser = _pin_own_parser(prog)
+            parser.epilog = (
+                f"The rest of `{prog}` needs the 'pin' extra.\n{_install_hint()}")
+            parser.print_help()
+            sys.exit(0)
+        raise
+    return pair
+
+
+@contextlib.contextmanager
+def _pin_errors():
+    """Render what a `cswap pin` command raises."""
     try:
-        sys.exit(
-            pin_run(
-                switcher,
-                args.account,
-                clear=args.clear,
-                everywhere=args.everywhere,
-                heal_only=args.heal,
-                get_port=args.get_port,
-                get_certdir=args.get_certdir,
-                set_port=args.set_port,
-                ensure=args.ensure,
-                state=args.state,
-                print_shell_prefix_path=args.print_shell_prefix_path,
-                desktop=args.desktop,
-                connectors=args.connectors,
-            )
-        )
+        yield
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
         sys.exit(1)
@@ -339,6 +256,62 @@ Examples:
         # rather than promise an outcome the code cannot guarantee.
         error("  `cswap pin --clear` still works, and removes the wiring unless the config is locked.")
         sys.exit(1)
+
+
+def _pin_command(argv: list[str]) -> None:
+    """Handle `cswap pin ...`.
+
+    Pre-dispatched like `run`/`auto`: a positional subcommand cannot coexist
+    with main()'s mutually-exclusive flag group. One of cswap's own verbs,
+    spelled out, is parsed here, so that `--ensure` (run before every launch)
+    never imports the pin package to parse it. Anything else is the package's
+    to parse and run.
+    """
+    prog = f"{_prog_name()} pin"
+    own = (
+        sum(token in _PIN_ACTIONS for token in argv) == 1
+        and set(argv) <= _PIN_ACTIONS | {"--everywhere", "--debug"}
+        and ("--everywhere" not in argv or "--clear" in argv)
+    )
+    with _pin_errors():
+        if own:
+            args = _pin_own_parser(prog).parse_args(argv)
+            command = _pin_own_verb
+        else:
+            command_args, command = _pin_package(argv, prog)
+            args = command_args(argv, prog=prog)
+
+    # `--ensure` promises silence and exit 0, and the promise has to cover
+    # everything it runs, not only the verb. Both lines below sit outside it:
+    # `_guard_root` raises SystemExit, which passes through every handler here,
+    # and a switcher that cannot be constructed raises ClaudeSwitchError into
+    # the printing handler. In a bare-metal root shell that meant an error line
+    # on every launch, and under `set -e` it aborted the rc file. The promise
+    # is about FAILURE, not output.
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        # And the print, not only the exit: `_guard_root` calls `error()`
+        # BEFORE `sys.exit(1)` and a handler can only catch the second half.
+        # Ask the same question instead of running the printing guard.
+        if args.ensure and _is_refused_root(switcher):
+            sys.exit(0)
+        _guard_root(switcher)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 (SystemExit is the point)
+        # NOT BaseException: a Ctrl-C during construction must still reach the
+        # user as one, even under a flag that promises never to fail.
+        if args.ensure:
+            sys.exit(0)
+        # Render what the siblings render: `_pin_errors` wraps only the
+        # package's two calls and the verb, so without this a fault here is a
+        # traceback while `cswap run` prints one line for the same cause.
+        # SystemExit passes through untouched -- it carries its own exit code
+        # and was raised by a guard that already printed.
+        if isinstance(exc, ClaudeSwitchError):
+            error(f"Error: {exc}")
+            sys.exit(1)
+        raise
+    with _pin_errors():
+        sys.exit(command(switcher, args))
 
 
 def _run_command(argv: list[str]) -> None:
