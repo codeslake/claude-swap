@@ -6463,7 +6463,6 @@ class TestActiveAccountRefresh:
         switcher = self._switcher(sample_sequence_data)
         switcher.platform = Platform.LINUX
         for num, email in (("1", "test@example.com"), ("2", "account2@example.com")):
-            # one grant seeded into both slots is setup, attested; and the login is written as Claude Code writes it, ids included.
             switcher._write_account_credentials(num, email, self._REFRESHED)
         (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "sk-x", "refreshToken": "rt-foreign",
@@ -22200,8 +22199,8 @@ class TestUnclaimedStashSweep:
 
     @staticmethod
     def _oauth_creds(expires_at, refresh="rt-x"):
-        # Two homes of one lineage never share a refresh token (each consume
-        # rotates it) and the duplicate-grant guard refuses a shared one.
+        # The renumber write-back takes two values with one ``refresh`` for
+        # generations of one login.
         return json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-x", "refreshToken": refresh,
