@@ -7878,6 +7878,18 @@ class AutoSwitchEngine:
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
+            # Recheck live `cswap run` sessions under the state lock so a
+            # session registered after `_freshen_target` ran outside the lock
+            # cannot be activated as the default login too.
+            if (
+                self.switcher.account_kind_for(number) != "api_key"
+                and self.switcher.live_session_pids_for(number, email)
+            ):
+                self._emit(
+                    NoSwitchEvent(reason="live-session", detail=f"account {number}")
+                )
+                return TickOutcome.NO_ACTION
+
             # A switch made while this tick read usage (by hand, the pin's, a
             # login) stands: the decision was about another account.
             if self.switcher.current_account_number() != decided_on:
