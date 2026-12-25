@@ -5580,6 +5580,7 @@ class ClaudeAccountSwitcher:
     def _session_profile_ahead(
         self, account_num: str, email: str, org_uuid: str,
         profile: str | None = None, strict: bool = False,
+        backup: str | None = None,
     ) -> str | None:
         """The session profile's credential when it is a newer generation of
         this slot's family than the stored backup, else None.
@@ -5604,9 +5605,10 @@ class ClaudeAccountSwitcher:
         the switch guard stays on its safe side; the adopting write, which
         needs positive evidence, checks the identity itself.
 
-        ``profile`` is the profile's credential when the caller has read it.
-        ``strict`` reads it with :meth:`_read_slot_profile` instead, which
-        raises ``CredentialReadError`` rather than answer from an older copy.
+        ``profile`` and ``backup`` are those credentials when the caller has
+        read them. ``strict`` reads the profile with
+        :meth:`_read_slot_profile`, which raises ``CredentialReadError`` rather
+        than answer from an older copy.
         """
         from claude_swap.session import (
             is_session_stale,
@@ -5626,9 +5628,12 @@ class ClaudeAccountSwitcher:
             return None
         if session_identity_drifted(session_dir, email, org_uuid):
             return None
-        backup, unreadable = self._read_account_credentials_ex(account_num, email)
-        if unreadable:
-            return None
+        if backup is None:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email
+            )
+            if unreadable:
+                return None
         if oauth.credential_fingerprint(profile) == oauth.credential_fingerprint(
             backup
         ):

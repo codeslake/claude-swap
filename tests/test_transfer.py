@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import macos_keychain, oauth
+from claude_swap import macos_keychain, oauth, transfer
 from claude_swap.exceptions import CredentialReadError, TransferError
 from claude_swap.locking import FileLock
 from claude_swap.macos_keychain import KeychainError
@@ -1833,6 +1833,49 @@ class TestImportSparesADoubtedSlotsNewerLogin:
 
         with patch.object(
             s, "_read_slot_profile", side_effect=CredentialReadError("locked")
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    def test_a_backup_read_failing_in_the_profile_check_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        successor = self._login("successor", hours=8)
+        s, out = self._refused(temp_home, self._login("older", hours=0), stored)
+        session_dir = self._profile(s, successor)
+        ahead = s._session_profile_ahead
+
+        def backup_fails_inside(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return ahead(*args, **kwargs)
+
+        with patch.object(
+            s, "_session_profile_ahead", side_effect=backup_fails_inside
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+        assert (session_dir / ".credentials.json").read_text() == successor
+
+    def test_an_unreadable_stored_login_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        s, out = self._refused(temp_home, self._login("other"), stored)
+        keeps = transfer._keeps_doubted_login
+
+        def backup_unreadable(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return keeps(*args, **kwargs)
+
+        with patch.object(
+            transfer, "_keeps_doubted_login", side_effect=backup_unreadable
         ):
             import_accounts(s, str(out), force=False)
 

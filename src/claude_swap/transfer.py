@@ -360,7 +360,7 @@ def _keeps_doubted_login(
 ) -> bool:
     """Whether a strike still only doubted leaves this slot a login that
     importing ``bundle`` would lose: a stored one newer than it, or the one its
-    session profile rotated to. A read that fails answers True."""
+    session profile rotated to. A failed backup or Keychain read answers True."""
     if switcher._slot_token_dead(num, email, is_active=is_active, doubt=True):
         return False
     stored, unreadable = switcher._read_account_credentials_ex(num, email)
@@ -368,7 +368,9 @@ def _keeps_doubted_login(
         return True
     try:
         return bool(
-            switcher._session_profile_ahead(num, email, org_uuid, strict=True)
+            switcher._session_profile_ahead(
+                num, email, org_uuid, strict=True, backup=stored
+            )
         )
     except CredentialReadError:
         return True
