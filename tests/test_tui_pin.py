@@ -15,6 +15,7 @@ import contextlib
 import io
 import json
 import threading
+import time
 import types
 
 import pytest
@@ -642,7 +643,8 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
             # A poll publishes a new snapshot; that is the app's own mechanism,
             # not a helper invented here.
             app.snapshot = types.SimpleNamespace(
-                accounts=[make_account(1, active=True)], active_number="1"
+                accounts=[make_account(1, active=True)], active_number="1",
+                taken_at=time.time(),
             )
             await workers_done(pilot)
             assert calls, (
