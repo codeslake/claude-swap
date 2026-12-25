@@ -80,6 +80,7 @@ from claude_swap.credentials import without_identity_ids
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
+    ClaudeSwitchError,
     CredentialReadError,
     LockError,
     SessionError,
@@ -1693,14 +1694,23 @@ class SessionManager:
                 )
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
-        if switcher._session_profile_ahead(account_num, email, org_uuid, profile):
+        # An unreadable stored login would pass for one the profile is not
+        # ahead of, and a later read that answers would seed over the profile.
+        backup, unreadable = switcher._read_account_credentials_ex(
+            account_num, email
+        )
+        if unreadable:
+            raise self._unreadable_backup_error(account_num)
+        if switcher._session_profile_ahead(
+            account_num, email, org_uuid, profile, backup=backup
+        ):
             try:
                 adopted = switcher._adopt_session_credential_locked(
                     account_num, email, org_uuid, strict=True
                 )
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
-            except Exception as e:
+            except (ClaudeSwitchError, OSError) as e:
                 raise SessionError(
                     f"Account-{account_num}: the session profile holds a newer "
                     "login than the stored one, and saving it to the slot "
@@ -1721,21 +1731,16 @@ class SessionManager:
             not is_session_stale(session_dir)
             and session_identity_unreadable(session_dir)
             and _may_have_credential_material(session_dir)
-            and not switcher._profile_strictly_holds(
-                session_dir,
-                switcher.read_account_credentials(account_num, email) or "",
-            )
+            and not switcher._profile_strictly_holds(session_dir, backup)
         ):
             return
-        remedy = self._sign_in_remedy(
-            account_num, email,
-            switcher.read_account_credentials(account_num, email) or "",
-        )
+        remedy = self._sign_in_remedy(account_num, email, backup)
         sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
             f"Account-{account_num}'s session profile may hold a newer login "
             "than the stored one, and it could not be saved: "
-            f"{session_dir / '.claude.json'} cannot be read, or a Claude Code "
+            f"{session_dir / '.claude.json'} cannot be read, a session record "
+            f"in {session_dir / 'sessions'} cannot be read, or a Claude Code "
             "session is running in the profile. It is not written over. Exit "
             "any session in it and run this again. If it stops here again, "
             f"sign in again: {remedy}{session_details(sessions)}"
@@ -1751,6 +1756,17 @@ class SessionManager:
         return (
             f"cswap add-token --slot {account_num} --email {email} "
             "with a new token"
+        )
+
+    @staticmethod
+    def _unreadable_backup_error(account_num: str) -> SessionError:
+        # An unreadable login is not a missing one: never send the user to a
+        # re-add over it.
+        return SessionError(
+            f"Account-{account_num}'s stored login cannot be read right now. "
+            "If the macOS Keychain is locked or there is no GUI session, retry "
+            "from a GUI terminal. If its credential file cannot be read, fix "
+            "access to the file and retry. Do not re-add."
         )
 
     @staticmethod
@@ -1782,13 +1798,7 @@ class SessionManager:
         )
         if not creds:
             if unreadable:
-                # Third copy of the switch path's message; same reason not to
-                # send the user to a re-add over a locked Keychain.
-                raise SessionError(
-                    f"Account-{account_num}'s backup is in the macOS Keychain "
-                    f"but it is unreadable right now (locked or no GUI "
-                    f"session). Retry from a GUI terminal; do not re-add."
-                )
+                raise self._unreadable_backup_error(account_num)
             raise SessionError(
                 f"Account-{account_num} has no stored credentials. "
                 f"Re-add with: cswap --add-account --slot {account_num}"

@@ -976,6 +976,85 @@ class TestBootstrap:
             ACCOUNT_NUM, ACCOUNT_EMAIL
         ) == ROTATED_CREDS
 
+    def _newer_login_in_the_profile(
+        self, switcher, monkeypatch, config: str = CONFIG
+    ) -> Path:
+        """A profile holding a newer login than the stored one, that the run
+        will seed again, with the refresh ahead of it deferring."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "consume-busy"
+            ),
+        )
+        session_dir = session_dir_for(
+            switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text(config)
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid", lambda *a, **k: False
+        )
+        return session_dir
+
+    def test_a_stored_login_unreadable_at_the_check_is_not_seeded_over(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        """One failed read would otherwise take the profile for not newer."""
+        session_dir = self._newer_login_in_the_profile(
+            seeded_switcher, monkeypatch
+        )
+        read = seeded_switcher._read_account_credentials_ex
+        answers = iter([("", True)])
+        monkeypatch.setattr(
+            seeded_switcher, "_read_account_credentials_ex",
+            lambda *a, **k: next(answers, None) or read(*a, **k),
+        )
+
+        with pytest.raises(SessionError, match="stored login cannot be read"):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_the_refusal_names_a_session_record_that_cannot_be_read(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir = self._newer_login_in_the_profile(
+            seeded_switcher, monkeypatch, config="{not json"
+        )
+        (session_dir / "sessions").mkdir()
+        (session_dir / "sessions" / "1.json").write_text("{not json")
+
+        with pytest.raises(SessionError, match="session record in .*sessions"):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    @pytest.mark.parametrize("error, raised", [
+        (OSError("disk full"), SessionError),
+        (RuntimeError("a bug"), RuntimeError),
+    ], ids=["a-failed-write", "a-bug"])
+    def test_a_failed_save_of_the_profiles_login_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        error, raised,
+    ):
+        session_dir = self._newer_login_in_the_profile(
+            seeded_switcher, monkeypatch
+        )
+
+        def fail(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            seeded_switcher._store, "_write_account_credentials", fail
+        )
+
+        with pytest.raises(raised, match=str(error)):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
     @pytest.mark.parametrize("expires_at, token_slot, remedy", [
         (9999999999999, False, f"cswap login {ACCOUNT_NUM}"),
         (0, False, f"cswap login {ACCOUNT_NUM}"),
@@ -1155,7 +1234,7 @@ class TestBootstrap:
             lambda *a, **k: ("", True),
         )
 
-        with pytest.raises(SessionError, match="unreadable"):
+        with pytest.raises(SessionError, match="stored login cannot be read"):
             manager.setup_session("2", share=False)
 
         assert block_real_keychain.get_password(service, account) == ROTATED_CREDS
