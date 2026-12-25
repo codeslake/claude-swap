@@ -3735,6 +3735,28 @@ class TestAdaptiveScheduler:
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert "stale-usage" not in reasons
 
+    def test_an_expired_active_no_plan_slot_is_failed_over(
+        self, temp_home, monkeypatch
+    ):
+        # Its day-long plan keeps the fetch path from renewing the token, so
+        # an idle hold would have nothing to end it.
+        h = self._harness(temp_home, monkeypatch, unhealthy_ticks=1)
+        (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "expiresAt": 1000,
+            },
+        }))
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
+            {"1": ("a@example.com", "")},
+        )
+        h.clock.advance(NO_RESET_FALLBACK_S)
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, {"2": _usage(10), "3": _usage(20)})
+        assert outcome is TickOutcome.SWITCHED
+        assert "1" not in counts
+
     def test_sentinel_slot_does_not_starve_the_other_alternates(
         self, temp_home, monkeypatch
     ):

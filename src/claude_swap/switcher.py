@@ -11872,6 +11872,8 @@ class ClaudeAccountSwitcher:
                     # this token's expiry, is what the row reports. Agrees
                     # with the write-capable path's own held exemption below.
                     continue
+                if entries[num].no_plan_until(now) is not None:
+                    continue  # as below: it reads by its failure, not as expired
                 active_oauth = oauth.extract_oauth_data(info[5])
                 if active_oauth and oauth.is_oauth_token_expired(
                     active_oauth.get("expiresAt")
@@ -11977,7 +11979,9 @@ class ClaudeAccountSwitcher:
                 active_oauth
                 and oauth.is_oauth_token_expired(active_oauth.get("expiresAt"))
             )
-            if expired and not held:
+            # A no-plan row's day is too long to idle-hold: it reads like any
+            # failing one, so the engine can leave the account.
+            if expired and not held and entries[num].no_plan_until(now) is None:
                 sentinels[num] = USAGE_TOKEN_EXPIRED
                 if self._active_read_degraded:
                     self._log_ignored_degraded_login(num, info[1], info[5])
@@ -13425,9 +13429,7 @@ class ClaudeAccountSwitcher:
                     usage_age_s=entry.age_s,
                     last_good_usage=entry.last_good,
                     last_error=entry.last_error,
-                    backoff_until=(
-                        entry.backoff_until if entry.in_backoff(now) else None
-                    ),
+                    backoff_until=entry.retry_at(now),
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, str(num)),
                     policy=self._policy_from_data(seq_data, str(num)),
@@ -13748,8 +13750,7 @@ class ClaudeAccountSwitcher:
             )
             now = self._usage_store.clock()
             active.update(usage_failure_fields(
-                status, entry.last_error,
-                entry.backoff_until if entry.in_backoff(now) else None,
+                status, entry.last_error, entry.retry_at(now),
             ))
         return {
             "schemaVersion": SCHEMA_VERSION,
