@@ -16269,11 +16269,17 @@ class ClaudeAccountSwitcher:
         # Code is to be on it and `/login`), so "" routes `_perform_switch` to
         # `_switch_to_empty_slot`. The engine and a rotation chose a slot with a
         # login, and logging Claude Code out unasked is not theirs to do.
-        if allow_empty and self._account_kind(account_num) != "api_key":
+        is_key = self._account_kind(account_num) == "api_key"
+        if allow_empty and not is_key:
             return ""
+        # `--add-account` stores the Claude login, never a key.
+        again = (
+            f"cswap add-token --slot {account_num} --email {email}"
+            if is_key else f"cswap --add-account --slot {account_num}"
+        )
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "
-            f"Re-add with: cswap --add-account --slot {account_num}"
+            f"Re-add with: {again}"
         )
 
     def _strike_dead_target(

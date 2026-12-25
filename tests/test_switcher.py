@@ -15121,9 +15121,10 @@ class TestALandingGuardsTheLiveLogin:
         s._write_json(s.sequence_file, data)
         before = self._state(s)
 
-        with pytest.raises(SwitchError, match="has no stored credentials"):
+        with pytest.raises(SwitchError, match="has no stored credentials") as e:
             s.switch_to("2", json_output=True, force=force)
 
+        assert "cswap add-token --slot 2 --email b@example.com" in str(e.value)
         assert self._state(s) == before
 
     def test_another_login_in_the_keychain_item_is_kept_too(
