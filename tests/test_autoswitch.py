@@ -8297,6 +8297,18 @@ class TestTokenIdentity:
         harness.tick_with_usage(self._ONLY_2)
         assert "2" not in harness.state()["quarantine"]
 
+    def test_the_ledger_reader_bars_every_login_of_an_identity_conflict(
+        self, harness
+    ):
+        """The login restore and the blank-item re-seat ask by fingerprint. A
+        conflict is over only when the engine finds the slot's own account, so
+        a renewed or adopted login is barred until then."""
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "invalid_grant")
+
+        assert harness.switcher._engine_quarantined("2", "sha256:another")
+        assert not harness.switcher._engine_quarantined("3", "sha256:another")
+
     def test_set_aside_fingerprints_stay_with_their_own_slot(self, harness):
         """One tick sets slot 2's token aside, then saves slot 3's. Slot 3's
         record must name its own login."""

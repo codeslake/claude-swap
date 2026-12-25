@@ -11166,9 +11166,11 @@ class ClaudeAccountSwitcher:
         is about the account it records, as in
         ``AutoSwitchEngine._release_recovered_quarantines``: it follows that
         account to another number before the engine has carried it there,
-        unless it recorded no organisation. Of the account's bars, one that
-        records no login bars the slot until the engine binds one, and else
-        the fingerprints decide.
+        unless it recorded no organisation. Of the account's bars, an identity
+        conflict bars the slot until the engine releases it, whatever login it
+        holds now, since only the engine judges whose that is. One that records
+        no login bars it until the engine binds one, and else the fingerprints
+        decide.
 
         ``fingerprint`` is the caller's OWN fingerprint of ``num``'s backup,
         from a read already done under :attr:`lock_file`: a second, unlocked
@@ -11202,7 +11204,10 @@ class ClaudeAccountSwitcher:
                 recorded_org = org
             if (entry.get("email"), recorded_org) != (email, org):
                 continue
-            if entry.get("refreshTokenFingerprint") in (None, fingerprint):
+            if (
+                entry.get("reason") == "identity-conflict"
+                or entry.get("refreshTokenFingerprint") in (None, fingerprint)
+            ):
                 return True
         return False
 
