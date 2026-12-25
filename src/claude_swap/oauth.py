@@ -414,8 +414,9 @@ ERROR_NOTES = {
         "login` with the slot's number (`cswap add-token` for a token slot)"
     ),
     "profile-unreadable": (
-        "the session profile's Keychain item cannot be read; unlock the "
-        "keychain or retry from a GUI terminal"
+        "the session profile's Keychain item cannot be read, or its "
+        ".credentials.json; unlock the keychain or retry from a GUI terminal, "
+        "make the file readable, or run `cswap login` with the slot's number"
     ),
     "lineage-condemned": _ANOTHER_ACCOUNTS_LOGIN,
     "live-store-unreadable": (

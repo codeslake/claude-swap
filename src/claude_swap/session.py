@@ -544,7 +544,9 @@ def read_config_dir_credentials(
     profile that fallback includes the target's entry under both modes, on
     purpose: it is the newest generation claude wrote for that directory,
     and the seed it would otherwise capture is the one claude stopped
-    updating when it first wrote the keychain.
+    updating when it first wrote the keychain. Under ``strict_keychain`` a
+    ``.credentials.json`` that exists and cannot be read raises too: it is
+    no missing login.
     """
     directory = Path(config_dir)
     if not directory.is_dir():
@@ -565,9 +567,17 @@ def read_config_dir_credentials(
             # entry absent (rc 44) — claude's own signal to look further
     try:
         return (directory / ".credentials.json").read_text(encoding="utf-8")
-    except (OSError, ValueError):
-        # ValueError covers UnicodeDecodeError: a byte-corrupt file is "no
-        # readable credential material", not an error to propagate.
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if strict_keychain:
+            raise CredentialReadError(
+                f"Credentials file of profile {config_dir} is unreadable: {e}"
+            ) from e
+        return None
+    except ValueError:
+        # UnicodeDecodeError: a byte-corrupt file is "no readable credential
+        # material", not an error to propagate.
         return None
 
 
@@ -662,7 +672,7 @@ def unidentified_session_login(session_dir: Path) -> str | None:
         return None
     creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
     if not creds:
-        # That read answers None for a file it could not read, too.
+        # That read answers None for bytes it could not decode, too.
         try:
             creds = (session_dir / ".credentials.json").read_text(
                 encoding="utf-8", errors="replace"

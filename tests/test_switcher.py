@@ -30562,7 +30562,7 @@ class TestGateUltraReviewFixes:
             s._write_account_credentials("1", "test@example.com", signed_in)
             after = s.consume_backup_grant("1", "test@example.com", signed_in)
 
-        assert outcome.error == "identity-unreadable"
+        assert outcome.error == "profile-unreadable"
         note = oauth.ERROR_NOTES[outcome.error]
         assert ".credentials.json" in note and "cswap login" in note
         assert after.error is None
@@ -30865,6 +30865,27 @@ class TestGateUltraReviewFixes:
         )
         assert s._read_account_credentials("1", "test@example.com") == self._NEW
 
+
+    def test_a_row_that_is_no_object_does_not_stop_the_adoption(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        entry_id = s._store._write_unclaimed_credential(
+            self._NEW,
+            {"reason": "consume-gate-persist-lock-failed",
+             "configSlot": "1",
+             "consumedFp": oauth.credential_fingerprint(self._OLD),
+             "fingerprint": oauth.credential_fingerprint(self._NEW)},
+        )
+        manifest = s._store._read_stash_manifest()
+        s._store._write_stash_manifest(
+            {"junk": "no object", entry_id: manifest[entry_id]}
+        )
+
+        adopted = s._adopt_stashed_successor("1", "test@example.com", self._OLD)
+
+        assert adopted == self._NEW
 
     @pytest.mark.parametrize("bytes_survive", [True, False])
     def test_a_byteless_non_matching_row_is_retired(

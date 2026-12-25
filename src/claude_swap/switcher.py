@@ -4392,8 +4392,8 @@ class ClaudeAccountSwitcher:
                     profile = self._read_slot_profile(account_num, email, org_uuid)
                 except CredentialReadError:
                     self._logger.info(
-                        "Account %s's session profile Keychain item could not "
-                        "be read; deferring the refresh.", account_num,
+                        "Account %s's session profile login could not be "
+                        "read; deferring the refresh.", account_num,
                     )
                     return oauth.RefreshOutcome(None, "profile-unreadable")
                 if not live:
@@ -5270,6 +5270,8 @@ class ClaudeAccountSwitcher:
                 "lists them, `--purge` drops one)"
             )
         for entry_id, meta in manifest.items():
+            if not isinstance(meta, dict):
+                continue
             if meta.get("email"):
                 if (meta["email"], meta.get("organizationUuid")) != account:
                     continue
@@ -5811,9 +5813,9 @@ class ClaudeAccountSwitcher:
         switch, a swap or move and the save before a session seed, which would
         otherwise send, activate or copy the stored one.
 
-        Raises ``CredentialReadError`` when the Keychain item cannot be read and
-        may hold a newer login than that. It answers None instead for a profile
-        marked stale, which is due to be replaced, and for one logged in as
+        Raises ``CredentialReadError`` when the Keychain item or credentials
+        file cannot be read and may hold a newer login than that. It answers
+        None instead for a profile marked stale, which is due to be replaced, and for one logged in as
         another account, whose item is not this slot's login.
         """
         from claude_swap.session import (
@@ -5855,7 +5857,9 @@ class ClaudeAccountSwitcher:
             raise SessionError(
                 f"Account-{account_num} ({email}): the session profile's "
                 "Keychain item cannot be read right now (locked or no GUI "
-                "session), so nothing was moved. Retry from a GUI terminal."
+                "session), or its .credentials.json cannot be, so nothing was "
+                "moved. Retry from a GUI terminal, or fix the file's "
+                "permissions."
             ) from e
 
     def _adopt_before_relocation(
@@ -16694,9 +16698,10 @@ class ClaudeAccountSwitcher:
                     raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}): the session "
                         "profile's Keychain item cannot be read right now (locked "
-                        "or no GUI session), and it may hold a newer login than "
-                        "the stored one. Nothing was changed. Retry from a GUI "
-                        "terminal, or switch to another account."
+                        "or no GUI session), or its .credentials.json cannot be, "
+                        "and it may hold a newer login than the stored one. "
+                        "Nothing was changed. Retry from a GUI terminal, fix the "
+                        "file's permissions, or switch to another account."
                     ) from e
 
             sessions, unreadable = scan_live_sessions(

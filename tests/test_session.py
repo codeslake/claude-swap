@@ -998,6 +998,27 @@ class TestBootstrap:
         )
         return session_dir
 
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="chmod(0) does not deny root or Windows",
+    )
+    def test_a_login_file_that_cannot_be_read_is_not_seeded_over(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        """It may be newer than the stored one: it is no missing login."""
+        session_dir = self._newer_login_in_the_profile(
+            seeded_switcher, monkeypatch
+        )
+        credentials = session_dir / ".credentials.json"
+        credentials.chmod(0)
+        try:
+            with pytest.raises(SessionError, match="do not re-add"):
+                manager.setup_session("2", share=False)
+        finally:
+            credentials.chmod(0o600)
+
+        assert credentials.read_text() == ROTATED_CREDS
+
     def test_a_stored_login_unreadable_at_the_check_is_not_seeded_over(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
