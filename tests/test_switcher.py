@@ -33287,7 +33287,7 @@ class TestALoginLandsInItsOwnSlot:
         s._usage_store.record({"1": FetchRecord(usage={"five_hour": {}})}, ids)
         clock[0] += 310
         s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, ids)
-        assert not s._slot_token_dead("1", "c@example.com"), (
+        assert not s._slot_token_dead("1", "c@example.com", doubt=True), (
             "PREMISE: a first strike 310s after a success must be doubted"
         )
 
@@ -33299,7 +33299,9 @@ class TestALoginLandsInItsOwnSlot:
         # The retry confirms it. The adopt must still be reachable.
         clock[0] += 310
         s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, ids)
-        assert s._slot_token_dead("1", "c@example.com"), "PREMISE: now dead"
+        assert s._slot_token_dead("1", "c@example.com", doubt=True), (
+            "PREMISE: now dead"
+        )
         self._resync_as_slot_2(s, self._blob("rt-live"))
         assert json.loads(s._read_account_credentials(
             "1", "c@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live", (

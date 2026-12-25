@@ -235,16 +235,24 @@ RETRY_AFTER_FLOOR_CAP_S = 4500.0
 AUTH_DEAD_STRIKES = 1
 
 
-def _strike_is_suspected_race(strikes: int, fetched_at: float | None) -> bool:
+def _strike_is_suspected_race(
+    strikes: int, fetched_at: float | None, struck_fp: str | None
+) -> bool:
     """Whether to doubt this row's first strike because the row has a reading.
 
     A concurrent client can rotate a token between cswap's read and its POST,
     so one retry settles it: a success clears the count, a second strike
     condemns, a transient failure changes nothing. The reading's age does not
     matter, and an adopted reading newer than the strike says nothing about
-    this machine's login. A row with no ``fetchedAt`` gets no doubt.
+    this machine's login. A row with no ``fetchedAt`` gets no doubt. Nor does
+    a ``sha256-full:`` strike: that credential has no refresh token, so no
+    request was sent for another client to race.
     """
-    return strikes <= AUTH_DEAD_STRIKES and fetched_at is not None
+    return (
+        strikes <= AUTH_DEAD_STRIKES
+        and fetched_at is not None
+        and not (struck_fp or "").startswith("sha256-full:")
+    )
 
 
 # Fetch errors that prove the stored credential is permanently unusable (vs.
@@ -321,7 +329,7 @@ class UsageEntry:
     # passed, giving the saturated rolling-hour window time to age out.
     last_429_at: float | None = None
     # Consecutive permanent-auth failures (``invalid_grant``). At or above
-    # AUTH_DEAD_STRIKES the token is treated as dead: see ``token_dead``.
+    # AUTH_DEAD_STRIKES the token can be treated as dead: see ``token_dead``.
     auth_dead_strikes: int = 0
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
@@ -452,7 +460,9 @@ class UsageEntry:
         """
         if self.auth_dead_strikes < threshold:
             return False
-        if _strike_is_suspected_race(self.auth_dead_strikes, self.fetched_at):
+        if _strike_is_suspected_race(
+            self.auth_dead_strikes, self.fetched_at, self.struck_fingerprint
+        ):
             return False
         if (
             stored_fp is not None
@@ -512,13 +522,31 @@ class UsageEntry:
         ``_drop_rolled_windows``'s reuse. Display code reads
         ``last_good``/``age_s`` directly instead — it may show older data,
         annotated with its age.
+
+        A struck row is unknown even while the strike is doubted: the doubt
+        keeps the slot fetchable, not a basis for a switch. That covers "token
+        expired" too, which would hold the engine on a refused active slot. A
+        walled row still reads full, and a held one keeps the reading handed
+        over.
         """
-        if self.sentinel is not None:
+        # Imported here: json_output imports models, which imports this module.
+        from claude_swap.json_output import USAGE_TOKEN_EXPIRED
+
+        refused = bool(self.auth_dead_strikes) and not (
+            self.fetched_at is not None
+            and self.age_s is not None
+            and self.held(self.fetched_at + self.age_s)
+        )
+        if self.sentinel is not None and not (
+            refused and self.sentinel == USAGE_TOKEN_EXPIRED
+        ):
             return self.sentinel
         if self.walled:
             return _walled_decision_value(
                 self.last_good, self.walled_until, self.walled_window
             )
+        if refused:
+            return None
         if (
             self.last_good is not None
             and self.age_s is not None
@@ -1769,6 +1797,7 @@ class UsageStore:
                         _doubted = _strike_is_suspected_race(
                             int(row["authDeadStrikes"]),
                             _num_or_none(row.get("fetchedAt")),
+                            rec.struck_fp,
                         )
                         if _doubted:
                             _logger.info(
@@ -2347,6 +2376,7 @@ def _row_eligible(
         and not _strike_is_suspected_race(
             int(row.get("authDeadStrikes") or 0),
             _num_or_none(row.get("fetchedAt")),
+            row.get("struckFingerprint"),
         )
     ):
         return False

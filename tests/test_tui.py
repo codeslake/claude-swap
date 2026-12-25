@@ -10315,7 +10315,8 @@ def _left_out_fleet(case):
         state = {"quarantine": {"2": {"email": "user2@example.com", "reason": "identity-conflict"}}}
         return rows, state, "quarantined, its login needs a repair"
     if case == "dead-login":
-        rows["2"] = _next_best_entry(5.0, 10.0, days=4, auth_dead_strikes=2)
+        rows["2"] = _next_best_entry(
+            5.0, 10.0, days=4, auth_dead_strikes=2, held_until=time.time() + 600)
         return rows, {}, "its login is dead"
     if case == "spend-only":
         spend = {"pct": 10.0, "used": 1.0, "limit": 10.0, "currency": "USD"}
@@ -10497,7 +10498,8 @@ def test_next_best_passes_over_a_dead_login_as_the_tick_does(temp_home, strategy
     h.clock.now = time.time()
     rows = {
         "1": _next_best_entry(99.0, 30.0),
-        "2": _next_best_entry(5.0, 5.0, days=2, auth_dead_strikes=2),
+        "2": _next_best_entry(
+            5.0, 5.0, days=2, auth_dead_strikes=2, held_until=time.time() + 600),
         "3": _next_best_entry(40.0, 40.0),
     }
     reasons: dict[str, str] = {}

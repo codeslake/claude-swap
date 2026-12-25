@@ -1738,6 +1738,22 @@ class TestImportClearsDeadTokenQuarantine:
     inside its claim window right after import and an eligibility check would
     be flaky."""
 
+    def test_one_refused_refresh_of_a_read_slot_is_enough_to_replace_it(
+        self, temp_home: Path, capsys
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._usage_store.record({"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident)
+        s._usage_store.record({"2": FetchRecord(error="invalid_grant")}, ident)
+        assert not s._usage_store.entries(ident)["2"].token_dead()  # premise
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
+
     def test_import_force_lifts_quarantine(self, temp_home: Path):
         """--force over an existing quarantined slot rewrites the creds and
         lifts the verdict (the reported #138 workflow)."""
@@ -1869,7 +1885,10 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "Replaced bob@example.com (slot 2 was quarantined: refresh token dead)" in err
+        assert (
+            "Replaced bob@example.com (slot 2: a refresh of its stored "
+            "login failed)"
+        ) in err
         assert "1 replaced (dead token)" in err
         entry = s._usage_store.entries(ident)["2"]
         assert not entry.token_dead()
@@ -1937,7 +1956,7 @@ class TestImportClearsDeadTokenQuarantine:
 
         import_accounts(s, str(out), force=False)
 
-        assert "was quarantined: refresh token dead" in capsys.readouterr().err
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
         ident = {"2": ("bob@example.com", "")}
         assert s._usage_store.entries(ident)["2"].token_dead() is False
         creds = s._read_account_credentials("2", "bob@example.com")
@@ -2082,7 +2101,7 @@ class TestImportClearsDeadTokenQuarantine:
         # only production behaviour the fix changes, so nothing else pins it.
         activate("bob@example.com")
         import_accounts(s, str(out), force=False)
-        assert "was quarantined: refresh token dead" in capsys.readouterr().err
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
         assert json.loads(
             s._read_account_credentials("2", "bob@example.com")
         )["_marker"] == "BOB_HEALED"
@@ -2183,7 +2202,7 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "was quarantined: refresh token dead" in err, (
+        assert "a refresh of its stored login failed" in err, (
             "the import compared the strike only against the backup, so an "
             "active slot struck on its live generation is never healed"
         )
