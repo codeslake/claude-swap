@@ -3758,15 +3758,16 @@ class AutoSwitchEngine:
         fingerprint = fingerprint or _refresh_fingerprint(
             self.switcher.read_account_credentials(number, email)
         )
+        # THE MIGRATED ROSTER, as every other caller reads. The plain one has
+        # no `organizationUuid` on a pre-org row, so a later backfill -- which
+        # any ordinary command runs -- makes the composite compare read a
+        # standing bar as "the account moved" and release it with a false
+        # `account-replaced`. Read before the state lock, because the backfill
+        # writes the roster.
+        row = ((self.switcher._get_sequence_data_migrated() or {})
+               .get("accounts", {}).get(number) or {})
 
         def add(state: dict) -> None:
-            # THE MIGRATED ROSTER, as every other caller reads. The plain
-            # one has no `organizationUuid` on a pre-org row, so a later
-            # backfill -- which any ordinary command runs -- makes the
-            # composite compare read a standing bar as "the account moved"
-            # and release it with a false `account-replaced`.
-            row = ((self.switcher._get_sequence_data_migrated() or {})
-                   .get("accounts", {}).get(number) or {})
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
                 # THE COMPOSITE, because an address alone is not an account:
@@ -3817,12 +3818,6 @@ class AutoSwitchEngine:
             # rather than guessed at.
             return now[0] == rec[0] if rec[1] is None else now == (rec[0], rec[1])
 
-        # A slot whose identity is UNCHANGED keeps its own bar, so it is not
-        # a place another may move to. One that MOVED is vacating, which is
-        # what lets two barred slots exchange.
-        staying = {
-            n for n, e in quarantine.items() if _is(_identity(n), _recorded(e))
-        }
         for number, entry in quarantine.items():
             recorded = _recorded(entry)
             barred_email = recorded[0]
@@ -3833,7 +3828,7 @@ class AutoSwitchEngine:
                 # correctly stopped being about it. Releasing without looking
                 # puts it straight back in rotation, and nothing re-checks an
                 # identity conflict before the switch. Only when exactly one
-                # OTHER unbarred slot holds it: two would be a guess.
+                # slot holds it: two would be a guess.
                 # A LEGACY RECORD NEVER CARRIES. It names an address, not
                 # an account, so on the personal/org pair it cannot say
                 # which slot now holds the barred one -- and carrying on
@@ -3842,10 +3837,7 @@ class AutoSwitchEngine:
                 # compare can lift it. Releasing is what this did before
                 # the carry existed; a guess is not.
                 elsewhere = [] if recorded[1] is None else [
-                    n for n in roster
-                    if n != number
-                    and n not in staying
-                    and _is(_identity(n), recorded)
+                    n for n in roster if _is(_identity(n), recorded)
                 ]
                 if barred_email and len(elsewhere) == 1:
                     to_rekey.append((number, elsewhere[0]))
@@ -3885,9 +3877,14 @@ class AutoSwitchEngine:
         if not to_release and not to_bind and not to_rekey:
             return state
 
+        released: list[tuple[str, str, str]] = []
+
         def drop(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
+                # Touch a record only while it is the one decided on: another
+                # engine (the loop and a `--once` run) may have made the same
+                # decision already, or written a newer record.
                 # POP EVERY SOURCE BEFORE WRITING ANY TARGET. Two barred
                 # slots that exchanged are each other's target, so writing
                 # in step would overwrite the second bar with the first.
@@ -3895,21 +3892,23 @@ class AutoSwitchEngine:
                 # go is released, and the same slot is a legal carry TARGET
                 # -- so popping after writing drops the bar that just
                 # arrived, with no event naming the account it was about.
-                for number, _, _ in to_release:
-                    q.pop(number, None)
+                for release in to_release:
+                    number = release[0]
+                    if q.get(number) == quarantine[number]:
+                        del q[number]
+                        released.append(release)
                 carried: dict[str, dict] = {}
                 for old_num, new_num in to_rekey:
-                    row = q.pop(old_num, None)
-                    if isinstance(row, dict):
-                        carried[new_num] = row
-                q.update(carried)
+                    if q.get(old_num) == quarantine[old_num]:
+                        carried[new_num] = q.pop(old_num)
+                for new_num, row in carried.items():
+                    q.setdefault(new_num, row)
                 for number, fp in to_bind:
-                    row = q.get(number)
-                    if isinstance(row, dict):
-                        row["refreshTokenFingerprint"] = fp
+                    if q.get(number) == quarantine[number]:
+                        q[number]["refreshTokenFingerprint"] = fp
 
         state = self._mutate_state(drop)
-        for number, email, reason in to_release:
+        for number, email, reason in released:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
 
