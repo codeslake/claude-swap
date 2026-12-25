@@ -2338,6 +2338,18 @@ class TestALoginTheNewerFileHides:
         assert self._kept(s) == [a]
         assert "rt-b-renewed" in self._item(block_real_keychain)
 
+    def test_the_active_refresh_keeps_the_hidden_login_before_a_restore(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        """The backup is a later, valid rotation of the file's login: it is
+        written back with no POST, over the login the item holds."""
+        a, b = self._a(), self._b(expires_at=1_000)
+        renewed = self._b("rt-b-renewed")
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": renewed})
+        self._refresh_active(s, b, AssertionError).assert_not_called()
+        assert "rt-b-renewed" in self._item(block_real_keychain)
+        assert self._kept(s) == [a]
+
     def test_the_active_refresh_is_deferred_when_the_hidden_login_cannot_be_kept(
         self, temp_home, sample_sequence_data, block_real_keychain,
     ):

@@ -1457,9 +1457,10 @@ class ClaudeAccountSwitcher:
         on_unkept: "Callable[[Exception], None] | None" = None,
     ) -> None:
         """Write Claude Code's live credential. ``kept`` is a login the caller
-        has stored already. The Keychain item's login is stashed first where
-        nothing holds it, and a stash that fails refuses the write, unless
-        ``on_unkept`` is given: it gets the cause and the write goes ahead.
+        answers for: it has stored it, or has decided itself whether to. The
+        Keychain item's login is stashed first where nothing holds it, and a
+        stash that fails refuses the write, unless ``on_unkept`` is given: it
+        gets the cause and the write goes ahead.
         """
         # The one live writer: a team/enterprise tier would seat every session.
         from claude_swap import pin as _pin
@@ -10435,10 +10436,11 @@ class ClaudeAccountSwitcher:
                     else:
                         # The write after the POST replaces the Keychain item
                         # too. As above, the login it holds is kept while no
-                        # grant is spent.
+                        # grant is spent. ``live`` is judged already: only a
+                        # login behind it is new here.
                         try:
                             item_login = self._keep_item_login(
-                                refresh_input, item=item
+                                refresh_input, kept=live, item=item
                             )
                         except Exception:
                             self._logger.warning(
@@ -10687,7 +10689,7 @@ class ClaudeAccountSwitcher:
                                             working, current
                                         )
                                     self._write_credentials(  # active store: CC reads this
-                                        live_write, kept=item_login,
+                                        live_write, kept=item_login or live,
                                         # With no backup copy the successor
                                         # must land, whatever the item holds.
                                         on_unkept=None if backup_ok else (
