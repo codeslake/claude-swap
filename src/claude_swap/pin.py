@@ -1163,35 +1163,6 @@ def _is_verdict(answer) -> bool:
             and isinstance(answer[0], bool) and isinstance(answer[1], str))
 
 
-def record_login_slot(switcher) -> None:
-    """Ahead of a first pin, record the live login's slot as active. Written
-    first because the package's restore of a failed pin reads this record.
-    A wiring that outlived its record leaves the config naming an old pin, so
-    nothing is recorded then. An error never stops the pin."""
-    from claude_swap.locking import FileLock
-    from claude_swap.models import get_timestamp
-    from claude_swap.paths import get_default_global_config_path
-
-    try:
-        # Another profile's config and login say nothing about the record.
-        if (
-            pinned_identity(switcher) is None
-            and switcher._get_claude_config_path()
-            == get_default_global_config_path()
-        ):
-            identity = switcher._get_current_account()
-            if identity and not switcher._config_names_the_pin(*identity):
-                with FileLock(switcher.lock_file):
-                    data = switcher._get_sequence_data()
-                    slot = switcher._active_slot(data, identity, cached=False)[0]
-                    if slot and data.get("activeAccountNumber") != int(slot):
-                        data["activeAccountNumber"] = int(slot)
-                        data["lastUpdated"] = get_timestamp()
-                        switcher._write_json(switcher.sequence_file, data)
-    except Exception as e:  # noqa: BLE001, the pin goes on without this
-        _logger.warning("The login was not recorded ahead of the pin: %s", e)
-
-
 def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin AND its wiring. ``(ok, message)``.
 

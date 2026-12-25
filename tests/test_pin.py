@@ -7627,9 +7627,6 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # resolver's answer rests on more than the record. No slot is
             # derived from what the file names.
             "switcher.py:_live_login_is_shown",
-            # Reads the name only while no pin stands, and `_active_slot`
-            # lets the login decide over it.
-            "pin.py:record_login_slot",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12379,129 +12376,54 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         assert "Operation cancelled" in out, out
 
 
-class TestThePinsNameOverALoginNothingIdentifies:
-    """A removal of the pinned account, and the slot a first pin records. Slot 1
-    is ``a``, slot 2 the account that gets pinned."""
-
-    PIN = ("pin@example.com", "org-pin")
-
-    @staticmethod
-    def _login(token: str) -> str:
-        return json.dumps({"claudeAiOauth": {
-            "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
-        }})
-
-    @staticmethod
-    def _identity(who: str) -> dict:
-        return {
-            "emailAddress": f"{who}@example.com", "accountUuid": f"uuid-{who}",
-            "organizationUuid": f"org-{who}",
-        }
-
-    def _machine(self, monkeypatch, *, recorded: int, named: str):
+class TestRemovingTheSignedInPinnedAccount:
+    def test_it_takes_the_pin_and_its_wiring_with_it(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
         from claude_swap.switcher import ClaudeAccountSwitcher
         from tests.test_tui_pin import use_package
 
+        email, org = "pin@example.com", "org-pin"
+        identity = {
+            "emailAddress": email, "accountUuid": "uuid-pin",
+            "organizationUuid": org,
+        }
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-pin", "refreshToken": "rt-pin",
+        }})
         use_package(monkeypatch, None)
         monkeypatch.setattr(
-            "claude_swap.oauth.fetch_oauth_profile", lambda token: None
+            "claude_swap.oauth.fetch_oauth_profile",
+            lambda token: {
+                "uuid": "uuid-pin", "email": email, "organizationUuid": org,
+            },
         )
         s = ClaudeAccountSwitcher()
         s._setup_directories()
         s._init_sequence_file()
         data = s._get_sequence_data()
-        for num, who in ((1, "a"), (2, "pin")):
-            row = self._identity(who)
-            data["accounts"][str(num)] = {
-                "email": row["emailAddress"], "uuid": row["accountUuid"],
-                "organizationUuid": row["organizationUuid"],
-            }
-            data["sequence"].append(num)
-            s._write_account_credentials(
-                str(num), row["emailAddress"], self._login(who))
-            s._write_account_config(
-                str(num), row["emailAddress"], json.dumps({"oauthAccount": row}))
-        data["activeAccountNumber"] = recorded
+        data["accounts"]["2"] = {
+            "email": email, "uuid": "uuid-pin", "organizationUuid": org,
+        }
+        data["sequence"].append(2)
+        data["activeAccountNumber"] = 2
         s._write_json(s.sequence_file, data)
-        self._name(s, named)
-        return s
-
-    def _name(self, s, who: str) -> None:
-        s._get_claude_config_path().write_text(
-            json.dumps({"oauthAccount": self._identity(who)}))
-
-    def _named(self, s) -> str:
-        return s._get_current_account()[0]
-
-    def _record_pin(self, s) -> None:
+        s._write_account_credentials("2", email, login)
+        s._write_account_config(
+            "2", email, json.dumps({"oauthAccount": identity}))
+        s._write_credentials(login)
         (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
-            "pinnedEmail": self.PIN[0], "pinnedOrganizationUuid": self.PIN[1],
+            "pinnedEmail": email, "pinnedOrganizationUuid": org,
         }}))
-
-    def test_removing_the_signed_in_pinned_account_takes_the_pin_with_it(
-        self, temp_home, monkeypatch
-    ):
-        from claude_swap import pin
-
-        s = self._machine(monkeypatch, recorded=2, named="pin")
-        self._wired_under_the_pin(s)
-        s._write_credentials(self._login("pin"))
-        monkeypatch.setattr(
-            "claude_swap.oauth.fetch_oauth_profile",
-            lambda token: {
-                "uuid": "uuid-pin", "email": self.PIN[0],
-                "organizationUuid": self.PIN[1],
-            },
-        )
+        s._get_claude_config_path().write_text(json.dumps({
+            "oauthAccount": identity,
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
+            pin._WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+        }))
 
         s.remove_account("2", assume_yes=True)
 
         assert "2" not in s._get_sequence_data()["accounts"]
         assert pin._raw_pin_record(s) is None
         assert not pin.wired_env_keys(s)
-
-    def _wired_under_the_pin(self, s) -> None:
-        from claude_swap import pin
-
-        self._record_pin(s)
-        s._get_claude_config_path().write_text(json.dumps({
-            "oauthAccount": self._identity("pin"),
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
-            pin._WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
-        }))
-
-    def test_over_leftover_wiring_no_slot_is_recorded(
-        self, temp_home, monkeypatch
-    ):
-        from claude_swap import pin
-
-        s = self._machine(monkeypatch, recorded=1, named="pin")
-        self._wired_under_the_pin(s)
-        (s.backup_dir / "settings.json").unlink()  # the wiring outlives it
-        s._write_credentials(self._login("signed-in-by-hand"))
-
-        pin.record_login_slot(s)
-
-        assert s._get_sequence_data()["activeAccountNumber"] == 1
-
-    def test_the_pin_command_records_the_slot_before_the_packages_pin(
-        self, temp_home, monkeypatch, capsys
-    ):
-        s = self._machine(monkeypatch, recorded=2, named="pin")  # left behind
-        s._write_credentials(self._login("a"))
-        package = _ParsingPin()
-        package.args.account = "2"
-        recorded = []
-
-        def failed_pin(_switcher, _args) -> int:
-            recorded.append(s._get_sequence_data()["activeAccountNumber"])
-            self._name(s, "a")  # the package's own restore
-            return 1
-
-        package.command = failed_pin
-        _give_pin(monkeypatch, package)
-
-        assert _pin_exit(capsys, ["2"])[0] == 1
-
-        assert recorded == [1]
-        assert self._named(s) == "a@example.com"

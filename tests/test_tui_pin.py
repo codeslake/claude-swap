@@ -983,25 +983,6 @@ class TestCswapDrawsWhatThePackageNames:
             assert any("frobbed" in n for n in notes), notes
             assert menu_title(app) == "menu", "the submenu was not left"
 
-    async def test_the_menus_op_records_the_slot_as_the_command_does(
-        self, tmp_path, monkeypatch
-    ):
-        from claude_swap import pin
-
-        order = []
-
-        monkeypatch.setattr(
-            pin, "record_login_slot", lambda _switcher: order.append("recorded"))
-        self._package(monkeypatch, lambda *_a: (
-            "frob it", lambda: (order.append("op"), (True, "frobbed"))[1]))
-        app = self._app(tmp_path)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await app.screen._dispatch("pin-menu")
-            await app.screen._dispatch("pin:frob-1")
-            await workers_done(pilot)
-        assert order == ["recorded", "op"]
-
     async def test_a_failing_op_opens_the_modal(self, tmp_path, monkeypatch):
         from claude_swap.tui.modals import OutputModal
 
