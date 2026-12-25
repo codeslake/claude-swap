@@ -3269,6 +3269,18 @@ class TestSuspectDrop:
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
         return row.get("suspectDrop")
 
+    def test_a_scoped_row_whose_name_is_no_string_is_stored_not_compared(
+        self, store, clock
+    ):
+        good = self._reading(clock, 0.0, 10.0, 10.0)
+        store.record({"1": FetchRecord(usage=good)}, IDENT)
+        bad = json.loads(json.dumps(good))
+        bad["scoped"][0]["name"] = ["Fable"]
+        for reading in (bad, good):  # over a good prior, then as the prior
+            clock.advance(80.0)
+            store.record({"1": FetchRecord(usage=reading)}, IDENT)
+            assert store.entries(IDENT)["1"].decision_value() == reading
+
     def test_a_far_lower_window_with_its_reset_ahead_is_held_once(
         self, store, clock, caplog
     ):
