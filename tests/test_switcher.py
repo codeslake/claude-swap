@@ -2648,36 +2648,51 @@ class TestALoginTheNewerFileHides:
             post.call_args.args[0]
         ) == oauth.credential_fingerprint(a2)
 
-    @pytest.mark.parametrize("fails", ["keychain", "write date"])
-    def test_the_gate_posts_nothing_when_the_item_reads_fail_part_way(
-        self, temp_home, sample_sequence_data, monkeypatch, fails,
+    @staticmethod
+    def _back_off(s) -> None:
+        """A Keychain failure just now: the cooldown is ahead."""
+        def locked():
+            raise KeychainError("locked")
+
+        with pytest.raises(KeychainError):
+            s._kc_call(locked)
+
+    def test_the_gate_reads_no_item_inside_the_keychain_cooldown(
+        self, temp_home, sample_sequence_data, monkeypatch,
     ):
-        """The reads before the gate's last one succeed."""
-        a1, a2 = self._a1_a2()
-        s = self._hidden(sample_sequence_data, a2, self._b(), backups={"2": a1})
-        name = "get_password" if fails == "keychain" else "item_modified_at"
-        real = getattr(macos_keychain, name)
-        calls = []
-
-        def twice(*args, **kwargs):
-            if args[0] != CLAUDE_CODE_KEYCHAIN_SERVICE:
-                return real(*args, **kwargs)  # a slot's backup
-            calls.append(args)
-            if len(calls) <= 2:
-                return real(*args, **kwargs)
-            if fails == "keychain":
-                raise KeychainError("locked")
-            return None
-
-        monkeypatch.setattr(macos_keychain, name, twice)
-        with patch(
-            "claude_swap.oauth.try_refresh_oauth_credentials",
-            return_value=oauth.RefreshOutcome(None, "http-500"),
-        ) as post:
+        a1, _ = self._a1_a2()
+        s = self._switcher(sample_sequence_data, self._b(), backups={"2": a1})
+        s._store._write_backup_enc("2", self._EMAILS["2"], a1)
+        self._back_off(s)
+        reads = MagicMock(side_effect=macos_keychain.get_password)
+        monkeypatch.setattr(macos_keychain, "get_password", reads)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
             s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        reads.assert_not_called()
         post.assert_not_called()
 
-    @pytest.mark.parametrize("why", ["one stamp twice", "another account's ids"])
+    def test_the_active_refresh_reads_no_item_inside_the_keychain_cooldown(
+        self, temp_home, sample_sequence_data, monkeypatch,
+    ):
+        """A later success (a backup write) clears the failure and not the
+        cooldown, so this refresh gets as far as the item."""
+        live = self._a(expires_at=1_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": live})
+        s._store._write_backup_enc("1", self._EMAILS["1"], live)
+        path = get_credentials_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(live)
+        self._back_off(s)
+        s._kc_call(lambda: None)
+        read = MagicMock(side_effect=s._read_item_login)
+        monkeypatch.setattr(s, "_read_item_login", read)
+        self._refresh_active(s, live, AssertionError).assert_not_called()
+        read.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "why",
+        ["one stamp twice", "another account's ids", "ids of a slot, none here"],
+    )
     def test_a_rotation_no_slot_can_be_named_for_is_stored_in_none(
         self, temp_home, sample_sequence_data, why,
     ):
@@ -2687,6 +2702,8 @@ class TestALoginTheNewerFileHides:
             backups["3"] = self._a("rt-other", expires_at=1_000)
         else:
             a2 = self._a("rt-a2", account_uuid="uuid-3")
+            if why == "ids of a slot, none here":
+                del sample_sequence_data["accounts"]["2"]["uuid"]
         s = self._hidden(
             sample_sequence_data, a2, self._b(), backups=backups,
             slots=("1", "2", "3"),
@@ -2762,7 +2779,9 @@ class TestALoginTheNewerFileHides:
                 assert result["switched"] is True
                 assert any("full" in w for w in result["warnings"])
             else:
-                with pytest.raises(OSError):
+                with pytest.raises(
+                    CredentialWriteError, match="Keychain holds in its slot.*full"
+                ):
                     s.switch_to("2", json_output=True)
                 assert self._item(block_real_keychain) == a2
 

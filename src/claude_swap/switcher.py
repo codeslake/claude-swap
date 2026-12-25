@@ -1494,14 +1494,14 @@ class ClaudeAccountSwitcher:
 
     def _store_item_rotation(self) -> tuple[str | None, str]:
         """Store the Keychain item's login in its slot's backup while a
-        ``.credentials.json`` of another sign-in stands beside it. The file is
-        served then, so nothing else records what Claude Code renews in the
-        item, and the backup keeps a spent refresh token. The caller holds
-        cswap's lock.
+        ``.credentials.json`` of another sign-in stands beside it. Where that
+        file is the one served, nothing else records what Claude Code renews
+        in the item, and the backup keeps a spent refresh token. The caller
+        holds cswap's lock.
 
         The slot is the one the login is the own later rotation of
-        (:meth:`_slot_the_stamps_name`), unless the login's ids rule it out.
-        With no such slot nothing is written.
+        (:meth:`_slot_the_stamps_name`), unless the login's ids rule it out or
+        name another. With no such slot nothing is written.
 
         Returns the item's login (:meth:`_read_item_login`), and that login
         again when the file holds another sign-in, else ``""``.
@@ -1526,7 +1526,10 @@ class ClaudeAccountSwitcher:
             ids = self._login_ids_without_pin_stamp(
                 self._store._without_stripped_ids(item)
             )
-            if not ids or self._login_ids_fit_slot(account, *ids) is not False:
+            if not ids or (
+                self._slot_for_login_ids(data, *ids) in (None, num)
+                and self._login_ids_fit_slot(account, *ids) is not False
+            ):
                 email = account.get("email", "")
                 self._write_account_credentials(num, email, item)
                 self._logger.info(
@@ -4414,7 +4417,11 @@ class ClaudeAccountSwitcher:
         try:
             with FileLock(self.lock_file):
                 # Before the backup is read: it may be behind the Keychain.
-                item, hidden = self._store_item_rotation()
+                # No `security` inside the cooldown after a Keychain failure:
+                # on a locked Keychain each spawn is a killed unlock dialog.
+                item, hidden = None, ""
+                if time.monotonic() >= self._keychain_disabled_until:
+                    item, hidden = self._store_item_rotation()
                 current, unreadable = self._read_account_credentials_ex(
                     account_num, email
                 )
@@ -9996,7 +10003,9 @@ class ClaudeAccountSwitcher:
                     return _defer(force_refresh)
                 # A backup this moves defers the pass at the locked re-read
                 # below, since `backup` above was read before it.
-                item, _ = self._store_item_rotation()
+                item = None  # not read inside the Keychain cooldown
+                if time.monotonic() >= self._keychain_disabled_until:
+                    item, _ = self._store_item_rotation()
                 if item is None:
                     return _defer(force_refresh)
                 live_oauth = oauth.extract_oauth_data(live) if live else None
@@ -17033,7 +17042,10 @@ class ClaudeAccountSwitcher:
                 self._store_item_rotation()
             except Exception as e:
                 if not force_activate:
-                    raise
+                    raise CredentialWriteError(
+                        "Could not store the login the Keychain holds in its "
+                        f"slot: {e}"
+                    ) from e
                 msg = (
                     "Could not store the login the Keychain holds in its slot "
                     f"({e}). Proceeding because --force explicitly rewrites "
