@@ -8812,8 +8812,8 @@ class AutoSwitchEngine:
         The active row is exempt from the store-level test but for the hourly
         cap (its plan otherwise counts, and a row with no plan casts no vote),
         matching every other call site that reads its usage unconditionally; a
-        sentinelled OR backed-off active (e.g. an hour-scale post-429 backoff, where
-        ``last_good`` stays decision-trusted so the tick reads healthy) can
+        sentinelled OR backed-off active (e.g. an hour-scale post-429
+        backoff, where ``last_good`` stays decision-trusted so the tick reads healthy) can
         still pin a sleep at a past deadline for as long as that state lasts,
         bounded only by the backoff's own expiry, not by anything in this
         function or in ``tick()``.
