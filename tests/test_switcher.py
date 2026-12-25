@@ -2094,7 +2094,7 @@ class TestActiveSlotFromLogin:
     def _live_token_of(s) -> str:
         return json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"]
 
-    @pytest.mark.parametrize("evidence", ["ids", "stored-copy"])
+    @pytest.mark.parametrize("evidence", ["ids", "stored-copy", "stamps"])
     def test_switch_to_the_labelled_slot_is_a_real_switch(
         self, temp_home, sample_sequence_data, evidence
     ):
@@ -2102,14 +2102,18 @@ class TestActiveSlotFromLogin:
         1's stored login is activated, and slot 1's backup is not touched on
         the way."""
         stored = {
-            "1": self._login("rt-1", expires_at=1_000),
-            "2": self._login("rt-2", expires_at=1_000),
+            "1": self._login("rt-1", expires_at=1_000, stamp=self._LINE_1),
+            "2": self._login("rt-2", expires_at=1_000, stamp=self._LINE_2),
         }
-        live = (
-            self._login("rt-2-renewed", "uuid-2", expires_at=2_000)
-            if evidence == "ids"
-            else self._login("rt-2", expires_at=2_000, access="at-newer")
-        )
+        live = {
+            "ids": self._login("rt-2-renewed", "uuid-2", expires_at=2_000),
+            "stored-copy": self._login(
+                "rt-2", expires_at=2_000, access="at-newer"
+            ),
+            "stamps": self._login(
+                "rt-2-renewed", expires_at=2_000, stamp=self._LINE_2 + 300
+            ),
+        }[evidence]
         s = self._switcher(sample_sequence_data, live, backups=stored)
         result = s.switch_to("1", json_output=True)
         assert result["switched"] is True
@@ -2117,11 +2121,36 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == stored["1"]
         # Slot 2's backup moves on to the newer login only when it holds an
         # older one; a backup of the same lineage is left as it is.
-        assert self._backup(s, "2") == (live if evidence == "ids" else stored["2"])
+        assert self._backup(s, "2") == (
+            stored["2"] if evidence == "stored-copy" else live
+        )
         assert oauth.credential_fingerprint(
             s._read_credentials()
         ) == oauth.credential_fingerprint(stored["1"])
         assert s.current_account_number() == "1"
+
+    @pytest.mark.parametrize("why", ["another-unreadable", "ruled-out"])
+    def test_the_stamps_name_no_slot_they_cannot_vouch_for(
+        self, temp_home, sample_sequence_data, why
+    ):
+        """Slot 2's stamp and a later expiry, under a config naming slot 1.
+        Slot 3's backup may carry the stamp too, or a lookup in this process
+        found the login not to be slot 2's."""
+        live = self._login("rt-x", stamp=self._LINE_2 + 300)
+        stored = self._login("rt-2", expires_at=500, stamp=self._LINE_2)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1), "2": stored,
+        }, slots=("1", "2", "3"))
+        unreadable = contextlib.nullcontext()
+        if why == "another-unreadable":
+            unreadable = self._unreadable(s, "3")
+        else:
+            s._probe_verdicts[s._lineage_key(
+                "2", self._EMAILS["2"], oauth.credential_fingerprint(live)
+            )] = False
+
+        with unreadable:
+            assert s.current_account_number() == "1"
 
     @pytest.mark.parametrize("evidence", ["ids", "stored-copy"])
     def test_switch_to_the_logins_own_slot_is_already_there(
@@ -37745,7 +37774,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         }
         live_state = {"creds": slot2_live}
 
-        def read_creds(num, email):
+        def read_creds(num, email, **_kw):
             return creds_store.get((str(num), email), "")
 
         def read_creds_ex(num, email):

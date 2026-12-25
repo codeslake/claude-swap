@@ -6330,7 +6330,7 @@ class ClaudeAccountSwitcher:
         before it, as ``_active_slot`` does: this slot's holding the login makes
         it this slot's, and one other slot's alone makes it that one's. A login
         without ids that no backup holds is that of the slot it is the own
-        rotation of (``_slot_of_rotated_login``). With ``strict`` a config that
+        rotation of (``_slot_the_stamps_name``). With ``strict`` a config that
         has to decide and cannot be read raises ``ConfigError``.
         """
         ids = self._login_ids_without_pin_stamp(self._store._without_stripped_ids(live))
@@ -6343,7 +6343,8 @@ class ClaudeAccountSwitcher:
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
         if ask_backups:
-            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            data = self._get_sequence_data() or {}
+            accounts = data.get("accounts", {})
             holders = [
                 num for num, account in accounts.items()
                 if not (ids and self._login_ids_fit_slot(account, *ids) is False)
@@ -6352,7 +6353,7 @@ class ClaudeAccountSwitcher:
             if str(account_num) in holders or len(holders) == 1:
                 return str(account_num) in holders
             if not ids and not holders:
-                owner = self._slot_of_rotated_login(accounts, live, cached=False)
+                owner = self._slot_the_stamps_name(data, live)
                 if owner is not None:
                     return owner == str(account_num)
         return self._live_identity_matches(email, org_uuid, strict=strict)
@@ -7107,7 +7108,10 @@ class ClaudeAccountSwitcher:
            not counted as ids;
         2. the stored backup that holds the login's lineage: the labelled
            slot's if it does, else another slot's if exactly one does;
-        3. the label.
+        3. for a login without ids that no backup holds, as a renewal by
+           Claude Code leaves it, another slot the stamps name
+           (:meth:`_slot_the_stamps_name`);
+        4. the label.
 
         A slot the ids rule out is never the answer, whatever its backup or
         the label says. The answer is None when that leaves no slot: the
@@ -7165,7 +7169,11 @@ class ClaudeAccountSwitcher:
         if len(holders) == 1:
             return holders[0], active
         if not ids and not holders:
-            owner = self._slot_of_rotated_login(accounts, live, cached)
+            # The labelled slot is the answer below either way, and asking
+            # about it reads every other backup afresh on each display pass.
+            owner = self._slot_the_stamps_name(
+                data, live, skip=label_slot, cached=cached
+            )
             if owner is not None:
                 return owner, active
         return (None if label_slot in ruled_out else label_slot), active
@@ -7194,38 +7202,37 @@ class ClaudeAccountSwitcher:
             self._find_account_slot(data, answer[0], answer[1]) == num
         )
 
-    def _slot_of_rotated_login(
-        self, accounts: dict, live: str, cached: bool
+    def _slot_the_stamps_name(
+        self, data: dict, live: str, *, skip: str | None = None,
+        cached: bool = False,
     ) -> str | None:
-        """The one slot whose backup ``live`` is the own rotation of, else None.
+        """The slot other than ``skip`` whose backup ``live`` is the own
+        rotation of (``_live_is_own_newer_generation``), and which no lookup
+        in this process ruled out (``_confirmed_foreign``), else None.
 
         A renewal Claude Code makes carries no ids and a refresh token no
-        backup holds, but keeps its login's ``refreshTokenExpiresAt``
-        (`_refresh_expiry`) and extends the access token. So the one slot whose
-        backup has that stamp (within ``newer_login``'s jitter) and an earlier
-        access-token expiry is the login's, whatever the config names: under a
-        pin it names the pinned account for every slot. Two backups with the
-        stamp, or none, leave it to the label.
+        backup holds, but keeps its login's ``refreshTokenExpiresAt`` and
+        extends the access token. That names the slot whatever the config
+        does: under a pin it names the pinned account for every slot.
         """
-        live_at = _refresh_expiry(live)
-        live_exp = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
-        if live_at is None or not isinstance(live_exp, (int, float)):
-            return None
-        owners = []
-        for num, account in accounts.items():
-            backup = self._read_account_credentials(
-                num, account.get("email", ""), cached=cached
-            )
-            at = _refresh_expiry(backup)
-            if at is not None and not (
-                newer_login(at, live_at) or newer_login(live_at, at)
+        live_oauth = oauth.extract_oauth_data(live)
+        if not live_oauth or not live_oauth.get("refreshTokenExpiresAt"):
+            return None  # no login stamp: no backup is read
+        fingerprint = oauth.credential_fingerprint(live) or ""
+        for num, account in data.get("accounts", {}).items():
+            email = account.get("email", "")
+            if (
+                num != skip
+                and self._live_is_own_newer_generation(
+                    num,
+                    live_oauth,
+                    self._read_account_credentials(num, email, cached=cached),
+                    data,
+                )
+                and not self._confirmed_foreign(num, email, fingerprint)
             ):
-                owners.append((num, backup))
-        if len(owners) != 1:
-            return None
-        num, backup = owners[0]
-        exp = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
-        return num if isinstance(exp, (int, float)) and live_exp > exp else None
+                return num
+        return None
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
@@ -15155,13 +15162,15 @@ class ClaudeAccountSwitcher:
           routine refresh-token rotations). Also a rotated API key
           live in an API-key slot, which has no OAuth lineage to resolve,
           when no other slot stores it and the slot is not ``disputed``.
-        - ``"foreign"``        — uuid-positively *another* managed slot's
-          (``foreign_slot``), which holds a different lineage: resolved by
-          the profile endpoint, or named by the login's own account ids when
-          the endpoint gave no answer. Backing it up here would destroy this
-          slot's only refresh token (issue #117's poisoning). Preserved in a
-          safety copy, never written into any slot: identity proves
-          ownership, not generation freshness.
+        - ``"foreign"``        — *another* managed slot's (``foreign_slot``),
+          which holds a different lineage: resolved by the profile endpoint,
+          or, when the endpoint gave no answer, named by the login's own
+          account ids or, for a login without ids, by the stamps. Backing it
+          up here would destroy this slot's only refresh token (issue #117's
+          poisoning). Preserved in a safety copy, never written into this
+          slot. Identity proves ownership, not generation freshness, so
+          :meth:`_rescue_foreign_successor` decides whether the owner's
+          backup takes it.
         - ``"foreign-synced"`` — another slot's stored backup already holds
           this exact lineage (for a bare API key, these exact bytes): either
           the identity resolved to that slot, or it could not be resolved
@@ -15214,9 +15223,9 @@ class ClaudeAccountSwitcher:
           drift. Preserved in a safety stash and written into no slot, since
           the live bytes can be another slot's refresh token. Returned only
           when no other slot's stored backup holds the lineage either, and
-          the login carries no account ids that say otherwise. Also an API
-          key no slot stores while the slot is ``disputed``, whatever the
-          slot's kind: nothing says which account it is new to.
+          neither the login's account ids nor the stamps say otherwise. Also
+          an API key no slot stores while the slot is ``disputed``, whatever
+          the slot's kind: nothing says which account it is new to.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -15380,7 +15389,8 @@ class ClaudeAccountSwitcher:
         data: dict,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
-        generation. It reads bytes only, for when the lookup gave no answer.
+        generation. It reads bytes only, for when no identity lookup answered
+        or none was made.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
@@ -15459,7 +15469,9 @@ class ClaudeAccountSwitcher:
         this slot records no uuid, gets :meth:`_verdict_without_identity`.
         Only a login that no other slot stores, and that the ids do not rule
         this slot out for, can be ``"own-rotated"`` on
-        :meth:`_live_is_own_newer_generation`.
+        :meth:`_live_is_own_newer_generation`. One without ids that fails
+        that test here and passes it for another slot is that slot's
+        ``"foreign"`` (:meth:`_slot_the_stamps_name`).
         """
         ids = self._login_ids_without_pin_stamp(self._store._without_stripped_ids(original_creds))
         owner = self._slot_for_login_ids(data, *ids) if ids else None
@@ -15485,6 +15497,12 @@ class ClaudeAccountSwitcher:
             current_account, live_oauth, backup, data
         ):
             return ("own-rotated", None)
+        if not ids:
+            named = self._slot_the_stamps_name(
+                data, original_creds, skip=current_account
+            )
+            if named is not None:
+                return ("foreign", named)
         return (kind, slot)
 
     def _verdict_without_identity(
@@ -16145,9 +16163,10 @@ class ClaudeAccountSwitcher:
         """Advance the owning slot's backup when the displaced live credential
         is its newer generation. Returns whether the backup was written.
 
-        The ``"foreign"`` verdict is uuid-positive ownership by
-        ``foreign_slot``, and that slot's stored lineage differs (otherwise it
-        would be ``"foreign-synced"``). Ownership alone never licenses a
+        The ``"foreign"`` verdict says the login is ``foreign_slot``'s, by its
+        account ids or, without ids, by the stamps, and that slot's stored
+        lineage differs (otherwise it would be ``"foreign-synced"``).
+        Ownership alone never licenses a
         write — the live bytes could be an older generation, or another
         machine's (#117). The generation ordering used elsewhere
         (``expiresAt`` moves forward on every refresh and every login)
