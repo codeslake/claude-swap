@@ -17170,7 +17170,9 @@ class ClaudeAccountSwitcher:
                         warnings_out.append(msg)
                 elif kind in ("own-rotated", "unresolved") and (
                     self._backup_is_ahead(
-                        current_account, current_email, original_creds
+                        current_account, current_email, original_creds,
+                        # Only an "own-rotated" login is written into the slot.
+                        unreadable_stops=kind == "own-rotated",
                     )
                 ):
                     # Neither the lookup nor the ids say which copy is newer: a
@@ -17403,7 +17405,8 @@ class ClaudeAccountSwitcher:
         return result
 
     def _backup_is_ahead(
-        self, account_num: str, email: str, live: str
+        self, account_num: str, email: str, live: str, *,
+        unreadable_stops: bool = False,
     ) -> bool:
         """Whether the slot's backup is a later copy of its account's login
         than ``live``: a token pair of a later sign-in
@@ -17417,12 +17420,13 @@ class ClaudeAccountSwitcher:
         ``_LINEAGE_STAMP_JITTER_MS``) is read without the pinned account's
         ids: there they are the pin's stamp, not an owner.
 
-        Raises :class:`CredentialReadError` when the stored login cannot be
-        read, since it may be the later copy."""
+        A stored login that cannot be read is not ahead. With
+        ``unreadable_stops``, for a caller that would otherwise write over it,
+        it raises :class:`CredentialReadError`: it may be the later copy."""
         if not oauth.extract_oauth_data(live):
             return False  # an API key has no date to order
         backup, unreadable = self._read_account_credentials_ex(account_num, email)
-        if unreadable:
+        if unreadable and unreadable_stops:
             raise CredentialReadError(
                 f"Account-{account_num} ({email}): the stored login could not "
                 "be read, so nothing was changed. Restore read access (unlock "

@@ -1899,6 +1899,21 @@ class TestActiveSlotFromLogin:
         assert s._get_sequence_data()["activeAccountNumber"] == 1
         assert self._stash_rows(s) == []
 
+    def test_an_unverified_login_leaves_past_a_stored_one_it_cannot_read(
+        self, temp_home, sample_sequence_data
+    ):
+        """That login is written into no slot, so the unreadable one is in no
+        danger and the switch goes on."""
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, ids=False
+        )
+        with self._lookup(False), self._unreadable(s, "1"):
+            s.switch_to("2", json_output=True)
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._stash_rows(s) == [("unresolved", "1", live)]
+        assert self._backup(s, "1") == successor
+
     def test_an_api_key_is_stored_over_one_that_cannot_be_read(
         self, temp_home, sample_sequence_data
     ):
