@@ -1361,6 +1361,19 @@ class SessionManager:
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
+        # A process ended after a refresh and before the profile was marked
+        # leaves it holding a spent token that still passes the reuse check.
+        if not is_session_stale(session_dir) and self._profile_login_spent(
+            session_dir
+        ):
+            with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+                # Read again: a peer may have seeded it since. Never marked
+                # under a running claude, which may yet renew its own login.
+                if profile_is_quiescent(session_dir) and self._profile_login_spent(
+                    session_dir
+                ):
+                    mark_session_stale(session_dir)
+
         # Deferred invalidation: backup credentials changed while this profile
         # was live, so its credentials are presumed stale even if they still
         # pass the local reuse check. Honored only when no session is live —
@@ -1682,6 +1695,30 @@ class SessionManager:
         # Lock released here, before any exec.
 
         return session_dir, account_num, email
+
+    def _profile_login_spent(self, session_dir: Path) -> bool:
+        """Whether a set-aside login names the profile's refresh token as the
+        one it replaced. False when the list or the profile's login cannot be
+        read."""
+        from claude_swap import oauth as _oauth
+
+        manifest, _ = self.switcher._store._read_stash_manifest_ex()
+        consumed = [
+            row["consumedFp"]
+            for row in manifest.values()
+            if isinstance(row, dict) and row.get("consumedFp")
+        ]
+        if not consumed:
+            return False
+        try:
+            # Strict: the seed file may be older than a Keychain item that
+            # cannot be read.
+            login = read_config_dir_credentials(
+                str(session_dir), strict_keychain=True
+            )
+        except CredentialReadError:
+            return False
+        return _oauth.credential_fingerprint(login or "") in consumed
 
     def _profile_matches_backup(
         self, session_dir: Path, account_num: str, email: str

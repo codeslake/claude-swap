@@ -1268,6 +1268,33 @@ class TestBootstrap:
 
         assert block_real_keychain.get_password(service, account) == ROTATED_CREDS
 
+    def test_a_profile_holding_a_spent_token_is_not_reused(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+    ):
+        """A process ended between the refresh and the save: the successor is
+        only in the set-aside list, and the profile still passes the probe."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(CREDS)
+        (session_dir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": ACCOUNT_EMAIL, "organizationUuid": ORG_UUID,
+        }}))
+        seeded_switcher._store._write_unclaimed_credential(ROTATED_CREDS, {
+            "reason": "consume-gate-post-window",
+            "configSlot": ACCOUNT_NUM,
+            "consumedFp": oauth.credential_fingerprint(CREDS),
+            "fingerprint": oauth.credential_fingerprint(ROTATED_CREDS),
+        })
+
+        manager.setup_session("2", share=False)
+
+        assert oauth.credential_fingerprint(
+            (session_dir / ".credentials.json").read_text()
+        ) == oauth.credential_fingerprint(ROTATED_CREDS)
+        assert token_endpoint.posted == []
+
     def test_a_set_aside_login_that_cannot_be_written_back_stops_the_launch(
         self, manager, seeded_switcher, auth_status_tracks_seed,
         token_endpoint, monkeypatch,
