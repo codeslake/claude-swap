@@ -2660,16 +2660,23 @@ class TestALoginTheNewerFileHides:
     def test_the_gate_reads_no_item_inside_the_keychain_cooldown(
         self, temp_home, sample_sequence_data, monkeypatch,
     ):
+        """A later success clears the failure and not the cooldown, so only the
+        unread item is left to defer this refresh."""
         a1, _ = self._a1_a2()
         s = self._switcher(sample_sequence_data, self._b(), backups={"2": a1})
         s._store._write_backup_enc("2", self._EMAILS["2"], a1)
         self._back_off(s)
+        s._kc_call(lambda: None)
         reads = MagicMock(side_effect=macos_keychain.get_password)
         monkeypatch.setattr(macos_keychain, "get_password", reads)
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
-            s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            outcome = s.consume_backup_grant("2", self._EMAILS["2"], a1)
         reads.assert_not_called()
         post.assert_not_called()
+        assert outcome.error == "live-store-unreadable"
 
     def test_the_active_refresh_reads_no_item_inside_the_keychain_cooldown(
         self, temp_home, sample_sequence_data, monkeypatch,
