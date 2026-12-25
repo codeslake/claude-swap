@@ -7652,6 +7652,15 @@ class ClaudeAccountSwitcher:
             data = self._migrate_org_fields(save=save)
         return data
 
+    def _backfill_org_fields(self) -> None:
+        """:meth:`_migrate_org_fields` under the account lock, for a caller
+        that holds none: it writes the whole list, so a swap landing between
+        its read and its write would be undone."""
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        if any("organizationUuid" not in row for row in accounts.values()):
+            with FileLock(self.lock_file):
+                self._migrate_org_fields()
+
     def _migrate_org_fields(self, *, save: bool = True) -> dict | None:
         """Backfill organizationUuid/Name for accounts added before org support.
 
@@ -7817,7 +7826,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._backfill_org_fields()
 
         if alias is not None:
             try:
@@ -8253,7 +8262,7 @@ class ClaudeAccountSwitcher:
 
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._backfill_org_fields()
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
@@ -8790,7 +8799,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._backfill_org_fields()
 
         if alias is not None:
             try:

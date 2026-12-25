@@ -11862,6 +11862,48 @@ class TestAccountListUnderTheLock:
         assert {num: row[0] for num, row in _rows(switcher).items()} == rows
         assert _tokens(switcher)["4"] == "at-c"
 
+    @pytest.mark.parametrize("command", [
+        lambda s: s.add_account(),
+        lambda s: s.add_account_from_token("sk-ant-oat01-x", email="d@x.com"),
+    ], ids=["add", "add-token"])
+    def test_add_fills_missing_organization_fields_under_the_lock(
+        self, temp_home, command
+    ):
+        """The whole list is written, so a swap landing in between is lost."""
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+        data = switcher._get_sequence_data()
+        del data["accounts"]["2"]["organizationUuid"]
+        switcher._write_json(switcher.sequence_file, data)
+        read, free = switcher._read_account_config, []
+
+        def reading(num, email):
+            if num == "2" and not free:
+                free.append(_lock_is_free(switcher))
+            return read(num, email)
+
+        with patch.object(switcher, "_read_account_config", reading):
+            command(switcher)
+
+        assert free == [False]
+
+    def test_add_slot_refuses_when_its_own_slot_was_emptied_meanwhile(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "a2", "a@x.com")
+
+        def remove_during_lookup(_token):
+            ClaudeAccountSwitcher().remove_account("1", assume_yes=True)
+            return _owner("a@x.com")
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", remove_during_lookup), \
+             pytest.raises(ClaudeSwitchError, match="Slot 1 now holds no account"):
+            switcher.add_account(slot=5, assume_yes=True)
+
+        assert sorted(_rows(switcher)) == ["2"]
+        assert not switcher._read_account_credentials("5", "a@x.com")
+
     def test_add_slot_refuses_when_the_account_got_a_slot_meanwhile(
         self, temp_home
     ):
