@@ -2730,6 +2730,26 @@ class TestAdaptiveScheduler:
             ),
         )
 
+    @pytest.mark.parametrize(
+        "held, lands", [(None, 1), ("1", 3)], ids=["free", "held"]
+    )
+    def test_an_old_reading_is_taken_before_an_api_key(
+        self, temp_home, monkeypatch, held, lands
+    ):
+        def third_is_an_api_key(h):
+            data = h.switcher._get_sequence_data()
+            data["accounts"]["3"]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            if held:
+                self._held_by_a_session(monkeypatch, h, held)
+
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(0),
+            before_refusal=third_is_an_api_key, include_api_key_accounts=True,
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, lands, "at-limit")]
+
     @pytest.mark.parametrize("held", [None, "1"], ids=["free", "held"])
     @pytest.mark.parametrize(
         "strategy, seven", [("best", 98.0), ("dynamic", 97.5)],

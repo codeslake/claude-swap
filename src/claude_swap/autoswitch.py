@@ -6032,7 +6032,9 @@ class AutoSwitchEngine:
             )
         )
         if (
-            not ordered
+            # Also behind peers ranked on an old reading, for when none of
+            # them can be taken.
+            (not ordered or unread_ages)
             and api_key_candidates
             and trigger not in (*CONSUME_FIRST_STRATEGIES, "priority")
             and not priority_active_ready
@@ -6060,7 +6062,7 @@ class AutoSwitchEngine:
                 n for n in api_key_candidates
                 if decided_now >= (overload_backoff.get(n) or 0)
             ]
-            ordered = unbarred_api_key
+            ordered = [*ordered, *unbarred_api_key]
             if not ordered and _overload_bar_releases(trigger):
                 ordered = api_key_candidates
 
