@@ -6349,13 +6349,16 @@ class ClaudeAccountSwitcher:
         return self._live_identity_matches(email, org_uuid, strict=strict)
 
     def _is_default_login_from_another_profile(
-        self, email: str, org_uuid: str
+        self, account_num: str, email: str, org_uuid: str
     ) -> bool:
         """Whether this slot is the default profile's login while this process
         reads another profile (``CLAUDE_CONFIG_DIR``, a session shell).
 
         Read from the default profile's config on purpose: the identity this
-        process resolves as current is the other profile's.
+        process resolves as current is the other profile's. Under a pin that
+        config names the pinned account whoever is signed in, so the default
+        store's login answers: the slot's backup lineage, else its sign-in
+        stamp. A login that cannot be read or compared counts as the slot's.
         """
         default_config = get_default_global_config_path()
         if self._get_claude_config_path() == default_config:
@@ -6363,10 +6366,33 @@ class ClaudeAccountSwitcher:
         if not default_config.exists():
             return False
         account = (self._read_json(default_config) or {}).get("oauthAccount") or {}
-        return (
+        named = (
             account.get("emailAddress", ""),
             account.get("organizationUuid", "") or "",
-        ) == (email, org_uuid or "")
+        )
+        if not self._config_names_the_pin(*named):
+            return named == (email, org_uuid or "")
+        from claude_swap.session import read_config_dir_credentials
+
+        try:
+            held = read_config_dir_credentials(
+                str(get_default_claude_config_home()),
+                strict_keychain=True,
+                keychain_service=CLAUDE_CODE_KEYCHAIN_SERVICE,
+            )
+        except CredentialReadError:
+            return True
+        if not (oauth.extract_oauth_data(held or "") or {}).get("refreshToken"):
+            return False
+        backup = self._read_account_credentials(account_num, email)
+        signed_in, own = _refresh_expiry(held), _refresh_expiry(backup)
+        return (
+            oauth.credential_fingerprint(held)
+            == oauth.credential_fingerprint(backup)
+            or signed_in is None
+            or own is None
+            or _same_sign_in(signed_in, own)
+        )
 
     def _resolved_matches_slot_identity(
         self, account_num: str, resolved: dict
@@ -9822,6 +9848,14 @@ class ClaudeAccountSwitcher:
                     or not self._live_login_is_slots(
                         live, account_num, email, org_uuid
                     )
+                    # Under a pin the recorded name can be stale, and what
+                    # follows renews or replaces the login.
+                    or (
+                        (live_oauth or {}).get("refreshToken")
+                        and not self._live_login_is_shown(
+                            self._get_sequence_data() or {}, account_num, live
+                        )
+                    )
                 ):
                     return _defer(force_refresh)
                 if (
@@ -11603,7 +11637,9 @@ class ClaudeAccountSwitcher:
         if (
             not renews
             or has_live_session
-            or self._is_default_login_from_another_profile(email, org_uuid)
+            or self._is_default_login_from_another_profile(
+                str(num), email, org_uuid
+            )
         ):
             # No profile credential to read (wiped under the session, or
             # unreadable): the backup copy serves read-only, and once the

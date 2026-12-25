@@ -3887,6 +3887,46 @@ class TestFetchAccountUsageFromAnotherProfile:
         }
 
 
+    @pytest.mark.parametrize("default_login_of, refreshed", [
+        ("the slot's own sign-in, renewed", False),
+        ("another sign-in", True),
+    ])
+    def test_under_a_pin_the_default_login_itself_says_whose_it_is(
+        self, temp_home: Path, mock_claude_config: Path, monkeypatch,
+        default_login_of, refreshed,
+    ):
+        """The default config names the pinned account whoever is signed in."""
+        monkeypatch.setattr(
+            "claude_swap.pin.pinned_identity",
+            lambda sw: ("test@example.com", ""),
+        )
+        switcher = self._switcher_in_session_shell(monkeypatch)
+
+        def login(token: str, signed_in_at: int) -> str:
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": 1000, "refreshTokenExpiresAt": signed_in_at,
+            }})
+
+        backup = login("stored", 5_000_000_000_000)
+        switcher._write_account_credentials("3", "c@example.com", backup)
+        stamp = 5_000_000_000_000 if not refreshed else 6_000_000_000_000
+        (temp_home / ".claude").mkdir(exist_ok=True)
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            login("default", stamp)
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)) as fetch:
+            switcher._fetch_account_usage(
+                (3, "c@example.com", "", "", False, backup, "")
+            )
+
+        refresh.assert_not_called()
+        assert fetch.called is refreshed
+
+
 class TestAdoptSessionCredential:
     """An exited session's profile holds the slot's newest generation; the
     backup only learns about it through adoption."""
@@ -24095,6 +24135,47 @@ class TestActiveRefreshProvenance:
 
         # Only the backup's grant may be consumed — never the live bytes'.
         assert consumed == [backup]
+
+    @pytest.mark.parametrize("live_signed_in_at, renewed", [
+        (5_000_000_000_000, True),
+        (6_000_000_000_000, False),
+    ])
+    def test_under_a_pin_only_a_login_proven_the_slots_is_renewed(
+        self, temp_home, sample_sequence_data, monkeypatch,
+        live_signed_in_at, renewed,
+    ):
+        """The config names the pinned account whoever is signed in, and the
+        recorded slot behind that name can be stale."""
+        monkeypatch.setattr(
+            "claude_swap.pin.pinned_identity",
+            lambda sw: ("pin@example.com", "org-pin"),
+        )
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "pin@example.com", "organizationUuid": "org-pin",
+        }}))
+        switcher = self._switcher(sample_sequence_data)
+
+        def login(token: str, signed_in_at: int) -> str:
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": 1000, "refreshTokenExpiresAt": signed_in_at,
+            }})
+
+        backup = login("stored", 5_000_000_000_000)
+        switcher._write_account_credentials("1", "test@example.com", backup)
+        live = login("live", live_signed_in_at)
+        switcher._write_credentials(live)
+
+        with patch.object(switcher, "_live_session_pids", return_value=[]), \
+             patch("claude_swap.oauth.fetch_oauth_profile", return_value=None), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "network")) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert refresh.called is renewed
+        assert switcher._read_credentials() == live
 
     def test_same_lineage_live_credential_still_refreshes(
         self, temp_home, mock_claude_config, sample_sequence_data,
