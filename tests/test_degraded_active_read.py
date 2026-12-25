@@ -364,10 +364,8 @@ class TestADegradedReadNeverCONFIRMSaSlotHEALED:
         it: every sibling passes a non-empty `stored`, so the closing branch
         cannot fire for them wherever it sits.
 
-        No caller reaches this row today: `_slot_token_dead` screens the
-        degraded read itself and leaves the flag defaulted, and the collector
-        sentinels an empty-creds active slot before the scan. The invariant is
-        held here for the caller that stops doing one of those.
+        `_slot_token_dead` passes `degraded` on, so a degraded read with an
+        empty value and no backup reaches this row.
         """
         v = self._verdict("", False, stored="")
         assert v is None, (

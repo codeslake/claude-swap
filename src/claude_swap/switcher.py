@@ -12982,12 +12982,11 @@ class ClaudeAccountSwitcher:
             # makes `cswap import`'s auto-heal demand --force on the one slot
             # that holds nothing worth refusing over.
             #
-            # Only `_slot_token_dead` reaches this: it screens an unreadable
-            # backup and a failed live read itself, and a degraded one has
-            # returned above. The collector's `stored` would flatten
-            # a FAILED read to "" (`active.value or ""`), but it never arrives
-            # -- `_static_usage_sentinel` sentinels every empty-creds active
-            # slot, and a sentinelled slot is dropped before `accepted`.
+            # Two callers reach this: `_slot_token_dead`, and the collector's
+            # second read of the live store after its fetch, when that read is
+            # clean and the login is gone. A failed live read either returns
+            # in `_slot_token_dead` or arrives as degraded, which has
+            # returned above.
             return entry.token_dead()
         return False
 
