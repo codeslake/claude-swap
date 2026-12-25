@@ -3617,6 +3617,9 @@ class AutoSwitchEngine:
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
         self._health_account: str | None = None
+        # Fingerprint of the login the last freshen judged, for the record of
+        # a refusal.
+        self._refused_fp: str | None = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -3746,17 +3749,14 @@ class AutoSwitchEngine:
 
     # -- quarantine -----------------------------------------------------------
 
-    def _quarantine(self, number: str, email: str, reason: str) -> None:
-        # THE READER THAT SEPARATES FAILED FROM ABSENT, here as well as at
-        # the release. A failed read fingerprints as None, which is exactly
-        # what a genuinely ABSENT backup records -- and the release then
-        # reads any later readable credential as "the user replaced it".
-        # Guarding only the release leaves that hole open from this end.
-        creds, unreadable = self.switcher._read_account_credentials_ex(
-            number, email
-        )
-        fingerprint = None if unreadable else (
-            _refresh_fingerprint(creds) if creds else None
+    def _quarantine(
+        self, number: str, email: str, reason: str, fingerprint: str | None = None
+    ) -> None:
+        # ``fingerprint`` is of the login that was refused, noted before the
+        # refusal, as the slot may be unreadable by now. Without it the slot is
+        # read here, and a failed read records none.
+        fingerprint = fingerprint or _refresh_fingerprint(
+            self.switcher.read_account_credentials(number, email)
         )
 
         def add(state: dict) -> None:
@@ -3777,9 +3777,6 @@ class AutoSwitchEngine:
                 "reason": reason,
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
-                # None means ABSENT; this says the generation was never
-                # learned, so nothing may release on a compare against it.
-                "fingerprintUnknown": unreadable,
             }
 
         self._mutate_state(add)
@@ -3796,7 +3793,7 @@ class AutoSwitchEngine:
         if not isinstance(quarantine, dict) or not quarantine:
             return state
         to_release: list[tuple[str, str, str]] = []
-        to_bind: list[tuple[str, str | None]] = []
+        to_bind: list[tuple[str, str]] = []
         to_rekey: list[tuple[str, str]] = []
         roster = (
             self.switcher._get_sequence_data_migrated() or {}
@@ -3840,8 +3837,8 @@ class AutoSwitchEngine:
                 # A LEGACY RECORD NEVER CARRIES. It names an address, not
                 # an account, so on the personal/org pair it cannot say
                 # which slot now holds the barred one -- and carrying on
-                # the address alone puts the bar on the sibling, where the
-                # blind bind writes THAT account's generation and no later
+                # the address alone puts the bar on the sibling, where a
+                # record with no login binds THAT account's and no later
                 # compare can lift it. Releasing is what this did before
                 # the carry existed; a guess is not.
                 elsewhere = [] if recorded[1] is None else [
@@ -3875,25 +3872,13 @@ class AutoSwitchEngine:
             if unreadable:
                 continue
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            # A RECORD WRITTEN BLIND never saw the login it bars, so a changed
-            # fingerprint cannot show a replacement until one is bound, and
-            # the one bound may already be the replacement: a tick can read it
-            # before the roster says it is new. A later `added` stamp lifts
-            # such a bar, bound or not.
-            blind = entry.get("fingerprintUnknown")
-            if (blind or entry.get("recordedBlind")) and (
-                self.switcher._fingerprint_unknown_recovered(
-                    number, entry.get("at", "")
-                )
-            ):
-                to_release.append((number, email_now, "credentials-replaced"))
-                continue
-            if blind:
-                # A difference here is not evidence of a replacement, and
-                # releasing on one would let a slot barred for an identity
-                # conflict back in. Bind it now that the read works and let the
-                # ordinary compare decide from the next tick.
-                to_bind.append((number, fingerprint))
+            if entry.get("refreshTokenFingerprint") is None:
+                # The refused login was never read (a failed read, or a record
+                # an earlier version wrote while the slot was unreadable). A
+                # difference from nothing is no replacement: bind the stored
+                # login, and the next one stored lifts the bar.
+                if fingerprint:
+                    to_bind.append((number, fingerprint))
                 continue
             if fingerprint != entry.get("refreshTokenFingerprint"):
                 to_release.append((number, email_now, "credentials-replaced"))
@@ -3922,8 +3907,6 @@ class AutoSwitchEngine:
                     row = q.get(number)
                     if isinstance(row, dict):
                         row["refreshTokenFingerprint"] = fp
-                        row["fingerprintUnknown"] = False
-                        row["recordedBlind"] = True
 
         state = self._mutate_state(drop)
         for number, email, reason in to_release:
@@ -3944,6 +3927,7 @@ class AutoSwitchEngine:
         grant). Only ever touches the slot's *backup* store; the active
         credential belongs to Claude Code.
         """
+        self._refused_fp = None
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
         from claude_swap.session import scan_live_sessions
@@ -3989,6 +3973,7 @@ class AutoSwitchEngine:
             return "transient"
         data = oauth.extract_oauth_data(creds)
         if not data:
+            self._refused_fp = _refresh_fingerprint(creds)
             return "invalid_grant"
         expires_at = data.get("expiresAt")
         now_ms = self.clock() * 1000
@@ -4013,6 +3998,11 @@ class AutoSwitchEngine:
         # via fingerprint CAS — so a freshen racing the collector (or a
         # sibling surface) can no longer double-consume one grant.
         outcome = self.switcher.consume_backup_grant(number, email, creds)
+        # For the record of a refusal: the login the gate returned, or without
+        # one the login it POSTed.
+        self._refused_fp = (
+            _refresh_fingerprint(outcome.credentials or "") or outcome.consumed_fp
+        )
         if outcome.error is None and outcome.credentials:
             # The gate already persisted the successor (or adopted a racing
             # writer's newer lineage) under its own lock.
@@ -6354,10 +6344,10 @@ class AutoSwitchEngine:
                 # account — switching onto it would silently run the wrong
                 # account. Quarantine (auto-released once a re-add replaces
                 # the credential).
-                self._quarantine(num, email, "identity-conflict")
+                self._quarantine(num, email, "identity-conflict", self._refused_fp)
                 continue
             if status == "invalid_grant":
-                self._quarantine(num, email, "invalid_grant")
+                self._quarantine(num, email, "invalid_grant", self._refused_fp)
                 continue
             if status == "transient":
                 transient_failure = True

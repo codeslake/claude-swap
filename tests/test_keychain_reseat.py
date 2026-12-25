@@ -181,12 +181,12 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
 
 
 @pytest.mark.parametrize(
-    ("key", "email", "recorded", "unbound", "reseated"),
+    ("key", "email", "recorded", "reseated"),
     [
-        ("2", EMAIL, {"organizationUuid": ""}, False, False),
-        ("1", "b@example.com", {"organizationUuid": ""}, True, True),
-        ("2", EMAIL, {}, False, True),
-        ("1", EMAIL, {"organizationUuid": "other-org"}, False, True),
+        ("2", EMAIL, {"organizationUuid": ""}, False),
+        ("1", "b@example.com", {"organizationUuid": ""}, True),
+        ("2", EMAIL, {}, True),
+        ("1", EMAIL, {"organizationUuid": "other-org"}, True),
     ],
     ids=[
         "the-barred-login-moved-here", "the-bar-is-about-the-account-that-left",
@@ -195,14 +195,14 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
 )
 def test_a_bar_is_about_the_account_it_records_not_its_slot_number(
     temp_home: Path, block_real_keychain, no_refresh,
-    key, email, recorded, unbound, reseated,
+    key, email, recorded, reseated,
 ):
     """A swap or move changes the number before the engine carries the bar."""
     s, _live = _mac(temp_home, block_real_keychain, item=_blank())
     fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
     (s.backup_dir / "autoswitch_state.json").write_text(json.dumps({"quarantine": {key: {
-        "email": email, **recorded, "refreshTokenFingerprint": fp,
-        "fingerprintUnknown": unbound}}}), encoding="utf-8")
+        "email": email, **recorded, "refreshTokenFingerprint": fp}}}),
+        encoding="utf-8")
 
     s._build_accounts_info()
 

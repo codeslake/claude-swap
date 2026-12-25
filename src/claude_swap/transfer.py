@@ -502,6 +502,7 @@ def import_accounts(
                 "org_uuid": org_uuid,
                 "org_name": raw.get("organizationName", "") or "",
                 "uuid": raw.get("uuid", "") or "",
+                "added": raw.get("added") or get_timestamp(),
                 "kind": "api_key" if is_api_key else "oauth",
                 "alias": alias,
                 "creds_text": creds_text,
@@ -632,21 +633,9 @@ def import_accounts(
                 target_num = str(switcher._get_next_account_number())
             outcome = "imported"
 
-        # When this roster gained the login, not when the exporting machine
-        # did. A slot that already holds this login keeps its stamp.
-        added = get_timestamp()
-        new_login = existing_slot is not None and switcher._is_new_login(
-            target_num, entry["email"], entry["creds_text"]
-        )
-        if existing_slot is not None and not new_login:
-            added = data["accounts"][target_num].get("added") or added
         switcher._write_account_credentials(
             target_num, entry["email"], entry["creds_text"], keep_tier=False
         )
-        # Before any step that can fail: the same import run again sees the
-        # same login and would keep the old stamp.
-        if new_login:
-            switcher._stamp_login(target_num)
         switcher._write_account_config(
             target_num, entry["email"], entry["config_text"]
         )
@@ -669,7 +658,7 @@ def import_accounts(
             "uuid": entry["uuid"],
             "organizationUuid": entry["org_uuid"],
             "organizationName": entry["org_name"],
-            "added": added,
+            "added": entry["added"],
         }
         if entry["kind"] == "api_key":
             new_record["kind"] = "api_key"

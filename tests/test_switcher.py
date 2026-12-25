@@ -35491,8 +35491,7 @@ class TestLoginRestore:
         "non_finite", "consume_locked",
         "consume_locked_past_bound", "settled_meanwhile", "engine_quarantined",
         "engine_quarantined_stale", "engine_quarantined_read_fails",
-        "engine_quarantined_fingerprint_unknown_recovered",
-        "engine_quarantined_fingerprint_unknown_not_recovered",
+        "engine_quarantined_no_fingerprint",
         "write_time_unreadable", "write_time_future",
         "d_backup_changed_meanwhile", "d_backup_unreadable", "backup_unreadable",
         "write_suppressed",
@@ -35570,35 +35569,14 @@ class TestLoginRestore:
                 return real_read(num, email)
 
             monkeypatch.setattr(s, "_read_account_credentials", _failing_read)
-        elif condition == "engine_quarantined_fingerprint_unknown_recovered":
-            # A `fingerprintUnknown` entry
-            # has no generation to compare against -- only the roster's own
-            # re-add stamp (`added > at`) says the documented recovery
-            # (`--add-account --slot N`) happened.
-            # `_release_recovered_quarantines` reads that from an ENGINE
-            # TICK only; the settle must release the SAME entry with no
-            # engine ticking at all, or manual mode stays barred forever.
+        elif condition == "engine_quarantined_no_fingerprint":
+            # An entry that records no login, as an earlier version wrote one
+            # over an unreadable slot: it bars until a tick binds one.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
                 "email": "b@example.com",
                 "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
             }}}))
-            data = s._get_sequence_data()
-            data["accounts"]["2"]["added"] = "2099-01-01T00:00:00Z"
-            s._write_json(s.sequence_file, data)
-        elif condition == "engine_quarantined_fingerprint_unknown_not_recovered":
-            # The settle-side control: the
-            # SAME `fingerprintUnknown` entry, but `added <= at` -- no
-            # `--add-account --slot N` after the quarantine, so the entry
-            # must still block the settle the same way it always did.
-            state_path = s.backup_dir / "autoswitch_state.json"
-            state_path.write_text(json.dumps({"quarantine": {"2": {
-                "email": "b@example.com",
-                "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
-            }}}))
-            data = s._get_sequence_data()
-            data["accounts"]["2"]["added"] = "2019-01-01T00:00:00Z"
-            s._write_json(s.sequence_file, data)
         elif condition == "write_time_unreadable":
             monkeypatch.setattr(s, "_live_write_time", lambda: None)
         elif condition == "write_time_future":
@@ -35715,13 +35693,9 @@ class TestLoginRestore:
         # a quarantine entry that plainly does not name A's backup must
         # not block a legitimate restore; everything else, including the
         # SAME refusal past the bound, answers NONE like it always has.
-        restored_conditions = (
-            "engine_quarantined_stale",
-            "engine_quarantined_fingerprint_unknown_recovered",
-        )
         expected = (
             LoginRestoreOutcome.RESTORED
-            if condition in restored_conditions
+            if condition == "engine_quarantined_stale"
             else LoginRestoreOutcome.WAITING
             if condition in (
                 "consume_locked", "d_backup_unreadable", "backup_unreadable",
@@ -35731,7 +35705,7 @@ class TestLoginRestore:
         )
         assert outcome is expected, condition
         live_now = s._read_credentials()
-        if condition in restored_conditions:
+        if condition == "engine_quarantined_stale":
             assert (
                 oauth.credential_fingerprint(live_now)
                 == oauth.credential_fingerprint(active_backup)
