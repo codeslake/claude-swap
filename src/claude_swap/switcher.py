@@ -16170,7 +16170,7 @@ class ClaudeAccountSwitcher:
           (`consume-gate-unpersisted`), so a retry re-POSTs the now-spent
           grant and strikes the slot.
         """
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import profile_is_quiescent
 
         oauth_data = oauth.extract_oauth_data(creds) or {}
         access_token = oauth_data.get("accessToken")
@@ -16183,8 +16183,7 @@ class ClaudeAccountSwitcher:
             return None, creds, False, None  # transport failure — no verdict
         # A grant a running Claude Code holds is its own to renew: a refresh
         # here would replace the token under it.
-        sessions, unreadable = scan_live_sessions(self._session_dir(num, email))
-        if sessions or unreadable:
+        if not profile_is_quiescent(self._session_dir(num, email)):
             return None, creds, False, None
         outcome = self.consume_backup_grant(num, email, creds)
         if outcome.error == "live-login":
