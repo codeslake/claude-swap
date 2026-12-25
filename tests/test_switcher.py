@@ -40668,6 +40668,56 @@ class TestLoginOnlyInTheCredentialsFile:
                         file=two, backup=self._old)
         assert s._read_active_credentials().value == self._blank
 
+    @pytest.mark.parametrize(
+        "uuid", ["uuid-2", "uuid-9"], ids=["another-accounts", "nobodys"])
+    def test_a_switch_stashes_the_file_login_it_passed_over(
+        self, temp_home, block_real_keychain, uuid
+    ):
+        file = self._login("rt-other", "sk-other", self._FUTURE, uuid=uuid)
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=file, backup=self._old)
+        with self._server():
+            s.switch_to("2", json_output=True)
+        assert [
+            oauth.extract_oauth_data(
+                s._store._read_unclaimed_credential(entry_id)[0]
+            )["refreshToken"]
+            for entry_id in s._store._list_unclaimed_credentials()
+        ] == ["rt-other"]
+
+    def test_a_file_login_that_cannot_be_stashed_is_not_written_over(
+        self, temp_home, block_real_keychain
+    ):
+        file = self._login("rt-other", "sk-other", self._FUTURE, uuid="uuid-9")
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=file, backup=self._old)
+        with self._server(), patch.object(
+            s._store, "_write_unclaimed_credential",
+            side_effect=OSError("no space"),
+        ), pytest.raises(ClaudeSwitchError):
+            s.switch_to("2", json_output=True)
+        assert (temp_home / ".claude" / ".credentials.json").read_text() == file
+
+    def test_a_refresh_past_the_item_needs_no_copy_of_the_file_login(
+        self, temp_home, block_real_keychain
+    ):
+        """The file is what is renewed: its login is taken before the request,
+        and must not be copied again after it."""
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._old, backup=self._old)
+        s._keychain_usable_cache = False
+        renewed = self._login("rt-renewed", "sk-renewed", self._FUTURE,
+                              signed_in=None)
+        with self._server() as post, patch.object(
+            s._store, "_write_unclaimed_credential",
+            side_effect=OSError("no space"),
+        ):
+            post.return_value = oauth.RefreshOutcome(renewed, None)
+            s._fetch_active_usage("1", self._E1, self._old)
+        post.assert_called_once()
+        file = temp_home / ".claude" / ".credentials.json"
+        assert "rt-renewed" in file.read_text()
+
     def test_a_blank_item_stays_beside_an_unreadable_backup(
         self, temp_home, block_real_keychain
     ):

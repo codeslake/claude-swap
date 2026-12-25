@@ -1518,9 +1518,10 @@ class ClaudeAccountSwitcher:
         on_unkept: "Callable[[Exception], None] | None" = None,
     ) -> None:
         """Write Claude Code's live credential. ``kept`` is a login the caller
-        has stored already. The Keychain item's login is stashed first where
-        nothing holds it, and a stash that fails refuses the write, unless
-        ``on_unkept`` is given: it gets the cause and the write goes ahead.
+        has stored already. The Keychain item's login, or the file's beside an
+        undated blank item, is stashed first where nothing holds it, and a
+        stash that fails refuses the write, unless ``on_unkept`` is given: it
+        gets the cause and the write goes ahead.
         """
         # The one live writer: a team/enterprise tier would seat every session.
         from claude_swap import pin as _pin
@@ -1533,11 +1534,12 @@ class ClaudeAccountSwitcher:
             on_unkept(e.__cause__ or e)
         self._store._write_credentials(_pin.splice_live_tier(self, credentials))
 
-    def _read_item_login(self) -> str | None:
+    def _read_item_login(self, *, or_filed: bool = False) -> str | None:
         """The login in Claude Code's Keychain item, read from the item itself:
         the served read can be routed past it or prefer the file. ``""`` where
         there is none with a refresh token (always off macOS), None where the
-        item cannot be read."""
+        item cannot be read. With ``or_filed``, an undated blank item answers
+        for ``.credentials.json``, whose login the served read may pass over."""
         if self.platform != Platform.MACOS:
             return ""
         try:
@@ -1549,6 +1551,14 @@ class ClaudeAccountSwitcher:
         except macos_keychain.KEYCHAIN_ERRORS as e:
             self._logger.warning("The Keychain item could not be read: %s", e)
             return None
+        if or_filed and item and _undated_blank_item(item):
+            try:
+                item = get_credentials_path().read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return ""
+            except (OSError, UnicodeDecodeError) as e:
+                self._logger.warning("The login file could not be read: %s", e)
+                return None
         if not item or not (oauth.extract_oauth_data(item) or {}).get("refreshToken"):
             return ""
         return item
@@ -1606,19 +1616,20 @@ class ClaudeAccountSwitcher:
     def _keep_item_login(
         self, writing: str = "", kept: str = "", item: str | None = None,
     ) -> str:
-        """Stash the login the Keychain item holds when a write or a delete of
-        the item would leave it in no store. Nothing is stashed when
-        ``writing`` or ``kept`` is that login or a later generation of it, or
-        when the stash or a slot's backup holds it. ``item`` is that login from
-        a caller that has just read it (:meth:`_read_item_login`).
+        """Stash the login the Keychain item holds, or beside an undated blank
+        item the one in ``.credentials.json``, when a write or a delete would
+        leave it in no store. Nothing is stashed when ``writing`` or ``kept`` is
+        that login or a later generation of it, or when the stash or a slot's
+        backup holds it. ``item`` is the item's login from a caller that has
+        just read it (:meth:`_read_item_login`).
 
-        Returns the item's login, or ``""`` where there is none to keep. An item
-        that cannot be read does not stop the write: a locked Keychain is the
+        Returns that login, or ``""`` where there is none to keep. A login that
+        cannot be read does not stop the write: a locked Keychain is the
         ordinary state over ssh. Raises :class:`CredentialWriteError` when the
         login cannot be stashed.
         """
-        if item is None:
-            item = self._read_item_login()
+        # A caller's "" has not looked past a blank item.
+        item = item or self._read_item_login(or_filed=True)
         if not item:
             return ""
         fp = oauth.credential_fingerprint(item)
@@ -1650,8 +1661,8 @@ class ClaudeAccountSwitcher:
             )
         except Exception as e:
             raise CredentialWriteError(
-                "Could not preserve the login the Keychain holds (safety-copy "
-                f"write failed: {e})"
+                "Could not preserve the live login (safety-copy write "
+                f"failed: {e})"
             ) from e
         return item
 
@@ -10576,9 +10587,9 @@ class ClaudeAccountSwitcher:
                             )
                         except Exception:
                             self._logger.warning(
-                                "Account %s: the login the Keychain still "
-                                "holds could not be stashed; deferring the "
-                                "refresh.", account_num, exc_info=True,
+                                "Account %s: the live login could not be "
+                                "stashed; deferring the refresh.",
+                                account_num, exc_info=True,
                             )
                             return _defer(force_refresh)
                         # The POST runs while holding the account FileLock
