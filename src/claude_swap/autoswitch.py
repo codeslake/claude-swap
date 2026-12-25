@@ -5818,6 +5818,8 @@ class AutoSwitchEngine:
         probe_cooldown = _numeric_probe_cooldown(state.get("probeCooldown"))
         self._last_probe_cooldown = probe_cooldown
         decided_now = self.clock()
+        # Who was admitted on a last reading (`last_resort_value`), and its age.
+        unread_ages: dict[str, float] = {}
         if dynamic_ordered is not None:
             # Already admitted+ranked above: never re-enter
             # `_rank_candidates_pass`.
@@ -5825,32 +5827,53 @@ class AutoSwitchEngine:
                 dynamic_ordered, dynamic_any_known, None, False
             )
         else:
-            ordered, any_known, active_reset_ts, waiting_for_recovery = _rank(
-                trigger=trigger,
-                consume_first=consume_first,
-                oauth_candidates=oauth_candidates,
-                usage=usage,
-                headroom=headroom,
-                current=current,
-                active_headroom=active_headroom,
-                settings=settings,
-                now=decided_now,
-                probe_cooldown=probe_cooldown,
-                entries=entries,
-                thresholds=thresholds,
-            )
-            if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS:
-                # The primary of those it admitted: one it may not land on would
-                # hide the next, and the active is being left.
-                rest = {n: value for n, value in usage.items() if n != current}
-                ordered, _ = dynamic_escape_order(
-                    trigger, ordered, headroom, usage, entries, self._bars, last_active_at,
-                    settings, decided_now, current=current,
-                    expiring=[n for n, _, _ in _walk_on(
-                        entries, rest, [n for n in healthy_peers if n in ordered],
-                        decided_now, self._axis, taken_back,
-                    )],
+            def _admit(oauth_candidates, usage, headroom):
+                ordered, any_known, active_reset_ts, waiting = _rank(
+                    trigger=trigger,
+                    consume_first=consume_first,
+                    oauth_candidates=oauth_candidates,
+                    usage=usage,
+                    headroom=headroom,
+                    current=current,
+                    active_headroom=active_headroom,
+                    settings=settings,
+                    now=decided_now,
+                    probe_cooldown=probe_cooldown,
+                    entries=entries,
+                    thresholds=thresholds,
                 )
+                if settings.strategy == "dynamic" and trigger in _ESCAPE_TRIGGERS:
+                    # The primary of those it admitted: one it may not land on
+                    # would hide the next, and the active is being left.
+                    rest = {n: value for n, value in usage.items() if n != current}
+                    ordered, _ = dynamic_escape_order(
+                        trigger, ordered, headroom, usage, entries, self._bars,
+                        last_active_at, settings, decided_now, current=current,
+                        expiring=[n for n, _, _ in _walk_on(
+                            entries, rest, [n for n in healthy_peers if n in ordered],
+                            decided_now, self._axis, taken_back,
+                        )],
+                    )
+                return ordered, any_known, active_reset_ts, waiting
+
+            ordered, any_known, active_reset_ts, waiting_for_recovery = _admit(
+                oauth_candidates, usage, headroom
+            )
+            if trigger == "at-limit" and not ordered and not priority_mode:
+                # The active is spent and nobody was admitted: a peer whose
+                # check is only being throttled is judged on its last reading.
+                # For this pass alone, so a hold keeps its reason and wait.
+                last = dict(usage)
+                last.update(
+                    (n, value) for n, entry in entries.items()
+                    if (value := entry.last_resort_value(self._models)) is not None
+                )
+                ordered = _admit(
+                    _peers_on(last)[3], last, _headroom_by_account(last, self._axis)
+                )[0]
+                unread_ages = {
+                    n: entries[n].age_s for n in ordered if usage.get(n) is None
+                }
 
         if not self.dry_run and taken_back != latched:
             self._store_drain(latched, taken_back, decided_now)
@@ -6287,12 +6310,18 @@ class AutoSwitchEngine:
                     )
                     continue
             label = "drain" if isinstance(num, _DrainTo) else logged_trigger
+            detail = overload_detail
+            if num in unread_ages:
+                detail = (
+                    "no account with room could be read; this one was last read "
+                    f"{round(unread_ages[num] / 60)}m ago"
+                )
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform(
                     num, email, call_trigger, left_snapshot,
-                    switch_detail=overload_detail, logged_trigger=label,
+                    switch_detail=detail, logged_trigger=label,
                     decided_on=current,
                 )
             status = self._freshen_target(num, email)
@@ -6337,7 +6366,7 @@ class AutoSwitchEngine:
             try:
                 return self._perform(
                     num, email, call_trigger, left_snapshot,
-                    switch_detail=overload_detail, logged_trigger=label,
+                    switch_detail=detail, logged_trigger=label,
                     decided_on=current,
                 )
             except TargetSlotError as e:

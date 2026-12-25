@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -232,6 +233,16 @@ class TestExtendedTrust:
         assert store.entries(IDENT)["1"].decision_value() == usage
         clock.advance(1)
         assert store.entries(IDENT)["1"].decision_value() is None
+
+    def test_a_sentinel_row_offers_no_last_resort_reading(self, store, clock):
+        usage = TestMarkAtLimit()._usage_resetting_at(clock, 100_000.0)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(POST_429_MIN_INTERVAL_S + 1)
+        entry = store.entries(IDENT)["1"]
+        assert entry.decision_value() is None
+        assert entry.last_resort_value() == usage
+        assert replace(entry, sentinel="token expired").last_resort_value() is None
 
     def test_within_poll_plan_past_stale_ok_is_trusted(self, store, clock):
         store.record(

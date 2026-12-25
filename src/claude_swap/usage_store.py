@@ -472,6 +472,36 @@ class UsageEntry:
             return False
         return True
 
+    def _struck(self) -> bool:
+        """Whether a refused grant counts against this reading: a held row
+        keeps the reading handed over."""
+        return bool(self.auth_dead_strikes) and not (
+            self.fetched_at is not None
+            and self.age_s is not None
+            and self.held(self.fetched_at + self.age_s)
+        )
+
+    def last_resort_value(self, models: tuple[str, ...] = ()) -> dict | None:
+        """``last_good`` however old, where the last check was refused with a
+        429 and no window of the reading has reset since, else None.
+
+        For a move with nothing better to go on. Whether the reading has room
+        is the caller's to judge.
+        """
+        if (
+            self.sentinel is not None
+            or self.walled
+            or self._struck()
+            or self.last_error != "http-429"
+            or self.fetched_at is None
+            or self.age_s is None
+        ):
+            return None
+        soonest = _earliest_reset(self.last_good, models)
+        if soonest is None or soonest <= self.fetched_at + self.age_s:
+            return None
+        return self.last_good
+
     def decision_value(self, models: tuple[str, ...] = ()) -> dict | str | None:
         """The ``dict | sentinel | None`` value switch decisions run on.
 
@@ -533,11 +563,7 @@ class UsageEntry:
         # Imported here: json_output imports models, which imports this module.
         from claude_swap.json_output import USAGE_TOKEN_EXPIRED
 
-        refused = bool(self.auth_dead_strikes) and not (
-            self.fetched_at is not None
-            and self.age_s is not None
-            and self.held(self.fetched_at + self.age_s)
-        )
+        refused = self._struck()
         if self.sentinel is not None and not (
             refused and self.sentinel == USAGE_TOKEN_EXPIRED
         ):
