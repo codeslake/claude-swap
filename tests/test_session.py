@@ -1213,6 +1213,28 @@ class TestBootstrap:
         )
         assert not (session_dir / ".credentials.json").exists()
 
+    def test_an_unreadable_stash_is_answered_with_its_files_not_a_keychain(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        """The set-aside logins are plain files, and a purge drops a login."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "stash-unreadable"
+            ),
+        )
+
+        with pytest.raises(SessionError) as raised:
+            manager.setup_session("2", share=False)
+
+        said = str(raised.value)
+        assert (
+            f".unclaimed-* files in {seeded_switcher.credentials_dir} readable"
+            in said
+        )
+        assert "Keychain" not in said
+        assert "Only for a login that stays unreadable" in said
+
     def test_setup_token_account_skips_refresh_silently(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch, capsys
     ):
