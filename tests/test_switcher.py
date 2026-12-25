@@ -28243,7 +28243,10 @@ class TestPermanentlyUnreadableStashRow:
         from claude_swap.oauth import _DETERMINISTIC_REFRESH_ERRORS
         from claude_swap.switcher import ERROR_NOTES
 
-        assert "cswap unclaimed" in ERROR_NOTES["stash-unreadable"]
+        note = ERROR_NOTES["stash-unreadable"]
+        assert "cswap unclaimed" in note
+        # A set-aside login is a plain file on every platform.
+        assert "keychain" not in note.lower() and ".unclaimed-* files readable" in note
         assert "saved successor" in oauth.ERROR_NOTES["stash-write-failed"]
         assert "stash-unreadable" in _DETERMINISTIC_REFRESH_ERRORS
 

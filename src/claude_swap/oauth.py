@@ -393,8 +393,8 @@ ERROR_NOTES = {
         "another cswap surface holds the slot — retries next pass"
     ),
     "stash-unreadable": (
-        "this slot's stashed successor is unreadable — unlock the keychain "
-        "or fix the file, then retry; `cswap unclaimed` inspects it"
+        "this slot's stashed successor is unreadable: make the .unclaimed-* "
+        "files readable, then retry; `cswap unclaimed` lists them"
     ),
     "identity-unreadable": (
         "the session's identity file could not be read — the slot is not "
