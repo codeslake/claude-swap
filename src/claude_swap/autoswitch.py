@@ -8905,7 +8905,7 @@ class AutoSwitchEngine:
           (``ATTEMPTS_PER_HOUR_MAX`` — ``reserve()`` would refuse it too)
           even though it passed the structural test — same reason, a
           different mechanism recording it.
-        - at the last attempt: a candidate attempted since its plan fell due
+        - by its last attempt: a candidate attempted since its plan fell due
           and given no new one could not be fetched (a ``cswap run`` session
           with an expired token writes nothing at all).
 
