@@ -7245,6 +7245,26 @@ class TestLoopObeysThePollPlan:
             == poll_policy.URGENT_INTERVAL_S
         )
 
+    def test_a_capped_active_row_never_pins_the_floor(self, harness):
+        """At its hourly cap the row cannot be fetched, so its past plan stays
+        put and must not hold every sleep at the floor."""
+        harness.engine.settings = replace(
+            harness.engine.settings, interval_seconds=360.0
+        )
+        path = harness.switcher._usage_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = harness.clock.now
+        path.write_text(json.dumps({"schemaVersion": 2, "accounts": {"1": {
+            "email": "a@example.com",
+            "organizationUuid": "",
+            "attempts": [now - 10.0] * poll_policy.ATTEMPTS_PER_HOUR_MAX,
+            "nextPollAt": now - 500.0,
+        }}}))
+
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+
+        assert 0.9 * 360 <= delay <= 1.1 * 360
+
     def test_a_relaxed_plan_never_lengthens_the_sleep(self, harness):
         """Only ever shortens — a distant plan must not stretch the cadence
         past what the user configured."""

@@ -8801,10 +8801,10 @@ class AutoSwitchEngine:
         A row held for another machine's reading votes no earlier than the end
         of its hold, which bars its fetch until then, the active's included.
 
-        The active row is exempt from the store-level test (its plan always
-        counts, and a row with no plan casts no vote), matching every other
-        call site that reads its usage unconditionally; a sentinelled OR
-        backed-off active (e.g. an hour-scale post-429 backoff, where
+        The active row is exempt from the store-level test but for the hourly
+        cap (its plan otherwise counts, and a row with no plan casts no vote),
+        matching every other call site that reads its usage unconditionally; a
+        sentinelled OR backed-off active (e.g. an hour-scale post-429 backoff, where
         ``last_good`` stays decision-trusted so the tick reads healthy) can
         still pin a sleep at a past deadline for as long as that state lasts,
         bounded only by the backoff's own expiry, not by anything in this
@@ -8855,14 +8855,15 @@ class AutoSwitchEngine:
                 for num, entry in entries.items()
                 if entry.next_poll_at is not None
                 and num in votable
+                # At its hourly cap a row cannot be fetched, the active's
+                # included, so its past plan would hold every sleep at the floor.
+                and entry.attempts_in_window < poll_policy.ATTEMPTS_PER_HOUR_MAX
                 and (
                     num == current
                     or not (
                         entry.sentinel
                         or entry.in_backoff(now)
                         or entry.token_dead()
-                        or entry.attempts_in_window
-                        >= poll_policy.ATTEMPTS_PER_HOUR_MAX
                     )
                 )
             ]
