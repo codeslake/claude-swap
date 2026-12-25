@@ -2740,14 +2740,16 @@ def _parked_exhausted(
     decision-trusted reading with no headroom and a poll plan at or beyond
     that cadence not yet due. Such an account cannot be a target, so a read
     that ignores plans (escalation, the ``active-stale`` landing) leaves it
-    alone: ``plan_after_fetch`` polls it again when the plan falls due."""
+    alone: ``plan_after_fetch`` polls it again when the plan falls due. A plan
+    due within ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of
+    a spent fleet reads a plan that jitter put just after it."""
     headroom = oauth.account_headroom(
         value if isinstance(value, dict) else None, models
     )
     return (
         entry is not None
         and entry.next_poll_at is not None
-        and now < entry.next_poll_at
+        and now + poll_policy.RESET_SLACK_S < entry.next_poll_at
         and (entry.poll_interval_s or 0.0) >= poll_policy.EXHAUSTED_INTERVAL_S
         and headroom is not None
         and headroom <= 0
