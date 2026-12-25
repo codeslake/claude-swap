@@ -5971,6 +5971,52 @@ class TestFreshening:
         assert "2" in dead_events[0].detail
         assert "b@example.com" in dead_events[0].detail
 
+    def test_a_login_refused_at_the_switch_is_named_though_its_slot_reads_no_more(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.seed(3, "c@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+        probed = oauth.credential_fingerprint(
+            h.switcher.read_account_credentials("2", "b@example.com")
+        )
+        refused: list[str] = []
+        real_switch = h.switcher.switch_to
+
+        def switch_to(number, **kwargs):
+            result = real_switch(number, **kwargs)
+            if number == "2":
+                refused.append(number)
+            return result
+
+        store = h.switcher._store
+        real_read = store._read_account_credentials
+
+        def read(account_num, email, failed=None, cached=False, **kw):
+            if account_num == "2" and refused:
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            return real_read(account_num, email, failed, cached=cached, **kw)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ), patch(
+            "claude_swap.oauth.probe_oauth_profile_live",
+            side_effect=lambda token, timeout_s=5.0: {
+                "sk-2": False, "sk-3": True,
+            }.get(token),
+        ), patch.object(h.switcher, "switch_to", side_effect=switch_to), \
+                patch.object(store, "_read_account_credentials", side_effect=read):
+            h.tick_with_usage({
+                "1": _usage(95), "2": _usage(10), "3": _usage(20),
+            })
+
+        assert h.state()["quarantine"]["2"]["refreshTokenFingerprint"] == probed
+
     def test_switch_time_unconfirmed_credential_advances_without_quarantine(
         self, temp_home
     ):

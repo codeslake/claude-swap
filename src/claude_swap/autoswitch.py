@@ -6397,7 +6397,18 @@ class AutoSwitchEngine:
                     # Past `_perform`'s `with self._state_lock():`, which
                     # has released on unwind — safe to take it again here
                     # via `_quarantine`'s own `_mutate_state`.
-                    self._quarantine(exc.number, exc.email, "invalid_grant")
+                    # The strike the refusal wrote names the probed login;
+                    # the slot may be unreadable by now.
+                    org = self.switcher.account_identity(exc.number)[
+                        "organizationUuid"
+                    ]
+                    struck = self.switcher._usage_store.entries(
+                        {exc.number: (exc.email, org)}
+                    ).get(exc.number)
+                    self._quarantine(
+                        exc.number, exc.email, "invalid_grant",
+                        struck.struck_fingerprint if struck else None,
+                    )
                     self._emit(
                         NoSwitchEvent(reason="invalid_grant", detail=str(exc))
                     )
