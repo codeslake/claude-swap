@@ -15538,15 +15538,18 @@ class TestSwitchTargetLivenessGuard:
         )["2"].token_dead()
 
     @pytest.mark.parametrize(
-        "scan",
+        "scan, said",
         [
-            ([ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")], 0),
-            ([], 1),
+            (
+                ([ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")], 0),
+                "a live session-mode Claude instance (PID 123)",
+            ),
+            (([], 1), "1 session record(s) that could not be read"),
         ],
         ids=["live-session", "unreadable-record"],
     )
     def test_a_401_on_a_login_a_session_may_hold_is_not_refreshed(
-        self, temp_home: Path, scan
+        self, temp_home: Path, scan, said: str
     ):
         """A refresh would replace the token under the running session."""
         s = self._setup(temp_home)
@@ -15571,11 +15574,7 @@ class TestSwitchTargetLivenessGuard:
 
         refresh.assert_not_called()
         assert result["switched"] is True
-        if scan[0]:
-            assert any(
-                "live session-mode Claude instance" in w
-                for w in result["warnings"]
-            )
+        assert any(said in w for w in result["warnings"])
         entry = s._usage_store.entries(
             {"2": self._identity("b@example.com")}
         )["2"]

@@ -13845,9 +13845,9 @@ class ClaudeAccountSwitcher:
         ``validated``: True only when the caller's own pre-lock liveness probe
         (`_probe_target_credential`) confirmed the activated credential live
         in THIS call (a 200, or a successful refresh) — absent (not False)
-        whenever no probe ran or it hit a transport failure, so a consumer
-        checking ``result.get("validated")`` can't mistake "didn't check" for
-        "checked and failed".
+        whenever no probe ran, it hit a transport failure, or it got a 401 on
+        a login a running Claude Code may hold, so a consumer must not read
+        its absence as "checked and failed".
         """
         from_ref = op["from"]
         to_ref = op["to"]
@@ -14814,7 +14814,8 @@ class ClaudeAccountSwitcher:
         # routes through — so this call gets it for free; a dead verdict
         # raises `TargetCredentialDead` after striking the slot, and an
         # undetermined one (a real 401, no verdict from the escalation)
-        # raises `TargetCredentialUnconfirmed` without striking it.
+        # raises `TargetCredentialUnconfirmed` without striking it, unless a
+        # running Claude Code may hold that login: the switch then goes on.
         try:
             op = self._perform_switch(
                 target_account,
@@ -16323,10 +16324,11 @@ class ClaudeAccountSwitcher:
         them from one place. A dead verdict raises ``TargetCredentialDead``
         (after striking the slot through ``_probe_target_credential``); an
         undetermined one (a real 401 whose escalation gave no verdict) raises
-        ``TargetCredentialUnconfirmed`` without striking it. A multi-candidate
-        caller catches either (the latter subclasses the former) and
-        advances; `switch_to` tells them apart to report a distinct
-        reason/message. Skipped when
+        ``TargetCredentialUnconfirmed`` without striking it, unless a running
+        Claude Code may hold that login: the switch then goes on. A
+        multi-candidate caller catches either (the latter subclasses the
+        former) and advances; `switch_to` tells them apart to report a
+        distinct reason/message. Skipped when
         ``provenance`` is already set: that only happens on the reconcile
         self-switch, where the "target" is the active slot's own stored
         backup — by definition the older generation the live session has
@@ -16380,13 +16382,13 @@ class ClaudeAccountSwitcher:
             )
             pids = [s.pid for s in sessions]
             if pids or unreadable:
+                who = (
+                    "a live session-mode Claude instance "
+                    f"(PID {', '.join(map(str, pids))})"
+                    if pids
+                    else f"{unreadable} session record(s) that could not be read"
+                )
                 if strictly(self._session_profile_ahead):
-                    who = (
-                        "a live session-mode Claude instance "
-                        f"(PID {', '.join(map(str, pids))})"
-                        if pids
-                        else f"{unreadable} session record(s) that could not be read"
-                    )
                     raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has {who}, and "
                         "its session profile's credential has rotated past the "
@@ -16396,20 +16398,17 @@ class ClaudeAccountSwitcher:
                         "the backup once nothing runs against it), or switch to "
                         f"another account.{session_details(sessions)}"
                     )
-                if pids:
-                    msg = (
-                        f"Account-{target_account} ({pre_email}) has a live "
-                        "session-mode Claude instance "
-                        f"(PID {', '.join(map(str, pids))}). Running the same "
-                        "account as both the default login and a session can make "
-                        "one copy's token go stale if the server rotates it. If the "
-                        "session later fails to authenticate, exit it and re-run "
-                        f"'cswap run {target_account}'.{session_details(sessions)}"
-                    )
-                    if emit_output:
-                        warning(msg)
-                    else:
-                        warnings_out.append(msg)
+                msg = (
+                    f"Account-{target_account} ({pre_email}) has {who}. Running "
+                    "the same account as both the default login and a session can "
+                    "make one copy's token go stale if the server rotates it. If "
+                    "the session later fails to authenticate, exit it and re-run "
+                    f"'cswap run {target_account}'.{session_details(sessions)}"
+                )
+                if emit_output:
+                    warning(msg)
+                else:
+                    warnings_out.append(msg)
             else:
                 adopted = strictly(self._adopt_session_credential)
                 if adopted is None and strictly(self._session_profile_ahead):
