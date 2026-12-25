@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -135,3 +137,17 @@ def test_the_decisions_log_keeps_only_the_first_line_of_a_message(tmp_path: Path
         assert log.splitlines() == ["ts a live session."]
     finally:
         _close(logger)
+
+
+def test_the_decisions_log_is_utf8_under_an_ascii_locale(tmp_path: Path):
+    """A poll line separates its windows with a non-ASCII dot."""
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from claude_swap.logging_config import decision_logger\n"
+        "decision_logger(Path(sys.argv[1])).info('5h 1% \\u00b7 7d 2%')\n"
+    )
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], env=env, check=True)
+
+    log = (tmp_path / "autoswitch-decisions.log").read_text(encoding="utf-8")
+    assert log.splitlines() == ["5h 1% \u00b7 7d 2%"]

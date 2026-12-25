@@ -7165,9 +7165,11 @@ class TestRunLoop:
             def info(self, *a, **kw):
                 raise OSError("disk full")
 
-        engine._decisions = _BoomLogger()
         engine._consumer_gone = True
-        assert engine.run_loop() == 0
+        with patch.object(
+            autoswitch_mod, "decision_logger", return_value=_BoomLogger()
+        ):
+            assert engine.run_loop() == 0
         assert engine._live_lock is None
 
     def test_lock_drops_even_if_the_exit_announcement_is_interrupted(self, temp_home):
@@ -7181,9 +7183,10 @@ class TestRunLoop:
             def info(self, *a, **kw):
                 raise KeyboardInterrupt
 
-        engine._decisions = _InterruptLogger()
         engine._consumer_gone = True
-        with pytest.raises(KeyboardInterrupt):
+        with patch.object(
+            autoswitch_mod, "decision_logger", return_value=_InterruptLogger()
+        ), pytest.raises(KeyboardInterrupt):
             engine.run_loop()
         assert engine._live_lock is None
         assert engine.dry_run is True

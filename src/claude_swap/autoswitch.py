@@ -3588,7 +3588,6 @@ class AutoSwitchEngine:
             else:
                 self.dry_run = True
                 self.demoted_from_live = True
-        self._decisions = None
         self._stop = threading.Event()
         # Cuts the current inter-tick sleep short (a session threshold change
         # from the TUI should show a fresh decision now, not next interval).
@@ -8479,9 +8478,9 @@ class AutoSwitchEngine:
         # writer per machine -- `RotatingFileHandler` has no cross-process
         # interlock, and a TUI demoted to dry-run still emits every tick.
         if self.settings.decision_log and not self.dry_run:
-            if self._decisions is None:
-                self._decisions = decision_logger(self.switcher.backup_dir)
-            self._decisions.info("%s %s", event.ts, event.human())
+            decision_logger(self.switcher.backup_dir).info(
+                "%s %s", event.ts, event.human()
+            )
 
         # `_emit_in_flight` marks the one state `stop()` must not wait on: in
         # the TUI `on_event` is `call_from_thread`, which parks the worker
@@ -8567,9 +8566,9 @@ class AutoSwitchEngine:
             # the stuck-tick warning below); a failed write never strands the lock.
             if self.settings.decision_log and not self.dry_run:
                 try:
-                    if self._decisions is None:
-                        self._decisions = decision_logger(self.switcher.backup_dir)
-                    self._decisions.info("%s auto off: %s", _now_iso(), reason)
+                    decision_logger(self.switcher.backup_dir).info(
+                        "%s auto off: %s", _now_iso(), reason
+                    )
                 except Exception as exc:  # noqa: BLE001 — the lock comes first
                     _logger.warning(f"auto-off decision line not written: {exc}")
             # A STOPPED ENGINE IS NOT LIVE. `autoview` renders the badge from
@@ -8957,9 +8956,9 @@ class AutoSwitchEngine:
                 # strands the lock.
                 try:
                     if self.settings.decision_log and not self.dry_run:
-                        if self._decisions is None:
-                            self._decisions = decision_logger(self.switcher.backup_dir)
-                        self._decisions.info("%s %s", event.ts, event.human())
+                        decision_logger(self.switcher.backup_dir).info(
+                            "%s %s", event.ts, event.human()
+                        )
                 except Exception as exc:  # noqa: BLE001 — the lock comes first
                     _logger.warning(f"engine-stopped decision line not written: {exc}")
                 finally:

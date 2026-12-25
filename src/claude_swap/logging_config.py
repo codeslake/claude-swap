@@ -67,6 +67,8 @@ def decision_logger(log_dir: Path) -> logging.Logger:
     handler = _LazyDirRotatingFileHandler(
         log_dir / "autoswitch-decisions.log",
         maxBytes=1024 * 1024, backupCount=2, delay=True,
+        # A poll line holds non-ASCII that a legacy locale cannot encode.
+        encoding="utf-8",
     )
     handler.setFormatter(_FirstLineFormatter())
     logger.addHandler(handler)
