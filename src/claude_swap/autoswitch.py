@@ -3925,7 +3925,7 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"`` (also when
+        trouble, try again next tick), ``"skip-live-session"`` (also when
         the session records could not be read) or ``"skip-live-login"`` (the
         live login already holds this slot's grant). Only ever touches the
         slot's *backup* store; the active credential belongs to Claude Code.
