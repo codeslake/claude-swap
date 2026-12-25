@@ -1163,46 +1163,6 @@ def _is_verdict(answer) -> bool:
             and isinstance(answer[0], bool) and isinstance(answer[1], str))
 
 
-def _clear_refusal(switcher, pinned, nameless: bool) -> "str | None":
-    """Why a clear must keep the pin, or None to let it go on: the config names
-    ``pinned`` and there is no true name to put back. ``nameless``: the lookup
-    of that name answered none. A login read cleanly with no refresh token
-    (signed out, an API key) has no name to lose."""
-    from claude_swap import oauth
-
-    try:
-        if switcher._get_current_account() != pinned:
-            return None
-        active = switcher._read_active_credentials()
-        if active.keychain_unavailable or active.degraded or active.value is None:
-            return (
-                "Kept the cloud pin: the stored login could not be read, so "
-                "cswap cannot tell whose name to put back in the config. On "
-                "macOS, unlock the Keychain, or run `cswap pin --clear` from a "
-                "terminal in the desktop session (not over ssh). Elsewhere, "
-                "fix the credential file's permissions and run it again"
-            )
-        if not (oauth.extract_oauth_data(active.value) or {}).get("refreshToken"):
-            return None
-        identity = switcher._live_login_identity()
-        data = switcher._get_sequence_data() or {}
-        slot = identity and switcher._find_account_slot(data, *identity)
-        if slot and not nameless and switcher._live_login_is_shown(
-            data, slot, active.value
-        ):
-            return None
-        return (
-            "Kept the cloud pin: cswap cannot tell which account is signed in, "
-            "or holds no name for it, so it cannot put that name back in the "
-            "config. Run `cswap add` if cswap does not hold this login. "
-            "Otherwise sign in again (`/login`) or run `cswap switch <num> "
-            "--force`, which replaces the login with that account's stored "
-            "one. Then run `cswap pin --clear` again"
-        )
-    except Exception:  # noqa: BLE001, a clear must work when this cannot be asked
-        return None
-
-
 def pin_over_login(switcher, pin_account):
     """Run ``pin_account``, the package's pin of an account, and return what it
     does. With no pin standing the config names the live login, so its slot is
@@ -1263,9 +1223,7 @@ def pin_over_login(switcher, pin_account):
             _logger.warning("The config's account name was not put back: %s", e)
 
 
-def clear_pin(
-    switcher, everywhere: bool = False, *, purging: bool = False,
-) -> tuple[bool, str]:
+def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin AND its wiring. ``(ok, message)``.
 
     Clearing and wording it are the package's ``clear_pin``. Its answer is
@@ -1276,13 +1234,6 @@ def clear_pin(
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
-
-    While the config names the pin, a clear changes nothing if the stored
-    login cannot be read, if no slot is shown to own it, or if cswap has no
-    name stored for it (:func:`_clear_refusal`): the pin's name stays where
-    the record accounts for it. A login read cleanly with no refresh token
-    lets it go on, as does a check that raises. Not ``purging``: the record is
-    deleted next, so there is nothing to keep.
     """
     record = _raw_pin_record if everywhere else _pinned_email_now
     # All three are read before anything unwires: afterwards no receipt says
@@ -1291,13 +1242,8 @@ def clear_pin(
     before = wired_env_keys(switcher)
     try:
         back_to = _live_login_for_config(switcher)
-        nameless = back_to is None
     except Exception:  # noqa: BLE001 — nothing optional may block a clear
-        back_to, nameless = None, False
-    if not purging and pinned:
-        refusal = _clear_refusal(switcher, pinned, nameless)
-        if refusal:
-            return False, refusal
+        back_to = None
     # Not `_ask`: an exit raised while the package imports must pass too, with
     # nothing removed.
     try:

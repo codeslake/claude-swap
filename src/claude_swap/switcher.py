@@ -17927,7 +17927,7 @@ class ClaudeAccountSwitcher:
             # GUARDED: `clear_pin` may raise, and a purge the user confirmed
             # warns and continues.
             try:
-                _pin.clear_pin(self, purging=True)
+                _pin.clear_pin(self)
             except Exception as exc:  # noqa: BLE001 — purge continues, always
                 warning(
                     f"Could not clear the cloud pin ({type(exc).__name__}: {exc}). "

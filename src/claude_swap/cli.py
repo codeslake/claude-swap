@@ -256,14 +256,9 @@ def _pin_errors():
         error(f"Error: the cloud pin is installed but not usable: {_safe(e)}")
         # NOT an unconditional promise: `cswap pin --clear` works without the
         # package, but a contended config lock can still make it skip a
-        # config it never got to try (see clear_wiring's budget), and it is
-        # refused when it cannot name the signed-in account. Reword rather
-        # than promise an outcome the code cannot guarantee.
-        error(
-            "  `cswap pin --clear` still works. It removes the wiring unless "
-            "the config is locked, or the signed-in account cannot be read or "
-            "named, and then says what ends that."
-        )
+        # config it never got to try (see clear_wiring's budget) — reword
+        # rather than promise an outcome the code cannot guarantee.
+        error("  `cswap pin --clear` still works, and removes the wiring unless the config is locked.")
         sys.exit(1)
 
 
