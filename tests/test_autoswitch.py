@@ -2592,11 +2592,12 @@ class TestAdaptiveScheduler:
 
     def _spent_active_beside_an_unread_peer(
         self, temp_home, monkeypatch, *, peer=None, active_resets_in=4 * 3600,
-        error="http-429", before_refusal=None, third=None, **settings
+        error="http-429", before_refusal=None, third=None, spent=None, **settings
     ):
         """Account 2 is active. Account 1 was read once, at ``peer``, and every
         check of it since is refused with ``error``; 420 s later account 2
-        reads 100%. Returns the harness, the usage map, that tick's outcome."""
+        reads ``spent``, else 100%. Returns the harness, the usage map, that
+        tick's outcome."""
         h = self._harness(
             temp_home, monkeypatch, accounts=3 if third else 2, **settings
         )
@@ -2618,7 +2619,7 @@ class TestAdaptiveScheduler:
             {"1": (self._EMAILS["1"], "")},
         )
         h.clock.advance(420)
-        usage["2"] = _usage(100, resets)
+        usage["2"] = spent or _usage(100, resets)
         h.events.clear()
         return h, usage, self._tick(h, {}, usage, {"1": error})
 
@@ -2698,6 +2699,114 @@ class TestAdaptiveScheduler:
         assert outcome is TickOutcome.BLOCKED
         if case not in ("full", "walled"):  # those two are read: as full
             assert self._reasons(h) == ["no-comparison"]
+
+    @staticmethod
+    def _held_by_a_session(monkeypatch, h, held):
+        """``held`` cannot be freshened, as while a session runs on it."""
+        real = h.engine._freshen_target
+        monkeypatch.setattr(
+            h.engine, "_freshen_target",
+            lambda num, email: (
+                "skip-live-session" if num == held else real(num, email)
+            ),
+        )
+
+    @pytest.mark.parametrize("held", [None, "1"], ids=["free", "held"])
+    @pytest.mark.parametrize(
+        "strategy, seven", [("best", 98.0), ("dynamic", 97.5)],
+        ids=["best", "dynamic"],
+    )
+    def test_the_old_reading_pass_never_lands_on_a_refused_readable_peer(
+        self, temp_home, monkeypatch, strategy, seven, held
+    ):
+        now = FakeClock().now
+        sliver = {
+            "five_hour": {"pct": 10.0, "resets_at": _iso_at(now + 4 * 3600)},
+            "seven_day": {"pct": seven},
+        }
+
+        def prepare(h):
+            # Named only now: with it on the first tick `dynamic` moves there.
+            sliver["seven_day"] = {
+                "pct": seven, "resets_at": _iso_at(now + 3 * 86400),
+            }
+            self._held_by_a_session(monkeypatch, h, held)
+
+        h, _, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, strategy=strategy, third=sliver,
+            active_resets_in=47 * 60, before_refusal=prepare,
+        )
+        assert self._switches(h) == ([] if held else [(2, 1, "at-limit")])
+
+    @pytest.mark.parametrize(
+        "case, trigger, refusal",
+        [
+            ("capped", "weekly-capped", ""),
+            ("disabled", "disabled-active", ""),
+            ("overloaded", "overloaded", "reported server errors; "),
+        ],
+    )
+    def test_a_spent_active_takes_the_old_reading_whatever_names_the_move(
+        self, temp_home, monkeypatch, case, trigger, refusal
+    ):
+        prepare = {
+            "capped": lambda h: h.switcher.set_account_weekly_cap("2", 90),
+            "disabled": lambda h: h.switcher.set_account_disabled("2", True),
+            "overloaded": lambda h: _report_on(h, 2),
+        }
+        spent = None
+        if case == "capped":
+            spent = _usage(100, _iso_at(FakeClock().now + 4 * 3600))
+            spent["seven_day"]["pct"] = 95.0
+        h, _, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, before_refusal=prepare[case], spent=spent
+        )
+        assert self._switches(h) == [(2, 1, trigger)]
+        [switch] = [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert switch.detail == (
+            f"{refusal}no account with room could be read; "
+            "this one was last read 7m ago"
+        )
+
+    @pytest.mark.parametrize(
+        "pct, settings",
+        [(95.0, {}), (100.0, {"strategy": "priority-consume-first"})],
+        ids=["not-spent", "priority"],
+    )
+    def test_a_capped_active_holds_rather_than_take_an_old_reading(
+        self, temp_home, monkeypatch, pct, settings
+    ):
+        spent = _usage(pct, _iso_at(FakeClock().now + 4 * 3600))
+        spent["seven_day"]["pct"] = 95.0
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, spent=spent,
+            before_refusal=lambda h: h.switcher.set_account_weekly_cap("2", 90),
+            **settings,
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+
+    def test_an_old_reading_never_reaches_the_drain_latch(
+        self, temp_home, monkeypatch
+    ):
+        _xw_pin(monkeypatch)
+        peer = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 97.5}}
+
+        def burning(h):
+            # A reset named only now: on the first tick `dynamic` would move there.
+            peer["seven_day"]["resets_at"] = _iso_at(h.clock.now + 7200)
+            h.switcher._usage_store.record(
+                {"1": FetchRecord(usage=peer)}, {"1": (self._EMAILS["1"], "")}
+            )
+            monkeypatch.setattr(autoswitch, "_burn_rate", lambda *a: 0.001)
+            self._held_by_a_session(monkeypatch, h, "1")
+
+        h, _, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, strategy="dynamic", peer=peer,
+            before_refusal=burning,
+        )
+        assert self._switches(h) == []
+        assert h.state()["drain"] == {}
 
     def test_priority_holds_rather_than_take_an_old_reading(
         self, temp_home, monkeypatch

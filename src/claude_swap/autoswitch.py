@@ -2308,10 +2308,9 @@ def _binding_recovery_ts(
               (_parse_reset_ts(w[2]) for w in windows if blocking(w[1]))
               if ts is not None]
     # `usage` here is decision_value()-fed, which drops any window whose
-    # own reset has elapsed (_drop_rolled_windows), so a `stamps` entry
-    # already past does not reach this `max(stamps) > now` check:
-    # every call site in this module passes a decision_value()-fed
-    # `usage` dict.
+    # own reset has elapsed (_drop_rolled_windows), or last_resort_value()-fed,
+    # which is None once one has: a `stamps` entry already past does not
+    # reach this `max(stamps) > now` check.
     return max(stamps) if stamps and max(stamps) > now else float("inf")
 
 
@@ -5827,7 +5826,7 @@ class AutoSwitchEngine:
                 dynamic_ordered, dynamic_any_known, None, False
             )
         else:
-            def _admit(oauth_candidates, usage, headroom):
+            def _admit(oauth_candidates, usage, headroom, latch):
                 ordered, any_known, active_reset_ts, waiting = _rank(
                     trigger=trigger,
                     consume_first=consume_first,
@@ -5851,29 +5850,36 @@ class AutoSwitchEngine:
                         last_active_at, settings, decided_now, current=current,
                         expiring=[n for n, _, _ in _walk_on(
                             entries, rest, [n for n in healthy_peers if n in ordered],
-                            decided_now, self._axis, taken_back,
+                            decided_now, self._axis, latch,
                         )],
                     )
                 return ordered, any_known, active_reset_ts, waiting
 
             ordered, any_known, active_reset_ts, waiting_for_recovery = _admit(
-                oauth_candidates, usage, headroom
+                oauth_candidates, usage, headroom, taken_back
             )
-            if trigger == "at-limit" and not ordered and not priority_mode:
-                # The active is spent and nobody was admitted: a peer whose
-                # check is only being throttled is judged on its last reading.
-                # For this pass alone, so a hold keeps its reason and wait.
+            if (
+                active_headroom is not None
+                and active_headroom <= 0
+                and not ordered
+                and settings.strategy != "priority-consume-first"
+            ):
+                # The active is spent and nobody was admitted: a peer this tick
+                # could not read, its check only being throttled, is judged on
+                # its last reading. One it did read was judged above. For this
+                # pass alone, so a hold keeps its reason, wait and drain latch.
                 last = dict(usage)
                 last.update(
                     (n, value) for n, entry in entries.items()
                     if (value := entry.last_resort_value(self._models)) is not None
                 )
                 ordered = _admit(
-                    _peers_on(last)[3], last, _headroom_by_account(last, self._axis)
+                    [n for n in _peers_on(last)[3] if usage.get(n) is None],
+                    last,
+                    _headroom_by_account(last, self._axis),
+                    None if taken_back is None else dict(taken_back),
                 )[0]
-                unread_ages = {
-                    n: entries[n].age_s for n in ordered if usage.get(n) is None
-                }
+                unread_ages = {n: entries[n].age_s for n in ordered}
 
         if not self.dry_run and taken_back != latched:
             self._store_drain(latched, taken_back, decided_now)
@@ -6312,10 +6318,11 @@ class AutoSwitchEngine:
             label = "drain" if isinstance(num, _DrainTo) else logged_trigger
             detail = overload_detail
             if num in unread_ages:
-                detail = (
+                detail = "; ".join(filter(None, (
+                    overload_detail,
                     "no account with room could be read; this one was last read "
-                    f"{round(unread_ages[num] / 60)}m ago"
-                )
+                    f"{round(unread_ages[num] / 60)}m ago",
+                )))
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
