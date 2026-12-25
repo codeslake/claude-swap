@@ -8572,7 +8572,7 @@ class ClaudeAccountSwitcher:
                 # ``is_active`` given: working it out can ask the server, and
                 # the lock is held.
                 marked = self._slot_token_dead(
-                    num, email, is_active=adopted_live)
+                    num, email, is_active=adopted_live, doubt=True)
             except Exception:
                 marked = False
             if marked:

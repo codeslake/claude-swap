@@ -349,6 +349,31 @@ def export_accounts(
     _eprint(f"Exported {len(accounts_payload)} account(s) to {out_path}")
 
 
+def _keeps_doubted_login(
+    switcher: ClaudeAccountSwitcher,
+    num: str,
+    email: str,
+    org_uuid: str,
+    bundle: str,
+    *,
+    is_active: bool,
+) -> bool:
+    """Whether a strike still only doubted leaves this slot a login that
+    importing ``bundle`` would lose: a stored one newer than it, or the one its
+    session profile rotated to. A read that fails answers True."""
+    if switcher._slot_token_dead(num, email, is_active=is_active, doubt=True):
+        return False
+    stored, unreadable = switcher._read_account_credentials_ex(num, email)
+    if unreadable or switcher._live_is_a_newer_login(stored, bundle):
+        return True
+    try:
+        return bool(
+            switcher._session_profile_ahead(num, email, org_uuid, strict=True)
+        )
+    except CredentialReadError:
+        return True
+
+
 def import_accounts(
     switcher: ClaudeAccountSwitcher,
     source: str,
@@ -545,6 +570,11 @@ def import_accounts(
                     is_active=existing_slot == active_now,
                 )
                 and not refresh_token_spent(entry["creds_text"])
+                and not _keeps_doubted_login(
+                    switcher, existing_slot, entry["email"], entry["org_uuid"],
+                    entry["creds_text"],
+                    is_active=existing_slot == active_now,
+                )
             ):
                 # Narrow auto-heal (issue #136): a plain import replaces a
                 # slot iff its identity-matched usage row is quarantined as
@@ -558,7 +588,8 @@ def import_accounts(
                 # attributable to the backup; on a slot with NO stored source
                 # at all a STRUCK row does, and nothing is there to overwrite.
                 # A spent bundle is refused: the clear below would lift an
-                # accurate quarantine. It falls to the skip; --force overrides.
+                # accurate quarantine. So is one that would cost a doubted
+                # slot a newer login. Both fall to the skip; --force overrides.
                 outcome = "replaced"
             else:
                 # `--force` is the documented escape, but for a SPENT bundle
