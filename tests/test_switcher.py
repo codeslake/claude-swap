@@ -31588,19 +31588,32 @@ class TestActiveReloginRecovery:
         assert s._read_account_credentials("1", self.EMAIL) == old
         assert self._row(s).token_dead() and self._row(s).last_good is None
 
+    @pytest.mark.parametrize("doubted", [False, True], ids=["unread", "doubted"])
     def test_a_degraded_read_leaves_the_slot_verdict_to_the_backup(
-        self, temp_home: Path, monkeypatch
+        self, temp_home: Path, monkeypatch, doubted
     ):
         """The degraded read may serve a lagging copy, so only the backup can
         confirm the strike, and it does."""
         old = self._cred("old", -3600)
         s, _net = self._quarantined(temp_home, monkeypatch, old)
+        if doubted:  # a reading before the refusal
+            for record in (
+                FetchRecord(usage=self.USAGE),
+                FetchRecord(
+                    error="invalid_grant",
+                    struck_fp=oauth.credential_fingerprint(old),
+                ),
+            ):
+                s._usage_store.record({"1": record}, self.IDENT)
+        assert self._row(s).token_dead() is not doubted  # premise
         monkeypatch.setattr(
             s._store, "_read_active_credentials",
             lambda: ActiveCredentials(old, False, True),
         )
 
         assert s._slot_token_dead("1", self.EMAIL) is True
+        # The adopt doors wait for the retry.
+        assert s._slot_token_dead("1", self.EMAIL, doubt=True) is not doubted
 
         s._write_account_credentials("1", self.EMAIL, self._cred("new"))
         assert s._slot_token_dead("1", self.EMAIL) is False
