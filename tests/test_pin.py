@@ -12592,6 +12592,45 @@ class TestThePinsNameOverALoginNothingIdentifies:
 
         assert self._named(s) == "a@example.com"
 
+    def test_a_failed_pin_over_leftover_wiring_keeps_the_true_name(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
+
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._wired_under_the_pin(s)
+        (s.backup_dir / "settings.json").unlink()  # the wiring outlives it
+        s._write_credentials(self._login("signed-in-by-hand"))
+
+        def fails() -> None:
+            self._name(s, "a")  # the package's own restore
+            raise RuntimeError("no proxy")
+
+        with pytest.raises(RuntimeError):
+            pin.pin_over_login(s, fails)
+
+        assert self._named(s) == "a@example.com"
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_a_flagged_read_of_the_login_keeps_no_name_to_put_back(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
+        from claude_swap.credentials import ActiveCredentials
+
+        s = self._machine(monkeypatch, recorded=1, named="a")
+        read = ActiveCredentials(self._login("a"), False, True)
+        s._store._read_active_credentials = lambda: read
+
+        def fails() -> None:
+            self._name(s, "pin")
+            raise RuntimeError("no proxy")
+
+        with pytest.raises(RuntimeError):
+            pin.pin_over_login(s, fails)
+
+        assert self._named(s) == self.PIN[0]
+
     def test_the_pin_command_runs_the_packages_pin_over_the_login(
         self, temp_home, monkeypatch, capsys
     ):

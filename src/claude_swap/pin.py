@@ -1208,7 +1208,9 @@ def pin_over_login(switcher, pin_account):
     does. With no pin standing the config names the live login, so its slot is
     recorded as active first: the record stands in for that name once the
     pin's is there. If no pin stands afterwards and the login did not move,
-    the name is put back."""
+    the name is put back. A wiring that outlived its record leaves the config
+    naming an old pin, so neither is done; a flagged read of the login shows
+    nothing about whether it moved, so no name is kept to put back."""
     from claude_swap.claude_locks import claude_config_lock
     from claude_swap.locking import FileLock
     from claude_swap.models import get_timestamp
@@ -1222,17 +1224,21 @@ def pin_over_login(switcher, pin_account):
             pinned_identity(switcher) is None
             and path == get_default_global_config_path()
         ):
-            named = (switcher._read_json(path) or {}).get("oauthAccount")
-            login = switcher._read_credentials()
             identity = switcher._get_current_account()
-            if identity is not None:
-                with FileLock(switcher.lock_file):
-                    data = switcher._get_sequence_data()
-                    slot = switcher._active_slot(data, identity, cached=False)[0]
-                    if slot and data.get("activeAccountNumber") != int(slot):
-                        data["activeAccountNumber"] = int(slot)
-                        data["lastUpdated"] = get_timestamp()
-                        switcher._write_json(switcher.sequence_file, data)
+            if identity is None or not switcher._config_names_the_pin(*identity):
+                active = switcher._read_active_credentials()
+                if not (active.keychain_unavailable or active.degraded):
+                    named = (switcher._read_json(path) or {}).get("oauthAccount")
+                    login = active.value
+                if identity is not None:
+                    with FileLock(switcher.lock_file):
+                        data = switcher._get_sequence_data()
+                        slot = switcher._active_slot(
+                            data, identity, cached=False)[0]
+                        if slot and data.get("activeAccountNumber") != int(slot):
+                            data["activeAccountNumber"] = int(slot)
+                            data["lastUpdated"] = get_timestamp()
+                            switcher._write_json(switcher.sequence_file, data)
     except Exception as e:  # noqa: BLE001, the pin goes on without this
         _logger.warning("The login was not recorded ahead of the pin: %s", e)
     try:
