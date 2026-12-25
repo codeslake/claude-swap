@@ -16306,7 +16306,7 @@ class ClaudeAccountSwitcher:
         if creds:
             return creds
         if unreadable:
-            # The backup may exist but cannot be read right now — a re-add
+            # The backup may exist but cannot be read right now: a re-add
             # would needlessly burn the stored grant.
             from claude_swap.session import SessionManager
 
