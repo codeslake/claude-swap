@@ -15342,6 +15342,25 @@ class TestALandingGuardsTheLiveLogin:
 
         assert self._state(s) == before
 
+    def test_every_login_vanishing_is_not_reported_as_rejected(
+        self, temp_home: Path,
+    ):
+        """No live login, and each candidate's stored one goes after the choice."""
+        s = self._world(temp_home)
+        TestSwitchSkipsBrokenSlots._seed(None, s, 2, "b@example.com")
+        get_credentials_path().unlink()
+        get_global_config_path().unlink()
+        perform = s._perform_switch
+
+        def vanished(num, **kwargs):
+            for slot, email in (("1", "a@example.com"), ("2", "b@example.com")):
+                s._delete_account_credentials(slot, email)
+            return perform(num, **kwargs)
+
+        with patch.object(s, "_perform_switch", vanished):
+            with pytest.raises(SwitchError, match="has no stored credentials"):
+                s.switch(json_output=True)
+
     @pytest.mark.parametrize("force", [False, True], ids=["switch", "direct"])
     def test_an_empty_api_key_slot_is_refused(
         self, temp_home: Path, force: bool

@@ -14328,6 +14328,7 @@ class ClaudeAccountSwitcher:
                     )
                 except (TargetCredentialDead, TargetLoginGone) as failure:
                     pass_over(candidate, failure)
+                    last = failure
                     continue
                 self._record_manual_switch(manual_source, op["from"], op["to"])
                 return (
@@ -14335,6 +14336,9 @@ class ClaudeAccountSwitcher:
                     if json_output else None
                 )
             fail_if_refused()
+            if not refused:
+                # Every login had vanished: there is no rejection to report.
+                raise last
             message = (
                 "Every managed account's stored credential was rejected by "
                 "the API; nothing was activated. Log in and run: cswap add"
