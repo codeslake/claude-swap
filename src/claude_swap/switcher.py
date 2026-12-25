@@ -4114,7 +4114,8 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. A consumed generation is
+        backup only. Nor is one past its own expiry (``invalid_grant``). A
+        consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -4729,6 +4730,13 @@ class ClaudeAccountSwitcher:
             # shape: the server just rejected these exact bytes), this
             # never fires and the POST proceeds.
             return oauth.RefreshOutcome(refresh_input, None, None, consumed_fp)
+
+        if oauth.refresh_token_spent(refresh_input, buffer_ms=0):
+            self._logger.info(
+                "Account %s's stored refresh token is past its own expiry; "
+                "reporting invalid_grant without sending it.", account_num,
+            )
+            return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
 
         # Marked only here, past every deferral above: a mark makes the next
         # `cswap run` re-bootstrap through this gate, so one without a POST adds
@@ -11691,7 +11699,8 @@ class ClaudeAccountSwitcher:
                 if saved_info is None:
                     self._logger.info(
                         "Account %s's renewed session profile was not taken "
-                        "up this pass (incomplete or struck credential, live "
+                        "up this pass (incomplete or struck credential, "
+                        "expired refresh token, another slot's login, live "
                         "session, store busy, or lease lost); the next "
                         "attempt waits for the backoff.",
                         num,

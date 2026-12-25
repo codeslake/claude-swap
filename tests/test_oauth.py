@@ -3885,6 +3885,7 @@ class TestConsumeBusyIsDeterministic:
         import inspect
 
         from claude_swap import switcher as switcher_mod
+        from claude_swap.usage_store import PERMANENT_AUTH_ERRORS
 
         tree = ast.parse(inspect.getsource(switcher_mod))
         gate_names = {"consume_backup_grant", "_consume_backup_grant_locked"}
@@ -3905,9 +3906,11 @@ class TestConsumeBusyIsDeterministic:
                         kinds.add(call.args[1].value)
 
         assert kinds, "derivation found nothing -- the gate's shape moved"
+        # A permanent auth error keeps its kind too, as a dead verdict.
         unregistered = {
             k for k in kinds
-            if k != "transient" and k not in oauth._DETERMINISTIC_REFRESH_ERRORS
+            if k != "transient" and k not in PERMANENT_AUTH_ERRORS
+            and k not in oauth._DETERMINISTIC_REFRESH_ERRORS
         }
         assert not unregistered, unregistered
 
