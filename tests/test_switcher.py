@@ -17018,6 +17018,18 @@ class TestFormatUsageLines:
         assert "100%" in fable
         assert fable.rstrip().endswith("(!)")  # at/over limit marker
 
+    def test_a_model_window_whose_name_is_no_string_takes_no_list_row(self):
+        entry = UsageEntry(
+            last_good={
+                "seven_day": {"pct": 30.0},
+                "scoped": [{"name": ["Fable"], "pct": 5.0}],
+            },
+            fetched_at=time.time(),
+            age_s=0.0,
+        )
+        lines = "\n".join(_usage_entry_lines(entry))
+        assert "7d" in lines and "Fable" not in lines, lines
+
     def test_scoped_under_limit_has_no_marker(self):
         usage = {"scoped": [{"name": "Fable", "pct": 40.0, "clock": "21:59", "countdown": "3h"}]}
         lines = _format_usage_lines(usage)

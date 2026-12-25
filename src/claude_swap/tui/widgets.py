@@ -168,6 +168,8 @@ def usage_rows(
                 suffix_full,
             ))
     for window in last_good.get("scoped") or []:
+        if not isinstance(window.get("name"), str):
+            continue
         if oauth.window_reset_passed(window, now):
             rows.append((window["name"], None, *_passed_reset_parts(window, now)))
             continue

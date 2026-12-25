@@ -1722,7 +1722,9 @@ def build_usage_result(data: dict) -> dict | None:
             model = scope.get("model") if isinstance(scope, dict) else None
             name = model.get("display_name") if isinstance(model, dict) else None
             pct = lim.get("percent")
-            if not name or not isinstance(pct, (int, float)):
+            if not isinstance(name, str) or not name:
+                continue
+            if not isinstance(pct, (int, float)):
                 continue
             scoped_entry: dict = {"name": name, "pct": float(pct)}
             if lim.get("resets_at"):

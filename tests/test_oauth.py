@@ -839,6 +839,14 @@ class TestFetchUsage:
         assert fable["countdown"] == "3h 0m"
         assert "clock" in fable
 
+    def test_a_window_whose_model_name_is_no_string_is_left_out(self):
+        result = oauth.build_usage_result({"limits": [
+            {"percent": 5, "scope": {"model": {"display_name": ["Fable"]}}},
+            {"percent": 6, "scope": {"model": {"display_name": "Opus"}}},
+        ]})
+
+        assert [w["name"] for w in result["scoped"]] == ["Opus"]
+
     def test_no_limits_no_scoped_key(self):
         """A response without a limits array yields no 'scoped' key (backward compat)."""
         result = self._fetch_with_response({
