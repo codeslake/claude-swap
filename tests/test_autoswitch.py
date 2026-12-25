@@ -6604,6 +6604,23 @@ class TestEventsShape:
         assert "#2: 5h 10% · 7d 0%" in line
         assert "#3: ?" in line
 
+    def test_poll_json_keeps_an_idle_5h_that_the_printed_line_leaves_out(
+        self, harness
+    ):
+        idle = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 5.0}}
+        harness.tick_with_usage(
+            {"1": idle, "2": idle, "3": {"five_hour": {"pct": 0.0}}}
+        )
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        both = {"5h": 0.0, "7d": 5.0}
+        assert poll.to_json()["windowsPct"] == {
+            "1": both, "2": both, "3": {"5h": 0.0},
+        }
+        line = poll.human()
+        assert "7d 5% used" in line
+        assert "#2: 7d 5%" in line
+        assert "#3: 5h 0%" in line  # the only window there is
+
     def test_poll_event_windows_match_the_decision_set(self, temp_home):
         # Scoped windows appear only when configured: rendering an ignored
         # Fable 100% next to a switch onto that account would read as a bug.

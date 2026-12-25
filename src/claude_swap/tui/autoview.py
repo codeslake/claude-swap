@@ -849,7 +849,7 @@ class AutoScreen(Screen):
             spend = row_spend[acc.number] = spend_row(
                 usage_rows(acc.usage.last_good, now, acc.usage.fetched_at, entry=acc.usage)
             )
-            last_good = oauth.display_usage(acc.usage.last_good)  # #199: no chip for a 5h window that is not running
+            last_good = oauth.display_usage(acc.usage.last_good)  # no idle 5h chip beside another figure
             decided = oauth.relevant_windows(last_good, models)
             names = {label for label, _, _ in decided}
             # With no source, no window is withheld: what the engine will not decide on is still a figure.

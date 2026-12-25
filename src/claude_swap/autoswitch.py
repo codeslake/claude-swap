@@ -1716,8 +1716,16 @@ class PollEvent(AutoSwitchEvent):
         text = self._describe_reading(num)
         return f"{text} ({reason})" if reason else text
 
+    def _shown_windows(self, num: str) -> dict[str, float]:
+        """``windows[num]`` as the printed line names them: an idle 5h is left
+        out unless it is the only window there. The JSON keeps every window."""
+        wins = self.windows.get(num, {})
+        if len(wins) > 1 and wins.get(oauth.FIVE_HOUR_LABEL) == 0:
+            return {k: v for k, v in wins.items() if k != oauth.FIVE_HOUR_LABEL}
+        return wins
+
     def _describe_reading(self, num: str) -> str:
-        wins = self.windows.get(num)
+        wins = self._shown_windows(num)
         if wins:
             text = " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
             if num in self.excluded:
@@ -1748,7 +1756,7 @@ class PollEvent(AutoSwitchEvent):
         # The active's own bar stands in for the 5h line, as in the engine.
         bar = self.switch_bar if self.switch_bar is not None else self.threshold
         line = bar
-        wins = self.windows.get(str(num))
+        wins = self._shown_windows(str(num))
         if wins:
             # Name the binding window and quote ITS line: "93% used (switch
             # at 85%)" reads as a contradiction once the weekly window has a
@@ -1969,15 +1977,10 @@ _refresh_fingerprint = oauth.credential_fingerprint
 def _window_pcts(
     usage: dict | None, models: tuple[str, ...] = ()
 ) -> dict[str, float]:
-    """Ordered window label → pct: "5h", "7d", then configured scoped names.
-
-    Deliberately restricted to the windows the *decision* reads (same
-    ``models`` filter): showing an unconfigured scoped window at 100% next
-    to a switch onto that account would look like a bug, when the engine
-    correctly ignored it. Full per-model usage lives in ``cswap list``. A 5h
-    window that is not running is left out, as on every other screen, but only
-    after ``relevant_windows``: a header reading counts as complete only with
-    its 5h window present.
+    """Ordered window label → pct: "5h", "7d", then configured scoped names,
+    as the decisions read them. A 5h window that is not running is left out,
+    but only after ``relevant_windows``: a header reading counts as complete
+    only with its 5h window present.
     """
     live = oauth.five_hour_live(usage)
     return {
@@ -4744,10 +4747,12 @@ class AutoSwitchEngine:
                     for num, entry in entries.items()
                     if usage.get(num) is None and entry.last_error
                 },
+                # Every window, the idle 5h too (`_window_pcts` leaves it
+                # out of what decisions read).
                 windows={
-                    num: pcts
+                    num: {label: pct for label, pct, _ in wins}
                     for num, value in usage.items()
-                    if (pcts := _window_pcts(
+                    if (wins := oauth.relevant_windows(
                         value if isinstance(value, dict) else None, self._models
                     ))
                 },

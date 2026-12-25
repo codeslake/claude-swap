@@ -3,7 +3,8 @@
 Running means ``five_hour`` carries a utilization above 0; its ``resets_at``
 may be withheld. Everything else (idle ``{0, null}``, a rolling ``{0, +1h}``, a
 null or an absent key) is "no running 5h window" and must neither bind a
-decision, be drawn as a bar, nor be synthesized as full by a 429 wall.
+decision, be drawn as a bar (unless it is the only limit the reading carries),
+nor be synthesized as full by a 429 wall.
 
 Shapes ``live``, ``idle`` and ``removed`` are real captures. ``live`` and
 ``idle`` are trimmed to the keys the parser reads: a running-5h
@@ -105,7 +106,7 @@ def _snapshot(usage: dict, plan: str | None = None) -> AccountSnapshot:
 def _describe(value: dict) -> str:
     event = PollEvent(
         active=None, headroom={}, threshold=90.0,
-        windows={"1": _window_pcts(value, ("all",))},
+        windows={"1": {n: p for n, p, _ in oauth.relevant_windows(value, ("all",))}},
     )
     return event._describe("1")
 
@@ -194,6 +195,19 @@ def test_the_weekly_walled_capture_renders_no_5h_and_its_7d_at_100():
     got, now = _usage("idle"), time.time()
     assert oauth.five_hour_live(got) is False
     assert [label for label, *_ in widgets.usage_rows(got, now)] == ["7d", "Fable"]
+
+
+def test_an_idle_5h_that_is_the_only_limit_is_still_drawn():
+    got = oauth.build_usage_result({"five_hour": {"utilization": 0.0, "resets_at": None}})
+    now = time.time()
+    assert _format_usage_lines(got)[0].startswith("5h:   0%")
+    card = widgets.account_card_text(_snapshot(got), 80, now=now).plain
+    assert "5h" in card and "usage unavailable" not in card
+
+
+def test_an_idle_5h_stays_beside_a_7d_that_has_no_figure():
+    got = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": None}}
+    assert menubar.usage_summary(got).startswith("5h 0%")
 
 
 def test_the_both_title_labels_its_numbers():

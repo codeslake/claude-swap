@@ -1129,12 +1129,12 @@ class TestUsageRows:
 
         now = time.time()
         last_good = {"five_hour": {"pct": 0.0}}  # no resets_at at all
-        # #199 (owner: a 5h window at 0% is not running, so it draws no row until its first use): nothing is drawn for a reset to be unknown about
-        assert usage_rows(last_good, now) == []
+        # The only limit the reading carries, so it is drawn.
+        assert usage_rows(last_good, now) == [("5h", 0.0, "resets 5h", "resets 5h")]
 
         entry = UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
         card = account_card_text(make_account(1, active=True, entry=entry), 80).plain
-        assert "5h" not in card, card
+        assert "resets 5h" in card, card
         assert "reset unknown" not in card, card
 
     def test_active_cards_5h_row_draws_a_passed_reset_as_unknown_not_a_stale_100pct(
@@ -1292,8 +1292,8 @@ class TestMiniAccountText:
             last_good={"five_hour": {"pct": 0.0}}, fetched_at=now, age_s=0.0,
         )
         acc = make_account(1, entry=entry)
-        # #199 (owner: a 5h window at 0% is not running, so it draws no chip until its first use): no chip, so no `⟳?` and no countdown
-        assert "5h" not in mini_account_text(acc, now).plain
+        # The only limit the reading carries, so it is drawn.
+        assert "5h(⟳5h00m)" in mini_account_text(acc, now).plain
 
     def test_a_live_5h_window_with_no_reported_reset_keeps_unknown_marker_on_the_dashboard(
         self,
@@ -1706,6 +1706,26 @@ class TestDashboard:
             panel = app.screen.query_one(AccountsPanel).render().plain
             assert "th 80%" in panel and "th 85%" in panel
             assert len(re.findall(r"th \d+%", panel)) == 2  # the default-line one is unmarked
+
+    async def test_an_idle_5h_that_is_the_only_window_is_drawn(self, tmp_path):
+        def idle():
+            entry = make_entry(pct5=0.0, pct7=None)
+            entry.last_good["five_hour"]["resets_at"] = None
+            return entry
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True, entry=idle()), make_account(2, entry=idle())],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert panel.count("5h") >= 2 and panel.count("0%") == 2
+            assert "usage unavailable" not in panel
+            assert "usage unknown" not in panel
 
     async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
@@ -10538,7 +10558,8 @@ async def _next_best_screen(accounts, tmp_path, width, model=None):
 
 @pytest.mark.asyncio
 async def test_next_best_shows_spend_beside_the_windows(tmp_path, fake_engine):
-    # a 5h window that is not running binds the account but draws no chip
+    # a 5h window that is not running binds the account but draws a chip only
+    # when the reading has nothing else to show
     idle = [make_entry(0.0, None, spend=_SPENT_BUDGET), make_entry(0.0, None)]
     for entry in idle:
         del entry.last_good["five_hour"]["resets_at"]
@@ -10552,7 +10573,8 @@ async def test_next_best_shows_spend_beside_the_windows(tmp_path, fake_engine):
     assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10% · \$\$ 95% · \$19\.00 / \$20\.00$", rows[2]), rows[2]
     assert "$$" not in rows[3], rows[3]
     assert "$$ 95% · $19.00 / $20.00" in rows[4], rows[4]
-    assert "5h" not in rows[5] and "usage unknown" not in rows[5], rows[5]
+    assert "5h" not in rows[4], rows[4]
+    assert re.search(r"5h\S+:\s*0%", rows[5]), rows[5]
 
 
 @pytest.mark.asyncio
