@@ -1868,6 +1868,89 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == successor
         assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
 
+    @contextlib.contextmanager
+    def _unreadable(self, s, num):
+        """The store reports that slot ``num``'s backup cannot be read."""
+        read = s._store._read_account_credentials
+
+        def failing(account_num, email, failed=None, **kwargs):
+            if account_num != num:
+                return read(account_num, email, failed, **kwargs)
+            if failed is not None:
+                failed.append(True)
+            return ""
+
+        with patch.object(s._store, "_read_account_credentials", failing):
+            yield
+
+    def test_a_switch_away_stops_on_a_stored_login_it_cannot_read(
+        self, temp_home, sample_sequence_data
+    ):
+        """It may be the later copy, so nothing is written over it."""
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, ids=False
+        )
+        with self._lookup(True), self._unreadable(s, "1"), pytest.raises(
+            CredentialReadError, match="Account-1 .*nothing was changed"
+        ):
+            s.switch_to("2", json_output=True)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert self._stash_rows(s) == []
+
+    def test_an_api_key_is_stored_over_one_that_cannot_be_read(
+        self, temp_home, sample_sequence_data
+    ):
+        """A key has no date to order, so the unreadable backup refuses
+        nothing."""
+        sample_sequence_data["accounts"]["1"]["kind"] = "api_key"
+        live = "sk-ant-api03-new"
+        s = self._switcher(
+            sample_sequence_data, live, backups={"1": "sk-ant-api03-old"}
+        )
+        with self._lookup(False), self._unreadable(s, "1"):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+
+    def test_a_switch_away_keeps_a_later_sign_in_that_ends_sooner(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login(
+            "rt-old", expires_at=8_000_000_000_000, stamp=self._LINE_1
+        )
+        later = self._login(
+            "rt-new", expires_at=7_000_000_000_000,
+            stamp=self._LINE_1 + 86_400_000,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"1": later})
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == later
+        assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
+
+    def test_a_switch_away_replaces_a_stored_login_the_server_refused(
+        self, temp_home, sample_sequence_data
+    ):
+        """The new sign-in ends sooner and carries no date."""
+        live = self._login("rt-signed-in", expires_at=8_000_000_000_000)
+        refused = self._login("rt-refused")
+        s = self._switcher(sample_sequence_data, live, backups={"1": refused})
+        s._usage_store.record(
+            {"1": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(refused),
+            )},
+            {"1": (self._EMAILS["1"], "")},
+        )
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == []
+
     def test_a_pins_stamp_does_not_rule_out_the_newer_backup(
         self, temp_home, sample_sequence_data, monkeypatch
     ):
@@ -31700,14 +31783,18 @@ class TestActiveReloginRecovery:
     def _row(self, s) -> UsageEntry:
         return s._usage_store.entries(self.IDENT)["1"]
 
-    @pytest.mark.parametrize("dates", [
-        (None, None), (9_999_999_000_000, 9_999_999_008_000),
-    ], ids=["undated", "the-live-one-later"])
+    # A refused login stored with a later expiry than the new one's is still
+    # replaced by it.
+    @pytest.mark.parametrize("dates, old_ends_in_s", [
+        ((None, None), -3600),
+        ((9_999_999_000_000, 9_999_999_008_000), -3600),
+        ((None, None), 7200),
+    ], ids=["undated", "the-live-one-later", "the-refused-one-ends-later"])
     def test_new_login_is_saved_then_fetched(
-        self, temp_home: Path, monkeypatch, dates
+        self, temp_home: Path, monkeypatch, dates, old_ends_in_s
     ):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
-        old = self._cred("old", -3600, login_at=dates[0])
+        old = self._cred("old", old_ends_in_s, login_at=dates[0])
         s, net = self._quarantined(temp_home, monkeypatch, old)
         assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
@@ -32034,22 +32121,24 @@ class TestActiveReloginRecovery:
         self, temp_home: Path, monkeypatch
     ):
         """The shape in which the active fetch falls back to the backup's
-        grant: the backup expires later than the new login. The resync
-        refuses to overwrite a backup that holds the later generation
-        ("backup already newer"), so the attempt ends before any request."""
+        grant: the new token is refused and the backup expires later."""
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         old = self._cred("old", 7200)
         s, net = self._quarantined(temp_home, monkeypatch, old)
         new = self._cred("new", 3600)
         s._write_credentials(new)
+        net.usage.return_value = oauth.UsageOutcome(usage=None, error="http-401")
 
         entry = self._collect(s)
 
-        net.refresh.assert_not_called()
-        net.usage.assert_not_called()
+        posted = [
+            oauth.credential_fingerprint(c.args[0])
+            for c in net.refresh.call_args_list
+        ]
+        assert posted == [oauth.credential_fingerprint(new)]
+        # The new login was refused in its own right, and says so.
         assert entry.sentinel == USAGE_RELOGIN_REQUIRED
-        assert s._read_account_credentials("1", self.EMAIL) == old
-        assert self._row(s).struck_fingerprint == oauth.credential_fingerprint(old)
+        assert self._row(s).struck_fingerprint == oauth.credential_fingerprint(new)
 
     def test_a_429_after_the_save_keeps_its_deadline(
         self, temp_home: Path, monkeypatch

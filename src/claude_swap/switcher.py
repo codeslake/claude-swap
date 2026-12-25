@@ -11013,8 +11013,13 @@ class ClaudeAccountSwitcher:
                 live_at = _refresh_expiry(live)
                 backup_at = _refresh_expiry(backup_now)
                 # An access expiry orders only the generations of one sign-in.
-                if newer_login(backup_at, live_at) or (
-                    backup_exp > live_exp and not newer_login(live_at, backup_at)
+                if (
+                    newer_login(backup_at, live_at) or (
+                        backup_exp > live_exp
+                        and not newer_login(live_at, backup_at)
+                    )
+                ) and not self._stored_login_refused(
+                    account_num, email, backup_now
                 ):
                     self._store._log_detected_login(
                         creds, slot=account_num,
@@ -17338,14 +17343,30 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, live: str
     ) -> bool:
         """Whether the slot's backup is a later copy of its account's login
-        than ``live``: a token pair with a later access expiry, ``live`` not
-        being a later sign-in (``_live_is_a_newer_login``). Never for a backup
-        its ids or a verdict give to another account: a date does not order
-        two accounts' logins. Under a pin, a backup of ``live``'s own sign-in
-        (both carry a ``refreshTokenExpiresAt``, within
+        than ``live``: a token pair of a later sign-in
+        (``refreshTokenExpiresAt``, which a refresh does not move), or one
+        with a later access expiry, ``live`` not being a later sign-in
+        (``_live_is_a_newer_login``). Never for a backup its ids or a verdict
+        give to another account (a date does not order two accounts' logins),
+        nor for one the server refused: a new sign-in may end sooner and must
+        still be saved. Under a pin, a backup of ``live``'s own sign-in (both
+        carry a ``refreshTokenExpiresAt``, within
         ``_LINEAGE_STAMP_JITTER_MS``) is read without the pinned account's
-        ids: there they are the pin's stamp, not an owner."""
-        backup = self._read_account_credentials(account_num, email)
+        ids: there they are the pin's stamp, not an owner.
+
+        Raises :class:`CredentialReadError` when the stored login cannot be
+        read, since it may be the later copy."""
+        if not oauth.extract_oauth_data(live):
+            return False  # an API key has no date to order
+        backup, unreadable = self._read_account_credentials_ex(account_num, email)
+        if unreadable:
+            raise CredentialReadError(
+                f"Account-{account_num} ({email}): the stored login could not "
+                "be read, so nothing was changed. Restore read access (unlock "
+                "the Keychain, or fix the file's permissions), or run `cswap "
+                "switch N --force`, N being the account to switch to, which "
+                "keeps the live login only as a safety copy (`cswap unclaimed`)."
+            )
         if not self._has_oauth_token_pair(backup):
             return False
         accounts = (self._get_sequence_data() or {}).get("accounts", {})
@@ -17363,11 +17384,23 @@ class ClaudeAccountSwitcher:
             account_num, email, oauth.credential_fingerprint(backup) or ""
         )) is False:
             return False
+        if self._stored_login_refused(account_num, email, backup):
+            return False
+        if newer_login(at, own):
+            return True
         stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
         held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
         if not all(isinstance(at, (int, float)) for at in (stored, held)):
             return False
         return stored > held and not self._live_is_a_newer_login(live, backup)
+
+    def _stored_login_refused(
+        self, account_num: str, email: str, backup: str
+    ) -> bool:
+        """Whether the server refused the slot's stored login, ``backup``."""
+        identity = (email, self.account_identity(account_num)["organizationUuid"])
+        row = self._usage_store.entries({account_num: identity})[account_num]
+        return row.token_dead(stored_fp=oauth.credential_fingerprint(backup))
 
     def _activate_stored_login(
         self,
