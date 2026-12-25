@@ -7628,7 +7628,7 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # derived from what the file names.
             "switcher.py:_live_login_is_shown",
             # A clear asks only whether the file names the pin.
-            "pin.py:_name_behind_the_pin_is_unknown",
+            "pin.py:_clear_refusal",
             # Reads the name only while no pin stands, when it is the login's.
             "pin.py:pin_over_login",
         }
@@ -12457,6 +12457,106 @@ class TestThePinsNameOverALoginNothingIdentifies:
         assert self._named(s) == self.PIN[0]
         # A purge deletes the record next, so it cannot be kept.
         assert pin.clear_pin(s, purging=True)[0]
+
+    def _wired_under_the_pin(self, s) -> None:
+        from claude_swap import pin
+
+        self._record_pin(s)
+        s._get_claude_config_path().write_text(json.dumps({
+            "oauthAccount": self._identity("pin"),
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
+            pin._WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+        }))
+
+    def _assert_the_clear_is_refused(self, s) -> str:
+        from claude_swap import pin
+
+        before = s._get_claude_config_path().read_bytes()
+        ok, msg = pin.clear_pin(s)
+        assert not ok, msg
+        assert pin._raw_pin_record(s) == self.PIN
+        assert s._get_claude_config_path().read_bytes() == before
+        return msg
+
+    def test_a_clear_over_a_login_no_slot_holds_names_cswap_add(
+        self, temp_home, monkeypatch
+    ):
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._wired_under_the_pin(s)
+        monkeypatch.setattr(
+            "claude_swap.oauth.fetch_oauth_profile",
+            lambda token: {
+                "uuid": "uuid-stranger", "email": "stranger@example.com",
+                "organizationUuid": "org-stranger",
+            },
+        )
+        s._write_credentials(self._login("signed-in-by-hand"))
+
+        assert "cswap add" in self._assert_the_clear_is_refused(s)
+
+        from claude_swap import pin
+
+        s.add_account()  # the remedy it names
+        ok, msg = pin.clear_pin(s)
+        assert ok, msg
+        assert self._named(s) == "stranger@example.com"
+
+    @pytest.mark.parametrize("value, unavailable, degraded", [
+        ("", True, True),           # Keychain locked, no file
+        ("leftover", False, True),  # Keychain locked, a leftover file
+        (None, False, False),       # the credential file cannot be read
+    ])
+    def test_a_clear_over_an_unreadable_login_says_what_ends_it(
+        self, temp_home, monkeypatch, value, unavailable, degraded
+    ):
+        from claude_swap import pin
+        from claude_swap.credentials import ActiveCredentials
+
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._wired_under_the_pin(s)
+        # Slot 1's own token: only the flags say it may be out of date.
+        read = ActiveCredentials(
+            self._login("a") if value else value, unavailable, degraded)
+        s._store._read_active_credentials = lambda: read
+
+        msg = self._assert_the_clear_is_refused(s)
+
+        assert "stored login could not be read" in msg
+        assert "not over ssh" in msg and "permissions" in msg
+        assert pin.clear_pin(s, purging=True)[0]
+
+    def test_a_clear_over_no_login_goes_on(self, temp_home, monkeypatch):
+        from claude_swap import pin
+        from claude_swap.credentials import ActiveCredentials
+
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._wired_under_the_pin(s)
+        s._store._read_active_credentials = (
+            lambda: ActiveCredentials("", False, False))
+
+        ok, msg = pin.clear_pin(s)
+
+        assert ok, msg
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_a_clear_with_no_name_to_put_back_is_refused(
+        self, temp_home, monkeypatch, raises
+    ):
+        from claude_swap import pin
+
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._wired_under_the_pin(s)
+        s._write_credentials(self._login("a"))
+
+        def no_name(_switcher):
+            if raises:
+                raise RuntimeError("cannot ask")
+            return None
+
+        monkeypatch.setattr(pin, "_live_login_for_config", no_name)
+
+        # A lookup that fails blocks nothing; one that answers "none" does.
+        assert pin.clear_pin(s)[0] is raises
 
     def test_a_first_pin_records_the_slot_of_the_login(
         self, temp_home, monkeypatch
