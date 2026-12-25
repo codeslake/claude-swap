@@ -10616,6 +10616,46 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         assert (named.get("emailAddress"), named.get("accountUuid"),
                 named.get("organizationUuid")) == ("b@example.com", "u-2", "o-2")
 
+    @pytest.mark.parametrize("unreadable", [
+        b'{"numStartups": 1}',
+        b'{"oauthAccount": {"organizationName": "\xc3',
+    ], ids=["no-oauthAccount", "cut-character"])
+    def test_an_unreadable_config_under_a_splice_keeps_the_slots_backup(
+        self, temp_home, mock_claude_config, sample_sequence_data, unreadable,
+    ):
+        """A splice skips the drift comparison, not the check that the text
+        about to be stored is a config with an account in it."""
+        from claude_swap import settings as _s
+        from claude_swap.exceptions import ConfigError
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs["2"].update(email="b@example.com", uuid="u-2", organizationUuid="o-2")
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        _s.settings_path(sw.backup_dir).write_text(json.dumps({"remoteControl": {
+            "pinnedEmail": "test@example.com", "pinnedOrganizationUuid": ""}}))
+        sw._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 99_999_999_999_999}}))
+        sw._write_account_config("2", "b@example.com", json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com",
+                              "organizationUuid": "o-2"}}))
+        before = sw._read_account_config("2", "b@example.com")
+
+        def tear(*_a, **_k):
+            mock_claude_config.write_bytes(unreadable)
+            return {"uuid": "u-2", "email": "b@example.com",
+                    "organizationUuid": "o-2"}
+
+        with _patch("claude_swap.oauth.fetch_oauth_profile", side_effect=tear), \
+                pytest.raises(ConfigError, match="could not be read"):
+            sw.add_account()
+
+        assert sw._read_account_config("2", "b@example.com") == before
+
 
 class TestAddAccountUnderAWitnessGapRegistersTheLogin:
     """`cswap add` after CONTEXT.md's documented re-login repair: `/login` as

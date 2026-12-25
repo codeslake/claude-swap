@@ -1787,8 +1787,9 @@ def test_CONTROL_a_null_identity_in_the_stored_text_is_not_a_crash(
     s = _switcher(temp_home, mock_claude_config, "pin@example.com")
     cfg = s._get_claude_config_path()
 
-    _add_under_a_splice(
-        s, 7, lambda: cfg.write_text('{"oauthAccount": null}', encoding="utf-8"))
+    with pytest.raises(ClaudeSwitchError, match="could not be read"):
+        _add_under_a_splice(
+            s, 7,
+            lambda: cfg.write_text('{"oauthAccount": null}', encoding="utf-8"))
 
-    stored = json.loads(s._read_account_config("7", "ax@example.com"))
-    assert stored["oauthAccount"]["emailAddress"] == "ax@example.com"
+    assert s._read_account_config("7", "ax@example.com") == ""

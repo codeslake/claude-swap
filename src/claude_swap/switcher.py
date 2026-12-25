@@ -7912,19 +7912,20 @@ class ClaudeAccountSwitcher:
         )
 
         config_path = self._get_claude_config_path()
+        # Parsed once: what is judged is the text that gets stored.
         try:
             current_config = config_path.read_text(encoding="utf-8")
+            config_data = json.loads(current_config)
         except FileNotFoundError:
             raise ConfigError("Claude config file not found")
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
-
-        # Parsed once: what is judged is the text that gets stored.
-        try:
-            config_data = json.loads(current_config)
         except ValueError:
             config_data = None
-        if not isinstance(config_data, dict):
+        # Under a splice too: stored without an account, the text leaves the
+        # slot unswitchable.
+        if not (isinstance(config_data, dict)
+                and isinstance(config_data.get("oauthAccount"), dict)):
             raise ConfigError(
                 f"The Claude config could not be read while {current_email} was "
                 f"being verified. Nothing was changed. Run the command again."
