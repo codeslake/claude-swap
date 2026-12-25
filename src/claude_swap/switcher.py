@@ -16237,7 +16237,7 @@ class ClaudeAccountSwitcher:
             held = self._live_login_holds(outcome.credentials)
             if held is not False:
                 return None, outcome.credentials, held is None, None
-            # NOT `outcome.consumed_fp` — that fingerprints the PRE-refresh
+            # NOT `outcome.consumed_fp`: that fingerprints the PRE-refresh
             # bytes the gate POSTed, and the store now holds
             # `outcome.credentials`. Binding to `consumed_fp` strikes a
             # generation the store no longer carries, so `_slot_token_dead`'s
