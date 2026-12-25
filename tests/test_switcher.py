@@ -1134,11 +1134,12 @@ class TestActiveSlotFromLogin:
         assert s._read_credentials() == without_identity_ids(renewed)
         assert self._backup(s, "1") == self._login("rt-stored-1")
 
+    @pytest.mark.parametrize("stored_before_the_pin", [False, True])
     def test_a_login_stamped_with_the_pinned_ids_has_its_tier_filled(
-        self, temp_home, sample_sequence_data, monkeypatch
+        self, temp_home, sample_sequence_data, monkeypatch, stored_before_the_pin
     ):
-        """The slot write drops the pinned account's ids, so the slot never
-        holds the live bytes: the two are compared without those ids."""
+        """The slot write drops the pinned account's ids, while a backup stored
+        before the pin keeps them: both sides are compared without them."""
         from claude_swap import pin as _pin
 
         data = json.loads(self._login("rt-2", "uuid-1"))
@@ -1152,7 +1153,12 @@ class TestActiveSlotFromLogin:
                "subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero"}
 
         with patch("claude_swap.oauth.fetch_oauth_profile", return_value=own):
-            s._resync_rotated_backup("2", self._EMAILS["2"], "", json.dumps(data))
+            if stored_before_the_pin:
+                # Past the slot write, which would drop the ids.
+                s._write_backup_enc("2", self._EMAILS["2"], json.dumps(data))
+                s._fill_slot_tier("2", self._EMAILS["2"], json.dumps(data))
+            else:
+                s._resync_rotated_backup("2", self._EMAILS["2"], "", json.dumps(data))
 
         blob = json.loads(self._backup(s, "2"))["claudeAiOauth"]
         assert blob["refreshToken"] == "rt-2"
