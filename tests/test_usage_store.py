@@ -284,6 +284,19 @@ class TestExtendedTrust:
         assert entry.trust_extended
         assert entry.decision_value() is None
 
+    def test_a_rolled_window_leaves_a_row_whose_name_is_no_string(self, store, clock):
+        from datetime import datetime, timezone
+
+        reset_at = (
+            datetime.fromtimestamp(clock.now + 100.0, tz=timezone.utc)
+            .isoformat().replace("+00:00", "Z")
+        )
+        rest = {"seven_day": {"pct": 30.0}, "scoped": [{"name": ["Fable"], "pct": 5.0}]}
+        usage = {"five_hour": {"pct": 98.0, "resets_at": reset_at}, **rest}
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        clock.advance(150.0)  # past the 5h reset, inside STALE_OK_S
+        assert store.entries(IDENT)["1"].decision_value() == rest
+
     def test_a_rolled_window_nulls_a_healthy_scheduled_row_too(self, store, clock):
         # The `now < next_poll_at` disjunct grants trust_extended with NO
         # failure at all -- a perfectly healthy account whose next poll

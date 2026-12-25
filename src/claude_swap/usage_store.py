@@ -701,7 +701,9 @@ def _drop_rolled_windows(
     if isinstance(scoped, list):
         kept = [
             s for s in scoped
-            if not (isinstance(s, dict) and s.get("name") in rolled)
+            if not (
+                isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"] in rolled
+            )
         ]
         if len(kept) != len(scoped):
             result["scoped"] = kept

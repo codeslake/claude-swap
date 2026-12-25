@@ -1299,6 +1299,14 @@ class TestMiniAccountText:
         beside = dataclasses.replace(entry, last_good={**entry.last_good, "seven_day": {"pct": 12.0}})
         assert "5h" not in mini_account_text(make_account(1, entry=beside), now).plain
 
+    def test_a_model_window_whose_name_is_no_string_takes_no_cell(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        entry = make_entry(25.0, 30.0)
+        entry.last_good["scoped"] = [{"name": ["Fable"], "pct": 5.0}]
+        line = mini_account_text(make_account(1, entry=entry), time.time()).plain
+        assert "7d" in line and "Fable" not in line, line
+
     def test_a_live_5h_window_with_no_reported_reset_keeps_unknown_marker_on_the_dashboard(
         self,
     ):

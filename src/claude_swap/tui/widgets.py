@@ -561,6 +561,8 @@ def _mini_body(
             ahead = bool(result and result.ahead)
         cells[label] = cell
     for window in last_good.get("scoped") or []:
+        if not isinstance(window["name"], str):
+            continue  # it keys a cell; `oauth.relevant_windows` skips it too
         if oauth.window_reset_passed(window, now):
             # an ended window has no figure (upstream #625): `Fable ?`, as a passed
             # 5h or 7d reads and the panel draws it
