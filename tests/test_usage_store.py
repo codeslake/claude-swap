@@ -1317,7 +1317,31 @@ class TestNoPlanSlot:
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
         assert store.entries(IDENT)["1"].last_error is None
 
-    def test_the_row_is_planned_a_day_out_from_its_latest_failure(
+    def test_an_unanswered_daily_ask_is_retried_after_its_backoff(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        clock.advance(NO_PLAN_POLL_INTERVAL_S)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        assert store.entries(IDENT)["1"].last_error == NO_PLAN_ERROR
+        clock.advance(BACKOFF_CAP_S + 1)
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        assert set(claims) == {"1"}
+        # A 429 is the server's answer: that one plans the next day.
+        store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
+        clock.advance(BACKOFF_CAP_S + 1)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+
+    def test_a_strike_heal_drops_the_day_long_plan(self, store, clock):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        for _ in range(AUTH_DEAD_STRIKES):
+            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        clock.advance(BACKOFF_CAP_S + 1)
+        store.clear_dead_token(["1"], IDENT, strike_only=True)
+        assert store.entries(IDENT)["1"].last_error == NO_PLAN_ERROR
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_the_row_is_planned_a_day_out_from_its_latest_answer(
         self, store, clock
     ):
         store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
