@@ -176,7 +176,7 @@ NO_RESET_FALLBACK_S = 300.0
 IDLE_HOLD_MAX_S = 30 * 60.0
 
 # How long an identity lookup that settled nothing for a set-aside login waits
-# before the same token is sent again.
+# before the same login is asked about again.
 PROFILE_RETRY_S = 10 * 60.0
 
 # Margin on the reset axis for the no-return bar's release
@@ -3631,8 +3631,6 @@ class AutoSwitchEngine:
         # a refusal; and of the new one where the gate could only set it aside.
         self._refused_fp: str | None = None
         self._set_aside_fp: str | None = None
-        # Slot -> (access token, when) of an identity lookup not yet settled.
-        self._unanswered: dict[str, tuple[str, float]] = {}
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -3890,7 +3888,7 @@ class AutoSwitchEngine:
                 # A refused login that works is renewed, which changes the
                 # fingerprint too: only its account says it was replaced.
                 try:
-                    own = self._holds_own_login(number, creds)
+                    own = self._holds_own_login(number, creds, entry)
                 except Exception as e:  # the uuid backfill locks and writes
                     _logger.debug("identity check of account %s: %r", number, e)
                     continue
@@ -3945,7 +3943,9 @@ class AutoSwitchEngine:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
 
-    def _holds_own_login(self, number: str, creds: str) -> bool | None:
+    def _holds_own_login(
+        self, number: str, creds: str, entry: dict
+    ) -> bool | None:
         """Whether the login in a slot set aside for an identity conflict is
         the slot's own account. ``False``: it is another's. ``None``: not
         shown, judged again at a later tick.
@@ -3965,19 +3965,35 @@ class AutoSwitchEngine:
         token = data.get("accessToken")
         if not token or oauth.is_oauth_token_expired(data.get("expiresAt")):
             return None
-        asked, at = self._unanswered.get(number, (None, 0.0))
-        if token == asked and 0 <= self.clock() - at < PROFILE_RETRY_S:
+        fingerprint = _refresh_fingerprint(creds)
+        at = entry.get("askedAt")
+        if (
+            entry.get("askedFingerprint") == fingerprint
+            and isinstance(at, (int, float))
+            and 0 <= self.clock() - at < PROFILE_RETRY_S
+        ):
             return None
-        # Forgotten only once the answer settles it: no answer, a partial one
-        # and a failed uuid record all wait.
-        self._unanswered[number] = (token, self.clock())
+        self._record_lookup(number, entry, fingerprint)
         profile = oauth.fetch_oauth_profile(token)
         if profile is None:
             return None
-        verdict = self.switcher._resolved_matches_slot_identity(number, profile)
-        if verdict is not None:
-            del self._unanswered[number]
-        return verdict
+        return self.switcher._resolved_matches_slot_identity(number, profile)
+
+    def _record_lookup(
+        self, number: str, entry: dict, fingerprint: str | None
+    ) -> None:
+        """Note in the record ``entry`` which login is asked about and when,
+        so that the wait holds across processes. Also updates ``entry``.
+        """
+        asked = {"askedFingerprint": fingerprint, "askedAt": self.clock()}
+
+        def note(state: dict) -> None:
+            q = state.get("quarantine")
+            if isinstance(q, dict) and q.get(number) == entry:
+                q[number] = {**entry, **asked}
+
+        self._mutate_state(note)
+        entry.update(asked)
 
     # -- freshening -----------------------------------------------------------
 

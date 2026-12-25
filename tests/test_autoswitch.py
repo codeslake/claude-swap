@@ -7107,6 +7107,24 @@ class TestQuarantineLifecycle:
             self._tick_beside_2(harness, active_pct=10)
             assert profile.call_args_list[2:] == [call("sk-newer")] * 2
 
+    def test_a_new_process_keeps_the_wait_before_asking_again(self, harness):
+        # `cswap auto --once` from cron is a new engine every time.
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            harness.clock.advance(599)
+            harness.engine = harness._make_engine()
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list == [call("sk-new")]
+            harness.clock.advance(1)
+            harness.engine = harness._make_engine()
+            self._tick_beside_2(harness, active_pct=10)
+        assert profile.call_args_list == [call("sk-new")] * 2
+        assert "2" in harness.state()["quarantine"]
+
     def test_failed_uuid_backfill_keeps_the_slot_out(self, harness):
         # A slot with no recorded uuid records the one the lookup names.
         self._record_slot_2(harness, uuid="")
