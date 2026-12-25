@@ -383,6 +383,17 @@ class UsageEntry:
         """Whether an adopted reading's hold still keeps collectors off."""
         return self.held_until is not None and now < self.held_until
 
+    def no_plan_until(self, now: float) -> float | None:
+        """When a no-plan row's day-long plan ends, while that is still ahead."""
+        if self.last_error != NO_PLAN_ERROR or self.next_poll_at is None:
+            return None
+        return self.next_poll_at if now < self.next_poll_at else None
+
+    def retry_at(self, now: float) -> float | None:
+        """When the next attempt after a failure is due, if that is ahead."""
+        backoff = self.backoff_until if self.in_backoff(now) else None
+        return max(filter(None, (backoff, self.no_plan_until(now))), default=None)
+
     def recent_429(self, now: float) -> bool:
         """Whether this token 429'd recently enough to keep the post-429 cadence.
 
@@ -1532,9 +1543,10 @@ class UsageStore:
 
         ``struck_ok`` names slots the dead-token gate does not hold back: the
         caller has found a login for them other than the struck generation
-        and will save it before it fetches. Every other gate still applies,
-        so the attempt is paced like any fetch, and the strike itself is left
-        for the outcome to clear.
+        and will save it before it fetches. A no-plan row's day-long plan does
+        not hold such a slot either (the new login may carry a plan). Every
+        other gate still applies, so backoff paces the attempts, and the strike
+        itself is left for the outcome to clear.
         """
         nums = list(nums)
         if not nums:
@@ -1692,12 +1704,15 @@ class UsageStore:
             else:
                 failures = int(row.get("consecutiveFailures") or 0) + 1
                 row["consecutiveFailures"] = failures
-                # A no-plan slot keeps its kind through a later 429/timeout:
-                # only a success clears it. Its plan (below) is a day out, so
-                # the backoff is not what paces it.
+                # A no-plan slot keeps its kind until a success or
+                # `clear_dead_token`. Only the server's answer (that kind or a
+                # 429) plans the next day: backoff paces the other failures.
                 if row.get("lastError") != NO_PLAN_ERROR:
                     row["lastError"] = rec.error
-                if row["lastError"] == NO_PLAN_ERROR:
+                if row["lastError"] == NO_PLAN_ERROR and rec.error in (
+                    NO_PLAN_ERROR,
+                    "http-429",
+                ):
                     row["nextPollAt"] = now + NO_PLAN_POLL_INTERVAL_S
                     row["pollIntervalS"] = NO_PLAN_POLL_INTERVAL_S
                 if rec.error == "http-429":
@@ -2128,10 +2143,10 @@ class UsageStore:
 
         A no-plan row's day-long plan is never pulled earlier here: the
         switch-time replan targets ``now`` for any row with a failure count,
-        which would ask a no-plan token once per switch-in. Only a later plan
-        replaces it; `clear_dead_token` is the one way to drop it. Neither
-        field touched here is ``backoffUntil``, so a live 429 wall is never
-        shortened by a replan.
+        which would ask a no-plan token once per switch-in. A success,
+        `clear_dead_token` and ``struck_ok`` lift it. Neither field touched
+        here is ``backoffUntil``, so a live 429 wall is never shortened by a
+        replan.
         """
         if not plans:
             return
@@ -2178,10 +2193,12 @@ class UsageStore:
         fences on, so a different collector's in-flight lease survives.
         ``strike_only=True`` keeps ``consecutiveFailures``/``lastError``/
         ``backoffUntil``: a fingerprint that stopped matching is no evidence
-        the server's 429 throttle lifted. ``expected_fingerprints`` re-checks
-        ``struckFingerprint`` UNDER THIS METHOD'S LOCK against what that
-        lock-free read saw, so a strike landing in the gap is not overwritten
-        by a stale decision; a row that no longer matches is left alone.
+        the server's 429 throttle lifted. A no-plan row's day-long plan goes
+        either way (a new login may carry a plan).
+        ``expected_fingerprints`` re-checks ``struckFingerprint`` UNDER THIS
+        METHOD'S LOCK against what that lock-free read saw, so a strike landing
+        in the gap is not overwritten by a stale decision; a row that no longer
+        matches is left alone.
 
         ``claims`` is the collector's way to clear without taking a row away
         from a fetch in flight, and it implies ``revoke_claim=False``: the slot
@@ -2243,6 +2260,9 @@ class UsageStore:
                 row["claimUntil"] = 0.0
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
+            if row.get("lastError") == NO_PLAN_ERROR:
+                # A new login may carry a plan: drop the day-long one.
+                row["nextPollAt"] = row["pollIntervalS"] = None
             if not strike_only:
                 # A strike heal is evidence the FINGERPRINT no longer matches,
                 # not evidence the server's own 429 throttle lifted:
@@ -2250,9 +2270,6 @@ class UsageStore:
                 # them re-opens a token still inside its own block. The
                 # unconditional copy of these three lines that the merge left
                 # below this guard defeated it entirely.
-                if row.get("lastError") == NO_PLAN_ERROR:
-                    # A new login may carry a plan: drop the day-long one.
-                    row["nextPollAt"] = row["pollIntervalS"] = None
                 row["consecutiveFailures"] = 0
                 row["lastError"] = None
                 row["backoffUntil"] = None
@@ -2348,6 +2365,8 @@ def _row_eligible(
     fetched_at = _num_or_none(row.get("fetchedAt"))
     stale = fetched_at is None or (now - fetched_at) > SERVE_TTL_S
     next_poll_at = _num_or_none(row.get("nextPollAt"))
+    if struck_ok and row.get("lastError") == NO_PLAN_ERROR:
+        next_poll_at = None  # a new login may carry a plan: the old one is void
     poll_due = next_poll_at is not None and now >= next_poll_at
     if (
         row.get("lastError") == NO_PLAN_ERROR
