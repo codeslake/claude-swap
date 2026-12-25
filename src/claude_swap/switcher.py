@@ -16277,8 +16277,10 @@ class ClaudeAccountSwitcher:
 
         oauth_data = oauth.extract_oauth_data(creds) or {}
         access_token = oauth_data.get("accessToken")
-        if not access_token:
-            return None, creds, False, None  # nothing to probe (non-OAuth blob)
+        # Not a non-OAuth blob, and not a setup token: that one has no profile
+        # scope and nothing to refresh, so a 401 would strike a live one.
+        if not access_token or oauth.is_setup_token(oauth_data):
+            return None, creds, False, None
         live = oauth.probe_oauth_profile_live(access_token)
         if live is True:
             return True, creds, False, None

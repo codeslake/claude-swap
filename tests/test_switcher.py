@@ -15551,6 +15551,25 @@ class TestSwitchTargetLivenessGuard:
     def _identity(self, email: str) -> tuple[str, str]:
         return (email, "")
 
+    def test_a_setup_token_target_is_not_asked_about(self, temp_home: Path):
+        """A setup token has no ``user:profile`` scope and no refresh token, so
+        a 401 for a live one would strike it."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        s.add_account_from_token(
+            "sk-ant-oat01-setup", email="t@example.com", slot=2
+        )
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ) as probe:
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        probe.assert_not_called()
+        assert not s._slot_token_dead("2", "t@example.com")
+
     def test_ranked_switch_strikes_dead_top_candidate_and_lands_on_next(
         self, temp_home: Path
     ):
