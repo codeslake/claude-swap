@@ -5289,16 +5289,17 @@ class ClaudeAccountSwitcher:
         re-POSTs a generation this pass already consumed.
 
         The two costs differ by an order of magnitude. Losing a retire leaves
-        one stale row, which the next pass retries and `cswap unclaimed
-        --purge` drops by hand. Losing the adoption discards a live credential
+        one stale row: a later pass drops it, or `cswap unclaimed --purge` does
+        if it stays listed. Losing the adoption discards a live credential
         already written to the store. So: log and continue.
         """
         try:
             self._store._remove_unclaimed_credential(entry_id)
         except Exception:
             self._logger.warning(
-                "Could not retire account %s's stash entry %s; leaving it for "
-                "the next pass (`cswap unclaimed --purge` drops it by hand).",
+                "Could not retire account %s's stash entry %s; the row stays. "
+                "If a later pass does not drop it, `cswap unclaimed --purge` "
+                "does.",
                 account_num, entry_id, exc_info=True,
             )
 
@@ -5417,13 +5418,13 @@ class ClaudeAccountSwitcher:
             #
             # Fail-closed still has an exit: ``_list_unclaimed_credentials``
             # globs the entry files, so `cswap unclaimed` lists the orphans by
-            # id and `--purge` drops them even with the manifest unreadable.
+            # id and `--purge` drops them when the manifest is corrupt.
             raise CredentialReadError(
                 f"the unclaimed manifest is {manifest_verdict} and stashed "
                 f"entry files exist; deferring account {account_num}'s "
                 "adoption rather than POSTing a generation a stashed "
                 "successor may already have superseded (`cswap unclaimed` "
-                "lists them, `--purge` drops one)"
+                "lists them, `--purge` drops one from a damaged list)"
             )
         for entry_id, meta in manifest.items():
             if not isinstance(meta, dict):
@@ -5459,7 +5460,7 @@ class ClaudeAccountSwitcher:
                 elif not any(self._store._read_unclaimed_credential(entry_id)):
                     # No bytes and no matching generation: nothing can ever
                     # adopt this row, and no other reason retires it. This is
-                    # the state a FAILED retire leaves -- the bytes are
+                    # the state a failed rewrite leaves -- the bytes are
                     # unlinked before the manifest rewrite, so an OSError
                     # there orphans the row while the adoption that preceded
                     # it moved the slot off the generation it keys against.
@@ -5526,8 +5527,7 @@ class ClaudeAccountSwitcher:
                 ) from e
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
-            # credential the store holds. A stale row is retried next pass or
-            # dropped with `cswap unclaimed --purge`.
+            # credential the store holds.
             self._retire_stash_entry(entry_id, account_num)
             self._logger.info(
                 "Adopted account %s's stashed successor (%s): the stored "

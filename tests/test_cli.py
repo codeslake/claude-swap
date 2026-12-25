@@ -2536,6 +2536,30 @@ class TestUnclaimedCommand:
         out = capsys.readouterr().out
         assert f"{entry_id}  slot ?  orphaned (no manifest row)" in out
 
+    @pytest.mark.parametrize("failing", ["read", "lock"])
+    def test_purge_deletes_nothing_without_the_list(
+        self, temp_home, capsys, failing
+    ):
+        switcher, entry_id = self._stashed(temp_home)
+        manifest = switcher._store._stash_manifest_path()
+        entry = switcher._store._stash_entry_path(entry_id)
+        before = manifest.read_bytes(), entry.read_bytes()
+        fail = (
+            patch.object(
+                type(switcher._store), "_read_stash_manifest_ex",
+                return_value=({}, "unreadable"),
+            ) if failing == "read"
+            else patch("claude_swap.locking.FileLock.acquire", return_value=False)
+        )
+
+        with fail, patch("os.geteuid", return_value=1000, create=True), \
+             pytest.raises(SystemExit) as exc:
+            cli._unclaimed_command(["--purge", entry_id])
+
+        assert exc.value.code == 1
+        assert (manifest.read_bytes(), entry.read_bytes()) == before
+        assert "nothing was deleted" in capsys.readouterr().err
+
     def test_purge_removes_bytes_and_row(self, temp_home, capsys):
         switcher, entry_id = self._stashed(temp_home)
         with patch("os.geteuid", return_value=1000, create=True):
