@@ -10925,15 +10925,15 @@ class TestConsumeFirstStrategy:
         assert reasons == ["reset-unknown"]
 
     def test_unreadable_candidates_stay_no_comparison(self, temp_home):
-        # Every candidate unreadable this tick is a BLOCKED no-comparison for
-        # any strategy — consume-first must not relabel it as a healthy hold.
+        # Every candidate unreadable below the line: still `no-comparison`,
+        # never a hold claim, and exit code 2 as under `best`.
         h = self._harness(temp_home)
         outcome = h.tick_with_usage({
             "1": _usage7(20, 20, _R_LATER),
             "2": None,
             "3": None,
         })
-        assert outcome is TickOutcome.BLOCKED
+        assert outcome is TickOutcome.NO_ACTION
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["no-comparison"]
 

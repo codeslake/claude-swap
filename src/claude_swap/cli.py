@@ -1507,8 +1507,9 @@ def _auto_command(argv: list[str]) -> None:
         prog="cswap auto",
         description=(
             "Automatically switch accounts when the active one nears its "
-            "5h/7d rate limit. Runs a foreground polling loop; use --once "
-            "for a single tick (cron-friendly)."
+            "5h/7d rate limit.\nBy default it also switches earlier, to an "
+            "account whose week resets sooner.\nRuns a foreground polling "
+            "loop; use --once for a single tick (cron-friendly)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1519,7 +1520,7 @@ Exit codes with --once:
   3  blocked: wanted to switch but no viable target / all exhausted
 
 Examples:
-  cswap auto                       # foreground loop, switch at 90% used
+  cswap auto                       # switch at 90% used, or earlier to a sooner weekly reset
   cswap auto --threshold 80        # switch earlier
   cswap auto --weekly-threshold 97 # let the weekly window run higher before switching
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
@@ -2439,7 +2440,7 @@ Commands:
   %(prog)s alias                      list all aliases
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
-  %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s auto                       auto-switch between accounts by their usage
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
