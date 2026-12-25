@@ -4174,7 +4174,12 @@ class AutoSwitchEngine:
             # checkpoint raises rather than carrying its own copy of "emit
             # engine-stopped, return NO_ACTION" — copies drift, and the one
             # that was missing let a stop report exit 0 = SWITCHED.
-            self._emit(NoSwitchEvent(reason="engine-stopped"))
+            self._emit(
+                NoSwitchEvent(
+                    reason="engine-stopped",
+                    detail="this check was stopped before it finished",
+                )
+            )
             return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
             self._emit(ErrorEvent(message=str(e), transient=True))
@@ -6330,6 +6335,12 @@ class AutoSwitchEngine:
                 # diagnosis block (reporting ERROR "(network?)" for a plain
                 # stop) and to `_quarantine`. Both are reached only past this
                 # point, so one check before any status branch closes them.
+                if status == "identity-conflict":
+                    # Still recorded: only this refresh can tell, and the
+                    # saved token would pass the next engine's check.
+                    self._quarantine(
+                        num, email, "identity-conflict", self._refused_fp
+                    )
                 raise _EngineStopped()
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different

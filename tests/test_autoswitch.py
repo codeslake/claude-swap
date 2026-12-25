@@ -17638,6 +17638,25 @@ class TestStoppedEngineDoesNotAct:
             "account on behalf of a successor that already owns LIVE"
         )
 
+    def test_a_stop_keeps_the_identity_conflict_quarantine(self, harness):
+        """Only the refresh that just ran can tell. Its token is saved and
+        fresh, so the next engine would switch onto the slot."""
+        engine = harness.engine
+
+        def freshen_then_stop(number, email):
+            engine.stop()
+            return "identity-conflict"
+
+        engine._freshen_target = freshen_then_stop
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert set(harness.state().get("quarantine", {})) == {"2"}
+        assert [
+            (e.reason, e.detail) for e in harness.events
+            if isinstance(e, NoSwitchEvent)
+        ] == [("engine-stopped", "this check was stopped before it finished")]
+
     def test_stop_between_candidates_freshens_no_further_candidate(
         self, harness
     ):
