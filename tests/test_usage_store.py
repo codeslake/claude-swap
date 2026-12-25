@@ -141,10 +141,9 @@ class TestExtendedTrust:
     A row whose last poll attempt FAILED is capped at POST_429_MIN_INTERVAL_S
     instead, whatever the error kind, Retry-After, backoff state or a
     window's own reset says: a reading the poller could not refresh must go
-    unknown quickly, not stay trusted on a stale percentage. Nothing
-    extends a 429's trust to
-    its window's reset or past the poll period;
-    an out-of-band wall the pin itself
+    unknown quickly, not stay trusted on a stale percentage. The one
+    exception is a reading at a limit not yet reset, trusted up to
+    TRUST_MAX_AGE_S; an out-of-band wall the pin itself
     saw is UsageStore.mark_at_limit's job instead (see TestMarkAtLimit).
     """
 
@@ -152,7 +151,7 @@ class TestExtendedTrust:
         ("http-429", {"retry_after_s": 480.0}),
         ("timeout", {}),
     ])
-    def test_a_failed_reading_is_trusted_up_to_the_poll_period(
+    def test_a_failed_reading_with_room_is_trusted_up_to_the_poll_period(
         self, store, clock, error, kwargs
     ):
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
@@ -210,6 +209,28 @@ class TestExtendedTrust:
         store.record({"1": FetchRecord(error="http-429")}, IDENT)
         clock.advance(POST_429_MIN_INTERVAL_S + 1)
         store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() is None
+
+    @pytest.mark.parametrize("error", ["http-429", "timeout"])
+    @pytest.mark.parametrize("reset_ahead, trusted_for", [
+        (1800.0, 1799.0),
+        (100_000.0, TRUST_MAX_AGE_S),
+        (None, TRUST_MAX_AGE_S),
+    ])
+    def test_a_failed_reading_at_its_limit_is_trusted_until_reset_or_ceiling(
+        self, store, clock, error, reset_ahead, trusted_for
+    ):
+        usage = TestMarkAtLimit()._usage_resetting_at(
+            clock, reset_ahead or 100_000.0
+        )
+        usage["five_hour"]["pct"] = 100.0
+        if reset_ahead is None:
+            del usage["five_hour"]["resets_at"]
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error=error)}, IDENT)
+        clock.advance(trusted_for)
+        assert store.entries(IDENT)["1"].decision_value() == usage
+        clock.advance(1)
         assert store.entries(IDENT)["1"].decision_value() is None
 
     def test_within_poll_plan_past_stale_ok_is_trusted(self, store, clock):
@@ -1001,8 +1022,8 @@ class TestBackoff:
 
         Pins the PARK duration alone, against the constants `_failure_backoff_s`
         itself is built from — not `entries()`'s decision trust, which a failed
-        row now caps at `poll_policy.POST_429_MIN_INTERVAL_S` (360s)
-        regardless of arm, well inside this park cap. The 429 arm's own park
+        row below its limits caps at `poll_policy.POST_429_MIN_INTERVAL_S`
+        (360s) regardless of arm, well inside this park cap. The 429 arm's own park
         cap (`RETRY_AFTER_FLOOR_CAP_S`, 4500s) is pinned by
         `test_the_floor_cap_is_the_measured_block_plus_the_margin` — there is
         no wider 429-only trust ceiling to check it against: every

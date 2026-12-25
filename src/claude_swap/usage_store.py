@@ -112,12 +112,12 @@ def _live_claim(
 # unknown-path machinery (escalate-all, unhealthy ticks, verified failover)
 # takes back over. A row
 # whose last poll attempt FAILED does not use this ceiling UNLESS it is also
-# held: it is capped at poll_policy.POST_429_MIN_INTERVAL_S instead (see
-# UsageStore.entries), whatever Retry-After or any window reset says — a
-# throttled or erroring account must go unknown for decisions quickly, not
-# stay trusted on the strength of a stale measurement, unless another
-# machine is actively handing it readings, in which case the hold keeps it
-# trusted up to this wider ceiling instead.
+# held or reads at a limit not yet reset: it is capped at
+# poll_policy.POST_429_MIN_INTERVAL_S instead (see UsageStore.entries),
+# whatever Retry-After says — a throttled or erroring account must go unknown
+# for decisions quickly, not stay trusted on the strength of a stale
+# measurement, unless another machine is actively handing it readings, in
+# which case the hold keeps it trusted up to this wider ceiling instead.
 TRUST_MAX_AGE_S = 3600.0
 
 # Failure backoff when the server sent no Retry-After: 30s · 2^(n-1), capped.
@@ -343,8 +343,8 @@ class UsageEntry:
     # live, or the row is held for another machine's reading. Capped at
     # TRUST_MAX_AGE_S. A row whose last poll attempt FAILED never sets this
     # from any of those UNLESS it is also held — see UsageStore.entries, which
-    # caps a failed, unheld row's trust at poll_policy.POST_429_MIN_INTERVAL_S
-    # directly. Computed by UsageStore.entries().
+    # caps a failed, unheld row below its limits at
+    # poll_policy.POST_429_MIN_INTERVAL_S. Computed by UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
@@ -501,9 +501,10 @@ class UsageEntry:
         dropping it would manufacture headroom from data nobody has
         reconfirmed. The whole reading nulls instead (the ``STALE_OK_S``/``trust_extended`` test is this
         method's own, on age alone; ``entries()`` caps a row whose last poll
-        attempt FAILED at ``poll_policy.POST_429_MIN_INTERVAL_S`` (360s), so
-        such a row still reaches this branch between ``STALE_OK_S`` (300s)
-        and that cap; a row whose last attempt did not fail, or is held for
+        attempt FAILED at ``poll_policy.POST_429_MIN_INTERVAL_S`` (360s), or
+        at ``TRUST_MAX_AGE_S`` while it reads at a limit not yet reset, so
+        such a row still reaches this branch past ``STALE_OK_S`` (300s);
+        a row whose last attempt did not fail, or is held for
         another machine's reading, keeps the wider ``TRUST_MAX_AGE_S``
         ceiling instead, also past ``nextPollAt`` while the due poll is
         unattempted (it waits for the next tick)).
@@ -1030,7 +1031,9 @@ def _failure_backoff_s(
     if retry_after_s > BACKOFF_CAP_S and rate_limited:
         # THE MARGIN IS 429-ONLY. It was measured on usage-endpoint blocks.
         # A failed row's stale data stays decision-trusted only
-        # to `fetched_at + poll_policy.POST_429_MIN_INTERVAL_S` (360s) on
+        # to `fetched_at + poll_policy.POST_429_MIN_INTERVAL_S` (360s; a row
+        # at a limit not yet reset is the exception, and none of the figures
+        # below is about one) on
         # EVERY arm — no window-reset component, and no separate wider
         # ceiling for the 429 arm, which gets no trust age
         # of its own; the exception is a row also HELD for another machine's
@@ -1400,19 +1403,21 @@ class UsageStore:
             # row's own counters never get a chance to clear while it lasts.
             held = held_until is not None and now < held_until
             # A row whose last poll attempt FAILED (any error, 429 included)
-            # is capped at POST_429_MIN_INTERVAL_S past the last success,
-            # full stop — never the scheduler-cadence/live-claim extension
-            # below, and never a window's own reset: a reading the poller
-            # could not refresh must go unknown quickly, not stay trusted on
-            # an old percentage. A row that has NOT failed (or is held) keeps
-            # the scheduler-cadence/live-claim extension, capped at
-            # TRUST_MAX_AGE_S, exactly as before.
+            # is capped at POST_429_MIN_INTERVAL_S past the last success and
+            # gets none of the scheduler-cadence/live-claim extension below:
+            # a reading the poller could not refresh must go unknown quickly,
+            # not stay trusted on an old percentage. One at a limit not yet
+            # reset is the exception, up to TRUST_MAX_AGE_S: usage only rises
+            # within a window, so "spent" holds while "has room" does not. A
+            # row that has NOT failed (or is held) keeps the extension, capped
+            # at TRUST_MAX_AGE_S.
+            within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
             if consecutive_failures > 0 and not held:
-                trust_extended = (
-                    age_s is not None and age_s <= POST_429_MIN_INTERVAL_S
+                trust_extended = within_ceiling and (
+                    age_s <= POST_429_MIN_INTERVAL_S
+                    or oauth.account_availability(last_good, now).state == "blocked"
                 )
             else:
-                within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
                 live_claim = _live_claim(claim_until, last_attempt_at, now)
                 poll_grace_s = max(poll_interval_s or 0.0, POST_429_MIN_INTERVAL_S)
                 poll_untried = (
