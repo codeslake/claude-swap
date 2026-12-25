@@ -30537,6 +30537,26 @@ class TestGateUltraReviewFixes:
         assert outcome.error is None
         post.assert_called_once()
 
+    def test_an_unreadable_identity_beside_the_stored_grant_defers_one_pass(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The profile holds the stored refresh token with a later access
+        expiry: it has no rotation of its own to lose."""
+        held = json.loads(self._OLD)
+        held["claudeAiOauth"]["expiresAt"] += 1
+        s, _ = self._beside_an_unreadable_identity(
+            sample_sequence_data, json.dumps(held)
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            first = s.consume_backup_grant("1", "test@example.com", self._OLD)
+            second = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert (first.error, second.error) == ("identity-unreadable", None)
+        post.assert_called_once()
+
     @pytest.mark.skipif(
         sys.platform == "win32" or os.geteuid() == 0,
         reason="chmod(0o000) does not deny root or Windows",

@@ -4485,6 +4485,10 @@ class ClaudeAccountSwitcher:
                         if (
                             type(prof_exp) in (int, float)
                             and prof_exp <= cur_exp
+                            # The stored refresh token itself: the profile
+                            # has no rotation of its own, whatever its expiry.
+                            or oauth.credential_fingerprint(unnamed)
+                            == oauth.credential_fingerprint(refresh_input)
                         ):
                             if not mark_session_stale(sdir):
                                 self._logger.error(
@@ -15196,7 +15200,7 @@ class ClaudeAccountSwitcher:
           routine refresh-token rotations). Also a rotated API key
           live in an API-key slot, which has no OAuth lineage to resolve,
           when no other slot stores it and the slot is not ``disputed``.
-        - ``"foreign"``        — *another* managed slot's (``foreign_slot``),
+        - ``"foreign"``: *another* managed slot's (``foreign_slot``),
           which holds a different lineage: resolved by the profile endpoint,
           or, when the endpoint gave no answer, named by the login's own
           account ids or, for a login without ids, by the stamps. Backing it
