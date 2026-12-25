@@ -12612,14 +12612,18 @@ class TestThePinsNameOverALoginNothingIdentifies:
         assert self._named(s) == "a@example.com"
         assert s._get_sequence_data()["activeAccountNumber"] == 1
 
-    def test_a_flagged_read_of_the_login_keeps_no_name_to_put_back(
-        self, temp_home, monkeypatch
+    @pytest.mark.parametrize("failed", [False, True], ids=["flagged", "failed"])
+    def test_a_login_not_read_cleanly_keeps_no_name_to_put_back(
+        self, temp_home, monkeypatch, failed
     ):
         from claude_swap import pin
         from claude_swap.credentials import ActiveCredentials
 
         s = self._machine(monkeypatch, recorded=1, named="a")
-        read = ActiveCredentials(self._login("a"), False, True)
+        read = (
+            ActiveCredentials(None, False, False) if failed
+            else ActiveCredentials(self._login("a"), False, True)
+        )
         s._store._read_active_credentials = lambda: read
 
         def fails() -> None:

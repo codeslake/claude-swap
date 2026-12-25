@@ -1209,8 +1209,9 @@ def pin_over_login(switcher, pin_account):
     recorded as active first: the record stands in for that name once the
     pin's is there. If no pin stands afterwards and the login did not move,
     the name is put back. A wiring that outlived its record leaves the config
-    naming an old pin, so neither is done; a flagged read of the login shows
-    nothing about whether it moved, so no name is kept to put back."""
+    naming an old pin, so neither is done; a failed or flagged read of the
+    login shows nothing about whether it moved, so no name is kept to put
+    back."""
     from claude_swap.claude_locks import claude_config_lock
     from claude_swap.locking import FileLock
     from claude_swap.models import get_timestamp
@@ -1227,7 +1228,10 @@ def pin_over_login(switcher, pin_account):
             identity = switcher._get_current_account()
             if identity is None or not switcher._config_names_the_pin(*identity):
                 active = switcher._read_active_credentials()
-                if not (active.keychain_unavailable or active.degraded):
+                if not (
+                    active.keychain_unavailable or active.degraded
+                    or active.value is None
+                ):
                     named = (switcher._read_json(path) or {}).get("oauthAccount")
                     login = active.value
                 if identity is not None:
