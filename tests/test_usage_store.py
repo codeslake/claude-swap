@@ -1825,6 +1825,8 @@ class TestDeadTokenQuarantine:
         assert "out of quarantine" in said, (
             f"the heal announces the wrong direction: {said!r}"
         )
+        # A strike-only clear keeps the server's backoff.
+        assert "once any backoff ends" in said, said
 
     def test_clearing_an_unstruck_row_stays_quiet(self, store, caplog):
         """THE CONTROL. `clear_dead_token` is called on rows with no strike as

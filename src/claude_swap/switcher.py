@@ -12649,13 +12649,13 @@ class ClaudeAccountSwitcher:
         live generation unhealable, and that is the slot most likely to be
         quarantined in the first place.
 
-        ``_entry_token_dead`` can also answer ``None`` — cannot determine,
-        an unreadable backup on a struck active slot. Both callers use it as a
-        plain boolean gate — "replace" vs "already exists, use --force" for
-        the import, "adopt" vs "preserve only" for the stash: ``None``
-        coerces to ``False`` here, the conservative direction — an ambiguous
-        read must not silently authorize an overwrite the user never
-        confirmed.
+        ``_entry_token_dead`` can also answer ``None`` — cannot determine.
+        Callers use this as a plain boolean gate — "replace" vs "already
+        exists, use --force" for the import, "adopt" vs "preserve only" for
+        the stash: ``None`` coerces to ``False`` here, the conservative
+        direction — an ambiguous read must not silently authorize an
+        overwrite the user never confirmed. A degraded live read is not
+        ambiguous where the readable backup confirms the strike.
         """
         # The org uuid is part of the row identity (UsageStore._matches
         # compares it for EQUALITY), so an empty one silently matches nothing:
@@ -12691,28 +12691,24 @@ class ClaudeAccountSwitcher:
             return False
         # The stored source, as _build_accounts_info reports it: the LIVE
         # credential for the active slot, the backup otherwise. A FAILED read
-        # must not collapse to "": credential_fingerprint("") is None, and
-        # token_dead(stored_fp=None) skips the compare entirely and answers on
-        # the raw strike count. So all three axes coerce to "not dead", the
-        # same conservative direction _entry_token_dead's None commits to.
-        #
-        # `.value is None` is not covered by the two flags: off macOS the
-        # file-read-error arm returns `ActiveCredentials(None, False, False)`
-        # because there is no Keychain to fail, so it is the ONLY signal there
-        # that the read errored rather than the slot being empty.
+        # (`.value is None`, the only signal off macOS) must not collapse to
+        # "": credential_fingerprint("") is None, and
+        # token_dead(stored_fp=None) answers on the raw strike count. A
+        # degraded one is left to _entry_token_dead, which skips the live
+        # bytes and asks the backup.
+        degraded = False
         if is_active:
             active = self._store._read_active_credentials()
-            if (
-                active.keychain_unavailable
-                or active.degraded
-                or active.value is None
-            ):
+            if active.value is None:
                 return False
             stored = active.value
+            degraded = active.keychain_unavailable or active.degraded
         else:
             stored = backup
         return bool(
-            self._entry_token_dead(entry, num, email, stored, is_active)
+            self._entry_token_dead(
+                entry, num, email, stored, is_active, degraded
+            )
         )
 
     @staticmethod

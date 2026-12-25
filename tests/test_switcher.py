@@ -31492,6 +31492,65 @@ class TestActiveReloginRecovery:
         assert s._read_account_credentials("1", self.EMAIL) == old
         assert self._row(s).token_dead() and self._row(s).last_good is None
 
+    def test_a_degraded_read_leaves_the_slot_verdict_to_the_backup(
+        self, temp_home: Path, monkeypatch
+    ):
+        """The degraded read may serve a lagging copy, so only the backup can
+        confirm the strike, and it does."""
+        old = self._cred("old", -3600)
+        s, _net = self._quarantined(temp_home, monkeypatch, old)
+        monkeypatch.setattr(
+            s._store, "_read_active_credentials",
+            lambda: ActiveCredentials(old, False, True),
+        )
+
+        assert s._slot_token_dead("1", self.EMAIL) is True
+
+        s._write_account_credentials("1", self.EMAIL, self._cred("new"))
+        assert s._slot_token_dead("1", self.EMAIL) is False
+
+    @pytest.mark.parametrize("lifts", [True, False], ids=["passing", "lasting"])
+    def test_a_new_login_over_an_unreadable_backup(
+        self, temp_home: Path, monkeypatch, lifts
+    ):
+        """The verdict cannot tell, and the login is still tried: saved where
+        the backup reads by the time of the write, asked about once however
+        many passes run while it does not."""
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old)
+        s._delete_account_credentials("1", self.EMAIL)
+        s._write_backup_enc("1", self.EMAIL, old)
+        enc = s._backup_enc_path("1", self.EMAIL)
+        denied, read_bytes = [True], Path.read_bytes
+
+        def deny(path):
+            # Injected, as root reads a mode-000 file.
+            if path == enc and denied:
+                raise PermissionError(13, "Permission denied")
+            return read_bytes(path)
+
+        def lookup(_token):
+            if lifts:
+                denied.clear()
+            return net.profile.return_value
+
+        monkeypatch.setattr(Path, "read_bytes", deny)
+        net.profile.side_effect = lookup
+        new = self._cred("new")
+        s._write_credentials(new)
+        now = s._usage_store.clock()
+        for hour in range(3):
+            s._usage_store.clock = lambda at=now + hour * 3600: at
+            self._collect(s)
+
+        assert [c[0] for c in net.mock_calls if c[0] != "usage"] == ["profile"]
+        denied.clear()
+        assert s._read_account_credentials("1", self.EMAIL) == (
+            new if lifts else old
+        )
+        if not lifts:
+            assert net.usage.call_args_list == []
+
     def test_the_refused_grant_is_never_posted_again(
         self, temp_home: Path, monkeypatch
     ):
