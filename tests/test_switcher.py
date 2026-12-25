@@ -15575,6 +15575,9 @@ class TestSwitchTargetLivenessGuard:
         refresh.assert_not_called()
         assert result["switched"] is True
         assert any(said in w for w in result["warnings"])
+        # Only an unreadable record sends the user to the records themselves.
+        records = str(profile / "sessions")
+        assert any(records in w for w in result["warnings"]) is bool(scan[1])
         entry = s._usage_store.entries(
             {"2": self._identity("b@example.com")}
         )["2"]

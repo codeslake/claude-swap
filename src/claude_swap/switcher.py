@@ -16405,6 +16405,9 @@ class ClaudeAccountSwitcher:
                     "the session later fails to authenticate, exit it and re-run "
                     f"'cswap run {target_account}'.{session_details(sessions)}"
                 )
+                if not pids:
+                    records = self._session_dir(target_account, pre_email) / "sessions"
+                    msg += f" Inspect {records} and remove or repair the records there."
                 if emit_output:
                     warning(msg)
                 else:
