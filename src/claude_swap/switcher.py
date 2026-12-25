@@ -4312,8 +4312,8 @@ class ClaudeAccountSwitcher:
                     # which the tick renders as "could not freshen any
                     # candidate (network?)" -- sending the operator to check
                     # a connection that is fine, forever, on a condition
-                    # only they can clear (unlock the Keychain, fix the
-                    # mode, remount the volume) or drop
+                    # only they can clear (fix the mode of a set-aside
+                    # file, remount the volume) or drop
                     # (`cswap unclaimed --purge`).
                     self._logger.info(
                         "Account %s's stashed successor is unreadable; "

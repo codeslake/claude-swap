@@ -122,8 +122,8 @@ _logger = logging.getLogger("claude-swap")
 # and the order decides which, because reporting the wrong one is how a cause
 # needing a human hides behind one that clears itself. store-unmirrored and
 # invalid_client stay until somebody unsets an env var or fixes a client
-# registration, stash-unreadable until they unlock a keychain or fix the
-# file, lineage-condemned and foreign-lineage until a new login replaces the
+# registration, stash-unreadable until they make the set-aside files
+# readable, lineage-condemned and foreign-lineage until a new login replaces the
 # credential, and identity-unreadable until `.claude.json` is readable again (a
 # login) or a re-add. profile-unreadable can be a single Keychain timeout, so
 # it ranks just above consume-busy, which is gone by the next pass.
