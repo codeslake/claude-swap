@@ -2786,6 +2786,43 @@ class TestAdaptiveScheduler:
         assert outcome is TickOutcome.BLOCKED
         assert self._switches(h) == []
 
+    def test_a_capped_active_stays_rather_than_take_a_peer_read_full_long_ago(
+        self, temp_home, monkeypatch
+    ):
+        spent = _usage(100, _iso_at(FakeClock().now + 4 * 3600))
+        spent["seven_day"]["pct"] = 95.0
+
+        def capped_an_hour_later(h):
+            h.switcher.set_account_weekly_cap("2", 90)
+            h.clock.advance(3600)  # past TRUST_MAX_AGE_S: the peer reads unknown
+
+        h, _, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, spent=spent,
+            peer=_usage(100, _iso_at(FakeClock().now + 6 * 3600)),
+            before_refusal=capped_an_hour_later,
+        )
+        assert self._switches(h) == []
+
+    def test_an_overloaded_active_waits_for_a_barred_peer_over_a_full_old_reading(
+        self, temp_home, monkeypatch
+    ):
+        def barred_an_hour_later(h):
+            h.clock.advance(3600)  # past TRUST_MAX_AGE_S: the peer reads unknown
+            h.switcher._usage_store.mark_refused(
+                "3", {"3": (self._EMAILS["3"], "")}
+            )
+            _report_on(h, 2)
+
+        h, usage, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(60),
+            peer=_usage(100, _iso_at(FakeClock().now + 2 * 3600)),
+            before_refusal=barred_an_hour_later,
+        )
+        assert self._switches(h) == []
+        h.engine._report = None  # a report lasts one tick
+        self._tick(h, {}, usage, {"1": "http-429"})
+        assert self._switches(h) == [(2, 3, "at-limit")]
+
     def test_an_old_reading_never_reaches_the_drain_latch(
         self, temp_home, monkeypatch
     ):

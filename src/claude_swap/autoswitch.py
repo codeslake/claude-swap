@@ -5866,17 +5866,22 @@ class AutoSwitchEngine:
             ):
                 # The active is spent and nobody was admitted: a peer this tick
                 # could not read, its check only being throttled, is judged on
-                # its last reading. One it did read was judged above. For this
-                # pass alone, so a hold keeps its reason, wait and drain latch.
+                # its last reading, if that showed room. One it did read was judged
+                # above. For this pass alone, so a hold keeps its reason, wait and
+                # drain latch.
                 last = dict(usage)
                 last.update(
                     (n, value) for n, entry in entries.items()
                     if (value := entry.last_resort_value(self._models)) is not None
                 )
+                room = _headroom_by_account(last, self._axis)
                 ordered = _admit(
-                    [n for n in _peers_on(last)[3] if usage.get(n) is None],
+                    [
+                        n for n in _peers_on(last)[3]
+                        if usage.get(n) is None and (room.get(n) or 0.0) > 0
+                    ],
                     last,
-                    _headroom_by_account(last, self._axis),
+                    room,
                     None if taken_back is None else dict(taken_back),
                 )[0]
                 unread_ages = {n: entries[n].age_s for n in ordered}
