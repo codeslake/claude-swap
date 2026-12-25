@@ -6317,6 +6317,62 @@ class TestFreshening:
         )
 
 
+class TestSessionsLeftBehind:
+    """The warning about `cswap run` sessions on the account a switch leaves."""
+
+    @staticmethod
+    def _live_run_session_on_slot_1(temp_home):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+        profile = h.switcher._session_dir("1", "a@example.com")
+        (profile / "sessions").mkdir(parents=True)
+        (profile / "sessions" / "s1.json").write_text(json.dumps({"pid": os.getpid()}))
+        return h, profile
+
+    def test_a_running_session_is_named_with_advice_that_moves_it(self, temp_home):
+        h, _ = self._live_run_session_on_slot_1(temp_home)
+
+        h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        [sw] = [e for e in h.events if isinstance(e, SwitchEvent)]
+        [warning] = sw.warnings
+        assert f"PID {os.getpid()}" in warning and "Account-1" in warning
+        assert "start `cswap run` with another account" in warning
+
+    @pytest.mark.parametrize(
+        "signed_in",
+        [
+            {"emailAddress": "c@example.com"},
+            {"emailAddress": "a@example.com", "organizationUuid": "org-other"},
+        ],
+        ids=["other-email", "other-organization"],
+    )
+    def test_a_session_signed_in_to_another_account_is_not_named(
+        self, temp_home, signed_in
+    ):
+        """After `/login` inside the session, it is not on the account left."""
+        h, profile = self._live_run_session_on_slot_1(temp_home)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"]["organizationUuid"] = "org-1"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        # The default login names the same organization, so it is still slot 1.
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+            "organizationUuid": "org-1",
+        }}))
+        (profile / ".claude.json").write_text(
+            json.dumps({"oauthAccount": signed_in})
+        )
+
+        h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        [sw] = [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert sw.from_ref["number"] == 1
+        assert sw.warnings == []
+
+
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
         harness.engine._quarantine("2", "b@example.com", "invalid_grant")

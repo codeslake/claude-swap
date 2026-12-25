@@ -8108,20 +8108,29 @@ class AutoSwitchEngine:
         # was. `_freshen_target` asks about live sessions on the slot being
         # switched TO; this asks about the one being LEFT, which is the
         # session that is actually stuck. The switch is still right, and
-        # the warning names what it cannot reach.
+        # the warning names what it cannot reach. A profile signed in to
+        # another account since (`/login`) is not on the one left.
         departing = result.get("from") or {}
         dep_num, dep_email = departing.get("number"), departing.get("email")
         if dep_num and dep_email:
+            from claude_swap.session import session_identity_drifted
+
             try:
-                pids = self.switcher.live_session_pids_for(str(dep_num), dep_email)
-            except Exception:  # noqa: BLE001 — a warning must never fail a switch
+                org = self.switcher.account_identity(str(dep_num))["organizationUuid"]
+                profile = self.switcher._session_dir(str(dep_num), dep_email)
+                pids = (
+                    []
+                    if session_identity_drifted(profile, dep_email, org)
+                    else self.switcher.live_session_pids_for(str(dep_num), dep_email)
+                )
+            except Exception:  # noqa: BLE001 (a warning must never fail a switch)
                 pids = []
             if pids:
                 warnings.append(
-                    f"session-mode instance(s) still running on account "
-                    f"{dep_num}: {', '.join(str(p) for p in pids)} — a switch "
-                    f"moves the default login only, so those keep using "
-                    f"account {dep_num} until they exit and re-run `cswap run`"
+                    f"`cswap run` session(s) still on Account-{dep_num} "
+                    f"(PID {', '.join(str(p) for p in pids)}): a switch changes "
+                    "the default login only, so they stay on that account. To "
+                    "move one, exit it and start `cswap run` with another account."
                 )
         self._emit(
             SwitchEvent(
