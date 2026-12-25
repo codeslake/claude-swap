@@ -12745,3 +12745,24 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
         assert "uuid-1" not in pin.without_pinned_ids(s, login)
+
+    def test_a_damaged_list_still_drops_the_present_pins_ids(self, temp_home):
+        from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1],
+            "accounts": {"1": {"email": "1@example.com", "uuid": "uuid-1",
+                               "organizationUuid": "",
+                               "added": "2024-01-01T00:00:00Z"}},
+        })
+        (s.backup_dir / "settings.json").write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "1@example.com"}}))
+        (s.backup_dir / "pin-accounts.json").write_text("[cut off")
+
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
+        assert "uuid-1" not in pin.without_pinned_ids(s, login)

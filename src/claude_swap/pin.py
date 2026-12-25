@@ -664,7 +664,7 @@ def _spliced_name(switcher) -> "tuple[str, str] | None":
         identity = switcher._get_current_account()
         if identity and switcher._config_names_the_pin(*identity):
             return identity
-    except Exception:  # noqa: BLE001 — nothing optional may block a clear
+    except Exception:  # noqa: BLE001, nothing optional may block a clear
         pass
     return None
 
@@ -920,10 +920,14 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
     from claude_swap import settings as _s
 
     listed: list = []
+    path = None
     try:
         path = switcher.backup_dir / "pin-accounts.json"
         if path.exists():
             listed = [(u, o) for u, o in json.loads(path.read_text("utf-8"))]
+    except Exception as e:  # noqa: BLE001, the present pin is still added
+        _logger.warning("The list of accounts pinned here is unreadable: %r", e)
+    try:
         pinned = pinned_identity(switcher)
         if pinned:
             key = _slot_for(switcher, *pinned)
