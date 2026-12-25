@@ -588,8 +588,11 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     # Only the first line, because the lines after it can describe running
     # sessions, whose status and age change from one tick to the next. Digits
     # stripped so a message carrying a changing id, count or time is still one
-    # error, and stale entries pruned so the table stays bounded.
-    key = re.sub(r"\d+", "#", message.split("\n", 1)[0])
+    # error, but not an account's number: two accounts are two errors. Stale
+    # entries are pruned so the table stays bounded.
+    key = re.sub(
+        r"(Account-\d+)|\d+", lambda m: m[1] or "#", message.split("\n", 1)[0]
+    )
     for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
         del surfaced[k]
     if key in surfaced:

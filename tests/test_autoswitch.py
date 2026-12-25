@@ -26221,7 +26221,7 @@ class TestASlotFaultIsPassedOver:
         "profile-ahead": "has a session profile whose credential has rotated past",
         "profile-unreadable": "the session profile's Keychain item cannot be read",
         "login-gone": "has no stored credentials",
-        "login-unreadable": "backup is in the macOS Keychain",
+        "login-unreadable": "If its credential file cannot be read, fix access",
     }
 
     @staticmethod
@@ -26342,7 +26342,7 @@ class TestASlotFaultIsPassedOver:
             h.switcher, "_read_account_credentials_ex", gone_after_one
         )
 
-        with pytest.raises(SwitchError, match="backup is in the macOS Keychain"):
+        with pytest.raises(SwitchError, match="stored login cannot be read"):
             h.switcher.switch_to("2", json_output=True)
 
         assert not h.switcher.list_unclaimed_credentials()

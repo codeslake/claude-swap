@@ -1201,6 +1201,16 @@ def test_engine_errors_differing_only_in_numbers_are_one_error():
     assert should_surface_engine_error(later, seen, now=1060.0) is False
 
 
+def test_one_fault_on_two_accounts_is_two_errors():
+    seen: dict = {}
+    for num, address in ((2, "dev1@example.com"), (12, "dev2@example.com")):
+        ev = ErrorEvent(
+            message=f"Account-{num} ({address}) cannot be switched to: gone"
+        )
+        assert should_surface_engine_error(ev, seen, now=1000.0) is True
+        assert should_surface_engine_error(ev, seen, now=1060.0) is False
+
+
 def test_engine_errors_differing_only_in_their_session_lines_are_one_error():
     """The lines after the first describe running sessions, whose status and
     age change between ticks."""

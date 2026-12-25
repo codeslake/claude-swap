@@ -16232,13 +16232,12 @@ class ClaudeAccountSwitcher:
         if creds:
             return creds
         if unreadable:
-            # The backup may exist but the Keychain cannot be read right now
-            # (locked / non-GUI session) — a re-add would needlessly burn the
-            # stored grant.
+            # The backup may exist but cannot be read right now — a re-add
+            # would needlessly burn the stored grant.
+            from claude_swap.session import SessionManager
+
             raise TargetSlotError(
-                f"Account-{account_num}'s backup is in the macOS Keychain "
-                f"but it is unreadable right now (locked or no GUI "
-                f"session). Retry from a GUI terminal; do not re-add."
+                str(SessionManager._unreadable_backup_error(account_num))
             )
         # GENUINELY ABSENT: for a person, an empty slot is a destination (a
         # roster import leaves such slots, and the way to fill one from Claude
