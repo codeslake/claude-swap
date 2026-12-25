@@ -316,9 +316,9 @@ def _pin_command(argv: list[str]) -> None:
         raise
     with _pin_errors():
         if getattr(args, "account", None):
-            from claude_swap.pin import pin_over_login
+            from claude_swap.pin import record_login_slot
 
-            sys.exit(pin_over_login(switcher, lambda: command(switcher, args)))
+            record_login_slot(switcher)
         sys.exit(command(switcher, args))
 
 

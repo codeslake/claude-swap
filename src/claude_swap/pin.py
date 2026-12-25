@@ -1163,64 +1163,33 @@ def _is_verdict(answer) -> bool:
             and isinstance(answer[0], bool) and isinstance(answer[1], str))
 
 
-def pin_over_login(switcher, pin_account):
-    """Run ``pin_account``, the package's pin of an account, and return what it
-    does. With no pin standing the config names the live login, so its slot is
-    recorded as active first: the record stands in for that name once the
-    pin's is there. If no pin stands afterwards and the login did not move,
-    the name is put back. A wiring that outlived its record leaves the config
-    naming an old pin, so neither is done; a failed or flagged read of the
-    login shows nothing about whether it moved, so no name is kept to put
-    back."""
-    from claude_swap.claude_locks import claude_config_lock
+def record_login_slot(switcher) -> None:
+    """Ahead of a first pin, record the live login's slot as active. Written
+    first because the package's restore of a failed pin reads this record.
+    A wiring that outlived its record leaves the config naming an old pin, so
+    nothing is recorded then. An error never stops the pin."""
     from claude_swap.locking import FileLock
     from claude_swap.models import get_timestamp
     from claude_swap.paths import get_default_global_config_path
 
-    named = login = None
     try:
-        path = switcher._get_claude_config_path()
         # Another profile's config and login say nothing about the record.
         if (
             pinned_identity(switcher) is None
-            and path == get_default_global_config_path()
+            and switcher._get_claude_config_path()
+            == get_default_global_config_path()
         ):
             identity = switcher._get_current_account()
-            if identity is None or not switcher._config_names_the_pin(*identity):
-                active = switcher._read_active_credentials()
-                if not (
-                    active.keychain_unavailable or active.degraded
-                    or active.value is None
-                ):
-                    named = (switcher._read_json(path) or {}).get("oauthAccount")
-                    login = active.value
-                if identity is not None:
-                    with FileLock(switcher.lock_file):
-                        data = switcher._get_sequence_data()
-                        slot = switcher._active_slot(
-                            data, identity, cached=False)[0]
-                        if slot and data.get("activeAccountNumber") != int(slot):
-                            data["activeAccountNumber"] = int(slot)
-                            data["lastUpdated"] = get_timestamp()
-                            switcher._write_json(switcher.sequence_file, data)
+            if identity and not switcher._config_names_the_pin(*identity):
+                with FileLock(switcher.lock_file):
+                    data = switcher._get_sequence_data()
+                    slot = switcher._active_slot(data, identity, cached=False)[0]
+                    if slot and data.get("activeAccountNumber") != int(slot):
+                        data["activeAccountNumber"] = int(slot)
+                        data["lastUpdated"] = get_timestamp()
+                        switcher._write_json(switcher.sequence_file, data)
     except Exception as e:  # noqa: BLE001, the pin goes on without this
         _logger.warning("The login was not recorded ahead of the pin: %s", e)
-    try:
-        return pin_account()
-    finally:
-        try:
-            if (
-                named
-                and pinned_identity(switcher) is None
-                and switcher._read_credentials() == login
-            ):
-                with claude_config_lock():
-                    config = switcher._read_json(path)
-                    if config and config.get("oauthAccount") != named:
-                        config["oauthAccount"] = named
-                        switcher._write_json(path, config)
-        except Exception as e:  # noqa: BLE001, the pin's own error stands
-            _logger.warning("The config's account name was not put back: %s", e)
 
 
 def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:

@@ -369,7 +369,7 @@ class DashboardScreen(Screen):
                         title, op = action
                         app._start_action(title, partial(
                             self._run_pin_op,
-                            partial(pin.pin_over_login, app.switcher, op)))
+                            lambda: pin.record_login_slot(app.switcher) or op()))
             # From the root menu (the leftover row) there is nothing to pop.
             await self._pop_menu()
         elif not action_id:

@@ -7627,8 +7627,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # resolver's answer rests on more than the record. No slot is
             # derived from what the file names.
             "switcher.py:_live_login_is_shown",
-            # Reads the name only while no pin stands, when it is the login's.
-            "pin.py:pin_over_login",
+            # Reads the name only while no pin stands, and `_active_slot`
+            # lets the login decide over it.
+            "pin.py:record_login_slot",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12379,8 +12380,8 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
 
 
 class TestThePinsNameOverALoginNothingIdentifies:
-    """A removal and a first pin, around the name the config carries. Slot 1 is
-    ``a``, slot 2 the account that gets pinned."""
+    """A removal of the pinned account, and the slot a first pin records. Slot 1
+    is ``a``, slot 2 the account that gets pinned."""
 
     PIN = ("pin@example.com", "org-pin")
 
@@ -12469,41 +12470,7 @@ class TestThePinsNameOverALoginNothingIdentifies:
             pin._WIRE_MARK: ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
         }))
 
-    def test_a_first_pin_records_the_slot_of_the_login(
-        self, temp_home, monkeypatch
-    ):
-        from claude_swap import pin
-
-        s = self._machine(monkeypatch, recorded=2, named="a")
-        s._write_credentials(self._login("a"))
-
-        def pins() -> str:
-            self._record_pin(s)
-            self._name(s, "pin")
-            return "pinned"
-
-        assert pin.pin_over_login(s, pins) == "pinned"
-        assert s._get_sequence_data()["activeAccountNumber"] == 1
-        assert self._named(s) == self.PIN[0]
-
-    def test_a_first_pin_that_fails_puts_the_name_back(
-        self, temp_home, monkeypatch
-    ):
-        from claude_swap import pin
-
-        s = self._machine(monkeypatch, recorded=1, named="a")
-        s._write_credentials(self._login("a"))
-
-        def fails() -> None:
-            self._name(s, "pin")
-            raise RuntimeError("no proxy")
-
-        with pytest.raises(RuntimeError):
-            pin.pin_over_login(s, fails)
-
-        assert self._named(s) == "a@example.com"
-
-    def test_a_failed_pin_over_leftover_wiring_keeps_the_true_name(
+    def test_over_leftover_wiring_no_slot_is_recorded(
         self, temp_home, monkeypatch
     ):
         from claude_swap import pin
@@ -12513,48 +12480,28 @@ class TestThePinsNameOverALoginNothingIdentifies:
         (s.backup_dir / "settings.json").unlink()  # the wiring outlives it
         s._write_credentials(self._login("signed-in-by-hand"))
 
-        def fails() -> None:
-            self._name(s, "a")  # the package's own restore
-            raise RuntimeError("no proxy")
+        pin.record_login_slot(s)
 
-        with pytest.raises(RuntimeError):
-            pin.pin_over_login(s, fails)
-
-        assert self._named(s) == "a@example.com"
         assert s._get_sequence_data()["activeAccountNumber"] == 1
 
-    @pytest.mark.parametrize("failed", [False, True], ids=["flagged", "failed"])
-    def test_a_login_not_read_cleanly_keeps_no_name_to_put_back(
-        self, temp_home, monkeypatch, failed
-    ):
-        from claude_swap import pin
-        from claude_swap.credentials import ActiveCredentials
-
-        s = self._machine(monkeypatch, recorded=1, named="a")
-        read = (
-            ActiveCredentials(None, False, False) if failed
-            else ActiveCredentials(self._login("a"), False, True)
-        )
-        s._store._read_active_credentials = lambda: read
-
-        def fails() -> None:
-            self._name(s, "pin")
-            raise RuntimeError("no proxy")
-
-        with pytest.raises(RuntimeError):
-            pin.pin_over_login(s, fails)
-
-        assert self._named(s) == self.PIN[0]
-
-    def test_the_pin_command_runs_the_packages_pin_over_the_login(
+    def test_the_pin_command_records_the_slot_before_the_packages_pin(
         self, temp_home, monkeypatch, capsys
     ):
-        s = self._machine(monkeypatch, recorded=2, named="a")
+        s = self._machine(monkeypatch, recorded=2, named="pin")  # left behind
         s._write_credentials(self._login("a"))
         package = _ParsingPin()
         package.args.account = "2"
+        recorded = []
+
+        def failed_pin(_switcher, _args) -> int:
+            recorded.append(s._get_sequence_data()["activeAccountNumber"])
+            self._name(s, "a")  # the package's own restore
+            return 1
+
+        package.command = failed_pin
         _give_pin(monkeypatch, package)
 
-        assert _pin_exit(capsys, ["2"])[0] == 7
+        assert _pin_exit(capsys, ["2"])[0] == 1
 
-        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert recorded == [1]
+        assert self._named(s) == "a@example.com"
