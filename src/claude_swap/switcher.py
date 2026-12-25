@@ -15504,11 +15504,11 @@ class ClaudeAccountSwitcher:
     ) -> str:
         """Preserve an unowned live credential before it is overwritten.
 
-        The copy is read back. Raises on failure: a successful stash is the
-        license to overwrite the live store (the bytes may be the only live
-        copy of some account's refresh token). The logged evidence doubles as
-        the instrumentation for identifying what wrote the credential (#117's
-        writer is unidentified).
+        The copy is read back.
+        Raises on failure — a successful stash is the license to overwrite the
+        live store (the bytes may be the only live copy of some account's
+        refresh token). The logged evidence doubles as the instrumentation for
+        identifying what wrote the credential (#117's writer is unidentified).
         """
         creds_mtime: str | None = None
         try:
