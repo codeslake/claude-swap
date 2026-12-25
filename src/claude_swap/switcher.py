@@ -16152,8 +16152,10 @@ class ClaudeAccountSwitcher:
           Already struck, through the same writer the collector uses (see
           `_strike_dead_target`).
         - ``(None, creds, False, None)`` — transport failure on the profile
-          GET itself, or nothing to probe (a non-OAuth blob): no verdict at
-          all, proceed as before.
+          GET itself, nothing to probe (a non-OAuth blob), or a 401 on a
+          login a running Claude Code may hold (the live login, or a session
+          on the slot, its records readable or not): no verdict at all,
+          proceed as before.
         - ``(None, creds, True, stash_state)`` — the access token got a REAL
           401, but the escalation could not confirm it dead or alive: not
           proven dead, so nothing is struck — but a proven refusal, so it
@@ -16168,6 +16170,8 @@ class ClaudeAccountSwitcher:
           (`consume-gate-unpersisted`), so a retry re-POSTs the now-spent
           grant and strikes the slot.
         """
+        from claude_swap.session import scan_live_sessions
+
         oauth_data = oauth.extract_oauth_data(creds) or {}
         access_token = oauth_data.get("accessToken")
         if not access_token:
@@ -16177,8 +16181,14 @@ class ClaudeAccountSwitcher:
             return True, creds, False, None
         if live is None:
             return None, creds, False, None  # transport failure — no verdict
-        # A real 401 from here on: every return below is `proven_401=True`.
+        # A grant a running Claude Code holds is its own to renew: a refresh
+        # here would replace the token under it.
+        sessions, unreadable = scan_live_sessions(self._session_dir(num, email))
+        if sessions or unreadable:
+            return None, creds, False, None
         outcome = self.consume_backup_grant(num, email, creds)
+        if outcome.error == "live-login":
+            return None, creds, False, None
         if outcome.error is None and outcome.credentials:
             reprobe_oauth = oauth.extract_oauth_data(outcome.credentials) or {}
             reprobe_token = reprobe_oauth.get("accessToken")
