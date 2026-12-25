@@ -337,6 +337,13 @@ def test_item_modified_at_none_when_unavailable(returncode, stdout):
         assert macos_keychain.item_modified_at("svc", "acct") is None
 
 
+def test_item_modified_at_runs_security_again_after_a_ctrl_c():
+    stdout = '    "mdat"<timedate>=0x32  "20260924101530Z"\n'
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.side_effect = [_completed(-2), _completed(0, stdout=stdout)]
+        assert macos_keychain.item_modified_at("svc", "acct") is not None
+
+
 # The real-Keychain round-trip test lives in test_macos_keychain_contract.py,
 # next to the `tmp_keychain` fixture it depends on.
 

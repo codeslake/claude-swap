@@ -347,7 +347,7 @@ def item_modified_at(service: str, account: str) -> float | None:
     if stamp and (hit := _recall(key, stamp)):
         return hit[0]
     try:
-        result = subprocess.run(
+        result = spawn.run(
             [_SECURITY, "find-generic-password", "-a", account, "-s", service],
             capture_output=True,
             text=True,

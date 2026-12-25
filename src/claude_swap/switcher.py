@@ -16019,10 +16019,17 @@ class ClaudeAccountSwitcher:
                 and set(keys) <= set(keys_left)
             ):
                 failed = _undo()
+                # A clear that failed on one place can still have emptied
+                # another, which held a different login.
+                others = {item, filed} - {live, None, ""}
                 raise SwitchError(
                     "The live login could not be cleared, so nothing was "
                     "switched; it is still live. Resolve what is holding it (a "
                     "locked Keychain, a read-only home) and retry."
+                    + (
+                        " Another login the clear may have removed is kept in "
+                        "the stash (`cswap unclaimed`)." if others else ""
+                    )
                     + (f" Could not restore {failed}. {kept}" if failed else "")
                 )
             raise SwitchError(

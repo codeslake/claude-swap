@@ -15199,6 +15199,27 @@ class TestALandingGuardsTheLiveLogin:
         assert get_credentials_path().read_text() == later
         assert block_real_keychain.data[self._item()] == self.LIVE
 
+    def test_a_login_a_failed_clear_removed_is_said_to_be_kept(
+        self, temp_home: Path, block_real_keychain, monkeypatch
+    ):
+        """The item goes and the file stays, so the message's "still live" is
+        the file's login alone."""
+        s = self._world(temp_home, pinned=True)
+        block_real_keychain.data[self._item()] = self.OTHER
+        unlink = Path.unlink
+
+        def stuck(path, *args, **kwargs):
+            if path == get_credentials_path():
+                raise PermissionError("read-only")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", stuck)
+
+        with pytest.raises(SwitchError, match="could not be cleared.*stash"):
+            s.switch_to("2", json_output=True)
+
+        assert self.OTHER in self._stashed(s)
+
     def test_an_item_that_cannot_be_read_refuses(
         self, temp_home: Path, block_real_keychain, monkeypatch
     ):
