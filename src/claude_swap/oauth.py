@@ -232,11 +232,10 @@ _EPOCH_MS_FLOOR = 1e11
 _EPOCH_MS_CEILING = 1e14
 
 
-def _refresh_token_expires_at_ms(credentials: str) -> float | None:
-    """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
-    absent or unusable. The one reader of the field."""
-    data = extract_oauth_data(credentials)
-    value = data.get("refreshTokenExpiresAt") if data else None
+def _millisecond_stamp(value: object) -> float | None:
+    """A login's expiry stamp where it is evidence, else None: a number of
+    epoch milliseconds that a date can hold. Zero, NaN, a bool and epoch
+    seconds are not."""
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
@@ -252,6 +251,19 @@ def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     return float(value)
 
 
+def refresh_token_expiry_ms(credentials: str) -> float | None:
+    """``refreshTokenExpiresAt`` where it says when the login ends, else None.
+    The one reader of the field."""
+    data = extract_oauth_data(credentials)
+    return _millisecond_stamp(data.get("refreshTokenExpiresAt") if data else None)
+
+
+def access_token_expiry_ms(credentials: str) -> float | None:
+    """``expiresAt`` where it says when the access token ends, else None."""
+    data = extract_oauth_data(credentials)
+    return _millisecond_stamp(data.get("expiresAt") if data else None)
+
+
 def login_expires_at_iso(credentials: str) -> str | None:
     """When the stored *login* itself lapses, as ISO-8601 UTC, or ``None``.
 
@@ -263,7 +275,7 @@ def login_expires_at_iso(credentials: str) -> str | None:
     is the date worth showing *before* that happens. Logins issued before Claude
     Code recorded the field carry nothing, which means "unknown", never "now".
     """
-    value = _refresh_token_expires_at_ms(credentials)
+    value = refresh_token_expiry_ms(credentials)
     if value is None:
         return None
     return (
@@ -277,7 +289,7 @@ def login_expires_at_epoch(credentials: str) -> float | None:
     """Epoch-seconds twin of :func:`login_expires_at_iso`: what
     ``AccountSnapshot.login_expires_at`` and :func:`format_login_expiry` want,
     without an ISO round-trip."""
-    value = _refresh_token_expires_at_ms(credentials)
+    value = refresh_token_expiry_ms(credentials)
     return value / 1000 if value is not None else None
 
 
@@ -356,7 +368,7 @@ def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFE
     ``TypeError``.
     """
     return is_oauth_token_expired(
-        _refresh_token_expires_at_ms(credentials), buffer_ms=buffer_ms
+        refresh_token_expiry_ms(credentials), buffer_ms=buffer_ms
     )
 
 

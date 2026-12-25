@@ -679,6 +679,16 @@ def _refresh_expiry(blob: str) -> "float | None":
     return v if isinstance(v, (int, float)) else None
 
 
+#: What a stash sweep may raise and its callers contain: cswap's own errors,
+#: I/O, and what a file of the wrong shape or value raises. Not ``Exception``:
+#: the suite's real-store guard sits outside these on purpose, so no
+#: containment can hide a write into the REAL store.
+_SWEEP_ERRORS = (
+    ClaudeSwitchError, OSError, TypeError, AttributeError, ValueError,
+    OverflowError,
+)
+
+
 def _same_sign_in(a_at: "float | None", b_at: "float | None") -> bool:
     """Whether two ``refreshTokenExpiresAt`` stamps are one sign-in's."""
     return (
@@ -12026,7 +12036,7 @@ class ClaudeAccountSwitcher:
                             for num, info in info_by_num.items()
                         },
                     )
-            except (ClaudeSwitchError, OSError, TypeError, AttributeError, ValueError):
+            except _SWEEP_ERRORS:
                 self._logger.warning(
                     "Could not finish sweeping the unclaimed stash; entries it had "
                     "not reached yet are still there.",
@@ -15629,7 +15639,7 @@ class ClaudeAccountSwitcher:
             # nothing.
             if self._login_writes is LoginWrites.ALL:
                 self._sweep_unclaimed_stash()
-        except (ClaudeSwitchError, OSError, TypeError, AttributeError, ValueError):
+        except _SWEEP_ERRORS:
             # Housekeeping, and this method's contract is the opposite: a
             # raise here would read as a failed stash, and every caller aborts
             # the switch on one. Drops already made stand; the rest waits for
@@ -15685,7 +15695,12 @@ class ClaudeAccountSwitcher:
         from the previous sweep on this instance, so an unresolved pile does
         not repeat itself every tick.
         """
-        entries = self._store._list_unclaimed_credentials()
+        # A drop rewrites the manifest: a corrupt one would come back empty, and
+        # the refresh gate would then spend a grant whose successor it mapped.
+        rows, verdict = self._store._read_stash_manifest_ex()
+        if verdict != "ok":
+            return
+        entries = self._store._list_unclaimed_credentials(rows)
         if not entries:
             return
         live_slots = live_slots or set()
@@ -15703,16 +15718,18 @@ class ClaudeAccountSwitcher:
             # rotation and the only unspent refresh grant, unless the SLOT's
             # `expiresAt` is strictly later (an exact tie is unordered, per
             # that rule's `file_exp > kc_exp`).
-            row_exp = (oauth.extract_oauth_data(row) or {}).get("expiresAt")
-            slot_exp = (oauth.extract_oauth_data(held) or {}).get("expiresAt")
-            # NUMBERS ONLY: the row's bytes are foreign by construction, so a
-            # string (or any other non-numeric) `expiresAt` on either side
-            # reaches no verdict rather than raising out of the whole sweep,
-            # same shape as `_refresh_expiry`.
+            # A drop needs real stamps: zero, NaN, a bool, epoch seconds or an
+            # infinite expiry order nothing.
+            row_exp = oauth.access_token_expiry_ms(row)
+            slot_exp = oauth.access_token_expiry_ms(held)
             return (
-                _same_sign_in(_refresh_expiry(row), _refresh_expiry(held))
-                and isinstance(row_exp, (int, float))
-                and isinstance(slot_exp, (int, float))
+                self._has_oauth_token_pair(held)
+                and _same_sign_in(
+                    oauth.refresh_token_expiry_ms(row),
+                    oauth.refresh_token_expiry_ms(held),
+                )
+                and row_exp is not None
+                and slot_exp is not None
                 and slot_exp > row_exp
             )
 
@@ -15757,16 +15774,18 @@ class ClaudeAccountSwitcher:
 
         kept_ids: set[str] = set()
         for entry_id in sorted(entries):
-            row = entries.get(entry_id) or {}
-            creds, _ = self._store._read_unclaimed_credential(entry_id)
-            # Unreadable, absent and corrupt all arrive here with no verdict
-            # to act on, and no verdict is KEEP.
+            row = entries[entry_id]
+            creds, unreadable = self._store._read_unclaimed_credential(entry_id)
+            if not creds and not unreadable:
+                continue  # gone or undecodable: no login here to report
+            # Unreadable arrives here with no verdict to act on, and no verdict
+            # is KEEP.
             fp = oauth.credential_fingerprint(creds)
             if (
                 creds
                 and oauth.refresh_token_spent(creds)
                 and oauth.is_oauth_token_expired(
-                    (oauth.extract_oauth_data(creds) or {}).get("expiresAt")
+                    oauth.access_token_expiry_ms(creds)
                 )
             ):
                 # The shared predicate carries the access-token buffer, so a
@@ -15783,10 +15802,11 @@ class ClaudeAccountSwitcher:
                 else:
                     why = None
                     identity = row.get("resolvedIdentity")
-                    row_uuid = (
-                        (identity.get("uuid") or "").strip()
-                        if isinstance(identity, dict) else ""
+                    uuid = (
+                        identity.get("uuid")
+                        if isinstance(identity, dict) else None
                     )
+                    row_uuid = uuid.strip() if isinstance(uuid, str) else ""
                     # A consumedFp row names the generation it succeeds and
                     # `_adopt_stashed_successor` is its only intended writer
                     # back: arm C must never decide FOR it. Guarded here,
