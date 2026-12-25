@@ -61,7 +61,9 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     CredentialStore,
     _active_oauth_keychain_services,
     _credential_object,
+    _credential_stamp,
     _drop_stamped_ids,
+    _undated_blank_item,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
@@ -1320,10 +1322,69 @@ class ClaudeAccountSwitcher:
         return self._store._use_keychain()
 
     def _read_credentials(self) -> str | None:
-        return self._store._read_credentials()
+        return self._judge_file_login(self._store._read_active_credentials()).value
 
     def _read_active_credentials(self) -> ActiveCredentials:
-        return self._store._read_active_credentials()
+        return self._judge_file_login(self._store._read_active_credentials())
+
+    def _judge_file_login(self, active: ActiveCredentials) -> ActiveCredentials:
+        """The store's read, plus one rule that needs the roster: beside a
+        blank Keychain item with no sign-in date, the file's login is served
+        only where the slot signed in to has no later stored login and the
+        login is not another account's. Else the blank item is the answer.
+        """
+        item = active.item_behind
+        if (
+            item is None
+            or not _undated_blank_item(item)
+            or self._file_login_may_replace_blank(active.value or "")
+        ):
+            return active
+        return ActiveCredentials(item, False)
+
+    def _file_login_may_replace_blank(self, login: str) -> bool:
+        """The rule of :meth:`_judge_file_login`. False on any doubt.
+
+        Must not read the active login: it runs inside that read.
+        """
+        try:
+            identity = self._get_current_account()
+            if identity is None:
+                return False
+            data = self._get_sequence_data() or {}
+            if self._config_names_the_pin(*identity):
+                # The config names the pin: the roster says who is signed in.
+                slot = str(data.get("activeAccountNumber"))
+            else:
+                slot = self._find_account_slot(data, *identity)
+            account = data.get("accounts", {}).get(slot)
+            if not account:
+                return False
+            ids = self._login_ids_without_pin_stamp(login)
+            if ids and (
+                self._slot_for_login_ids(data, *ids) not in (None, slot)
+                or self._login_ids_fit_slot(account, *ids) is False
+            ):
+                return False
+            backup, unreadable = self._read_account_credentials_ex(
+                slot, account.get("email", "")
+            )
+            if unreadable:
+                return False
+            if not backup or (
+                oauth.credential_fingerprint(backup)
+                == oauth.credential_fingerprint(login)
+            ):
+                return True
+            stored_ends = _credential_stamp(backup, "expiresAt")
+            ends = _credential_stamp(login, "expiresAt")
+            return None not in (stored_ends, ends) and stored_ends < ends
+        except Exception as e:
+            self._logger.debug(
+                "Could not tell whether the login in .credentials.json may "
+                "stand for the blank Keychain item: %s", type(e).__name__,
+            )
+            return False
 
     def _refuse_degraded_capture(self) -> str | None:
         """Refuse to CAPTURE bytes a degraded read produced.
@@ -13000,7 +13061,7 @@ class ClaudeAccountSwitcher:
         # bytes and asks the backup.
         degraded = False
         if is_active:
-            active = self._store._read_active_credentials()
+            active = self._read_active_credentials()
             if active.value is None:
                 return False
             stored = active.value

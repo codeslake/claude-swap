@@ -7629,6 +7629,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             "switcher.py:_live_login_is_shown",
             # Reads the name only while no pin stands, when it is the login's.
             "pin.py:pin_over_login",
+            # Runs inside the read of the live login, which the resolver makes,
+            # so it cannot call it. It takes the roster's slot where the file
+            # names the pin.
+            "switcher.py:_file_login_may_replace_blank",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "

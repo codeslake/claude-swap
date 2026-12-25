@@ -243,12 +243,16 @@ class ActiveCredentials(NamedTuple):
     plaintext file of another, later-written sign-in was served instead, and
     ``""`` otherwise. Claude Code reads the item first, so that login's refresh
     token is in use, and a write of the live store replaces it.
+    ``item_behind`` is the Keychain item wherever ``value`` holds the login of
+    the plaintext file in its place, else None: Claude Code reads the item
+    first, so it does not have that login yet.
     """
 
     value: str | None
     keychain_unavailable: bool
     degraded: bool = False
     hidden_login: str = ""
+    item_behind: str | None = None
 
 
 # Prefixes of Anthropic OAuth tokens: the access/setup-token and the refresh token.
@@ -347,6 +351,27 @@ def _blank_item(stored: "str | None") -> "dict | None":
     login = data.get("claudeAiOauth") if data else None
     blank = isinstance(login, dict) and not login.get("accessToken") and not login.get("refreshToken")
     return data if blank else None
+
+
+def _undated_blank_item(stored: str) -> bool:
+    """A blanked item with no sign-in date, so no rule of
+    ``CredentialStore._fresher_plaintext_login`` can order the file against it."""
+    return (
+        _blank_item(stored) is not None
+        and _credential_stamp(stored, "refreshTokenExpiresAt") is None
+    )
+
+
+def _login_beside_undated_blank(item: str) -> str | None:
+    """``.credentials.json`` where ``item`` is an undated blank one and the
+    file holds a complete, unexpired login; else None."""
+    if not _undated_blank_item(item):
+        return None
+    try:
+        text = get_credentials_path().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text if _seatable_login(text) else None
 
 
 # The credential object's siblings of claudeAiOauth are not uniformly owned:
@@ -1026,6 +1051,13 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
+        A Keychain item that answers is served, unless the file holds a newer
+        login (:meth:`_fresher_plaintext_login`), or a working one beside a
+        blank item with no sign-in date: then the file's login is served, with
+        the item's machine-shared keys and the item itself in ``item_behind``.
+        With ``hidden_login`` the item held a login of another sign-in, so a
+        write must keep it; a blank item holds none.
+
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
         nothing else answered (see :func:`_active_oauth_keychain_services`).
@@ -1097,6 +1129,8 @@ class CredentialStore:
                     fresher = self._fresher_plaintext_login(
                         val, kc_mdat=lambda: self._active_oauth_keychain_mdat(kc_service)
                     )
+                if fresher is None:
+                    fresher = _login_beside_undated_blank(val)
                 if fresher is not None:
                     # A later generation of the item's own sign-in has spent
                     # its token. Another sign-in's is still in use.
@@ -1104,10 +1138,15 @@ class CredentialStore:
                     file_at = _credential_stamp(fresher, "refreshTokenExpiresAt")
                     other = newer_login(kc_at, file_at) or newer_login(file_at, kc_at)
                     login = oauth.extract_oauth_data(val) or {}
+                    # The item's machine-shared keys are the live ones.
+                    shared = shared_credential_fields(val)
+                    if shared is not None and shared != shared_credential_fields(fresher):
+                        fresher = merge_shared_credential_fields(fresher, shared)
                     return ActiveCredentials(
                         fresher,
                         False,
                         hidden_login=val if other and login.get("refreshToken") else "",
+                        item_behind=val,
                     )
                 return ActiveCredentials(val, False)
         elif self._residual_verdict is False or (
