@@ -4264,6 +4264,8 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
+            profile_is_quiescent,
+            read_config_dir_credentials,
             session_dir_for,
             session_identity_drifted,
             unidentified_session_login,
@@ -4358,7 +4360,6 @@ class ClaudeAccountSwitcher:
                     .get("organizationUuid", "")
                     or ""
                 )
-                spent_profile = None
                 live = self._live_session_pids(account_num, email)
                 # Read after the scan, so a session that has just exited
                 # cannot leave an older login in hand. An unreadable item
@@ -4511,15 +4512,6 @@ class ClaudeAccountSwitcher:
                                 self._stamp_login(account_num)
                             refresh_input = profile
                             input_oauth = prof_oauth
-                    # The profile holds the grant about to be POSTed, whether
-                    # it was resynced above or was level with the backup.
-                    if (
-                        prof_oauth
-                        and prof_oauth.get("refreshToken")
-                        and oauth.credential_fingerprint(profile)
-                        == oauth.credential_fingerprint(refresh_input)
-                    ):
-                        spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
 
                 # Ownership attribution for `refresh_input` — the ONE POST
@@ -4745,22 +4737,11 @@ class ClaudeAccountSwitcher:
             )
             return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
 
-        # Marked only here, past every deferral above: a mark makes the next
-        # `cswap run` re-bootstrap through this gate, so one without a POST adds
-        # one. Every exit below leaves the profile on the spent grant until the
-        # persist invalidates it, and `setup_session` checks reuse before the
-        # gate that would adopt a stash.
-        if spent_profile is not None and not mark_session_stale(spent_profile):
-            self._logger.error(
-                "Account %s's session profile could not be marked stale "
-                "before its grant was consumed; it may stay reusable on a "
-                "spent grant if the persist fails.", account_num,
-            )
-
         # Bound before the POST, so that only the check of its answer stands
         # between the spent grant and the try that protects the successor.
         early_entry_id: str | None = None
         stashed_reason = ""
+        slot_took_successor = False
 
         def _retire_early_entry() -> None:
             if early_entry_id is not None:
@@ -4904,6 +4885,7 @@ class ClaudeAccountSwitcher:
                         self._write_account_credentials(
                             account_num, email, result.credentials
                         )
+                        slot_took_successor = True
                         self._drop_unpersisted(account_num, result.credentials)
                         self._logger.info(
                             "Refresh for account %s saved its successor (%s).",
@@ -5026,6 +5008,34 @@ class ClaudeAccountSwitcher:
                         account_num, account_num, exc_info=True,
                     )
             raise
+        finally:
+            # The slot missed the successor, and `setup_session` checks a
+            # profile for reuse before the gate that would adopt it. Marked
+            # only after the POST, and only on the spent grant: a mark hides
+            # a login a claude renews in the profile.
+            if not slot_took_successor:
+                fault = None
+                try:
+                    sdir = session_dir_for(self.backup_dir, account_num, email)
+                    unmarked = (
+                        oauth.credential_fingerprint(result.credentials)
+                        != consumed_fp
+                        and profile_is_quiescent(sdir)
+                        and oauth.credential_fingerprint(
+                            read_config_dir_credentials(
+                                str(sdir), strict_keychain=True
+                            )
+                        ) == consumed_fp
+                        and not mark_session_stale(sdir)
+                    )
+                except Exception as e:
+                    unmarked, fault = True, e
+                if unmarked:
+                    self._logger.error(
+                        "Account %s's session profile could not be marked "
+                        "stale; it may stay reusable on a spent grant if the "
+                        "persist fails.", account_num, exc_info=fault,
+                    )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
             # generation whose grant we just spent. Callers read `error is

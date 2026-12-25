@@ -26473,7 +26473,7 @@ class TestConsumeGate:
         is ahead of the backup (the resync copies it in first) AND when it is
         level with it already (a plain bootstrap, or an adopt). #638 keeps a
         profile that a write leaves level with the backup, so only the gate
-        can say that grant is about to be spent: when the persist after the
+        can say that grant was spent: when the persist after the
         POST fails, a profile left unmarked passes `setup_session`'s reuse
         check (checked before the gate that would adopt the stash) and
         launches claude on the spent refresh token."""
@@ -26517,7 +26517,7 @@ class TestConsumeGate:
     def test_a_grant_the_gate_never_posts_leaves_the_profile_unmarked(
         self, temp_home: Path, sample_sequence_data: dict, profile: str
     ):
-        """The mark belongs at the POST, not at the read: a marked profile
+        """A mark belongs after a POST that spent the grant: a marked profile
         makes the next `cswap run` re-bootstrap and POST through the gate
         instead of reusing, so marking on a deferral would add a POST."""
         from claude_swap.session import is_session_stale
@@ -26636,9 +26636,11 @@ class TestConsumeGate:
         """Rule 0: a live claude owns its profile and rotates its own tokens;
         the gate's mark is for a quiescent one only."""
         from claude_swap.session import is_session_stale
+        from tests.test_session import make_live
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         sdir, _ = self._profile_holding(s, self._OLD)
+        make_live(sdir)
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
@@ -26648,6 +26650,67 @@ class TestConsumeGate:
             s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_called_once()
+        assert not is_session_stale(sdir)
+
+    def test_a_login_renewed_after_a_failed_post_is_still_adopted(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A POST that brought no successor leaves the profile unmarked, so a
+        login a claude renews there afterwards is the one the next pass
+        sends."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        self._profile_holding(s, self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+            self._profile_holding(s, self._AHEAD)
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert [c.args[0] for c in post.call_args_list] == [
+            self._OLD, self._AHEAD]
+        assert s._read_account_credentials(
+            "1", "test@example.com") == self._AHEAD
+
+    @pytest.mark.parametrize("reply_token, meanwhile, item_unreadable, live", [
+        ("rt-old", _OLD, False, False),
+        ("rt-new", _AHEAD, False, False),
+        ("rt-new", _OLD, True, False),
+        ("rt-new", _OLD, False, True),
+    ], ids=["token-kept", "another-login", "item-unreadable", "live-session"])
+    def test_a_profile_not_known_to_hold_a_spent_grant_is_not_marked(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        reply_token: str, meanwhile: str, item_unreadable: bool, live: bool,
+    ):
+        """The slot misses the successor, but the reply kept the refresh
+        token, the profile got another login while the POST was out, its
+        Keychain item cannot be read and may hold a newer one than the seed,
+        or a session started on it while the POST was out."""
+        from claude_swap.session import is_session_stale
+        from tests.test_session import make_live
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, _ = self._profile_holding(s, self._OLD)
+        monkeypatch.setattr(s, "_write_account_credentials",
+                            MagicMock(side_effect=OSError("disk full")))
+
+        def mock_refresh(credentials, **kw):
+            self._profile_holding(s, meanwhile)
+            if live:
+                make_live(sdir)
+            if item_unreadable:
+                self._lock_the_profile_keychain(monkeypatch, sdir, meanwhile)
+            return oauth.RefreshOutcome(
+                self._NEW.replace("rt-new", reply_token), None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh), \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert out.stashed
         assert not is_session_stale(sdir)
 
     def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
