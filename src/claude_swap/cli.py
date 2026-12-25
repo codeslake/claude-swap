@@ -257,7 +257,7 @@ def _pin_errors():
         # NOT an unconditional promise: `cswap pin --clear` works without the
         # package, but a contended config lock can still make it skip a
         # config it never got to try (see clear_wiring's budget), and it is
-        # refused when it cannot name the signed-in account — reword rather
+        # refused when it cannot name the signed-in account. Reword rather
         # than promise an outcome the code cannot guarantee.
         error(
             "  `cswap pin --clear` still works. It removes the wiring unless "
