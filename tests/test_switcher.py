@@ -2462,7 +2462,7 @@ class TestALoginTheNewerFileHides:
             macos_keychain, "get_password", side_effect=KeychainError("locked")
         ):
             s._write_credentials(self._login("rt-target"))
-        assert "could not be read before a live write" in caplog.text
+        assert "Keychain item could not be read" in caplog.text
 
     def _failing(self, monkeypatch, *targets) -> None:
         for obj, name in targets:
@@ -2561,13 +2561,11 @@ class TestALoginTheNewerFileHides:
                     s.switch_to("2", json_output=True)
                 assert self._item(block_real_keychain) == a
 
-    @pytest.mark.parametrize("held_expiry", [1_700_000_000_000, 1_500_000_000_000])
-    def test_no_grant_of_a_sign_in_the_item_holds_behind_the_file_is_posted(
-        self, temp_home, sample_sequence_data, block_real_keychain, held_expiry,
+    def test_no_grant_is_posted_beside_an_earlier_generation_in_the_item(
+        self, temp_home, sample_sequence_data, block_real_keychain,
     ):
-        """The item holds a later, or an earlier, generation than the slot."""
         stored = self._a(expires_at=1_600_000_000_000)
-        held = self._a("rt-a-other", expires_at=held_expiry)
+        held = self._a("rt-a-other", expires_at=1_500_000_000_000)
         s = self._hidden(
             sample_sequence_data, held, self._b(), backups={"2": stored}
         )
@@ -2578,16 +2576,195 @@ class TestALoginTheNewerFileHides:
             outcome = s.consume_backup_grant("2", self._EMAILS["2"], stored)
         post.assert_not_called()
         assert outcome.error == "live-store-current"
-        assert s._live_store_refusal(
-            "2", self._EMAILS["2"], stored
-        ) == "live-store-current"
-        with patch(
-            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        assert s._read_account_credentials("2", self._EMAILS["2"]) == stored
+
+    def _a1_a2(self, a1_expiry: int = 1_000, a2_expiry: int = 9_999_999_999_000):
+        """A slot's stored login and the later rotation of it in the item."""
+        return (
+            self._a("rt-a1", expires_at=a1_expiry),
+            self._a("rt-a2", expires_at=a2_expiry),
+        )
+
+    def _assert_live_on(self, store, login: str) -> None:
+        path = get_credentials_path()
+        for held in [self._item(store)] + (
+            [path.read_text()] if path.exists() else []
         ):
-            result = s.switch_to("2", json_output=True)
-        assert result["reason"] == "target-credential-unconfirmed"
-        assert "already holds this slot's lineage" in result["message"]
-        assert self._item(block_real_keychain) == held
+            assert oauth.credential_fingerprint(
+                held
+            ) == oauth.credential_fingerprint(login)
+
+    @pytest.mark.parametrize(
+        "a1_expiry", [1_000, 9_000_000_000_000], ids=["a1-expired", "a1-valid"]
+    )
+    def test_the_active_refresh_uses_the_rotation_the_item_holds(
+        self, temp_home, sample_sequence_data, block_real_keychain, a1_expiry,
+    ):
+        """The backup missed a rotation, and an older sign-in sits in the file.
+        The backup's A1 is neither posted nor written over A2."""
+        a1, a2 = self._a1_a2(a1_expiry)
+        b = self._b(expires_at=500)
+        s = self._hidden(sample_sequence_data, a2, b, backups={"1": a1})
+        for _ in range(2):
+            self._refresh_active(
+                s, b, lambda *a, **k: oauth.RefreshOutcome(None, "invalid_grant")
+            ).assert_not_called()
+        assert s._read_account_credentials("1", self._EMAILS["1"]) == a2
+        self._assert_live_on(block_real_keychain, a2)
+
+    @pytest.mark.parametrize("answer", [True, None, False], ids=["200", "none", "401"])
+    def test_a_switch_to_the_slot_writes_the_rotation_the_item_holds(
+        self, temp_home, sample_sequence_data, block_real_keychain, answer,
+    ):
+        a1, a2 = self._a1_a2(9_000_000_000_000)
+        s = self._hidden(sample_sequence_data, a2, self._b(), backups={"2": a1})
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=answer
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ), patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            assert s.switch_to("2", json_output=True)["switched"] is True
+        post.assert_not_called()
+        assert s._read_account_credentials("2", self._EMAILS["2"]) == a2
+        self._assert_live_on(block_real_keychain, a2)
+
+    def test_after_a_switch_elsewhere_the_slot_refreshes_with_the_rotation(
+        self, temp_home, sample_sequence_data,
+    ):
+        a1, a2 = self._a1_a2(1_000, 2_000)
+        s = self._hidden(
+            sample_sequence_data, a2, self._b(), backups={"2": a1},
+            slots=("1", "2", "3"),
+        )
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            assert s.switch_to("3", json_output=True)["switched"] is True
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        post.assert_called_once()
+        assert oauth.credential_fingerprint(
+            post.call_args.args[0]
+        ) == oauth.credential_fingerprint(a2)
+
+    @pytest.mark.parametrize("fails", ["keychain", "write date"])
+    def test_the_gate_posts_nothing_when_the_item_reads_fail_part_way(
+        self, temp_home, sample_sequence_data, monkeypatch, fails,
+    ):
+        """The reads before the gate's last one succeed."""
+        a1, a2 = self._a1_a2()
+        s = self._hidden(sample_sequence_data, a2, self._b(), backups={"2": a1})
+        name = "get_password" if fails == "keychain" else "item_modified_at"
+        real = getattr(macos_keychain, name)
+        calls = []
+
+        def twice(*args, **kwargs):
+            if args[0] != CLAUDE_CODE_KEYCHAIN_SERVICE:
+                return real(*args, **kwargs)  # a slot's backup
+            calls.append(args)
+            if len(calls) <= 2:
+                return real(*args, **kwargs)
+            if fails == "keychain":
+                raise KeychainError("locked")
+            return None
+
+        monkeypatch.setattr(macos_keychain, name, twice)
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        post.assert_not_called()
+
+    @pytest.mark.parametrize("why", ["one stamp twice", "another account's ids"])
+    def test_a_rotation_no_slot_can_be_named_for_is_stored_in_none(
+        self, temp_home, sample_sequence_data, why,
+    ):
+        a1, a2 = self._a1_a2()
+        backups = {"2": a1}
+        if why == "one stamp twice":
+            backups["3"] = self._a("rt-other", expires_at=1_000)
+        else:
+            a2 = self._a("rt-a2", account_uuid="uuid-3")
+        s = self._hidden(
+            sample_sequence_data, a2, self._b(), backups=backups,
+            slots=("1", "2", "3"),
+        )
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            outcome = s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        post.assert_not_called()
+        assert outcome.error == "live-store-current"
+        assert s._read_account_credentials("2", self._EMAILS["2"]) == a1
+
+    @pytest.mark.parametrize("filed", ["none", "the same login"])
+    def test_an_item_no_other_login_hides_costs_no_look_at_the_backups(
+        self, temp_home, sample_sequence_data, filed,
+    ):
+        a1, a2 = self._a1_a2()
+        s = self._switcher(sample_sequence_data, a2, backups={"2": a1})
+        if filed == "the same login":
+            get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+            get_credentials_path().write_text(a1)
+        with patch.object(s, "_read_account_credentials") as backups:
+            s._store_item_rotation()
+        backups.assert_not_called()
+
+    def test_an_item_that_cannot_be_read_defers_both_refreshes(
+        self, temp_home, sample_sequence_data,
+    ):
+        a1, a2 = self._a1_a2()
+        s = self._switcher(sample_sequence_data, a2, backups={"1": a2, "2": a1})
+        with patch.object(s, "_read_item_login", return_value=None), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as post:
+            outcome = s.consume_backup_grant("2", self._EMAILS["2"], a1)
+        assert outcome.error == "live-store-unreadable"
+        expired = self._a("rt-a2", expires_at=1_000)
+        self._write_live(s, expired)
+        s._write_account_credentials("1", self._EMAILS["1"], expired)
+        with patch.object(s, "_read_item_login", return_value=None):
+            self._refresh_active(s, expired, AssertionError).assert_not_called()
+        post.assert_not_called()
+
+    def test_the_active_refresh_reads_the_item_once_before_its_post(
+        self, temp_home, sample_sequence_data, monkeypatch,
+    ):
+        live = self._a(expires_at=1_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": live})
+        read = MagicMock(side_effect=s._read_item_login)
+        monkeypatch.setattr(s, "_read_item_login", read)
+        before = []
+
+        def post(*args, **kwargs):
+            before.append(read.call_count)
+            return oauth.RefreshOutcome(None, "http-500")
+
+        self._refresh_active(s, live, post)
+        assert before == [1]
+
+    @pytest.mark.parametrize("force", [True, False])
+    def test_only_force_switches_past_a_rotation_it_cannot_store(
+        self, temp_home, sample_sequence_data, block_real_keychain, force,
+    ):
+        a1, a2 = self._a1_a2()
+        s = self._hidden(
+            sample_sequence_data, a2, self._b(), backups={"1": a1}
+        )
+        with patch.object(
+            s, "_write_account_credentials", side_effect=OSError("full")
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            if force:
+                result = s.switch_to("2", json_output=True, force=True)
+                assert result["switched"] is True
+                assert any("full" in w for w in result["warnings"])
+            else:
+                with pytest.raises(OSError):
+                    s.switch_to("2", json_output=True)
+                assert self._item(block_real_keychain) == a2
 
 
 class TestAdoptSyncsCredentialsFile:
