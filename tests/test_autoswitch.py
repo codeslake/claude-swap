@@ -25,7 +25,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import autoswitch, oauth, poll_policy, signin
+from claude_swap import autoswitch, oauth, poll_policy
 from claude_swap import autoswitch as autoswitch_mod
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
@@ -60,7 +60,7 @@ from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, S
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
-from claude_swap.transfer import FORMAT_VERSION, import_accounts
+from claude_swap.menubar import should_surface_engine_error
 from claude_swap.switcher import (
     LOGIN_RESTORE_RECHECK_MARGIN_S,
     LOGIN_RESTORE_SETTLE_FLOOR_S,
@@ -332,8 +332,6 @@ class TestDecisionTable:
     def test_a_target_whose_login_vanished_is_not_landed_on(self, harness):
         """A person may land on an empty slot; the engine may not."""
         switcher = harness.switcher
-        live = harness.temp_home / ".claude" / ".credentials.json"
-        before = live.read_text()
         switch_to = switcher.switch_to
 
         def vanished(number, **kwargs):
@@ -345,9 +343,8 @@ class TestDecisionTable:
                 "1": _usage(95), "2": _usage(40), "3": _usage(20),
             })
 
-        assert outcome is TickOutcome.ERROR
-        assert live.read_text() == before
-        assert harness.active_number() == 1
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
 
     def test_no_active_account(self, temp_home):
         h = EngineHarness(temp_home)
@@ -26098,6 +26095,8 @@ class TestASlotFaultIsPassedOver:
         "no-oauth-account": "Invalid oauthAccount in backup",
         "profile-ahead": "has a session profile whose credential has rotated past",
         "profile-unreadable": "the session profile's Keychain item cannot be read",
+        "login-gone": "has no stored credentials",
+        "login-unreadable": "backup is in the macOS Keychain",
     }
 
     @staticmethod
@@ -26131,6 +26130,17 @@ class TestASlotFaultIsPassedOver:
 
             monkeypatch.setattr(h.switcher, "_adopt_session_credential", locked)
             return
+        if fault.startswith("login-"):
+            # Gone or unreadable once the engine has judged the stored token.
+            read_login = h.switcher._read_account_credentials_ex
+            answer = ("", fault == "login-unreadable")
+            monkeypatch.setattr(
+                h.switcher, "_read_account_credentials_ex",
+                lambda num, *a, **k: (
+                    answer if num == "2" else read_login(num, *a, **k)
+                ),
+            )
+            return
         if fault == "unreadable-config":
             read = h.switcher._read_account_config
 
@@ -26156,10 +26166,13 @@ class TestASlotFaultIsPassedOver:
         usage = {"1": _usage(reading), "2": _usage(10.0), "3": _usage(30.0)}
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
-        skipped = next(e for e in h.events if isinstance(e, NoSwitchEvent))
-        assert skipped.reason == "target-unusable"
-        assert skipped.detail.startswith("Account-2")
-        assert self.FAULTS[fault] in skipped.detail
+        skipped = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert skipped.message.startswith(
+            "Account-2 (acct2@example.invalid) cannot be switched to: "
+        )
+        assert self.FAULTS[fault] in skipped.message
+        # What the menu bar asks before it logs and notifies an event.
+        assert should_surface_engine_error(skipped, {}, now=1000.0)
 
     @pytest.mark.parametrize("fault", list(FAULTS))
     def test_the_only_candidate_leaves_the_live_login_alone(
@@ -26175,10 +26188,39 @@ class TestASlotFaultIsPassedOver:
         assert outcome is TickOutcome.BLOCKED
         assert (h.active_number(), self._live(h)) == (1, before)
         written.assert_not_called()
-        assert not [e for e in h.events if isinstance(e, ErrorEvent)]
+        assert len([e for e in h.events if isinstance(e, ErrorEvent)]) == 1
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
-            "target-unusable", "no-viable-target",
+            "no-viable-target",
         ]
+
+    def test_a_login_gone_after_the_first_look_leaves_no_stash_row(
+        self, temp_home, monkeypatch
+    ):
+        """The check ahead of the locks finds it and the one under them does
+        not: nothing is done with the outgoing login first."""
+        h = self._harness(temp_home, seats=(1, 2))
+        # A live login that says nothing about whose it is, so a switch away
+        # would stash it.
+        (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        read = h.switcher._read_account_credentials_ex
+        looks: list = []
+
+        def gone_after_one(num, *a, **k):
+            if num != "2":
+                return read(num, *a, **k)
+            looks.append(num)
+            return read(num, *a, **k) if len(looks) == 1 else ("", True)
+
+        monkeypatch.setattr(
+            h.switcher, "_read_account_credentials_ex", gone_after_one
+        )
+
+        with pytest.raises(SwitchError, match="backup is in the macOS Keychain"):
+            h.switcher.switch_to("2", json_output=True)
+
+        assert not h.switcher.list_unclaimed_credentials()
 
     @pytest.mark.parametrize(
         "fault", ["torn-config", "unreadable-config", "no-oauth-account"]
@@ -26224,7 +26266,8 @@ class TestASlotFaultIsPassedOver:
         assert "rolled back" in error.message
         assert not [e for e in h.events if isinstance(e, NoSwitchEvent)]
 
-    @pytest.mark.parametrize("fault", list(FAULTS))
+    # A person may land on a slot whose login is gone.
+    @pytest.mark.parametrize("fault", [f for f in FAULTS if f != "login-gone"])
     def test_a_hand_switch_still_raises_it_as_a_switch_error(
         self, temp_home, monkeypatch, fault
     ):

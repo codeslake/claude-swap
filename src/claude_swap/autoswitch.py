@@ -6378,8 +6378,11 @@ class AutoSwitchEngine:
                     decided_on=current,
                 )
             except TargetSlotError as e:
+                # An error, so the menu bar tells the user too.
                 self._emit(
-                    NoSwitchEvent(reason="target-unusable", detail=f"Account-{num}: {e}")
+                    ErrorEvent(
+                        message=f"Account-{num} ({email}) cannot be switched to: {e}"
+                    )
                 )
             except _CandidateDead as exc:
                 if exc.confirmed:

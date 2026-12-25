@@ -74,6 +74,8 @@ A login cswap set aside for an account (see `cswap unclaimed`) is stored back by
 
 Auto-switch passes over an account that a running `cswap run` session uses, or one whose session records cannot be read. In the second case the log names the folder.
 
+An account that cannot be switched to because its stored config is damaged, its stored login is missing or cannot be read, or its session profile is newer than its stored login or cannot be read, is reported as an error and passed over for the next one. It is not quarantined, and is tried again at the next switch.
+
 ## Running alongside Claude Code
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.

@@ -8933,7 +8933,7 @@ class TestNextBestFollowsTheTick:
         # pass that admitted.
         not_modelled = {
             "unmanaged-active-account", "no-active-account", "active-api-key",
-            "target-unusable", "active-changed",
+            "active-changed",
             "active-idle", "active-usage-unknown", "cooldown",
             "already-consuming-priority", "stale-usage", "no-viable-target",
             "active-usage-stale", "active-usage-refreshed",
@@ -9300,7 +9300,7 @@ class TestNextBestFollowsTheTick:
         # that admitted somebody.
         not_modelled = {
             "unmanaged-active-account", "no-active-account", "active-api-key",
-            "target-unusable", "active-changed",
+            "active-changed",
             "active-idle", "active-usage-unknown", "cooldown", "account-refused",
             "active-usage-stale", "active-usage-refreshed",
             "already-consuming-priority", "stale-usage", "no-viable-target",

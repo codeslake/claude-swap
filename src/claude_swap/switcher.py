@@ -16214,8 +16214,8 @@ class ClaudeAccountSwitcher:
     def _read_target_credentials(
         self, account_num: str, email: str, *, allow_empty: bool = False
     ) -> str:
-        """The switch target's stored credential, or a SwitchError naming why.
-        ``allow_empty`` returns "" for an absent one, never an unreadable one,
+        """The switch target's stored credential, or a TargetSlotError naming
+        why. ``allow_empty`` returns "" for an absent one, never an unreadable one,
         and not for an API-key slot, which `/login` cannot fill.
 
         One helper because `_perform_switch` reads the target twice — the
@@ -16235,7 +16235,7 @@ class ClaudeAccountSwitcher:
             # The backup may exist but the Keychain cannot be read right now
             # (locked / non-GUI session) — a re-add would needlessly burn the
             # stored grant.
-            raise SwitchError(
+            raise TargetSlotError(
                 f"Account-{account_num}'s backup is in the macOS Keychain "
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
@@ -16253,7 +16253,7 @@ class ClaudeAccountSwitcher:
             f"cswap add-token --slot {account_num} --email {email}"
             if is_key else f"cswap --add-account --slot {account_num}"
         )
-        raise SwitchError(
+        raise TargetSlotError(
             f"Account-{account_num} has no stored credentials. "
             f"Re-add with: {again}"
         )
@@ -16894,6 +16894,13 @@ class ClaudeAccountSwitcher:
                     provenance.get("resolved")
                     if provenance.get("live") == original_creds else None
                 )
+                # A target login gone or unreadable since the check before
+                # the locks is refused before the outgoing one is handled.
+                # One that is the live login may be refilled by step 1.
+                if target_account not in (current_account, foreign_slot):
+                    self._read_target_credentials(
+                        target_account, target_email, allow_empty=land_on_empty
+                    )
                 # These logins leave the current slot's config as it is (an
                 # unresolved one unless the stored login is ahead), so step 1
                 # would not repair a torn one: refused before anything is
