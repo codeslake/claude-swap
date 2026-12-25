@@ -2609,8 +2609,8 @@ class TestALoginTheNewerFileHides:
             self._refresh_active(
                 s, b, lambda *a, **k: oauth.RefreshOutcome(None, "invalid_grant")
             ).assert_not_called()
-        assert s._read_account_credentials("1", self._EMAILS["1"]) == a2
         self._assert_live_on(block_real_keychain, a2)
+        assert s._read_account_credentials("1", self._EMAILS["1"]) == a2
 
     @pytest.mark.parametrize("answer", [True, None, False], ids=["200", "none", "401"])
     def test_a_switch_to_the_slot_writes_the_rotation_the_item_holds(
