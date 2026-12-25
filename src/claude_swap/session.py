@@ -1433,7 +1433,12 @@ class SessionManager:
         # accounts (--add-token) have no refresh token by design — skip
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
-        if pre_creds and self._has_refresh_token(pre_creds):
+        if (
+            pre_creds
+            and self._has_refresh_token(pre_creds)
+            # A running session that holds this grant renews it itself.
+            and not self._running_session_holds(session_dir, pre_creds)
+        ):
             # With a session running the gate does not check the profile, so
             # an unreadable identity is judged here, before anything is posted.
             if (
@@ -1624,7 +1629,9 @@ class SessionManager:
             # entry and overwrites `.credentials.json`, so under a live
             # claude it costs that instance its session, and the raise below
             # then tells the user the profile was left in place.
-            reseeded = profile_is_quiescent(session_dir)
+            reseeded = profile_is_quiescent(
+                session_dir
+            ) or self._running_session_has_no_login(session_dir, email, org_uuid)
             if reseeded:
                 self._keep_profile_login(session_dir, account_num, email, org_uuid)
                 self._bootstrap(session_dir, account_num, email, org_uuid)
@@ -1709,6 +1716,45 @@ class SessionManager:
         # Lock released here, before any exec.
 
         return session_dir, account_num, email
+
+    def _running_session_holds(self, session_dir: Path, creds: str) -> bool:
+        """Whether a claude runs on the profile with ``creds``' grant."""
+        from claude_swap import oauth as _oauth
+
+        return bool(scan_live_sessions(session_dir)[0]) and (
+            _oauth.credential_fingerprint(
+                read_session_credentials(session_dir) or ""
+            )
+            == _oauth.credential_fingerprint(creds)
+        )
+
+    def _running_session_has_no_login(
+        self, session_dir: Path, email: str, org_uuid: str
+    ) -> bool:
+        """Whether a claude runs on a profile that names no other account and
+        holds no login, so a seed takes nothing from it: what a second
+        ``cswap run`` started a moment after the first can leave. False when a
+        session record or the login cannot be read.
+        """
+        from claude_swap import oauth as _oauth
+
+        live, unreadable = scan_live_sessions(session_dir)
+        if not live or unreadable or session_identity_drifted(
+            session_dir, email, org_uuid
+        ):
+            return False
+        try:
+            login = read_config_dir_credentials(
+                str(session_dir), strict_keychain=True
+            )
+        except CredentialReadError:
+            return False
+        if not login:
+            return True
+        data = _oauth.extract_oauth_data(login)
+        return data is not None and not (
+            data.get("accessToken") or data.get("refreshToken")
+        )
 
     def _profile_login_spent(self, session_dir: Path) -> bool:
         """Whether a set-aside login names the profile's refresh token as the

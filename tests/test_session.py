@@ -1190,6 +1190,9 @@ class TestBootstrap:
             sessions = session_mod.scan_live_sessions(session_dir)[0]
             which = session_mod.session_details(sessions)
             assert which and which in str(raised.value)
+        elif case == "holds-the-stored-login":
+            # The session's own grant: it renews it itself.
+            assert token_endpoint.posted == []
         else:
             assert token_endpoint.posted == ["stored-refresh"]
         assert profile.read_text() == held
@@ -1969,6 +1972,62 @@ class TestBootstrap:
             "DEFECT: the sweep ran under a live claude, deleting the seed "
             "and the identity out from under a running instance"
         )
+
+    @pytest.mark.parametrize("login", [None, ""], ids=["none", "blanked"])
+    def test_a_live_profile_on_its_own_account_with_no_login_is_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch, login,
+    ):
+        """Nothing of the running session's can be lost, and it has no login."""
+        # A refusal would look up the session's host with `ps`.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        monkeypatch.setattr(SessionManager, "_is_session_valid",
+                            lambda self, sdir, *a: (sdir / "seeded").exists())
+        monkeypatch.setattr(SessionManager, "_session_validity",
+                            lambda self, sdir, *a: "valid")
+        bootstrap = SessionManager._bootstrap
+
+        def seed(self, sdir, *args):
+            bootstrap(self, sdir, *args)
+            (sdir / "seeded").write_text("")
+
+        monkeypatch.setattr(SessionManager, "_bootstrap", seed)
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        if login is not None:
+            (session_dir / ".credentials.json").write_text(json.dumps(
+                {"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}))
+
+        manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_a_refused_run_has_not_spent_the_running_sessions_token(
+        self, manager, seeded_switcher, refresh_rotates, monkeypatch,
+    ):
+        """The session holds the backup's refresh token and renews it itself."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+
+        def unreachable(cmd, env=None, **kwargs):
+            raise OSError("claude is mid-update")
+
+        monkeypatch.setattr(session_mod.subprocess, "run", unreachable)
+
+        with pytest.raises(SessionError, match="left in place"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert refresh_rotates == []
+        assert (session_dir / ".credentials.json").read_text() == CREDS
 
     def test_a_live_profile_is_not_reseeded_when_the_probe_fails(
         self, manager, seeded_switcher, monkeypatch, refresh_rotates,
