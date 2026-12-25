@@ -16317,7 +16317,8 @@ class ClaudeAccountSwitcher:
           Already struck, through the same writer the collector uses (see
           `_strike_dead_target`).
         - ``(None, creds, False, None)`` — transport failure on the profile
-          GET itself, nothing to probe (a non-OAuth blob), a refresh that
+          GET itself, nothing to probe (a non-OAuth blob, or a setup token,
+          which has no profile scope and nothing to refresh), a refresh that
           cannot be tried (``CLAUDE_SECURESTORAGE_CONFIG_DIR`` set, or
           cswap's OAuth client rejected), or a 401 on a login a running
           Claude Code may hold (the live login, or a session on the slot, its
@@ -16348,7 +16349,7 @@ class ClaudeAccountSwitcher:
 
         oauth_data = oauth.extract_oauth_data(creds) or {}
         access_token = oauth_data.get("accessToken")
-        # Not a non-OAuth blob, and not a setup token: that one has no profile
+        # Nothing to ask about a non-OAuth blob. A setup token has no profile
         # scope and nothing to refresh, so a 401 would strike a live one.
         if not access_token or oauth.is_setup_token(oauth_data):
             return None, creds, False, None
