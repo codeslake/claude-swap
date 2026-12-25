@@ -908,6 +908,26 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
             "read — which is how a login disappears without a trace"
         )
 
+    @pytest.mark.parametrize("item_token, file_refresh, hides", [
+        ("rt-keychain", 9_000_000, True),
+        # A later generation of the item's own sign-in: its token is spent.
+        ("rt-keychain", 1_002_000, False),
+        # Nothing to keep in an item with no refresh token.
+        ("", 9_000_000, False),
+    ])
+    def test_the_read_names_the_login_the_newer_file_passed_over(
+        self, tmp_path, monkeypatch, item_token, file_refresh, hides,
+    ):
+        kc = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-keychain", "refreshToken": item_token,
+            "expiresAt": 1_000, "refreshTokenExpiresAt": 1_000_000}})
+        fl = self._creds("file", file_refresh)
+        got = self._store(
+            tmp_path, monkeypatch, kc, fl, kc_mdat=time.time() - 3600,
+        )._read_active_credentials()
+        assert got.value == fl
+        assert got.hidden_login == (kc if hides else "")
+
     def test_CONTROL_refreshTokenExpiresAt_alone_no_longer_orders_different_logins(
         self, tmp_path, monkeypatch
     ):

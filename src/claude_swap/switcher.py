@@ -59,6 +59,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _active_oauth_keychain_services,
     _credential_object,
     _drop_stamped_ids,
     looks_like_api_key,
@@ -129,6 +130,8 @@ from claude_swap.settings import (
     settings_stamp,
 )
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from claude_swap.list_view import BarLayout
 
 from claude_swap.usage_store import (
@@ -1446,11 +1449,90 @@ class ClaudeAccountSwitcher:
         key = (self._read_json(get_global_config_path()) or {}).get("primaryApiKey")
         return key if isinstance(key, str) else ""
 
-    def _write_credentials(self, credentials: str) -> None:
+    def _write_credentials(
+        self,
+        credentials: str,
+        *,
+        kept: str = "",
+        on_unkept: "Callable[[Exception], None] | None" = None,
+    ) -> None:
+        """Write Claude Code's live credential. ``kept`` is a login the caller
+        has stored already. The Keychain item's login is stashed first where
+        nothing holds it, and a stash that fails refuses the write, unless
+        ``on_unkept`` is given: it gets the cause and the write goes ahead.
+        """
         # The one live writer: a team/enterprise tier would seat every session.
         from claude_swap import pin as _pin
 
+        try:
+            self._keep_item_login(credentials, kept)
+        except CredentialWriteError as e:
+            if on_unkept is None:
+                raise
+            on_unkept(e.__cause__ or e)
         self._store._write_credentials(_pin.splice_live_tier(self, credentials))
+
+    def _keep_item_login(self, writing: str = "", kept: str = "") -> str:
+        """Stash the login the Keychain item holds when a write or a delete of
+        the item would leave it in no store. The item itself is read: the served
+        read can be routed past it or prefer the file. Nothing is stashed when
+        ``writing`` or ``kept`` is that login or a later generation of it, or
+        when the stash or a slot's backup holds it.
+
+        Returns the item's login, or ``""`` where there is none to keep. An item
+        that cannot be read does not stop the write: a locked Keychain is the
+        ordinary state over ssh. Raises :class:`CredentialWriteError` when the
+        login cannot be stashed.
+        """
+        if self.platform != Platform.MACOS:
+            return ""
+        try:
+            with macos_keychain.fresh_reads():
+                item = macos_keychain.get_password(
+                    _active_oauth_keychain_services()[0],
+                    macos_keychain.keychain_account_name(),
+                )
+        except macos_keychain.KEYCHAIN_ERRORS as e:
+            self._logger.warning(
+                "The Keychain item could not be read before a live write, so a "
+                "login only it holds is not kept: %s", e,
+            )
+            return ""
+        if not item or not (oauth.extract_oauth_data(item) or {}).get("refreshToken"):
+            return ""
+        fp = oauth.credential_fingerprint(item)
+        if any(
+            oauth.credential_fingerprint(held) == fp
+            or self._is_later_generation(held, item)
+            for held in (writing, kept) if held
+        ):
+            return item
+        try:
+            if any(
+                oauth.credential_fingerprint(
+                    self._store._read_unclaimed_credential(entry_id)[0]
+                ) == fp
+                for entry_id in self._store._list_unclaimed_credentials()
+            ):
+                return item
+            data = self._get_sequence_data() or {}
+            if any(
+                oauth.credential_fingerprint(
+                    self._read_account_credentials(num, row.get("email", ""))
+                ) == fp
+                for num, row in data.get("accounts", {}).items()
+            ):
+                return item
+            self._stash_live_credential(
+                item, "displaced-live-login",
+                str(data.get("activeAccountNumber") or "unmanaged"), None,
+            )
+        except Exception as e:
+            raise CredentialWriteError(
+                "Could not preserve the login the Keychain holds (safety-copy "
+                f"write failed: {e})"
+            ) from e
+        return item
 
     def _prepare_credentials_for_activation(
         self, target_credentials: str, live_credentials: str | None
@@ -4627,6 +4709,20 @@ class ClaudeAccountSwitcher:
                     )
                     return oauth.RefreshOutcome(None, "live-store-current")
 
+                # The item can hold another generation of this sign-in behind a
+                # newer file, and Claude Code reads the item first. Its login
+                # is not asked whose it is: the config names the served one.
+                hidden = self._read_active_credentials().hidden_login
+                if _same_sign_in(
+                    oauth.refresh_token_expiry_ms(hidden),
+                    oauth.refresh_token_expiry_ms(refresh_input),
+                ):
+                    self._logger.info(
+                        "The Keychain holds another generation of account %s's "
+                        "sign-in; deferring its backup refresh.", account_num,
+                    )
+                    return oauth.RefreshOutcome(None, "live-store-current")
+
                 # A Claude Code self-rotation never dates as a newer login
                 # (`_refresh_expiry`'s own docstring: a refresh does not
                 # extend it), so `_adopt_login_into_slot`'s `newer_login`
@@ -5074,10 +5170,11 @@ class ClaudeAccountSwitcher:
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
 
-        True on an exact match. False when ``credentials`` carry no refresh
-        token, or the live store was read and holds another credential or
-        none. None when the live store could not be read for certain: a read
-        error, an unreadable Keychain, a JSON object cut short
+        True on an exact match with the login served, or with the one the
+        Keychain item holds behind a newer file. False when ``credentials``
+        carry no refresh token, or the live store was read and holds other
+        credentials or none. None when the live store could not be read for
+        certain: a read error, an unreadable Keychain, a JSON object cut short
         (``_half_written``), or a Keychain failure that a fallback file
         covered, whose bytes may be an older generation than the one Claude
         Code holds. Never raises.
@@ -5093,9 +5190,11 @@ class ClaudeAccountSwitcher:
             return None
         if _half_written(live.value):
             return None
-        return bool(live.value) and oauth.credential_fingerprint(
-            live.value
-        ) == oauth.credential_fingerprint(credentials)
+        fp = oauth.credential_fingerprint(credentials)
+        return any(
+            login and oauth.credential_fingerprint(login) == fp
+            for login in (live.value, live.hidden_login)
+        )
 
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
@@ -10241,6 +10340,7 @@ class ClaudeAccountSwitcher:
                                 account_num, exc_info=True,
                             )
                             return _defer(force_refresh)
+                    item_login = ""
                     if (
                         refresh_input == backup
                         and backup_usable
@@ -10258,6 +10358,18 @@ class ClaudeAccountSwitcher:
                         restore_source = refresh_input
                         working = refresh_input
                     else:
+                        # The write after the POST replaces the Keychain item
+                        # too. As above, the login it holds is kept while no
+                        # grant is spent.
+                        try:
+                            item_login = self._keep_item_login(refresh_input)
+                        except Exception:
+                            self._logger.warning(
+                                "Account %s: the login the Keychain still "
+                                "holds could not be stashed; deferring the "
+                                "refresh.", account_num, exc_info=True,
+                            )
+                            return _defer(force_refresh)
                         # The POST runs while holding the account FileLock
                         # (contended by `cswap switch` with a 10s acquire
                         # budget) and CC's credential locks. Bound it well
@@ -10497,7 +10609,20 @@ class ClaudeAccountSwitcher:
                                         live_write = self._prepare_credentials_for_activation(
                                             working, current
                                         )
-                                    self._write_credentials(live_write)  # active store — CC reads this
+                                    self._write_credentials(  # active store: CC reads this
+                                        live_write, kept=item_login,
+                                        # With no backup copy the successor
+                                        # must land, whatever the item holds.
+                                        on_unkept=None if backup_ok else (
+                                            lambda e: self._logger.warning(
+                                                "The login the Keychain holds "
+                                                "could not be preserved (%s) "
+                                                "and is written over: account "
+                                                "%s's renewed login has no "
+                                                "other home.", e, account_num,
+                                            )
+                                        ),
+                                    )
                     except Exception:
                         live_ok = False
                         self._logger.warning(
@@ -11457,7 +11582,8 @@ class ClaudeAccountSwitcher:
                             self._write_credentials(
                                 self._prepare_credentials_for_activation(
                                     backup, live_now
-                                )
+                                ),
+                                kept=live_now,
                             )
                             creds_written = True
                             self._write_oauth_account_to_live_config(
@@ -11469,7 +11595,9 @@ class ClaudeAccountSwitcher:
                         except Exception:
                             if creds_written:
                                 try:
-                                    self._write_credentials(live_now)
+                                    # The item holds the write just made, which
+                                    # this slot's backup stores.
+                                    self._write_credentials(live_now, kept=backup)
                                 except Exception as e:
                                     self._logger.error(
                                         "Failed to roll back a login-restore's "
@@ -15663,6 +15791,29 @@ class ClaudeAccountSwitcher:
             )
         return entry_id
 
+    def _is_later_generation(self, held: str, row: str) -> bool:
+        """Whether ``held`` is a later generation of ``row``'s sign-in."""
+        # `expiresAt` (the access token's mint) orders generations of one
+        # sign-in, this file's own rule at
+        # `credentials._fresher_plaintext_login`, so the row is the later
+        # rotation and the only unspent refresh grant, unless ``held``'s
+        # `expiresAt` is strictly later (an exact tie is unordered, per
+        # that rule's `file_exp > kc_exp`).
+        # A drop needs real stamps: zero, NaN, a bool, epoch seconds or an
+        # infinite expiry order nothing.
+        row_exp = oauth.access_token_expiry_ms(row)
+        held_exp = oauth.access_token_expiry_ms(held)
+        return (
+            self._has_oauth_token_pair(held)
+            and _same_sign_in(
+                oauth.refresh_token_expiry_ms(row),
+                oauth.refresh_token_expiry_ms(held),
+            )
+            and row_exp is not None
+            and held_exp is not None
+            and held_exp > row_exp
+        )
+
     def _sweep_unclaimed_stash(
         self,
         live_slots: "set[str] | None" = None,
@@ -15708,29 +15859,6 @@ class ClaudeAccountSwitcher:
         # slots, and neither's login supersedes the other's.
         by_identity: dict[tuple[str, str], tuple[str, str]] | None = None
         held_by_slot: dict[str, str] = {}  # the bytes the index was built from
-
-        def _is_later_generation(held: str, row: str) -> bool:
-            """Whether ``held`` is a later generation of ``row``'s sign-in."""
-            # `expiresAt` (the access token's mint) orders generations of one
-            # sign-in, this file's own rule at
-            # `credentials._fresher_plaintext_login`, so the row is the later
-            # rotation and the only unspent refresh grant, unless the SLOT's
-            # `expiresAt` is strictly later (an exact tie is unordered, per
-            # that rule's `file_exp > kc_exp`).
-            # A drop needs real stamps: zero, NaN, a bool, epoch seconds or an
-            # infinite expiry order nothing.
-            row_exp = oauth.access_token_expiry_ms(row)
-            slot_exp = oauth.access_token_expiry_ms(held)
-            return (
-                self._has_oauth_token_pair(held)
-                and _same_sign_in(
-                    oauth.refresh_token_expiry_ms(row),
-                    oauth.refresh_token_expiry_ms(held),
-                )
-                and row_exp is not None
-                and slot_exp is not None
-                and slot_exp > row_exp
-            )
 
         def _slot_fingerprints() -> "tuple[dict[str, tuple[str, str]], dict[tuple[str, str], tuple[str, str]]]":
             # BUILT ON FIRST NEED. This runs inside `_perform_switch`'s three
@@ -15823,9 +15951,11 @@ class ClaudeAccountSwitcher:
                         if (
                             match
                             and match[0] in live_slots
-                            and _is_later_generation(held_by_slot[match[0]], creds)
+                            and self._is_later_generation(
+                                held_by_slot[match[0]], creds
+                            )
                             # Read again only to confirm a drop.
-                            and _is_later_generation(
+                            and self._is_later_generation(
                                 self._read_account_credentials(*match), creds
                             )
                         ):
@@ -16367,8 +16497,6 @@ class ClaudeAccountSwitcher:
         needs the same comparison before the stored login is activated.
         """
         held = self._live_login_holds(creds)
-        if held:
-            return None  # the very grant: nothing to lose
         if held is None:
             return "live-store-unreadable"
         live = self._read_active_credentials()
@@ -16380,6 +16508,21 @@ class ClaudeAccountSwitcher:
             or _half_written(value)
         ):
             return "live-store-unreadable"
+        # The very grant served: nothing to lose. One held only behind a newer
+        # file leaves that file's login to compare.
+        if held and oauth.credential_fingerprint(
+            value
+        ) == oauth.credential_fingerprint(creds):
+            return None
+        # Another generation of this sign-in behind the file: writing ``creds``
+        # replaces it. The very grant held there is compared below.
+        if oauth.credential_fingerprint(
+            live.hidden_login
+        ) != oauth.credential_fingerprint(creds) and _same_sign_in(
+            oauth.refresh_token_expiry_ms(live.hidden_login),
+            oauth.refresh_token_expiry_ms(creds),
+        ):
+            return "live-store-current"
         if not (oauth.extract_oauth_data(value) or {}).get("refreshToken"):
             return None  # signed out: no login of this account to lose
         try:
@@ -17282,7 +17425,8 @@ class ClaudeAccountSwitcher:
                 self._write_credentials(
                     self._prepare_credentials_for_activation(
                         target_creds, original_creds
-                    )
+                    ),
+                    kept=original_creds,  # step 1 saved it
                 )
                 transaction.record_step("credentials_written")
                 self._logger.info("Wrote target credentials")
@@ -17568,6 +17712,17 @@ class ClaudeAccountSwitcher:
         # login actually being the fresher generation. A failed stash
         # aborts, except under --force where the user explicitly
         # asked for the overwrite.
+        def unpreserved(e: Exception) -> None:
+            msg = (
+                "Could not preserve the replaced live credential "
+                f"(safety-copy write failed: {e}). Proceeding "
+                "because --force explicitly rewrites the live login."
+            )
+            if emit_output:
+                warning(msg)
+            else:
+                warnings_out.append(msg)
+
         if rollback_creds and rollback_creds != target_creds:
             try:
                 self._stash_live_credential(
@@ -17583,15 +17738,7 @@ class ClaudeAccountSwitcher:
                         f"activation (safety-copy write failed: {e}); "
                         "aborting rather than destroying it"
                     )
-                msg = (
-                    "Could not preserve the replaced live credential "
-                    f"(safety-copy write failed: {e}) — proceeding "
-                    "because --force explicitly rewrites the live login."
-                )
-                if emit_output:
-                    warning(msg)
-                else:
-                    warnings_out.append(msg)
+                unpreserved(e)
 
         creds_written = False
         config_written = False
@@ -17599,7 +17746,9 @@ class ClaudeAccountSwitcher:
             self._write_credentials(
                 self._prepare_credentials_for_activation(
                     target_creds, rollback_creds
-                )
+                ),
+                kept=rollback_creds or "",  # stashed above, or --force gave it up
+                on_unkept=unpreserved if force_activate else None,
             )
             creds_written = True
 
@@ -17670,7 +17819,9 @@ class ClaudeAccountSwitcher:
                     )
             if creds_written and rollback_creds is not None:
                 try:
-                    self._write_credentials(rollback_creds)
+                    # The item holds the write just made, the target's stored
+                    # login.
+                    self._write_credentials(rollback_creds, kept=target_creds)
                 except Exception as e:
                     self._logger.error(
                         f"Failed to rollback credentials: {e}"
