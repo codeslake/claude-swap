@@ -7170,6 +7170,30 @@ class ClaudeAccountSwitcher:
                 return owner, active
         return (None if label_slot in ruled_out else label_slot), active
 
+    def _live_login_is_shown(self, data: dict, num: str, live: str) -> bool:
+        """Whether something besides the list's record says the live login is
+        slot ``num``'s: a config that names no pin, the login's own ids, the
+        slot's backup or its sign-in stamp, or a server answer already held.
+
+        Under a pin ``_live_login_identity`` falls back to the recorded slot
+        when the server cannot answer, which shows nothing about the login.
+        """
+        identity = self._get_current_account()
+        if identity is None or not self._config_names_the_pin(*identity):
+            return True
+        ids = self._login_ids_without_pin_stamp(
+            self._store._without_stripped_ids(live)
+        )
+        if ids and self._slot_for_login_ids(data, *ids) == num:
+            return True
+        email = ((data.get("accounts") or {}).get(num) or {}).get("email", "")
+        if self._live_credential_is(num, email) is True:
+            return True
+        answer = self._login_identity_from_the_oracle(ask_server=False)
+        return answer is not None and (
+            self._find_account_slot(data, answer[0], answer[1]) == num
+        )
+
     def _slot_of_rotated_login(
         self, accounts: dict, live: str, cached: bool
     ) -> str | None:
@@ -9406,6 +9430,7 @@ class ClaudeAccountSwitcher:
             and active.value
             and not active.degraded
             and not active.keychain_unavailable
+            and self._live_login_is_shown(data, active_num, active.value)
         ):
             _SEEN_LIVE[str(self.backup_dir)] = _account_key(data, active_num)
 

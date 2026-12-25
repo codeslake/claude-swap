@@ -34581,6 +34581,65 @@ class TestLoginRestore:
 
         assert s._read_credentials() == login
 
+    def test_under_a_pin_the_record_alone_does_not_show_an_account_live(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """The config names the pin and the lookup fails, so only the list says
+        whose login the signed-in one is. Once it answers, that account must
+        not be replaced by the one the list names."""
+        s, login, _active_backup = self._setup(
+            sample_sequence_data, temp_home, seen=False,
+        )
+        monkeypatch.setattr(
+            "claude_swap.pin.pinned_identity",
+            lambda sw: ("pin@example.com", "org-pin"),
+        )
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "pin@example.com",
+                              "accountUuid": "u-pin",
+                              "organizationUuid": "org-pin"},
+        }))
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: None)
+        s._build_accounts_info()
+        self._make_settled_candidate(s, login)
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: {
+            "uuid": "u-1", "email": "c@example.com",
+            "organizationUuid": "o-1",
+        })
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+
+        assert s._read_credentials() == login
+
+    def test_under_a_pin_a_login_its_own_backup_holds_is_seen(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        s, login, active_backup = self._setup(
+            sample_sequence_data, temp_home, seen=False,
+        )
+        monkeypatch.setattr(
+            "claude_swap.pin.pinned_identity",
+            lambda sw: ("pin@example.com", "org-pin"),
+        )
+        monkeypatch.setattr("claude_swap.pin.identity_for_config", lambda sw: None)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "pin@example.com",
+                              "accountUuid": "u-pin",
+                              "organizationUuid": "org-pin"},
+        }))
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: None)
+        s._write_credentials(active_backup)
+        s._build_accounts_info()
+        s._write_credentials(login)
+        self._make_settled_candidate(s, login)
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: {
+            "uuid": "u-1", "email": "c@example.com",
+            "organizationUuid": "o-1",
+        })
+        monkeypatch.setattr(s, "_replan_new_active", lambda *_: None)
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.RESTORED
+
     def test_settle_keeps_the_config_on_the_pin_while_resolving_D_past_it(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
     ):
