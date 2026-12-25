@@ -12649,11 +12649,11 @@ class ClaudeAccountSwitcher:
         live generation unhealable, and that is the slot most likely to be
         quarantined in the first place.
 
-        ``_entry_token_dead`` can also answer ``None`` — cannot determine.
-        Callers use this as a plain boolean gate — "replace" vs "already
+        ``_entry_token_dead`` can also answer ``None``: cannot determine.
+        Callers use this as a plain boolean gate ("replace" vs "already
         exists, use --force" for the import, "adopt" vs "preserve only" for
-        the stash: ``None`` coerces to ``False`` here, the conservative
-        direction — an ambiguous read must not silently authorize an
+        the stash). ``None`` coerces to ``False`` here, the conservative
+        direction: an ambiguous read must not silently authorize an
         overwrite the user never confirmed. A degraded live read is not
         ambiguous where the readable backup confirms the strike.
         """
