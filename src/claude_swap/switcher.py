@@ -639,7 +639,7 @@ def _half_written(live: str) -> bool:
 #: so this narrows no credentials-vs-roster window: the call is outside
 #: the locked body. What it bounds is the tail of `cswap switch`
 #: itself, on the path the autoswitch engine drives right before a lockout.
-#: NOT A WALL-CLOCK BOUND: urlopen applies this per blocking socket operation,
+#: NOT A WALL-CLOCK BOUND: urllib applies this per blocking socket operation,
 #: so connect, handshake and each read get it separately. The fetch's own
 #: default is 10s.
 _POLICY_FETCH_BUDGET_S = 2.0
