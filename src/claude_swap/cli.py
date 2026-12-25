@@ -1659,10 +1659,20 @@ Defaults live in settings.json in the backup root; flags override them.
         print(f"{stamp}  {line}", flush=True)
 
     def _say_stopped():
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
+        with contextlib.suppress(OSError):
+            print(
+                f"\n{dimmed('Auto-switch stopped')}",
+                file=sys.stderr if args.json else sys.stdout,
+            )
+
+    def exit_auto(code: int) -> None:
+        # Text a failed write left buffered would make Python's exit flush exit 120.
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        sys.exit(code)
 
     try:
         # read_only: a dry run runs no migration either.
@@ -1702,7 +1712,7 @@ Defaults live in settings.json in the backup root; flags override them.
         signal.signal(signal.SIGINT, _interrupt)
 
         if args.once:
-            sys.exit(engine.tick().value)
+            exit_auto(engine.tick().value)
 
         if not args.json:
             switch_bar = proactive_switch_bar_pct(
@@ -1723,46 +1733,50 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.weekly_threshold is not None
                 else ""
             )
-            print(
-                dimmed(
-                    f"Auto-switch running: {lead}{weekly}, "
-                    f"every {settings.interval_seconds:.0f}s"
-                    # THE ENGINE, NOT THE REQUEST. A demoted engine has
-                    # `dry_run` True while `args.dry_run` is False, and this
-                    # line then announces switching to somebody watching a
-                    # process that will switch nothing. `tui/autoview.py`
-                    # already reads it this way.
-                    f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: {lead}{weekly}, "
+                        f"every {settings.interval_seconds:.0f}s"
+                        # THE ENGINE, NOT THE REQUEST. A demoted engine has
+                        # `dry_run` True while `args.dry_run` is False, and this
+                        # line then announces switching to somebody watching a
+                        # process that will switch nothing. `tui/autoview.py`
+                        # already reads it this way.
+                        f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             # Only here: --json and --once feed scripts and cron logs, and a
             # dry run never changes the login.
             if not args.dry_run and account_dialog_hint_due(
                 switcher.backup_dir, get_claude_settings_path()
             ):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. For unattended use, run `cswap config set "
-                        "claude.disableAccountDialog true` before starting "
-                        "Claude Code, or set it to false to hide this note."
-                    ),
-                    file=sys.stderr,
-                )
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. For unattended use, run `cswap config set "
+                            "claude.disableAccountDialog true` before starting "
+                            "Claude Code, or set it to false to hide this note."
+                        ),
+                        file=sys.stderr,
+                    )
         code = engine.run_loop()
         if interrupted:
             # Said here, not in the handler, which may run inside a print.
             _say_stopped()
-        sys.exit(code)
+        exit_auto(code)
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        exit_auto(1)
     except KeyboardInterrupt:
         _say_stopped()
-        sys.exit(130)
+        exit_auto(130)
 
 
 def _config_command(argv: list[str]) -> None:
