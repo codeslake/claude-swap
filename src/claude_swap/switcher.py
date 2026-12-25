@@ -7880,7 +7880,7 @@ class ClaudeAccountSwitcher:
                 except KeyboardInterrupt:
                     print(f"\n{dimmed('Cancelled')}")
                     return
-                except EOFError:
+                except (EOFError, RuntimeError):  # RuntimeError: stdin closed
                     print()
                     # Into a free slot, `move` then this add asks nothing.
                     way = (
