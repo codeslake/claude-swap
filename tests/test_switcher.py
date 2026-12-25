@@ -16176,8 +16176,9 @@ class TestSwitchTargetLivenessGuard:
             {"2": self._identity("b@example.com")}
         )["2"].token_dead()
 
+    @pytest.mark.parametrize("kind", ["consume-busy", "transient"])
     def test_explicit_target_consume_busy_after_401_is_refused_not_activated(
-        self, temp_home: Path
+        self, temp_home: Path, kind: str
     ):
         """The single-target shape: no next candidate to advance to, so
         ``switch_to`` refuses with a distinct reason — never
@@ -16193,12 +16194,13 @@ class TestSwitchTargetLivenessGuard:
             "claude_swap.oauth.probe_oauth_profile_live", return_value=False
         ), patch.object(
             s, "consume_backup_grant",
-            return_value=oauth.RefreshOutcome(None, "transient"),
+            return_value=oauth.RefreshOutcome(None, kind),
         ):
             result = s.switch_to("2", json_output=True)
 
         assert result["switched"] is False
         assert result["reason"] == "target-credential-unconfirmed"
+        assert "Try again shortly" in result["message"]
         assert creds_path.read_bytes() == before
         assert not s._usage_store.entries(
             {"2": self._identity("b@example.com")}
@@ -16346,7 +16348,12 @@ class TestSwitchTargetLivenessGuard:
         assert self._strikes(s) == 0
 
     @pytest.mark.parametrize(
-        "kind", ["stash-unreadable", "foreign-lineage", "lineage-condemned"]
+        "kind",
+        [
+            "stash-unreadable", "foreign-lineage", "lineage-condemned",
+            "stash-write-failed", "identity-unreadable", "profile-unreadable",
+            "live-store-unreadable", "live-store-current",
+        ],
     )
     def test_a_fault_of_the_slot_is_refused_with_its_own_remedy(
         self, temp_home: Path, kind: str
