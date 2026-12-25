@@ -64,7 +64,7 @@ def test_a_failed_backup_write_does_not_strand_the_spent_token(gate, monkeypatch
         return real(num, email, creds, **_kw)
 
     monkeypatch.setattr(gate, "_write_account_credentials", flaky)
-    monkeypatch.setattr(gate, "_write_credentials", lambda c: None)
+    monkeypatch.setattr(gate, "_write_credentials", lambda c, **_: None)
     gate._fetch_active_usage("1", "a@example.com", SPENT)
 
     stored = gate._read_account_credentials("1", "a@example.com")
@@ -87,7 +87,7 @@ def test_CONTROL_a_backup_write_that_succeeds_is_not_retried(gate, monkeypatch):
         gate, "_write_account_credentials",
         lambda n, e, c, **_kw: (calls.append(c), real(n, e, c, **_kw))[1],
     )
-    monkeypatch.setattr(gate, "_write_credentials", lambda c: None)
+    monkeypatch.setattr(gate, "_write_credentials", lambda c, **_: None)
     gate._fetch_active_usage("1", "a@example.com", SPENT)
     assert len(calls) == 1, f"wrote the backup {len(calls)} times on a clean path"
 
