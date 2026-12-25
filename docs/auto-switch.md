@@ -72,6 +72,8 @@ The active account is the exception while its usage checks are being rate-limite
 
 A login cswap set aside for an account (see `cswap unclaimed`) is stored back by itself once that account's refresh token has died, when it can be told to be that account's. cswap drops a set-aside login by itself once it has expired, or once the account already stores it or a later renewal of the same sign-in, and not because a later sign-in exists. Otherwise an account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own, unless the export's refresh token has expired too (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
+Auto-switch passes over an account that a running `cswap run` session uses, or one whose session records cannot be read. In the second case the log names the folder.
+
 ## Running alongside Claude Code
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
