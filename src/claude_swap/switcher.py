@@ -6374,7 +6374,11 @@ class ClaudeAccountSwitcher:
             if str(account_num) in holders or len(holders) == 1:
                 return str(account_num) in holders
             if not ids and not holders:
-                owner = self._slot_the_stamps_name(data, live)
+                # Another backup that cannot be read does not unname a slot
+                # here: the refresh gate must not post the live account's grant.
+                owner = self._slot_the_stamps_name(
+                    data, live, unreadable_collides=False
+                )
                 if owner is not None:
                     return owner == str(account_num)
         return self._live_identity_matches(email, org_uuid, strict=strict)
@@ -7225,7 +7229,7 @@ class ClaudeAccountSwitcher:
 
     def _slot_the_stamps_name(
         self, data: dict, live: str, *, skip: str | None = None,
-        cached: bool = False,
+        cached: bool = False, unreadable_collides: bool = True,
     ) -> str | None:
         """The slot other than ``skip`` whose backup ``live`` is the own
         rotation of (``_live_is_own_newer_generation``), and which no lookup
@@ -7249,6 +7253,7 @@ class ClaudeAccountSwitcher:
                     live_oauth,
                     self._read_account_credentials(num, email, cached=cached),
                     data,
+                    unreadable_collides=unreadable_collides,
                 )
                 and not self._confirmed_foreign(num, email, fingerprint)
             ):
@@ -9458,9 +9463,13 @@ class ClaudeAccountSwitcher:
             and active.value
             and not active.degraded
             and not active.keychain_unavailable
-            and self._live_login_is_shown(data, active_num, active.value)
         ):
-            _SEEN_LIVE[str(self.backup_dir)] = _account_key(data, active_num)
+            key = _account_key(data, active_num)
+            # Asked until it is recorded: asking reads the stores.
+            if _SEEN_LIVE.get(str(self.backup_dir)) != key and (
+                self._live_login_is_shown(data, active_num, active.value)
+            ):
+                _SEEN_LIVE[str(self.backup_dir)] = key
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # PER THREAD, not per switcher. The TUI's two refresh lanes and the
@@ -15408,6 +15417,8 @@ class ClaudeAccountSwitcher:
         live_oauth: dict | None,
         backup: str,
         data: dict,
+        *,
+        unreadable_collides: bool = True,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when no identity lookup answered
@@ -15416,9 +15427,11 @@ class ClaudeAccountSwitcher:
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
-        generation. No other slot's backup may sit within that jitter too.
-        A login stamp that cannot be compared refuses, and so does a live
-        login without both an access token and a refresh token.
+        generation. No other slot's backup may sit within that jitter too,
+        and one that cannot be read counts as doing so unless
+        ``unreadable_collides`` is False. A login stamp that cannot be
+        compared refuses, and so does a live login without both an access
+        token and a refresh token.
         """
         if not backup or not live_oauth:
             return False
@@ -15445,7 +15458,7 @@ class ClaudeAccountSwitcher:
             other_backup, unreadable = self._read_account_credentials_ex(
                 num, acct.get("email", "")
             )
-            if unreadable:
+            if unreadable and unreadable_collides:
                 # Cannot verify counts as a collision, not as an empty slot.
                 return False
             if not other_backup:

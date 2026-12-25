@@ -2129,6 +2129,27 @@ class TestActiveSlotFromLogin:
         ) == oauth.credential_fingerprint(stored["1"])
         assert s.current_account_number() == "1"
 
+    def test_the_refresh_gate_asks_the_stamps_beside_an_unreadable_backup(
+        self, temp_home, sample_sequence_data
+    ):
+        """The signed-in login is slot 2's renewal and the config names slot 1.
+        Another slot's unreadable backup must not let slot 2's stored grant be
+        posted."""
+        live = self._login("rt-2-renewed", stamp=self._LINE_2 + 300)
+        stored = self._login("rt-2", expires_at=1_000, stamp=self._LINE_2)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1), "2": stored,
+        }, slots=("1", "2", "3"))
+
+        with self._unreadable(s, "3"), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "transient"),
+        ) as post:
+            out = s.consume_backup_grant("2", self._EMAILS["2"], stored)
+
+        post.assert_not_called()
+        assert out.error == "live-store-current"
+
     @pytest.mark.parametrize("why", ["another-unreadable", "ruled-out"])
     def test_the_stamps_name_no_slot_they_cannot_vouch_for(
         self, temp_home, sample_sequence_data, why
