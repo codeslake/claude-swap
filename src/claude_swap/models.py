@@ -276,8 +276,9 @@ class AccountSnapshot:
     usage: UsageEntry
     alias: str = ""
     # Held out of auto-rotation. Still an explicit `cswap switch` target, but a
-    # RUNNING engine leaves a disabled ACTIVE on its next tick, so the explicit
-    # switch holds only while auto is stopped.
+    # RUNNING engine leaves a disabled ACTIVE on its next tick if another account
+    # can take over, so the explicit switch is only sure to hold while auto is
+    # stopped.
     disabled: bool = False
     # The access token's fingerprint (oauth.access_token_fingerprint), taken
     # fresh every snapshot. Lets a reconciler require it to match before

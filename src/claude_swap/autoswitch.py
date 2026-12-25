@@ -4543,6 +4543,9 @@ class AutoSwitchEngine:
         policies = self.switcher.account_policies()
         thresholds = self._resolve_thresholds(settings, policies=policies)
         active_cap = policies.get(current, AccountPolicy()).weekly_cap
+        # One read, so a `disable` landing mid-tick cannot start a move on rows
+        # that were not refreshed for it.
+        active_disabled = self.switcher.is_account_disabled(current)
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds, active_cap)
@@ -4646,10 +4649,7 @@ class AutoSwitchEngine:
             )
             blackout, walk = False, []
             if settings.strategy == "dynamic":
-                must_leave = (
-                    _capped(current, usage) is not None
-                    or self.switcher.is_account_disabled(current)
-                )
+                must_leave = _capped(current, usage) is not None or active_disabled
                 blackout = _model_blackout(
                     usage, None if must_leave else current, healthy_peers,
                     self._models, self._bars,
@@ -4675,6 +4675,7 @@ class AutoSwitchEngine:
             ),
             weekly_cap=active_cap,
             overloaded=is_overloaded,
+            active_disabled=active_disabled,
             # On a copy of the latch: what this first read takes back is not kept.
             departure_wall=lambda entries, usage, now: _plan_on(
                 entries, usage, _peers_on(usage)[3], now,
@@ -4772,7 +4773,7 @@ class AutoSwitchEngine:
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
-            and not self.switcher.is_account_disabled(current)
+            and not active_disabled
         ):
             self._emit(
                 NoSwitchEvent(
@@ -4870,7 +4871,7 @@ class AutoSwitchEngine:
         # so a new value falls to the at-limit/failover side — no cooldown, no
         # no-return bar, no hysteresis — which is what "leave now" needs.
         # Reusing "at-limit" would also lie in `state["leftTrigger"]`.
-        if self.switcher.is_account_disabled(current):
+        if active_disabled:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
             self._network_hold_since = None
@@ -7595,6 +7596,7 @@ class AutoSwitchEngine:
         departure_wall: Callable[
             [dict, dict[str, dict | str | None], float], float
         ] | None = None,
+        active_disabled: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with an O(1) baseline.
 
@@ -7838,7 +7840,7 @@ class AutoSwitchEngine:
             # below: without this the choice runs on candidate rows up to
             # CANDIDATE_MAX_INTERVAL_S old, i.e. onto an account it never
             # fetched that tick.
-            self.switcher.is_account_disabled(current)
+            active_disabled
             or overloaded
             or (
                 not waiting_blind

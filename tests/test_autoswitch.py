@@ -6364,6 +6364,31 @@ class TestFreshening:
         )
 
 
+class TestTheDisabledFlagIsReadOnceATick:
+    def test_a_disable_landing_mid_tick_waits_for_the_next_one(
+        self, temp_home, monkeypatch
+    ):
+        """A move started on it would pick from rows not refreshed for it."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        asked: list[str] = []
+
+        def disabled_after_the_first_read(num):
+            asked.append(num)
+            return num == "1" and asked.count("1") > 1
+
+        monkeypatch.setattr(
+            h.switcher, "is_account_disabled", disabled_after_the_first_read
+        )
+
+        h.tick_with_usage({"1": _usage(10), "2": _usage(20)})
+
+        assert h.active_number() == 1
+        assert asked.count("1") == 1
+
+
 class TestSessionsLeftBehind:
     """The warning about `cswap run` sessions on the account a switch leaves."""
 
