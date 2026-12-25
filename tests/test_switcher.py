@@ -17,7 +17,7 @@ import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
@@ -2352,14 +2352,20 @@ class TestALoginTheNewerFileHides:
         assert self._item(block_real_keychain) == a
         assert get_credentials_path().read_text() == b
 
+    @pytest.mark.parametrize("writes", [
+        switcher_module.LoginWrites.ALL,
+        # Renews, and sweeps nothing from the stash.
+        switcher_module.LoginWrites.RENEWALS,
+    ])
     def test_refreshing_the_hidden_grant_sets_no_spent_login_aside(
-        self, temp_home, sample_sequence_data, block_real_keychain,
+        self, temp_home, sample_sequence_data, block_real_keychain, writes,
     ):
         """The labelled slot's backup is the login the item holds, and it is
         the grant posted: its successor replaces it in both stores."""
         a = self._a(expires_at=1_600_000_000_000)
         b = self._b(expires_at=1_500_000_000_000)
         s = self._hidden(sample_sequence_data, a, b, backups={"1": a})
+        s._login_writes = writes
         renewed = self._a("rt-a-renewed")
         self._refresh_active(
             s, b, lambda *a, **k: oauth.RefreshOutcome(renewed, None)
@@ -2404,10 +2410,184 @@ class TestALoginTheNewerFileHides:
         s = self._hidden(sample_sequence_data, a, b)
         with patch.object(
             s._store, "_write_unclaimed_credential", side_effect=OSError("full")
-        ), pytest.raises(OSError):
+        ), pytest.raises(CredentialWriteError, match="safety-copy write failed"):
             s._write_credentials(self._login("rt-target"))
         assert self._item(block_real_keychain) == a
         assert get_credentials_path().read_text() == b
+
+    @pytest.mark.parametrize("blind", ["pinned file mode", "no write date"])
+    def test_a_switch_keeps_a_login_the_served_read_cannot_see(
+        self, temp_home, sample_sequence_data, monkeypatch, blind,
+    ):
+        a, b = self._a("rt-a-rotated"), self._b()
+        s = self._hidden(sample_sequence_data, a, b)
+        compose = s._prepare_credentials_for_activation
+
+        def at_the_write(*args):
+            # The switch has read and saved B. The lookup times out only now.
+            if blind == "no write date":
+                monkeypatch.setattr(
+                    macos_keychain, "item_modified_at", lambda *a: None
+                )
+            return compose(*args)
+
+        if blind == "pinned file mode":
+            s._store._pin_file_mode(residual_cleared=True)
+            s._store._pinned_to_oauth_file = True
+        with patch.object(
+            s, "_prepare_credentials_for_activation", side_effect=at_the_write
+        ):
+            assert s.switch_to("2", json_output=True)["switched"] is True
+        assert a in self._kept(s)
+
+    def test_a_write_with_the_item_login_kept_looks_no_further(
+        self, temp_home, sample_sequence_data,
+    ):
+        a = self._a()
+        s = self._switcher(sample_sequence_data, a)
+        with patch.object(s, "_read_account_credentials") as backups, patch.object(
+            s._store, "_list_unclaimed_credentials"
+        ) as stash:
+            s._write_credentials(self._login("rt-target"), kept=a)
+        backups.assert_not_called()
+        stash.assert_not_called()
+
+    def test_an_item_that_cannot_be_read_does_not_stop_a_write(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """A locked Keychain is the ordinary state over ssh, and the plaintext
+        file is Claude Code's own fallback there."""
+        s = self._switcher(sample_sequence_data, self._a())
+        with patch.object(
+            macos_keychain, "get_password", side_effect=KeychainError("locked")
+        ):
+            s._write_credentials(self._login("rt-target"))
+        assert "could not be read before a live write" in caplog.text
+
+    def _failing(self, monkeypatch, *targets) -> None:
+        for obj, name in targets:
+            monkeypatch.setattr(obj, name, MagicMock(side_effect=OSError("full")))
+
+    def test_the_successor_reaches_the_item_when_storage_fails_from_the_post_on(
+        self, temp_home, sample_sequence_data, block_real_keychain, monkeypatch,
+    ):
+        a, b = self._a(), self._b(expires_at=1_000)
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": b, "2": a})
+
+        def post(*args, **kwargs):
+            self._failing(
+                monkeypatch,
+                (s._store, "_write_unclaimed_credential"),
+                (s, "_write_account_credentials"),
+            )
+            return oauth.RefreshOutcome(self._b("rt-b-renewed"), None)
+
+        self._refresh_active(s, b, post)
+        assert "rt-b-renewed" in self._item(block_real_keychain)
+
+    @pytest.mark.parametrize("backup_fails", [True, False])
+    def test_a_login_that_lands_during_the_post_and_cannot_be_kept(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+        monkeypatch, backup_fails,
+    ):
+        """It stops the live write only where the slot's backup took the
+        successor: a consumed grant's successor must exist somewhere."""
+        a, b = self._a(), self._b(expires_at=1_000)
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": b})
+        c = self._login("rt-c", stamp=1_950_000_000_000)
+
+        def post(*args, **kwargs):
+            self._write_live(s, c)
+            self._failing(monkeypatch, (s._store, "_write_unclaimed_credential"))
+            if backup_fails:
+                self._failing(monkeypatch, (s, "_write_account_credentials"))
+            return oauth.RefreshOutcome(self._b("rt-b-renewed"), None)
+
+        self._refresh_active(s, b, post)
+        if backup_fails:
+            assert "rt-b-renewed" in self._item(block_real_keychain)
+        else:
+            assert self._item(block_real_keychain) == c
+            assert "rt-b-renewed" in s._read_account_credentials(
+                "1", self._EMAILS["1"]
+            )
+
+    def test_a_renewal_sets_no_spent_login_aside(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        """The live login is a rotation the backup lacks: it is the grant
+        posted, and nothing else needs it."""
+        live = self._a(expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, live,
+            backups={"1": self._a("rt-a-older", expires_at=500)},
+        )
+        s._login_writes = switcher_module.LoginWrites.RENEWALS
+        s._probe_verdicts[s._lineage_key(
+            "1", self._EMAILS["1"], oauth.credential_fingerprint(live)
+        )] = True
+        self._refresh_active(
+            s, live, lambda *a, **k: oauth.RefreshOutcome(self._a("rt-new"), None)
+        ).assert_called_once()
+        assert self._kept(s) == []
+
+    @pytest.mark.parametrize("force", [True, False])
+    def test_only_force_switches_past_a_hidden_login_it_cannot_keep(
+        self, temp_home, sample_sequence_data, block_real_keychain, force,
+    ):
+        a, b = self._a(), self._b()
+        s = self._hidden(sample_sequence_data, a, b)
+        real = s._store._write_unclaimed_credential
+
+        def write(creds, evidence):
+            if creds == a:
+                raise OSError("full")
+            return real(creds, evidence)
+
+        with patch.object(
+            s._store, "_write_unclaimed_credential", side_effect=write
+        ):
+            if force:
+                result = s.switch_to("2", json_output=True, force=True)
+                assert result["switched"] is True
+                assert any(
+                    "safety-copy write failed" in w for w in result["warnings"]
+                )
+                assert "rt-stored-2" in self._item(block_real_keychain)
+            else:
+                with pytest.raises(
+                    CredentialWriteError, match="safety-copy write failed"
+                ):
+                    s.switch_to("2", json_output=True)
+                assert self._item(block_real_keychain) == a
+
+    @pytest.mark.parametrize("held_expiry", [1_700_000_000_000, 1_500_000_000_000])
+    def test_no_grant_of_a_sign_in_the_item_holds_behind_the_file_is_posted(
+        self, temp_home, sample_sequence_data, block_real_keychain, held_expiry,
+    ):
+        """The item holds a later, or an earlier, generation than the slot."""
+        stored = self._a(expires_at=1_600_000_000_000)
+        held = self._a("rt-a-other", expires_at=held_expiry)
+        s = self._hidden(
+            sample_sequence_data, held, self._b(), backups={"2": stored}
+        )
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            outcome = s.consume_backup_grant("2", self._EMAILS["2"], stored)
+        post.assert_not_called()
+        assert outcome.error == "live-store-current"
+        assert s._live_store_refusal(
+            "2", self._EMAILS["2"], stored
+        ) == "live-store-current"
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ):
+            result = s.switch_to("2", json_output=True)
+        assert result["reason"] == "target-credential-unconfirmed"
+        assert "already holds this slot's lineage" in result["message"]
+        assert self._item(block_real_keychain) == held
 
 
 class TestAdoptSyncsCredentialsFile:
@@ -5219,7 +5399,7 @@ class TestActiveAccountRefresh:
         assert locks_held_during_post == {
             "primary": True, "legacy": True, "config": False,
         }
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
 
     def test_a_grant_confirmed_foreign_is_not_posted(
@@ -5435,7 +5615,7 @@ class TestActiveAccountRefresh:
             switcher, self._EXPIRED, second_read=second_read
         )
         assert held == [True]
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     def test_successor_without_a_backup_copy_is_written_over_a_new_sign_in(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -5446,7 +5626,7 @@ class TestActiveAccountRefresh:
         _, write_live, _ = self._refresh_while_the_store_changes(
             switcher, self._SIGNED_IN, backup_write=OSError("disk full")
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     @pytest.mark.parametrize(
         "failure",
@@ -5708,7 +5888,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel is None
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     def test_lock_reread_adopts_a_fresher_live_credential(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -5826,7 +6006,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel is None
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     def test_a_held_consume_lock_defers_the_active_refresh(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -5944,7 +6124,7 @@ class TestActiveAccountRefresh:
 
         assert result.sentinel is None
         assert consumed == [slot_backup]  # backup's grant, never the live one
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     def test_unattributed_live_with_unusable_backup_never_consumes(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -6109,7 +6289,7 @@ class TestActiveAccountRefresh:
 
         assert result.sentinel is None
         mock_refresh.assert_not_called()          # restore, not a refresh
-        write_live.assert_called_once_with(successor)
+        write_live.assert_called_once_with(successor, kept=ANY, on_unkept=ANY)
         write_backup.assert_not_called()          # backup already holds it
         assert mock_fetch.call_args[0][2] == successor
 
@@ -6277,7 +6457,7 @@ class TestActiveAccountRefresh:
             )
 
         assert result.sentinel is None
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
 
     def test_backup_write_failure_and_live_refusal_stashes_the_successor(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -6418,7 +6598,7 @@ class TestActiveAccountRefresh:
 
         assert result.sentinel is None
         assert result.usage == {"five_hour": {"pct": 5}}
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert fetch_calls == [valid_but_revoked, self._REFRESHED]
 
     def test_server_rejected_token_with_no_recovery_surfaces_the_401(
@@ -7716,7 +7896,7 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with(
             "1", "test@example.com", self._REFRESHED
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert mock_fetch.call_args[0][2] == self._REFRESHED
 
     def test_expiry_after_tolerated_backup_write_failure_consumes_live(
@@ -7804,7 +7984,7 @@ class TestActiveAccountRefresh:
 
         assert result.sentinel is None
         mock_refresh.assert_not_called()
-        write_live.assert_called_once_with(successor)
+        write_live.assert_called_once_with(successor, kept=ANY, on_unkept=ANY)
 
     def test_backup_restore_keeps_the_live_shared_fields(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -7958,7 +8138,7 @@ class TestActiveAccountRefresh:
                    return_value=oauth.UsageOutcome({"five_hour": {"pct": 4}})):
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
-        write_live.assert_called_once_with(self._REFRESHED)  # successor survives
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)  # successor survives
         assert result.usage == {"five_hour": {"pct": 4}}     # and serves usage
 
     def test_dead_lineage_surfaces_invalid_grant_not_a_silent_sentinel(
@@ -8230,7 +8410,7 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with(  # direct write
             "1", "test@example.com", self._REFRESHED,
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert switcher.list_unclaimed_credentials() == {}
 
     def test_stashed_active_successor_is_adopted_without_a_post(
@@ -8261,7 +8441,7 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with(
             "1", "test@example.com", self._REFRESHED
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         mock_fetch.assert_called_once_with(
             "1", "test@example.com", self._REFRESHED, is_active=True,
             header_probe=False, scoped_probe=False, last_usage=None, request_log=False,
@@ -8304,7 +8484,7 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with(
             "1", "test@example.com", self._REFRESHED
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         mock_fetch.assert_called_once_with(
             "1", "test@example.com", self._REFRESHED, is_active=True,
             header_probe=False, scoped_probe=False, last_usage=None, request_log=False,
@@ -8406,7 +8586,7 @@ class TestActiveAccountRefresh:
         assert switcher._read_account_credentials(
             "1", "test@example.com"
         ) == self._REFRESHED
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert result.usage == {"five_hour": {"pct": 9}}
         assert switcher.list_unclaimed_credentials() == {}
 
@@ -8655,7 +8835,7 @@ class TestActiveAccountRefresh:
         assert switcher._read_account_credentials(
             "1", "test@example.com"
         ) == self._REFRESHED
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert result2.usage == {"five_hour": {"pct": 7}}
         assert switcher._unpersisted == {}
 
@@ -8719,7 +8899,7 @@ class TestActiveAccountRefresh:
             self._REFRESHED if adopted else self._EXPIRED
         )
         assert write_live.call_args_list == (
-            [call(self._REFRESHED)] if adopted else []
+            [call(self._REFRESHED, kept=ANY, on_unkept=ANY)] if adopted else []
         )
 
     def test_live_keyed_adopt_recovers_a_stash_entry_after_a_restart(
@@ -8764,7 +8944,7 @@ class TestActiveAccountRefresh:
         assert switcher._read_account_credentials(
             "1", "test@example.com"
         ) == self._REFRESHED
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert result.usage == {"five_hour": {"pct": 3}}
         assert switcher.list_unclaimed_credentials() == {}
 
@@ -9415,7 +9595,7 @@ class TestRecoveryNeverWritesAnotherSlotLive:
                 "1", "account1@example.com", self._EXPIRED
             )
 
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_called_once_with(self._REFRESHED, kept=ANY, on_unkept=ANY)
         assert result.sentinel is None
 
     def test_backup_write_failure_and_live_refusal_stashes_the_successor(
@@ -9819,7 +9999,7 @@ class TestPerformSwitchPostDisplay:
             # read went, which is the one that decides the active slot.
             return ActiveCredentials(live_state.get("creds", ""), False)
 
-        def write_live(creds):
+        def write_live(creds, **_):
             live_state["creds"] = creds
 
         patches = [
@@ -17350,9 +17530,9 @@ class TestClaudeCodeLockCooperation:
         seen: list[tuple[bool, bool]] = []
         original_write = s._write_credentials
 
-        def spying_write(credentials: str) -> None:
+        def spying_write(credentials: str, **kwargs) -> None:
             seen.append((creds_lock.is_dir(), config_lock.is_dir()))
-            original_write(credentials)
+            original_write(credentials, **kwargs)
 
         refreshed: list[tuple[bool, bool]] = []
         original_refresh = s._refresh_policy_cache
@@ -24486,7 +24666,7 @@ class TestActiveRefreshProvenance:
             result = switcher._fetch_active_usage("1", "test@example.com", self._LIVE)
 
         assert result.usage == {"five_hour": {"pct": 10}}
-        write_live.assert_called_once_with(refreshed)
+        write_live.assert_called_once_with(refreshed, kept=ANY, on_unkept=ANY)
         write_backup.assert_called_once_with("1", "test@example.com", refreshed)
 
 
@@ -38542,7 +38722,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         def read_live():
             return live_state.get("creds", "")
 
-        def write_live(creds):
+        def write_live(creds, **_):
             live_state["creds"] = creds
 
         monkeypatch.setattr(switcher, "_read_account_credentials", read_creds)

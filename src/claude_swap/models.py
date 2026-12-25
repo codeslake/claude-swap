@@ -356,6 +356,8 @@ class SwitchTransaction:
         for step in reversed(self.completed_steps):
             try:
                 if step == "credentials_written":
+                    # The Keychain item holds the target's login, which its
+                    # slot's backup stores: the writer finds it there.
                     switcher._write_credentials(self.original_credentials)
                 elif step == "config_written":
                     # By rename, never in place (#419): see atomic_write_text.
