@@ -124,9 +124,11 @@ _logger = logging.getLogger("claude-swap")
 # invalid_client stay until somebody unsets an env var or fixes a client
 # registration, stash-unreadable until they make the set-aside files
 # readable, lineage-condemned and foreign-lineage until a new login replaces the
-# credential, and identity-unreadable until `.claude.json` is readable again (a
-# login) or a re-add. profile-unreadable can be a single Keychain timeout, so
-# it ranks just above consume-busy, which is gone by the next pass.
+# credential. identity-unreadable is gone by the next pass where the refusal
+# could mark the session profile stale (its login provably not newer than the
+# backup), and otherwise stays until `.claude.json` is readable again (a login)
+# or a re-add. profile-unreadable can be a single Keychain timeout, so it ranks
+# just above consume-busy, which is gone by the next pass.
 # stash-unreadable and foreign-lineage are per-SLOT rather than global, which
 # costs nothing here: this message is only ever emitted when NO candidate
 # freshened, so naming the real cause of a slot that had one beats "(network?)".

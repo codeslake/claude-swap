@@ -16270,8 +16270,8 @@ class ClaudeAccountSwitcher:
           the successor reached NEITHER the store nor the stash
           (`consume-gate-unpersisted`), so a retry re-POSTs the now-spent
           grant and strikes the slot. A string is the gate's error kind for a
-          refusal that a retry alone does not clear; its ``ERROR_NOTES`` text
-          names the remedy.
+          refusal with a note of its own; its ``ERROR_NOTES`` text says what
+          clears it.
         """
         from claude_swap.session import profile_is_quiescent
 
@@ -16335,8 +16335,9 @@ class ClaudeAccountSwitcher:
                 num, email, outcome.consumed_fp or oauth.credential_fingerprint(creds)
             )
             return False, None, True, None
-        # A kind with a note of its own names what a retry alone will not
-        # clear. Another gate holding the slot clears itself.
+        # A kind with a note of its own is reported by that note, which says
+        # what clears it. Another gate holding the slot clears itself and is
+        # named no further.
         if outcome.error in ERROR_NOTES and outcome.error != "consume-busy":
             return None, creds, True, outcome.error
         # `outcome.stashed` is only meaningful on a DEMOTED outcome — POST

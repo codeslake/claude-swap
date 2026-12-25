@@ -397,8 +397,8 @@ ERROR_NOTES = {
         "files readable, then retry; `cswap unclaimed` lists them"
     ),
     "identity-unreadable": (
-        "the session's identity file could not be read, so the slot may not "
-        "be refreshed until it is readable"
+        "the session's identity file could not be read; try again, and if this "
+        "repeats, the slot is not refreshed until that file is readable"
     ),
     "profile-unreadable": (
         "the session profile's Keychain item cannot be read; unlock the "

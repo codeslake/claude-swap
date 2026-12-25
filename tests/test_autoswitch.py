@@ -18288,10 +18288,11 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
-        # lineage-condemned and identity-unreadable are likewise NOT
-        # self-clearing (both need `cswap add` or a login) — asserting only
-        # the STATUS elsewhere (test_a_condemned_lineage_is_not_reported_as_
-        # network_trouble) does not pin the RANKING, so a status could exist
+        # lineage-condemned needs `cswap add` or a login, and
+        # identity-unreadable can need the same (it clears by itself only
+        # where the session's login is not newer than the backup). Asserting
+        # only the STATUS elsewhere (test_a_condemned_lineage_is_not_reported_
+        # as_network_trouble) does not pin the RANKING, so a status could exist
         # and still lose to consume-busy exactly like store-unmirrored did.
         for actionable, needle in (
             ("lineage-condemned", "log in to this slot's account"),
