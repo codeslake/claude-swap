@@ -239,11 +239,16 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
+    ``hidden_login`` is the login the Keychain item still holds when the
+    plaintext file of another, later-written sign-in was served instead, and
+    ``""`` otherwise. Claude Code reads the item first, so that login's refresh
+    token is in use, and a write of the live store replaces it.
     """
 
     value: str | None
     keychain_unavailable: bool
     degraded: bool = False
+    hidden_login: str = ""
 
 
 # Prefixes of Anthropic OAuth tokens: the access/setup-token and the refresh token.
@@ -1093,7 +1098,17 @@ class CredentialStore:
                         val, kc_mdat=lambda: self._active_oauth_keychain_mdat(kc_service)
                     )
                 if fresher is not None:
-                    return ActiveCredentials(fresher, False)
+                    # A later generation of the item's own sign-in has spent
+                    # its token. Another sign-in's is still in use.
+                    kc_at = _credential_stamp(val, "refreshTokenExpiresAt")
+                    file_at = _credential_stamp(fresher, "refreshTokenExpiresAt")
+                    other = newer_login(kc_at, file_at) or newer_login(file_at, kc_at)
+                    login = oauth.extract_oauth_data(val) or {}
+                    return ActiveCredentials(
+                        fresher,
+                        False,
+                        hidden_login=val if other and login.get("refreshToken") else "",
+                    )
                 return ActiveCredentials(val, False)
         elif self._residual_verdict is False or (
             self._active_read_failed or self._keychain_unreadable

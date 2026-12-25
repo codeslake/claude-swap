@@ -2248,6 +2248,168 @@ class TestActiveSlotFromLogin:
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
 
 
+class TestALoginTheNewerFileHides:
+    """macOS: the Keychain item holds login A and a later-written
+    ``.credentials.json`` holds another sign-in, B. B is served, and Claude
+    Code reads the item first."""
+
+    _EMAILS = TestActiveSlotFromLogin._EMAILS
+    _login = staticmethod(TestActiveSlotFromLogin._login)
+    _config = TestActiveSlotFromLogin._config
+    _switcher = TestActiveSlotFromLogin._switcher
+    _write_live = staticmethod(TestActiveSlotFromLogin._write_live)
+    _stash_rows = TestActiveSlotFromLogin._stash_rows
+    _A_STAMP, _B_STAMP = 1_900_000_000_000, 1_800_000_000_000
+
+    @pytest.fixture(autouse=True)
+    def _macos(self, monkeypatch):
+        monkeypatch.setattr(Platform, "detect", classmethod(lambda cls: Platform.MACOS))
+
+    def _a(self, refresh: str = "rt-a", **kw) -> str:
+        return self._login(refresh, stamp=self._A_STAMP, **kw)
+
+    def _b(self, refresh: str = "rt-b", **kw) -> str:
+        return self._login(refresh, stamp=self._B_STAMP, **kw)
+
+    def _hidden(self, sample_sequence_data, item: str, filed: str, **kw):
+        s = self._switcher(sample_sequence_data, item, **kw)
+        path = get_credentials_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(filed)
+        later = time.time() + 60
+        os.utime(path, (later, later))
+        assert s._read_credentials() == filed
+        return s
+
+    @staticmethod
+    def _item(store) -> str | None:
+        return store.data.get(
+            (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        )
+
+    def _kept(self, s) -> list[str]:
+        return [row[2] for row in self._stash_rows(s)]
+
+    def test_the_gate_posts_no_grant_the_keychain_item_still_holds(
+        self, temp_home, sample_sequence_data,
+    ):
+        a = self._a()
+        s = self._hidden(sample_sequence_data, a, self._b(), backups={"2": a})
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            outcome = s.consume_backup_grant("2", self._EMAILS["2"], a)
+        post.assert_not_called()
+        assert outcome.error == "live-login"
+
+    def test_a_switch_keeps_the_login_the_newer_file_hid(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        a, b = self._a("rt-a-rotated"), self._b()
+        s = self._hidden(sample_sequence_data, a, b)
+        assert s.switch_to("2", json_output=True)["switched"] is True
+        assert "rt-stored-2" in self._item(block_real_keychain)
+        assert a in self._kept(s)
+
+    def _refresh_active(self, s, served: str, post):
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials", side_effect=post
+        ) as posts:
+            s._fetch_active_usage("1", self._EMAILS["1"], served)
+        return posts
+
+    def test_the_active_refresh_keeps_the_hidden_login_before_its_post(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        a, b = self._a(), self._b(expires_at=1_000)
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": b})
+        kept_at_post = []
+
+        def post(*args, **kwargs):
+            kept_at_post.extend(self._kept(s))
+            return oauth.RefreshOutcome(self._b("rt-b-renewed"), None)
+
+        assert self._refresh_active(s, b, post).call_count == 1
+        assert kept_at_post == [a]
+        assert self._kept(s) == [a]
+        assert "rt-b-renewed" in self._item(block_real_keychain)
+
+    def test_the_active_refresh_is_deferred_when_the_hidden_login_cannot_be_kept(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        a, b = self._a(), self._b(expires_at=1_000)
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": b})
+        with patch.object(
+            s._store, "_write_unclaimed_credential", side_effect=OSError("full")
+        ):
+            self._refresh_active(
+                s, b, lambda *a, **k: oauth.RefreshOutcome(None, "http-500")
+            ).assert_not_called()
+        assert self._item(block_real_keychain) == a
+        assert get_credentials_path().read_text() == b
+
+    def test_refreshing_the_hidden_grant_sets_no_spent_login_aside(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        """The labelled slot's backup is the login the item holds, and it is
+        the grant posted: its successor replaces it in both stores."""
+        a = self._a(expires_at=1_600_000_000_000)
+        b = self._b(expires_at=1_500_000_000_000)
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": a})
+        renewed = self._a("rt-a-renewed")
+        self._refresh_active(
+            s, b, lambda *a, **k: oauth.RefreshOutcome(renewed, None)
+        ).assert_called_once()
+        assert self._item(block_real_keychain) == renewed
+        assert a not in self._kept(s)
+
+    def test_a_newer_login_of_the_slot_still_bars_the_older_one_the_item_holds(
+        self, temp_home, sample_sequence_data,
+    ):
+        a, b = self._a(), self._b(account_uuid="uuid-2")
+        s = self._hidden(sample_sequence_data, a, b, backups={"2": a})
+        assert s._live_store_refusal("2", self._EMAILS["2"], a) == "live-store-current"
+        assert s._live_store_refusal("2", self._EMAILS["2"], b) is None
+
+    def test_a_live_write_that_keeps_failing_keeps_the_hidden_login_once(
+        self, temp_home, sample_sequence_data,
+    ):
+        a, b = self._a(), self._b()
+        s = self._hidden(sample_sequence_data, a, b)
+        with patch.object(
+            s._store, "_write_credentials", side_effect=CredentialWriteError("no")
+        ):
+            for _ in range(2):
+                with pytest.raises(CredentialWriteError):
+                    s._write_credentials(b)
+        assert self._stash_rows(s) == [("displaced-live-login", "1", a)]
+
+    def test_writing_the_hidden_login_itself_sets_nothing_aside(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        a = self._a()
+        s = self._hidden(sample_sequence_data, a, self._b())
+        s._write_credentials(a)
+        assert self._item(block_real_keychain) == a
+        assert self._kept(s) == []
+
+    def test_a_hidden_login_that_cannot_be_kept_stops_the_write(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        a, b = self._a(), self._b()
+        s = self._hidden(sample_sequence_data, a, b)
+        with patch.object(
+            s._store, "_write_unclaimed_credential", side_effect=OSError("full")
+        ), pytest.raises(OSError):
+            s._write_credentials(self._login("rt-target"))
+        assert self._item(block_real_keychain) == a
+        assert get_credentials_path().read_text() == b
+
+
 class TestAdoptSyncsCredentialsFile:
     """A live login stored into a slot backup is the plaintext file's login too."""
 
@@ -32330,7 +32492,7 @@ class TestActiveSlotStrikeParity:
         # axis, so neither flag nor the `.value is None` arm can refuse, and
         # only the emptiness itself is left to decide.
         active = s._store._read_active_credentials()
-        assert active == ("", False, False), (
+        assert active == ActiveCredentials("", False, False), (
             f"premise: a clean empty active read, got {active!r}"
         )
 
