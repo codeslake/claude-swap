@@ -3738,7 +3738,10 @@ class TestTuiAutoFlag:
             cli.main()
         assert called["start"] == "auto"
 
-    def test_tui_without_auto_stays_dashboard(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "argv", [["cswap"], ["cswap", "tui"]], ids=["bare", "tui"]
+    )
+    def test_tui_without_auto_stays_dashboard(self, monkeypatch, argv):
         import claude_swap.cli as cli
         called = {}
 
@@ -3748,7 +3751,10 @@ class TestTuiAutoFlag:
 
         import claude_swap.tui as tui_pkg
         monkeypatch.setattr(tui_pkg, "run", fake_run)
-        monkeypatch.setattr("sys.argv", ["cswap", "tui"])
+        monkeypatch.setattr("sys.argv", argv)
+        # A bare `cswap` opens the TUI only from a terminal.
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+        monkeypatch.setattr("sys.stdout.isatty", lambda: True)
         with pytest.raises(SystemExit):
             cli.main()
         assert called["start"] == "dashboard"

@@ -379,8 +379,6 @@ class AutoScreen(Screen):
         super().__init__()
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
-        # `cswap tui --auto` only. The engine starts LIVE without the modal
-        # because the flag IS the consent, for that launch alone.
         self._start_live = start_live
         # Session-only threshold adjustment (t, then arrows). Never written
         # to settings.json — same memory-only precedent as the dry-run

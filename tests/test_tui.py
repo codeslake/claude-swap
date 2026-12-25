@@ -6166,6 +6166,8 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
         construct-and-never-push it) and the engine it starts must be LIVE.
         Splitting these let a mutation that dropped the `push_screen` call
         survive — the constructed-engine assertion passed on its own."""
+        from textual.widgets import Static
+
         from claude_swap.tui.app import CswapApp
         from claude_swap.tui.autoview import AutoScreen
 
@@ -6178,6 +6180,8 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
             assert fake_engine.instances[-1].dry_run is False, (
                 "--auto did not start a LIVE engine"
             )
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.render().plain.strip() == "LIVE"
 
 class TestNextBestMarksStaleUsage:
     """The 'Next best' panel must not present a candidate's cached figures

@@ -2766,9 +2766,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
-    # `cswap tui --auto`: open on the auto-switch view with the engine LIVE.
-    # The explicit flag is the consent the interactive path collects via the
-    # go-live modal. Not in the mutually-exclusive group — it modifies --tui.
+    # `cswap tui --auto`. Not in the mutually-exclusive group: it modifies --tui.
     parser.add_argument(
         "--auto",
         action="store_true",

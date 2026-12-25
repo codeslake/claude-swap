@@ -112,11 +112,6 @@ class CswapApp(App):
             # Stacked over the dashboard so Esc lands there, not on exit.
             self.push_screen(WatchScreen())
         elif self._start == "auto":
-            # ONLY the explicit `cswap tui --auto` opens on the auto view,
-            # and only it starts the engine LIVE. A bare `cswap tui` lands on
-            # the dashboard, and reaching the auto view from the menu watches
-            # without switching — opening a view must never begin switching
-            # accounts.
             self.push_screen(AutoScreen(start_live=True))
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
