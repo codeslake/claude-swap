@@ -1508,7 +1508,7 @@ class _CandidateDead(Exception):
     advances to the next candidate in the SAME tick rather than reading the
     freshly-refused slot as "already-active", and quarantines only when
     `confirmed` is True: an unconfirmed 401 (consume-busy, a transient
-    refresh failure, `store-unmirrored`) proves nothing about the
+    refresh failure, `live-store-current`) proves nothing about the
     credential, so striking the slot on it would be a guess."""
 
     def __init__(self, number: str, email: str, detail: str, confirmed: bool = True):
@@ -7945,7 +7945,7 @@ class AutoSwitchEngine:
                     raise _CandidateDead(number, email, detail)
                 if reason == "target-credential-unconfirmed":
                     # A real 401 whose escalation gave no verdict (consume-
-                    # busy, transient, store-unmirrored) — `switch_to` did
+                    # busy, transient, live-store-current) — `switch_to` did
                     # not strike the slot, and neither do we; advance to the
                     # next candidate instead of stopping the tick here and
                     # reporting a refused slot as "already-active".

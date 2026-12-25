@@ -52,10 +52,11 @@ class TargetCredentialDead(SwitchError):
 class TargetCredentialUnconfirmed(TargetCredentialDead):
     """A switch target's profile probe got a real 401, but the escalation
     through ``consume_backup_grant`` (or the re-probe of a freshened
-    credential) came back with no verdict — lock contention, a transient
-    refresh failure, or a transport failure on the re-probe. Not proven
-    dead, so ``_perform_switch`` does not strike the slot; but a proven
-    refusal all the same, so it must not be activated blind. Subclasses
+    credential) came back with no verdict: lock contention, a transient
+    refresh failure, a fault that has its own note, or a live store the
+    stored login must not be written over. Not proven dead, so
+    ``_perform_switch`` does not strike the slot; but a proven refusal all the
+    same, so it must not be activated blind. Subclasses
     ``TargetCredentialDead`` so every multi-candidate caller's existing
     ``except TargetCredentialDead`` advances past it unchanged; ``switch_to``
     tells the two apart to report a distinct reason/message (there is no
