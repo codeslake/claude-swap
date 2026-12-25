@@ -10403,7 +10403,7 @@ class TestAddAccountRefusesASplicedIdentity:
         sw._refuse_session_shell = lambda: None
         sw._setup_directories = lambda: None
         sw._init_sequence_file = lambda: None
-        sw._migrate_org_fields = lambda: None
+        sw._backfill_org_fields = lambda: None
         sw._get_current_identity_triple = lambda: triple
         sw._live_login_identity = lambda: live
         return sw
@@ -10501,7 +10501,7 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         sw._refuse_session_shell = lambda: None
         sw._setup_directories = lambda: None
         sw._init_sequence_file = lambda: None
-        sw._migrate_org_fields = lambda: None
+        sw._backfill_org_fields = lambda: None
         sw._get_current_identity_triple = lambda: (
             "pinned@example.com", "org-PIN", "uuid-PIN")
         sw._config_names_the_pin = lambda e, o: (e, o) == (

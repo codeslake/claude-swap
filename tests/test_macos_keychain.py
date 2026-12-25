@@ -719,7 +719,7 @@ def test_a_switch_after_a_memoized_read_finds_the_keychain_locked(
         assert mac_switcher.switchable_account_numbers() == ["1", "2"]
     # The target's item refuses (locked, denied); the keychain file is untouched.
     fake_security.denied.add(("claude-swap", "account-2-u2@example.com"))
-    with pytest.raises(SwitchError, match="unreadable"):
+    with pytest.raises(SwitchError, match="cannot be read right now"):
         mac_switcher.switch_to("2")
     assert fake_security.writes == 0
 
