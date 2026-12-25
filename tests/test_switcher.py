@@ -2488,7 +2488,7 @@ class TestALoginTheNewerFileHides:
     @pytest.mark.parametrize("backup_fails", [True, False])
     def test_a_login_that_lands_during_the_post_and_cannot_be_kept(
         self, temp_home, sample_sequence_data, block_real_keychain,
-        monkeypatch, backup_fails,
+        monkeypatch, backup_fails, caplog,
     ):
         """It stops the live write only where the slot's backup took the
         successor: a consumed grant's successor must exist somewhere."""
@@ -2506,6 +2506,7 @@ class TestALoginTheNewerFileHides:
         self._refresh_active(s, b, post)
         if backup_fails:
             assert "rt-b-renewed" in self._item(block_real_keychain)
+            assert "The live login could not be preserved" in caplog.text
         else:
             assert self._item(block_real_keychain) == c
             assert "rt-b-renewed" in s._read_account_credentials(

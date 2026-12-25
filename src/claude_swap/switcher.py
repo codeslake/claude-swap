@@ -10837,7 +10837,7 @@ class ClaudeAccountSwitcher:
                                         # must land, whatever the item holds.
                                         on_unkept=None if backup_ok else (
                                             lambda e: self._logger.warning(
-                                                "The login the Keychain holds "
+                                                "The live login "
                                                 "could not be preserved (%s) "
                                                 "and is written over: account "
                                                 "%s's renewed login has no "
