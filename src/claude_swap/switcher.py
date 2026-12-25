@@ -17745,12 +17745,10 @@ class ClaudeAccountSwitcher:
         # (`list_accounts`' "Running instances" counts every kind on purpose.)
         # Best-effort: the switch has committed and must not fail on a scan.
         try:
-            # `scan_sessions`, not `get_running_instances`: the latter's
-            # `list_sessions` says of itself that it cannot tell "no live
-            # sessions" from "no readable records", which is the silent zero
-            # this comment rejects. An unreadable record counts.
-            sessions, unreadable = scan_sessions()
-            running = unreadable + sum(
+            # Readable live records only: an unreadable one is mostly what an
+            # ended process left behind, and they pile up into the hundreds.
+            sessions, _unreadable = scan_sessions()
+            running = sum(
                 1 for s in sessions
                 if s.kind not in ("bg", "daemon", "daemon-worker")
             )
@@ -17760,8 +17758,8 @@ class ClaudeAccountSwitcher:
         if running:
             print(dimmed(
                 f"  {running} Claude session{'s' if running > 1 else ''} "
-                "already running — restart any still saying "
-                '"Not logged in · Please run /login".'
+                "already running; restart any that still says "
+                '"Not logged in · Please run /login" after your next message.'
             ))
 
     def _quarantined_history_files(self) -> int:

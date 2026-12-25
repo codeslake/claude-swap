@@ -132,20 +132,21 @@ def test_a_failed_session_scan_does_not_undo_a_committed_switch(monkeypatch, cap
     )
 
 
-def test_an_unreadable_session_record_still_counts(monkeypatch, capsys):
-    """`list_sessions` says of itself that it cannot tell "no live sessions"
-    from "no readable records", and the caveat's own comment rejects a silent
-    zero. A record that could not be parsed is a session that may be showing
-    the symptom, so it counts."""
+def test_an_unreadable_record_is_not_counted_as_a_session(monkeypatch, capsys):
+    """Records of ended processes pile up unreadable; counting them names
+    hundreds of sessions where a handful run."""
     s = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
     monkeypatch.setattr(
         ClaudeAccountSwitcher, "_last_active_credentials_backend", "file",
     )
-    monkeypatch.setattr("claude_swap.switcher.scan_sessions", lambda: ([], 2))
+    live = ClaudeSession(pid=0, session_id="", cwd="", started_at=0,
+                         kind="interactive", entrypoint="cli")
+    monkeypatch.setattr(
+        "claude_swap.switcher.scan_sessions", lambda: ([live], 443)
+    )
 
     s._print_switch_followup()
     out = capsys.readouterr().out
 
-    assert "2 Claude sessions" in out, (
-        f"two unreadable session records rendered as nobody running: {out!r}"
-    )
+    assert "1 Claude session already running" in out, out
+    assert "after your next message" in out, out
