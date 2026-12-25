@@ -842,6 +842,8 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # Fingerprints already logged by `_log_ignored_degraded_login`.
+        self._ignored_logins: set[str | None] = set()
         # The profile a False verdict resolved, kept only while an adopt is
         # still unsettled, so a later pass can retry it with no second probe.
         self._resolved_owners: dict[
@@ -1531,20 +1533,31 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, creds: str
     ) -> None:
         """`_log_detected_login` for the "would have resynced but degraded"
-        case, only when ``creds`` actually differs from the slot's own
-        backup -- the steady state gets no line every pass. Reads the
-        backup via `_read_backup_uncached`, never
-        `_read_account_credentials`: a degraded active read already means
-        the Keychain may be failing, and this comparison is diagnostic
-        only, so it must not flip the Keychain capability cache on behalf
-        of a check nothing else needed. Unattributed either way: the
-        config slot's email/uuid is not this credential's own.
+        case, when ``creds`` differs from the slot's own backup or cannot be
+        compared with it -- the steady state gets no line. Once per login in
+        this process: every pass sees the same one until the Keychain answers.
+        The display cache is enough for a log line and spares a failing
+        Keychain another read. Unattributed either way: the config slot's
+        email/uuid is not this credential's own.
         """
-        backup = self._store._read_backup_uncached(account_num, email)
-        if oauth.credential_fingerprint(creds) != oauth.credential_fingerprint(backup):
-            self._store._log_detected_login(
-                creds, slot=None, outcome="ignored: degraded read",
+        fingerprint = oauth.credential_fingerprint(creds)
+        if fingerprint in self._ignored_logins:
+            return
+        # A failed Keychain read would time an unverified pin out, and later
+        # reads would serve the leftover item.
+        if self._store._residual_verdict is False:
+            backup, unreadable = "", True
+        else:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email, cached=True
             )
+        if not unreadable and fingerprint == oauth.credential_fingerprint(backup):
+            return
+        self._ignored_logins.add(fingerprint)
+        outcome = "ignored: degraded read"
+        if unreadable:
+            outcome += " (could not be compared with the backup)"
+        self._store._log_detected_login(creds, slot=None, outcome=outcome)
 
     def _roster_lists(self, account_num: str | int) -> bool:
         """Whether the roster lists the slot. A slot it lacks is fresh: bytes at
