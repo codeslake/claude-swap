@@ -1134,6 +1134,33 @@ class TestActiveSlotFromLogin:
         assert s._read_credentials() == without_identity_ids(renewed)
         assert self._backup(s, "1") == self._login("rt-stored-1")
 
+    def test_a_login_stamped_with_the_pinned_ids_has_its_tier_filled(
+        self, temp_home, sample_sequence_data, monkeypatch
+    ):
+        """The slot write drops the pinned account's ids, so the slot never
+        holds the live bytes: the two are compared without those ids."""
+        from claude_swap import pin as _pin
+
+        data = json.loads(self._login("rt-2", "uuid-1"))
+        data["claudeAiOauth"].update(
+            subscriptionType="max", rateLimitTier="default_claude_max_20x",
+            subscriptionTypeSource="profile")
+        s = self._switcher(sample_sequence_data, json.dumps(data), label="2")
+        monkeypatch.setattr(
+            _pin, "pinned_identity", lambda _s: (self._EMAILS["1"], ""))
+        own = {"uuid": "uuid-2", "email": self._EMAILS["2"], "organizationUuid": "",
+               "subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero"}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=own):
+            s._resync_rotated_backup("2", self._EMAILS["2"], "", json.dumps(data))
+
+        blob = json.loads(self._backup(s, "2"))["claudeAiOauth"]
+        assert blob["refreshToken"] == "rt-2"
+        assert (blob["subscriptionType"], blob["rateLimitTier"],
+                blob["subscriptionTypeSource"]) == (
+            "enterprise", "default_claude_zero", "sign_in")
+        assert "accountUuid" not in blob
+
     @pytest.mark.parametrize("slot_2_stores_it", [False, True])
     def test_stamped_ids_stay_while_they_alone_name_the_slot(
         self, temp_home, sample_sequence_data, slot_2_stores_it
@@ -25444,13 +25471,15 @@ class TestConsumeGate:
             assert (blob["subscriptionType"], blob["rateLimitTier"]) == ("max", "t20")
             assert blob["refreshToken"] == "rt-new"
 
-    def test_gate_drops_the_tier_fill_when_the_lineage_moved_during_the_get(
-        self, temp_home: Path, sample_sequence_data: dict
+    @pytest.mark.parametrize("refresh_token", ["rt-racer", "rt-new"],
+                             ids=["new-refresh-token", "same-refresh-token"])
+    def test_gate_drops_the_tier_fill_when_the_slot_moved_during_the_get(
+        self, temp_home: Path, sample_sequence_data: dict, refresh_token: str
     ):
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         racer = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-racer", "refreshToken": "rt-racer",
+            "accessToken": "sk-racer", "refreshToken": refresh_token,
             "expiresAt": 8888888888000,
         }})
 

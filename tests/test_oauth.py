@@ -1041,7 +1041,7 @@ class TestTryRefreshOAuthCredentials:
         # A profile that names the type and no tier must not leave the pinned
         # account's tier under the slot's own stamp.
         ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
-          "subscriptionTypeSource": "profile"},
+          "subscriptionTypeSource": "profile", "subscriptionTypeVerifiedAt": 5},
          {"account": {"uuid": "u"}, "organization": {"organization_type": "claude_enterprise"}},
          {"subscriptionType": "enterprise", "rateLimitTier": None,
           "subscriptionTypeSource": "sign_in"}),
