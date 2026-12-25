@@ -53,6 +53,7 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError, LockError, SwitchError, ConfigError
 from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
 from claude_swap.paths import get_credentials_path
@@ -26954,6 +26955,39 @@ class TestADryRunWritesNoLogin:
         assert self._logins(h) == before
         assert posted == []
         holder.stop()
+
+    @pytest.mark.parametrize(
+        "degraded", [True, False], ids=["keychain", "redirected-store"]
+    )
+    def test_an_unrenewable_login_is_not_called_expired(
+        self, temp_home: Path, monkeypatch, degraded: bool
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        stale = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": self._EXPIRED,
+        }})
+        # degraded: the Keychain read failed and the plaintext file answered.
+        monkeypatch.setattr(
+            h.switcher._store, "_read_active_credentials",
+            lambda: ActiveCredentials(stale, False, degraded),
+        )
+        if not degraded:
+            monkeypatch.setenv(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+            )
+        h.switcher._login_writes = LoginWrites.NONE
+
+        with self._server() as posted:
+            entry = h.switcher.usage_entries_by_account()["1"]
+
+        assert posted == []
+        if degraded:
+            assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+        else:
+            assert entry.last_error == "store-unmirrored"
 
     @pytest.mark.parametrize("renews", [False, True], ids=["cli", "tui"])
     @pytest.mark.parametrize(

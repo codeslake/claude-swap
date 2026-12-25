@@ -11549,6 +11549,14 @@ class ClaudeAccountSwitcher:
         # Claude Code's own lock protocol, owner or not).
         if is_active:
             if not renews:
+                # An expired login a renewing pass could not renew either
+                # says why, as `_fetch_active_usage` does.
+                held = oauth.extract_oauth_data(creds) or {}
+                if oauth.is_oauth_token_expired(held.get("expiresAt")):
+                    if self._active_read_degraded:
+                        return FetchRecord(sentinel=USAGE_KEYCHAIN_UNAVAILABLE)
+                    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+                        return FetchRecord(error="store-unmirrored")
                 return self._own_usage_only(
                     str(num), email, org_uuid, creds, self._fetch_unrenewed(
                         str(num), email, creds, rejected_fp, last_usage
