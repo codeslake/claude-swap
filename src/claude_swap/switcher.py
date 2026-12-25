@@ -11850,6 +11850,8 @@ class ClaudeAccountSwitcher:
         """
         store = self._usage_store
         may_write = not read_only and self._login_writes is LoginWrites.ALL
+        if read_only:
+            fetch = set()  # no slot is asked for, so nothing is claimed or fetched
         identities = {
             str(num): (email, org_uuid or "")
             for num, email, _org_name, org_uuid, _active, _creds, _alias in accounts_info
@@ -11958,37 +11960,10 @@ class ClaudeAccountSwitcher:
                 entries = store.entries(identities, models)
 
         now = store.clock()
-        if read_only:
-            # An expired ACTIVE credential gets the same read-only treatment:
-            # a pure read (no reserve claim, no fetch path runs to surface it
-            # otherwise), so it must be checked here rather than left to the
-            # claims-gated loop below, which read-only never reaches.
-            for num, info in info_by_num.items():
-                if num in sentinels or not info[4]:  # info[4] = is_active
-                    continue
-                if entries[num].held(now):
-                    # Held for another machine's reading: that reading, not
-                    # this token's expiry, is what the row reports. Agrees
-                    # with the write-capable path's own held exemption below.
-                    continue
-                if entries[num].no_plan_until(now) is not None:
-                    continue  # as below: it reads by its failure, not as expired
-                active_oauth = oauth.extract_oauth_data(info[5])
-                if active_oauth and oauth.is_oauth_token_expired(
-                    active_oauth.get("expiresAt")
-                ):
-                    sentinels[num] = USAGE_TOKEN_EXPIRED
-            # Skip the stash sweep, the reserve claim and the fetch pool:
-            # read-only means the store is served as-is, so no login is
-            # adopted and no refresh grant is consumed.
-            return {
-                num: with_sentinel(entries[num], sentinels.get(num))
-                for num in info_by_num
-            }
         # The resync under the labelled slot: the profile names the login's
         # account, and the adopt path stores it or gives it a slot.
         unowned = getattr(self._active_verdict_tls, "unowned", None)
-        if unowned is not None:
+        if unowned is not None and not read_only:
             label_slot, live = unowned
             info = info_by_num.get(label_slot)
             expires_at = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
@@ -12028,9 +12003,12 @@ class ClaudeAccountSwitcher:
             for num in info_by_num
             if num not in sentinels and (fetch is None or num in fetch)
         ]
-        self._prune_usage_rows(tuple(str(info[0]) for info in accounts_info))
+        if not read_only:
+            self._prune_usage_rows(tuple(str(info[0]) for info in accounts_info))
         struck_ok = relogged | session_relogged
-        if fetch is None:
+        if read_only:
+            claims = {}  # a claim is a write
+        elif fetch is None:
             # Repair reset-parked plans written by releases that stopped
             # polling exhausted accounts until their advertised reset. The
             # store recognizes that impossible deadline shape under the same
@@ -12082,8 +12060,10 @@ class ClaudeAccountSwitcher:
             # failing one, so the engine can leave the account.
             if expired and not held and entries[num].no_plan_until(now) is None:
                 sentinels[num] = USAGE_TOKEN_EXPIRED
-                if self._active_read_degraded:
+                if self._active_read_degraded and not read_only:
                     self._log_ignored_degraded_login(num, info[1], info[5])
+            elif read_only:
+                continue  # the rest saves a rotated login
             elif active_oauth and not expired and not self._active_read_degraded:
                 # Adoption otherwise rides the fetch path alone (via
                 # `_fetch_active_usage`'s success branch), so the same gate

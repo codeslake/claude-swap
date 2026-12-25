@@ -754,6 +754,26 @@ class TestStatusJson:
         assert (status["active"]["managed"], status["active"]["number"]) == (True, 1)
         assert switcher.sequence_file.read_bytes() == before
 
+    def test_a_read_only_pass_surfaces_an_expired_active_token(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Expiry is a pure read, so read-only reports it rather than serving
+        the last reading as current."""
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        expired = json.dumps({"claudeAiOauth": {
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": int((time.time() - 3600) * 1000),
+        }})
+        info = (1, "owner@example.com", "", "", True, expired, "")
+
+        entries = sw._collect_usage_entries([info], read_only=True)
+
+        assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
+        assert entries["1"].last_attempt_at is None  # no fetch was claimed
+
     def test_read_only_status_reads_the_live_login_without_the_server(
         self, temp_home: Path, mock_claude_config: Path, monkeypatch,
     ):
