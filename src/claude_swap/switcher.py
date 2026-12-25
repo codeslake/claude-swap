@@ -2313,6 +2313,10 @@ class ClaudeAccountSwitcher:
 
         email_a = record_a.get("email", "")
         email_b = record_b.get("email", "")
+        self._refuse_emails_sharing_files(
+            num_a, email_a, email_b,
+            "Remove one of the two accounts, then add it again.",
+        )
 
         # Backups and session profiles are keyed by (slot, email); relocating
         # them under a live session-mode claude would pull state out from
@@ -2491,6 +2495,21 @@ class ClaudeAccountSwitcher:
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
         )
         return num_a, num_b
+
+    @staticmethod
+    def _refuse_emails_sharing_files(
+        num: str, held: str, other: str, remedy: str
+    ) -> None:
+        """Raise when two addresses differ only in letter case: where the file
+        system ignores case their backup files are one, so removing the one's
+        files would remove the other's.
+        """
+        if held != other and held.casefold() == other.casefold():
+            raise ConfigError(
+                f"Slot {num} holds {held}, which differs from {other} only in "
+                "letter case, so the two can share their files. Nothing was "
+                f"changed. {remedy}"
+            )
 
     def _delete_config_backup(self, account_num: str, email: str) -> None:
         """Delete one slot key's config backup file, if present.
@@ -8628,10 +8647,18 @@ class ClaudeAccountSwitcher:
         ``(num, email, organizationUuid)`` of another account that holds the
         slot, ``migrate_from`` the account's old slot. Nothing of either is
         removed until the roster names the new slot: a failure before that
-        puts back what stood under the new slot's key. ``adopted_live`` says
-        that ``credentials`` is the login Claude Code holds.
+        puts back what stood under the new slot's key, unless the key was
+        already this account's. An occupant whose e-mail differs from the new
+        one only in letter case is refused. ``adopted_live`` says that
+        ``credentials`` is the login Claude Code holds.
         """
         email = record["email"]
+        if displaced:
+            self._refuse_emails_sharing_files(
+                num, displaced[1], email,
+                f"Remove that account first (`cswap remove {num}`), then run "
+                "this again.",
+            )
         leaving = []  # (slot, email) of each account that loses its slot
         if displaced:
             leaving.append(displaced[:2])
@@ -8642,21 +8669,32 @@ class ClaudeAccountSwitcher:
         # Backups are keyed by (slot, email): an occupant with the same email
         # in another organization has the new login's key.
         shared_key = displaced is not None and displaced[1] == email
-        if shared_key:
+        # The session profile's name is not unique per email, also where the
+        # file system ignores case, and the write drops the login in it.
+        if displaced and str(self._session_dir(num, displaced[1])).casefold() \
+                == str(self._session_dir(num, email)).casefold():
             self._adopt_before_relocation(
                 *displaced, "the operation",
                 self._read_profile_or_abort(*displaced[:2]),
             )
 
-        previous, unreadable = self._read_account_credentials_ex(num, email)
+        before = data["accounts"].get(num)
+        # The account's own slot is never put back, so nothing of it is read.
+        own_slot = before is not None and not displaced
+        previous, unreadable, previous_config = "", False, ""
+        if not own_slot:
+            previous, unreadable = self._read_account_credentials_ex(num, email)
+            try:
+                previous_config = self._read_account_config(num, email)
+            except (OSError, UnicodeDecodeError):
+                # Under any other key it is a leftover that no account names.
+                unreadable = unreadable or shared_key
         if unreadable and shared_key:
             raise ConfigError(
-                f"Account-{num}'s stored credential could not be read "
+                f"Account-{num}'s stored credential or config could not be read "
                 "(keychain unavailable?), so it could not be put back if this "
                 "add failed. Nothing was changed."
             )
-        previous_config = self._read_account_config(num, email)
-        before = data["accounts"].get(num)
 
         for old_num, _ in leaving:
             data["accounts"].pop(old_num, None)
@@ -8692,7 +8730,9 @@ class ClaudeAccountSwitcher:
                         f"back, so check which account slot {num} names before "
                         "you use it."
                     )
-            if not keep_new:
+            # An account's own slot keeps the new login: the write has dropped
+            # or staled a session's rotated one, so the old backup may be spent.
+            if not keep_new and not own_slot:
                 self._restore_slot_key(
                     num, email, previous, unreadable, previous_config,
                     listed=(row or {}).get("email") == email,
@@ -8777,25 +8817,32 @@ class ClaudeAccountSwitcher:
         listed: bool,
     ) -> None:
         """Best-effort: put a slot key's backups back to what they were before
-        a failed add. ``unreadable`` means what the key held is unknown,
-        ``listed`` that the account list still has this email in the slot."""
+        a failed add. ``unreadable`` means what the key held is unknown, so the
+        failed add's login stays and the warning says so. ``listed`` means the
+        account list still has this email in the slot."""
         try:
-            if not unreadable and self._read_account_credentials(num, email) != credentials:
-                if credentials:
-                    # What this key held before the add.
-                    self._write_account_credentials(
-                        num, email, credentials,
-                        keep_tier=False,
-                    )
-                    # The write kept the failed add's login as the previous one.
-                    self._store.delete_previous_backup(num, email)
-                else:
-                    self._delete_account_credentials(num, email)
+            if credentials and not unreadable \
+                    and self._read_account_credentials(num, email) != credentials:
+                # What this key held before the add.
+                self._write_account_credentials(
+                    num, email, credentials, keep_tier=False,
+                )
+                # The write kept the failed add's login as the previous one.
+                self._store.delete_previous_backup(num, email)
             if config:
                 if self._read_account_config(num, email) != config:
                     self._write_account_config(num, email, config)
             else:
                 self._delete_config_backup(num, email)
+            if unreadable:
+                # Not deleted: it may be the login the key held before.
+                raise CredentialReadError(
+                    "its credential or config was unreadable before the add, "
+                    "so the new login was left in place"
+                )
+            if not credentials:
+                # Strict: the plain delete only logs a failure.
+                self._delete_account_credentials_strict(num, email)
         except Exception as e:
             self._logger.error(f"Could not restore slot {num} ({email}): {e}")
             if listed:
