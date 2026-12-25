@@ -4225,7 +4225,7 @@ class AutoSwitchEngine:
                 return
         self._emit(
             ConfigWarningEvent(
-                message="the LIVE holder released the lock — this engine is "
+                message="the LIVE auto-switch lock is free: this engine is "
                         "now LIVE"
             )
         )
@@ -9067,8 +9067,12 @@ class AutoSwitchEngine:
                 except Exception as exc:  # noqa: BLE001 — the lock comes first
                     _logger.warning(f"engine-stopped decision line not written: {exc}")
                 finally:
-                    self.dry_run = True
-                    self._release_live()
+                    # Under `stop()`'s lock, so both cannot free it at once.
+                    with self._stop_lock:
+                        self.dry_run = True
+                        # A dead engine waits for no lock.
+                        self.demoted_from_live = False
+                        self._release_live()
                 self._emit(event)
             # On every exit: the TUI hands this thread to its next job.
             self.switcher._login_writes = LoginWrites.ALL

@@ -16203,6 +16203,30 @@ class TestLiveLock:
         # The winner is untouched.
         assert harness.engine.dry_run is False
 
+    def test_the_loop_s_own_exit_frees_the_lock_under_the_stop_lock(
+        self, harness, monkeypatch
+    ):
+        """So a ``stop()`` landing at that moment cannot free it a second time."""
+        engine = harness.engine
+        held: list[bool] = []
+        release = engine._release_live
+
+        def released():
+            held.append(engine._stop_lock._is_owned())
+            release()
+
+        def tick():
+            engine._consumer_gone = True
+            engine._wake.set()
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(engine, "_release_live", released)
+        monkeypatch.setattr(engine, "tick", tick)
+
+        engine.run_loop()
+
+        assert held == [True]
+
     def test_the_demotion_notice_names_the_takeover(self, harness):
         second = harness._make_engine()
         said: list = []

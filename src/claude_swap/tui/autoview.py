@@ -714,7 +714,11 @@ class AutoScreen(Screen):
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
-        if self._engine.dry_run:
+        # A demoted engine has asked for LIVE already: the key withdraws that.
+        # Demotion read first: a promotion clears `dry_run` before it.
+        if self._engine.demoted_from_live or not self._engine.dry_run:
+            self._restart_engine(dry_run=True)
+        else:
             self.app.push_screen(
                 ConfirmModal(
                     "Go live? claude-swap will switch your active account "
@@ -725,8 +729,6 @@ class AutoScreen(Screen):
                 ),
                 self._on_live_confirm,
             )
-        else:
-            self._restart_engine(dry_run=True)
 
     def _on_live_confirm(self, confirmed: bool | None) -> None:
         if confirmed:

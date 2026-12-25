@@ -4505,6 +4505,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.demoted_from_live = False
         self.kwargs = kwargs
         self.stopped = False
         self.applied_thresholds: list[float] = []
@@ -4596,7 +4597,7 @@ class _ContendedFakeEngine:
                 self.demoted_from_live = False
                 self.on_event(
                     ConfigWarningEvent(
-                        message="the LIVE holder released the lock — this "
+                        message="the LIVE auto-switch lock is free: this "
                                 "engine is now LIVE"
                     )
                 )
@@ -4810,6 +4811,134 @@ class TestAutoScreen:
             assert badge.has_class("dry"), (
                 "the engine is dead and the badge still reads LIVE"
             )
+
+    async def _go_live_while_the_lock_is_held(self, pilot):
+        await self._open(pilot)
+        await pilot.press("l")
+        await pilot.pause()
+        await pilot.press("y")
+        await settle(pilot)
+        engine = pilot.app.screen._engine
+        assert engine.demoted_from_live, "premise: the request was refused"
+        return engine
+
+    async def test_the_key_withdraws_a_waiting_live_request(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, demoted by a held lock: the key returns it to a
+        plain dry run, which does not take over when the lock comes free."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._go_live_while_the_lock_is_held(pilot)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            holder.release()
+            engine = app.screen._engine
+            engine._retry_live_promotion()
+            assert engine.dry_run and not engine.demoted_from_live
+            assert app.screen.query_one("#mode-badge", Static).has_class("dry")
+
+    async def test_the_key_asks_again_after_a_demoted_engine_dies(
+        self, tmp_path, monkeypatch
+    ):
+        """A dead engine waits for no lock, so there is no request to
+        withdraw."""
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        die = threading.Event()
+
+        def tick(engine):
+            die.wait(5)
+            engine._consumer_gone = True
+            engine._wake.set()
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._go_live_while_the_lock_is_held(pilot)
+
+            die.set()
+            await app.workers.wait_for_complete(
+                [w for w in app.workers if w.group == "engine"]
+            )
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        holder.release()
+
+    async def test_the_takeover_notice_claims_no_released_lock(
+        self, tmp_path, monkeypatch
+    ):
+        """An engine demoted because the lock file could not be written takes
+        over once it can be: no holder ever had it."""
+        from textual.widgets import RichLog
+
+        from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+        from claude_swap.locking import FileLock
+
+        writable = threading.Event()
+        acquire = FileLock.acquire
+
+        def unwritable(lock, *args, **kwargs):
+            if lock.lock_path.name == ".auto-live.lock" and not writable.is_set():
+                raise OSError(30, "Read-only file system")
+            return acquire(lock, *args, **kwargs)
+
+        monkeypatch.setattr(FileLock, "acquire", unwritable)
+        monkeypatch.setattr(
+            AutoSwitchEngine, "_tick_inner",
+            lambda engine: TickOutcome.NO_ACTION,
+        )
+        monkeypatch.setattr(
+            AutoSwitchEngine, "_persist_health_counters", lambda *a: None
+        )
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            engine = await self._go_live_while_the_lock_is_held(pilot)
+            log = app.screen.query_one("#event-log", RichLog)
+
+            def shown() -> str:
+                return " ".join(" ".join(line.text for line in log.lines).split())
+
+            writable.set()
+            engine.wake()
+            for _ in range(200):
+                if "now LIVE" in shown():
+                    break
+                await asyncio.sleep(0.01)
+
+            assert "now LIVE" in shown()
+            assert "released" not in shown()
 
     async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
