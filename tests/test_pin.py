@@ -12503,7 +12503,10 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
         assert "uuid-1" not in pin.without_pinned_ids(s, login)
 
-    def test_a_damaged_list_still_drops_the_present_pins_ids(self, temp_home):
+    @pytest.mark.parametrize("unread", [False, True], ids=["damaged", "unread"])
+    def test_a_list_that_gives_nothing_still_drops_the_present_pins_ids(
+        self, temp_home, monkeypatch, unread,
+    ):
         from claude_swap import pin
         from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -12518,8 +12521,21 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
         })
         (s.backup_dir / "settings.json").write_text(json.dumps({
             "remoteControl": {"pinnedEmail": "1@example.com"}}))
-        (s.backup_dir / "pin-accounts.json").write_text("[cut off")
+        listed = s.backup_dir / "pin-accounts.json"
+        listed.write_text('[["uuid-old", ""]]' if unread else "[cut off")
+        before = listed.read_bytes()
+        read_text = pathlib.Path.read_text
+
+        def refused(path, *args, **kwargs):
+            if unread and path == listed:
+                raise PermissionError(13, "Permission denied")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(pathlib.Path, "read_text", refused)
 
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
         assert "uuid-1" not in pin.without_pinned_ids(s, login)
+        assert (listed.read_bytes() == before) is unread, (
+            "a list that was not read may be whole, and only one that was "
+            "read and is damaged is written again")

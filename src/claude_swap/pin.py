@@ -871,11 +871,15 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
 
     listed: list = []
     path = None
+    unread = False
     try:
         path = switcher.backup_dir / "pin-accounts.json"
-        if path.exists():
-            listed = [(u, o) for u, o in json.loads(path.read_text("utf-8"))]
+        listed = [(u, o) for u, o in json.loads(path.read_text("utf-8"))]
+    except FileNotFoundError:
+        pass
     except Exception as e:  # noqa: BLE001, the present pin is still added
+        # A read that failed may have left a whole list: not to be written over.
+        unread = isinstance(e, OSError)
         _logger.warning("The list of accounts pinned here is unreadable: %r", e)
     try:
         pinned = pinned_identity(switcher)
@@ -885,7 +889,8 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
                     .get(key, {}).get("uuid"))
             if uuid and (uuid, pinned[1]) not in listed:
                 listed.append((uuid, pinned[1]))
-                _s.atomic_write_json(path, listed)
+                if not unread:
+                    _s.atomic_write_json(path, listed)
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("The accounts pinned here could not be listed: %r", e)
     return listed
