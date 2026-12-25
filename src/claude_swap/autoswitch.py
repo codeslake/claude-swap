@@ -127,8 +127,9 @@ _logger = logging.getLogger("claude-swap")
 # credential. identity-unreadable is gone by the next pass where the refusal
 # could mark the session profile stale (its login provably not newer than the
 # backup), and otherwise stays until the profile's `.claude.json` and
-# `.credentials.json` are readable again or a new login is stored. profile-unreadable can be a single Keychain timeout, so it ranks
-# just above consume-busy, which is gone by the next pass.
+# `.credentials.json` are readable again or a new login is stored.
+# profile-unreadable can be a single Keychain timeout, so it ranks just above
+# consume-busy, which is gone by the next pass.
 # stash-unreadable and foreign-lineage are per-SLOT rather than global, which
 # costs nothing here: this message is only ever emitted when NO candidate
 # freshened, so naming the real cause of a slot that had one beats "(network?)".

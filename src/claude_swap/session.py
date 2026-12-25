@@ -698,9 +698,10 @@ def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bo
     destructive #224 cleanup on every loaded launch). That is a read-side
     policy. A caller that must fail closed on CORRUPT specifically (a write,
     not a reuse fallback) uses ``session_identity_unreadable`` or
-    ``unidentified_session_login`` alongside this check; ``_adopt_session_credential``, which writes the
-    profile's credential into the backup, requires ``read_session_identity``
-    to succeed on top of this (ABSENT included).
+    ``unidentified_session_login`` alongside this check;
+    ``_adopt_session_credential``, which writes the profile's credential into
+    the backup, requires ``read_session_identity`` to succeed on top of this
+    (ABSENT included).
     """
     identity, _corrupt = _read_session_identity_state(session_dir)
     if identity is None:
