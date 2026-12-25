@@ -12991,6 +12991,39 @@ class TestQuestionGoneStale:
 
         assert _tokens(switcher) == {"1": "at-a", "2": "tok-d"}
 
+    @pytest.mark.parametrize("read", ["question", "dash", "prompt"])
+    def test_add_token_with_stdin_closed_ends_in_a_sentence(
+        self, temp_home, monkeypatch, read
+    ):
+        switcher = _managing(_TWO)
+        before = _state(switcher)
+        monkeypatch.setattr(sys, "stdin", None)  # input() raises RuntimeError
+        if read == "prompt":
+            monkeypatch.setattr(
+                "getpass.getpass", MagicMock(side_effect=EOFError)
+            )
+        token = {"question": "tok-d", "dash": "-", "prompt": ""}[read]
+        match = "no answer could be read" if read == "question" else "Token cannot be empty"
+
+        with pytest.raises(ClaudeSwitchError, match=match):
+            switcher.add_account_from_token(token, "d@x.com", slot=2)
+
+        assert _state(switcher) == before
+
+    def test_add_token_refuses_an_account_list_removed_before_the_question(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+        fill = switcher._backfill_org_fields
+
+        def fill_then_remove():
+            fill()
+            switcher.sequence_file.unlink()
+
+        with patch.object(switcher, "_backfill_org_fields", fill_then_remove), \
+             pytest.raises(ConfigError, match="account list was removed"):
+            switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
+
     @pytest.mark.parametrize("command", ["add", "add-token"])
     def test_an_account_list_removed_during_the_question_is_refused(
         self, temp_home, command

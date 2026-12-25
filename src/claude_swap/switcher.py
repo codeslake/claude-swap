@@ -8444,9 +8444,13 @@ class ClaudeAccountSwitcher:
         import getpass
 
         if token == "-":
-            token = sys.stdin.readline().rstrip("\n")
+            # None where the process started with stdin closed.
+            token = sys.stdin.readline().rstrip("\n") if sys.stdin else ""
         elif not token:
-            token = getpass.getpass("Token: ")
+            try:
+                token = getpass.getpass("Token: ")
+            except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                token = ""
 
         token = token.strip()
         if not token:
@@ -8499,7 +8503,7 @@ class ClaudeAccountSwitcher:
         if slot is not None:
             if slot < 1:
                 raise ConfigError("Slot number must be >= 1")
-            asked = self._get_sequence_data()
+            asked = self._sequence_data_still_there()
             if made_up:
                 # A made-up address on another slot does not show that the
                 # slot holds this token's account, so it is not moved.
@@ -8525,9 +8529,15 @@ class ClaudeAccountSwitcher:
                 if not assume_yes:
                     try:
                         answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                    except (EOFError, KeyboardInterrupt):
+                    except KeyboardInterrupt:
                         print(f"\n{dimmed('Cancelled')}")
                         return
+                    except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                        print()
+                        raise ClaudeSwitchError(
+                            "Nothing was changed: this add needs a yes, and no "
+                            "answer could be read."
+                        ) from None
                     if answer not in ("y", "yes"):
                         print(dimmed("Cancelled"))
                         return
