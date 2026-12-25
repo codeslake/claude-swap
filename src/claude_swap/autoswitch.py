@@ -123,25 +123,25 @@ _logger = logging.getLogger("claude-swap")
 # needing a human hides behind one that clears itself. store-unmirrored and
 # invalid_client stay until somebody unsets an env var or fixes a client
 # registration, stash-unreadable until they unlock a keychain or fix the
-# file, lineage-condemned until a re-add replaces the credential, and
-# identity-unreadable until `.claude.json` is readable again (a login) or a
-# re-add. profile-unreadable can be a single Keychain timeout, so it ranks
-# just above consume-busy, which is gone by the next pass.
-# stash-unreadable is per-SLOT rather than global, which costs nothing here:
-# this message is only ever emitted when NO candidate freshened, so naming the
-# real cause of the only slot that had one beats "(network?)".
+# file, lineage-condemned and foreign-lineage until a new login replaces the
+# credential, and identity-unreadable until `.claude.json` is readable again (a
+# login) or a re-add. profile-unreadable can be a single Keychain timeout, so
+# it ranks just above consume-busy, which is gone by the next pass.
+# stash-unreadable and foreign-lineage are per-SLOT rather than global, which
+# costs nothing here: this message is only ever emitted when NO candidate
+# freshened, so naming the real cause of a slot that had one beats "(network?)".
 _SYSTEMIC_KINDS = (
     "store-unmirrored",
     "invalid_client",
     "stash-unreadable",
     "stash-write-failed",
     "lineage-condemned",
+    "foreign-lineage",
     "identity-unreadable",
     "live-store-unreadable",
     "live-store-current",
     "profile-unreadable",
     "consume-busy",
-    "foreign-lineage",
 )
 _SYSTEMIC_MESSAGES = {k: oauth.ERROR_NOTES[k] for k in _SYSTEMIC_KINDS}
 # Insertion order IS the precedence order, so the remedy and its rank cannot

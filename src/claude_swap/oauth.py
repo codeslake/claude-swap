@@ -360,6 +360,11 @@ def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFE
     )
 
 
+_ANOTHER_ACCOUNTS_LOGIN = (
+    "this slot's stored login is confirmed another account's: log in to "
+    "this slot's account, then run `cswap add --slot` with its number"
+)
+
 # Error KINDS carrying a remedy. Every surface that shows one renders it
 # through here, so they describe the same state identically.
 ERROR_NOTES = {
@@ -399,10 +404,7 @@ ERROR_NOTES = {
         "the session profile's Keychain item cannot be read; unlock the "
         "keychain or retry from a GUI terminal"
     ),
-    "lineage-condemned": (
-        "the slot's stored lineage was condemned as another account's — "
-        "`cswap add` re-adopts the live login"
-    ),
+    "lineage-condemned": _ANOTHER_ACCOUNTS_LOGIN,
     "live-store-unreadable": (
         "the live credential store could not be read — unlock the keychain "
         "or fix the file, then retry"
@@ -411,10 +413,7 @@ ERROR_NOTES = {
         "the live credential store already holds this slot's lineage — "
         "refreshes once another account is switched to"
     ),
-    "foreign-lineage": (
-        "this slot's stored login is confirmed another account's: log in to "
-        "this slot's account, then run `cswap add --slot` with its number"
-    ),
+    "foreign-lineage": _ANOTHER_ACCOUNTS_LOGIN,
     "stash-write-failed": (
         "this slot's saved successor could not be written back: fix "
         "the storage failure, then retry"
