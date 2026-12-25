@@ -7,6 +7,7 @@
 - Every payload carries a `schemaVersion` (currently `1`).
 - On a handled error stdout is `{"schemaVersion":1,"error":{...}}` with a non-zero exit code.
 - `--switch`/`--switch-to` report `{"switched": true|false, "from": …, "to": …, "reason": …}`.
+- `--switch` passes over an account whose login the API rejects, naming it in `warnings`. If that leaves no switch to make, the result is an error saying what each rejection said.
 
 ## Usage windows
 

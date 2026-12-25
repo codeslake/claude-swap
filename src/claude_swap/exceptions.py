@@ -71,6 +71,11 @@ class TargetSlotError(SwitchError):
     the live login: auto-switch passes over the slot and tries the next."""
 
 
+class TargetLoginGone(TargetSlotError):
+    """The target slot holds no stored login any more: a rotation passes over
+    it too."""
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

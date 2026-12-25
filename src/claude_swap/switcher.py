@@ -33,6 +33,7 @@ from claude_swap.exceptions import (
     SwitchError,
     TargetCredentialDead,
     TargetCredentialUnconfirmed,
+    TargetLoginGone,
     TargetSlotError,
     ValidationError,
 )
@@ -14097,6 +14098,11 @@ class ClaudeAccountSwitcher:
         back to plain rotation when usage is unavailable. Both apply only to the
         normal path (a live Claude login present); the fresh-machine path (no
         live login, e.g. right after --import) ignores them.
+
+        A target whose login the API rejects, or is gone, is passed over. When
+        that leaves no switch to make, a rejection raises ``SwitchError`` with
+        what each one said; a ``current_at_limit`` or ``current_refused`` call
+        gets the no-op, whose ``reason`` its caller reads.
         """
         strategy_label = strategy if strategy in ("best", "next-available") else "rotation"
         warnings: list[str] = []
@@ -14110,6 +14116,41 @@ class ClaudeAccountSwitcher:
         excluded_slots = {str(n) for n in exclude}
         wall_until = {str(k): v for k, v in (wall_until or {}).items()}
         struck: set[str] = set(excluded_slots)
+        # Rejected in this call, in the order tried.
+        refused: dict[str, TargetCredentialDead] = {}
+        # The slots already named as passed over: a later walk is silent.
+        said: set[str] = set()
+
+        def skip(num: str, detail: str, console_detail: str | None = None) -> None:
+            if num in said:
+                return
+            said.add(num)
+            if json_output:
+                warnings.append(f"Skipped Account-{num} {detail}")
+            else:
+                print(f"{accent('Skipping')} Account-{num} {console_detail or detail}")
+
+        def skip_lapsed(num: str) -> None:
+            if num not in said:
+                said.add(num)
+                self._note_lapsed_skip(num, json_output, warnings)
+
+        def pass_over(num: str, failure: SwitchError) -> None:
+            struck.add(num)
+            if isinstance(failure, TargetLoginGone):
+                skip(
+                    num, "(no stored credentials)",
+                    "(no stored credentials, re-add with "
+                    f"cswap --add-account --slot {num})",
+                )
+                return
+            refused[num] = failure
+            skip(num, "(credential rejected by the API)")
+
+        def fail_if_refused() -> None:
+            if refused and not (current_at_limit or current_refused):
+                raise SwitchError(" ".join(map(str, refused.values())))
+
         if strategy_label == "rotation":
             models = ()  # model limits only steer the usage-aware strategies
         elif models is None:
@@ -14222,17 +14263,14 @@ class ClaudeAccountSwitcher:
                         "(no stored credentials, re-add with "
                         f"cswap --add-account --slot {target})"
                     )
-                if json_output:
-                    warnings.append(f"Skipped Account-{target} {reason}")
-                else:
-                    print(f"{accent('Skipping')} Account-{target} {console_reason}")
+                skip(target, reason, console_reason)
                 fallback = None
                 for num in map(str, sequence):
                     if num == target or self._disabled_from_data(data, num):
                         continue
                     if not self._account_is_rotation_eligible(num):
                         if self._account_is_switchable(num):
-                            self._note_lapsed_skip(num, json_output, warnings)
+                            skip_lapsed(num)
                     elif _fresh_machine_switchable(num):
                         fallback = num
                         break
@@ -14277,14 +14315,15 @@ class ClaudeAccountSwitcher:
                     op = self._perform_switch(
                         candidate, emit_output=not json_output
                     )
-                except TargetCredentialDead:
-                    struck.add(candidate)
+                except (TargetCredentialDead, TargetLoginGone) as failure:
+                    pass_over(candidate, failure)
                     continue
                 self._record_manual_switch(manual_source, op["from"], op["to"])
                 return (
                     self._switch_result_from_op(op, strategy_label, warnings)
                     if json_output else None
                 )
+            fail_if_refused()
             message = (
                 "Every managed account's stored credential was rejected by "
                 "the API; nothing was activated. Log in and run: cswap add"
@@ -14430,7 +14469,7 @@ class ClaudeAccountSwitcher:
                         and self._account_is_switchable(num)
                         and not self._account_is_rotation_eligible(num)
                     ):
-                        self._note_lapsed_skip(num, json_output, warnings)
+                        skip_lapsed(num)
             # Bounded by the candidate count: a struck candidate is excluded
             # from the NEXT `_select_best_switchable` call via `struck`
             # (`_slot_token_dead` alone is not enough here: it does not read
@@ -14448,8 +14487,8 @@ class ClaudeAccountSwitcher:
                     break
                 try:
                     op = self._perform_switch(target, emit_output=not json_output)
-                except TargetCredentialDead:
-                    struck.add(target)
+                except (TargetCredentialDead, TargetLoginGone) as failure:
+                    pass_over(target, failure)
                     target, note = self._select_best_switchable(
                         current_num, models, best_usage, at_limit,
                         exclude=struck,
@@ -14466,6 +14505,9 @@ class ClaudeAccountSwitcher:
                     self._switch_result_from_op(op, strategy_label, warnings)
                     if json_output else None
                 )
+            # The rejected ones ranked better, so no note below would hold.
+            if note != "none":
+                fail_if_refused()
             if note == "current-unavailable":
                 if json_output:
                     return self._switch_noop(
@@ -14595,7 +14637,7 @@ class ClaudeAccountSwitcher:
             # check below is always None (skipped), preserving the
             # non-usage-aware path.
             usage = self._usage_by_account() if strategy == "next-available" else {}
-            if strategy == "next-available":
+            if strategy == "next-available" and not said:
                 self._warn_inert_models(usage, models, json_output, warnings)
 
             next_account: str | None = None
@@ -14605,26 +14647,18 @@ class ClaudeAccountSwitcher:
             for offset in range(1, len(sequence)):
                 candidate = str(sequence[(current_index + offset) % len(sequence)])
                 if self._disabled_from_data(data, candidate):
-                    if json_output:
-                        warnings.append(f"Skipped Account-{candidate} (disabled)")
-                    else:
-                        print(f"{accent('Skipping')} Account-{candidate} (disabled)")
+                    skip(candidate, "(disabled)")
                     continue
                 if not self._account_is_switchable(candidate):
-                    if json_output:
-                        warnings.append(
-                            f"Skipped Account-{candidate} (no stored credentials)"
-                        )
-                    else:
-                        print(
-                            f"{accent('Skipping')} Account-{candidate} "
-                            f"(no stored credentials, re-add with "
-                            f"cswap --add-account --slot {candidate})"
-                        )
+                    skip(
+                        candidate, "(no stored credentials)",
+                        "(no stored credentials, re-add with "
+                        f"cswap --add-account --slot {candidate})",
+                    )
                     continue
                 if not self._account_is_rotation_eligible(candidate):
                     skipped_lapsed = True
-                    self._note_lapsed_skip(candidate, json_output, warnings)
+                    skip_lapsed(candidate)
                     continue
                 if candidate in struck or self._slot_token_dead(
                     candidate,
@@ -14634,10 +14668,7 @@ class ClaudeAccountSwitcher:
                         "(excluded: walled)" if candidate in excluded_slots
                         else "(credential rejected by the API)"
                     )
-                    if json_output:
-                        warnings.append(f"Skipped Account-{candidate} {detail}")
-                    else:
-                        print(f"{accent('Skipping')} Account-{candidate} {detail}")
+                    skip(candidate, detail)
                     continue
                 if strategy == "next-available":
                     if weekly_capped(
@@ -14646,10 +14677,7 @@ class ClaudeAccountSwitcher:
                     ):
                         skipped_exhausted.append(candidate)
                         skipped_capped.append(candidate)
-                        if json_output:
-                            warnings.append(f"Skipped Account-{candidate} (at weekly cap)")
-                        else:
-                            print(f"{accent('Skipping')} Account-{candidate} (at weekly cap)")
+                        skip(candidate, "(at weekly cap)")
                         continue
                     headroom = oauth.account_headroom(usage.get(candidate), models)
                     if headroom is not None and headroom <= 0:
@@ -14667,15 +14695,13 @@ class ClaudeAccountSwitcher:
                             ]
                             if at:
                                 label = "/".join(at)
-                        if json_output:
-                            warnings.append(
-                                f"Skipped Account-{candidate} (at {label} limit)"
-                            )
-                        else:
-                            print(f"{accent('Skipping')} Account-{candidate} (at {label} limit)")
+                        skip(candidate, f"(at {label} limit)")
                         continue
                 next_account = candidate
                 break
+
+            if next_account is None:
+                fail_if_refused()
 
             # Every rotation target is at its limit. Switching onto an
             # exhausted account would not help, so stay on the current one
@@ -14759,8 +14785,8 @@ class ClaudeAccountSwitcher:
                 op = self._perform_switch(
                     next_account, emit_output=not json_output, provenance=provenance
                 )
-            except TargetCredentialDead:
-                struck.add(next_account)
+            except (TargetCredentialDead, TargetLoginGone) as failure:
+                pass_over(next_account, failure)
                 continue
             self._record_manual_switch(manual_source, op["from"], op["to"])
             # Rotation can land on a capped account; the engine moves off it next tick.
@@ -14775,6 +14801,7 @@ class ClaudeAccountSwitcher:
                 if json_output else None
             )
 
+        fail_if_refused()
         message = (
             "Every other account's stored credential was rejected by the "
             "API; nothing was activated. Log in and run: cswap add"
@@ -16288,7 +16315,7 @@ class ClaudeAccountSwitcher:
             f"cswap add-token --slot {account_num} --email {email}"
             if is_key else f"cswap --add-account --slot {account_num}"
         )
-        raise TargetSlotError(
+        raise TargetLoginGone(
             f"Account-{account_num} has no stored credentials. "
             f"Re-add with: {again}"
         )

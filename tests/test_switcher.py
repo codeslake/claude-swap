@@ -15275,12 +15275,12 @@ class TestALandingGuardsTheLiveLogin:
             "claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0
         )
 
-    @pytest.mark.parametrize("call", [
-        lambda s: s.switch(json_output=True),
-        lambda s: s.switch_to("2", json_output=True, land_on_empty=False),
+    @pytest.mark.parametrize("call, ends", [
+        (lambda s: s.switch(json_output=True), "no-valid-target"),
+        (lambda s: s.switch_to("2", json_output=True, land_on_empty=False), None),
     ], ids=["rotation", "switch_to-refusing"])
-    def test_a_login_that_vanished_after_the_choice_is_refused(
-        self, temp_home: Path, call,
+    def test_a_login_that_vanished_after_the_choice_is_not_landed_on(
+        self, temp_home: Path, call, ends,
     ):
         s = self._world(temp_home)
         TestSwitchSkipsBrokenSlots._seed(None, s, 2, "b@example.com")
@@ -15291,10 +15291,12 @@ class TestALandingGuardsTheLiveLogin:
             return perform(*args, **kwargs)
 
         before = self._state(s)
-        with patch.object(s, "_perform_switch", vanished), pytest.raises(
-            SwitchError, match="has no stored credentials"
-        ):
-            call(s)
+        with patch.object(s, "_perform_switch", vanished):
+            if ends:
+                assert call(s)["reason"] == ends
+            else:
+                with pytest.raises(SwitchError, match="has no stored credentials"):
+                    call(s)
 
         assert self._state(s) == before
 
@@ -16757,6 +16759,80 @@ class TestSwitchTargetLivenessGuard:
         assert result["to"]["number"] == 4
         assert probed.count("sk-2") == 1
         assert probed.count("sk-3") == 1
+
+    def _rotation_of_dead_targets(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        """1 is live, 2 and 3 are rejected by the API, 4 is disabled."""
+        s = self._setup(temp_home)
+        for num, c in enumerate("abcd", 1):
+            self._seed(s, num, f"{c}@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        s.set_account_disabled("4", True)
+        return s
+
+    @pytest.mark.parametrize("strategy", [None, "best", "next-available"])
+    def test_a_rotation_with_every_target_rejected_fails_naming_each_once(
+        self, temp_home: Path, capsys, strategy
+    ):
+        s = self._rotation_of_dead_targets(temp_home)
+        usage = {"1": self._usage(50), "2": self._usage(10), "3": self._usage(30)}
+        capsys.readouterr()
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ), pytest.raises(SwitchError) as ended:
+            s.switch(strategy=strategy, models=("nosuchmodel",))
+
+        assert "Account-2" in str(ended.value)
+        assert "Account-3" in str(ended.value)
+        out = capsys.readouterr()
+        for line in ("Account-2 (credential", "Account-3 (credential",
+                     "Account-4 (disabled)"):
+            assert out.out.count(line) == 1, out.out
+        assert (out.out + out.err).count("nosuchmodel") <= 2  # named, warned
+
+    def test_the_pins_call_keeps_its_no_op_when_every_target_is_rejected(
+        self, temp_home: Path
+    ):
+        s = self._rotation_of_dead_targets(temp_home)
+        usage = {"1": self._usage(50), "2": self._usage(10), "3": self._usage(30)}
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ):
+            result = s.switch(
+                strategy="best", json_output=True, current_at_limit=True
+            )
+
+        assert result["switched"] is False
+
+    @pytest.mark.parametrize("strategy", [None, "best"])
+    def test_a_rotation_passes_over_a_target_whose_login_is_gone(
+        self, temp_home: Path, monkeypatch, strategy
+    ):
+        s = self._setup(temp_home)
+        for num, c in enumerate("abc", 1):
+            self._seed(s, num, f"{c}@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        read = s._read_account_credentials_ex
+        monkeypatch.setattr(
+            s, "_read_account_credentials_ex",
+            lambda num, *a, **k: ("", False) if num == "2" else read(num, *a, **k),
+        )
+        usage = {"1": self._usage(50), "2": self._usage(10), "3": self._usage(30)}
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=True
+        ):
+            result = s.switch(strategy=strategy, json_output=True)
+
+        assert result["to"]["number"] == 3
+        assert any("Skipped Account-2" in w for w in result["warnings"])
 
     def test_consume_busy_after_confirmed_401_advances_without_strike(
         self, temp_home: Path
