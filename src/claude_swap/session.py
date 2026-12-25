@@ -154,9 +154,10 @@ QUARANTINE_DIRNAME = "history-conflicts"
 
 # Deferred-invalidation marker: the backup moved to a login the profile does
 # not hold while a session was live (we never pull credentials out from under
-# a running claude), or a Keychain item the profile is read through was left
-# behind when its login was dropped. Either way it must be re-bootstrapped on
-# the next non-live `cswap run` even if it still passes the local reuse check.
+# a running claude), a Keychain item the profile is read through was left
+# behind when its login was dropped, or the profile holds a refresh token that
+# is already used. In each case it must be re-bootstrapped on the next non-live
+# `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -198,7 +199,7 @@ _STAGED_CLEANUP_LOCK_TIMEOUT = 5.0
 def stale_marker_for(session_dir: Path) -> Path:
     """Where a profile's stale marker is WRITTEN: a SIBLING of the profile dir.
 
-    Not a child. One of the two writers is the fallback for a session-dir
+    Not a child. One of the writers is the fallback for a session-dir
     invalidation that just failed, and the faults it exists for — EACCES on
     the session dir, a read-only mount — are faults on that same directory.
     A child marker therefore asks the very directory that denied the unlink
@@ -254,7 +255,7 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 def mark_session_stale(session_dir: Path) -> bool:
     """Flag a session profile for re-bootstrap: a live one once it exits, or
-    one whose login could not be dropped.
+    one whose login could not be dropped or is already used.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
