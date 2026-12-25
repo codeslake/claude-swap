@@ -34442,7 +34442,10 @@ class TestLoginRestore:
     store.
     """
 
-    def _setup(self, sample_sequence_data, temp_home, *, n_disabled: bool = False):
+    def _setup(
+        self, sample_sequence_data, temp_home, *, n_disabled: bool = False,
+        seen: bool = True,
+    ):
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2", organizationUuid="o-2")
         accs["1"].update(email="c@example.com", uuid="u-1", organizationUuid="o-1",
@@ -34460,6 +34463,15 @@ class TestLoginRestore:
             "oauthAccount": {"emailAddress": "b@example.com",
                               "accountUuid": "u-2", "organizationUuid": "o-2"},
         }))
+        if seen:
+            # A usage pass while A is the live login, before the `/login`.
+            s._write_credentials(active_backup)
+            (temp_home / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"emailAddress": "b@example.com",
+                                  "accountUuid": "u-2",
+                                  "organizationUuid": "o-2"},
+            }))
+            s._build_accounts_info()
         # A real `/login` rewrites BOTH the credential store AND
         # `~/.claude.json`'s `oauthAccount` -- not the credential alone.
         login = json.dumps({"claudeAiOauth": {
@@ -34522,6 +34534,52 @@ class TestLoginRestore:
             "1", "c@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live", (
             "N's own backup must still hold its login"
         )
+
+    def test_the_pass_that_saw_it_need_not_be_by_the_same_switcher(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """The memory is the process's: a caller that builds a new switcher
+        per request still restores."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        other = ClaudeAccountSwitcher()
+        other.platform = Platform.LINUX
+        assert other._settle_login_restore() is LoginRestoreOutcome.RESTORED
+
+    def test_a_process_that_never_saw_it_live_restores_nothing(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """A one-shot command, `cswap list` say: its own pass sees the login
+        that was signed in, not the account the list names."""
+        s, login, _active_backup = self._setup(
+            sample_sequence_data, temp_home, seen=False,
+        )
+        self._make_settled_candidate(s, login)
+        s._build_accounts_info()
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+
+        assert s._read_credentials() == login
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert s.current_account_number() == "1"
+
+    def test_an_account_the_list_names_again_is_not_restored(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """This process saw A live, then another account recorded and live.
+        A list that names A again (a synced copy) is older than that."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 1
+        s._write_json(s.sequence_file, data)
+        self._make_settled_candidate(s, login)
+        s._build_accounts_info()
+        data["activeAccountNumber"] = 2
+        s._write_json(s.sequence_file, data)
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+
+        assert s._read_credentials() == login
 
     def test_settle_keeps_the_config_on_the_pin_while_resolving_D_past_it(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,

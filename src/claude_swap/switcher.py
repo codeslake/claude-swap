@@ -211,6 +211,19 @@ LOGIN_RESTORE_TRANSIENT_BOUND_S = 60.0
 LOGIN_RESTORE_CLOCK_SKEW_S = 5.0
 
 
+# Per account store, the recorded active account this process last saw live, as
+# (number, email, organization). The list alone can name an account that was
+# last live long ago, so a login restore puts back only this one.
+_SEEN_LIVE: dict[str, tuple[str, str, str]] = {}
+
+
+def _account_key(data: dict, num: str) -> tuple[str, str, str]:
+    account = (data.get("accounts") or {}).get(num) or {}
+    return (
+        num, account.get("email", ""), account.get("organizationUuid", "") or ""
+    )
+
+
 class LoginRestoreOutcome(enum.Enum):
     """Tri-state result of :meth:`ClaudeAccountSwitcher._settle_login_restore`."""
 
@@ -9387,6 +9400,15 @@ class ClaudeAccountSwitcher:
                     ):
                         active_num, active = str(roster_active), now
 
+        if (
+            active is not None
+            and active_num == str(data.get("activeAccountNumber"))
+            and active.value
+            and not active.degraded
+            and not active.keychain_unavailable
+        ):
+            _SEEN_LIVE[str(self.backup_dir)] = _account_key(data, active_num)
+
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # PER THREAD, not per switcher. The TUI's two refresh lanes and the
         # auto engine's worker share one switcher, so instance attributes let
@@ -11155,9 +11177,9 @@ class ClaudeAccountSwitcher:
         ``/login`` of a different managed slot N landed on it and N's own
         backup already holds that login.
 
-        Disk-derived and stateless: every call re-derives the candidate from
-        the roster and the live store, so nothing here is lost between
-        calls and nothing needs to be dropped when it stops applying.
+        Every call re-derives the candidate from the roster and the live
+        store, so nothing is carried between calls but which account this
+        process has seen live (:data:`_SEEN_LIVE`).
         Called from the collect path (:meth:`_resync_rotated_backup`'s
         no-drift return), the auto engine's tick (before ``current`` is read
         and again, directly after its collect pass, since that pass can
@@ -11165,9 +11187,11 @@ class ClaudeAccountSwitcher:
         at all) and :meth:`switch`. Never raises.
 
         Candidate: the live read is not degraded, the roster names an
-        active account A, the derived active slot D differs from A, and the
-        live fingerprint already matches D's own backup -- the login is
-        already safely stored, so nothing is lost by overwriting live.
+        active account A, the derived active slot D differs from A, this
+        process has seen A live, and the live fingerprint already matches D's
+        own backup -- the login is already safely stored, so nothing is lost
+        by overwriting live. A one-shot command that has not seen A live
+        leaves D's login in place, and the roster keeps naming A.
 
         Settle floor: :data:`LOGIN_RESTORE_SETTLE_FLOOR_S` since the live
         store was last written (:meth:`_live_write_time`) -- Claude Code's
@@ -11221,6 +11245,11 @@ class ClaudeAccountSwitcher:
                 live, slot=d_num, outcome=f"live left on {d_num}: {reason}",
             )
             return LoginRestoreOutcome.NONE
+
+        seen = _SEEN_LIVE.get(str(self.backup_dir))
+        unseen = "this process has not seen the recorded account live"
+        if seen != _account_key(data, a_num):
+            return _left(unseen)
 
         # Computed here, ahead of the candidacy check below, so `_transient`
         # has something to bound a
@@ -11299,6 +11328,8 @@ class ClaudeAccountSwitcher:
                 a_num = str(roster_active)
                 a_account = (data.get("accounts") or {}).get(a_num) or {}
                 a_email = a_account.get("email", "")
+                if seen != _account_key(data, a_num):
+                    return _left(unseen)
                 if not a_email:
                     return _left("no email on record for the active slot")
                 live_now = self._read_credentials()

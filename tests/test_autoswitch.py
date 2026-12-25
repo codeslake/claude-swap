@@ -20261,12 +20261,20 @@ class TestSettleWiring:
     backup already holds it, `tick()` itself is the collect pass that puts
     A back live."""
 
+    @staticmethod
+    def _see_a_live(h: EngineHarness) -> None:
+        """A usage pass while A (slot 1) is the live login, before the
+        `/login`: a restore puts back only an account seen live."""
+        h.make_live("a@example.com", 1)
+        h.switcher._build_accounts_info()
+
     def _seed_settle_candidate(
         self, h: EngineHarness, *, age_s: float = 10.0,
     ) -> str:
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "b@example.com")
         h.set_active(1)
+        self._see_a_live(h)
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
             "expiresAt": 99_999_999_999_999}})
@@ -20385,6 +20393,7 @@ class TestSettleWiring:
         data = h.switcher._get_sequence_data()
         data["accounts"]["2"]["disabled"] = True
         h.switcher._write_json(h.switcher.sequence_file, data)
+        self._see_a_live(h)
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live-2", "refreshToken": "rt-live-2",
             "expiresAt": 99_999_999_999_999}})
@@ -20640,6 +20649,7 @@ class TestSettleWiring:
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "z@example.com")  # N's own backup starts stale ("rt-2")
         h.set_active(1)  # A = 1
+        self._see_a_live(h)
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
             "expiresAt": 99_999_999_999_999}})
