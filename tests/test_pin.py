@@ -7627,6 +7627,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # resolver's answer rests on more than the record. No slot is
             # derived from what the file names.
             "switcher.py:_live_login_is_shown",
+            # A clear asks only whether the file names the pin.
+            "pin.py:_name_behind_the_pin_is_unknown",
+            # Reads the name only while no pin stands, when it is the login's.
+            "pin.py:pin_over_login",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12374,3 +12378,129 @@ class TestTheVerbsWithoutAPackageThatAnswersThem:
         code, out, err = _pin_exit(capsys, ["--get_port"])
         assert (code, err) == (130, "")
         assert "Operation cancelled" in out, out
+
+
+class TestThePinsNameOverALoginNothingIdentifies:
+    """A clear and a first pin, around the name the config carries. Slot 1 is
+    ``a``, slot 2 the account that gets pinned."""
+
+    PIN = ("pin@example.com", "org-pin")
+
+    @staticmethod
+    def _login(token: str) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+        }})
+
+    @staticmethod
+    def _identity(who: str) -> dict:
+        return {
+            "emailAddress": f"{who}@example.com", "accountUuid": f"uuid-{who}",
+            "organizationUuid": f"org-{who}",
+        }
+
+    def _machine(self, monkeypatch, *, recorded: int, named: str):
+        from claude_swap.switcher import ClaudeAccountSwitcher
+        from tests.test_tui_pin import use_package
+
+        use_package(monkeypatch, None)
+        monkeypatch.setattr(
+            "claude_swap.oauth.fetch_oauth_profile", lambda token: None
+        )
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._init_sequence_file()
+        data = s._get_sequence_data()
+        for num, who in ((1, "a"), (2, "pin")):
+            row = self._identity(who)
+            data["accounts"][str(num)] = {
+                "email": row["emailAddress"], "uuid": row["accountUuid"],
+                "organizationUuid": row["organizationUuid"],
+            }
+            data["sequence"].append(num)
+            s._write_account_credentials(
+                str(num), row["emailAddress"], self._login(who))
+            s._write_account_config(
+                str(num), row["emailAddress"], json.dumps({"oauthAccount": row}))
+        data["activeAccountNumber"] = recorded
+        s._write_json(s.sequence_file, data)
+        self._name(s, named)
+        return s
+
+    def _name(self, s, who: str) -> None:
+        s._get_claude_config_path().write_text(
+            json.dumps({"oauthAccount": self._identity(who)}))
+
+    def _named(self, s) -> str:
+        return s._get_current_account()[0]
+
+    def _record_pin(self, s) -> None:
+        (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+            "pinnedEmail": self.PIN[0], "pinnedOrganizationUuid": self.PIN[1],
+        }}))
+
+    def test_a_clear_keeps_the_pin_and_says_how_to_finish(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
+
+        s = self._machine(monkeypatch, recorded=1, named="pin")
+        self._record_pin(s)
+        s._write_credentials(self._login("signed-in-by-hand"))
+
+        ok, msg = pin.clear_pin(s)
+
+        assert not ok
+        assert "cannot tell which account is signed in" in msg
+        assert "cswap switch" in msg and "/login" in msg
+        assert pin._raw_pin_record(s) == self.PIN
+        assert self._named(s) == self.PIN[0]
+        # A purge deletes the record next, so it cannot be kept.
+        assert pin.clear_pin(s, purging=True)[0]
+
+    def test_a_first_pin_records_the_slot_of_the_login(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
+
+        s = self._machine(monkeypatch, recorded=2, named="a")
+        s._write_credentials(self._login("a"))
+
+        def pins() -> str:
+            self._record_pin(s)
+            self._name(s, "pin")
+            return "pinned"
+
+        assert pin.pin_over_login(s, pins) == "pinned"
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert self._named(s) == self.PIN[0]
+
+    def test_a_first_pin_that_fails_puts_the_name_back(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin
+
+        s = self._machine(monkeypatch, recorded=1, named="a")
+        s._write_credentials(self._login("a"))
+
+        def fails() -> None:
+            self._name(s, "pin")
+            raise RuntimeError("no proxy")
+
+        with pytest.raises(RuntimeError):
+            pin.pin_over_login(s, fails)
+
+        assert self._named(s) == "a@example.com"
+
+    def test_the_pin_command_runs_the_packages_pin_over_the_login(
+        self, temp_home, monkeypatch, capsys
+    ):
+        s = self._machine(monkeypatch, recorded=2, named="a")
+        s._write_credentials(self._login("a"))
+        package = _ParsingPin()
+        package.args.account = "2"
+        _give_pin(monkeypatch, package)
+
+        assert _pin_exit(capsys, ["2"])[0] == 7
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 1

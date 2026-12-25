@@ -1163,7 +1163,81 @@ def _is_verdict(answer) -> bool:
             and isinstance(answer[0], bool) and isinstance(answer[1], str))
 
 
-def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
+def _name_behind_the_pin_is_unknown(switcher, pinned) -> bool:
+    """Whether the config names ``pinned`` over a login nothing identifies, so
+    a clear has no true name to put back. A login with no refresh token
+    (signed out, an API key) has no name to lose."""
+    from claude_swap import oauth
+
+    try:
+        if switcher._get_current_account() != pinned:
+            return False
+        live = switcher._read_credentials()
+        if live is not None and not (
+            oauth.extract_oauth_data(live) or {}
+        ).get("refreshToken"):
+            return False
+        identity = switcher._live_login_identity()
+        data = switcher._get_sequence_data() or {}
+        return identity is None or not switcher._live_login_is_shown(
+            data, switcher._find_account_slot(data, *identity), live or "")
+    except Exception:  # noqa: BLE001, a clear must work when this cannot be asked
+        return False
+
+
+def pin_over_login(switcher, pin_account):
+    """Run ``pin_account``, the package's pin of an account, and return what it
+    does. With no pin standing the config names the live login, so its slot is
+    recorded as active first: the record stands in for that name once the
+    pin's is there. If no pin stands afterwards and the login did not move,
+    the name is put back."""
+    from claude_swap.claude_locks import claude_config_lock
+    from claude_swap.locking import FileLock
+    from claude_swap.models import get_timestamp
+    from claude_swap.paths import get_default_global_config_path
+
+    named = login = None
+    try:
+        path = switcher._get_claude_config_path()
+        # Another profile's config and login say nothing about the record.
+        if (
+            pinned_identity(switcher) is None
+            and path == get_default_global_config_path()
+        ):
+            named = (switcher._read_json(path) or {}).get("oauthAccount")
+            login = switcher._read_credentials()
+            identity = switcher._get_current_account()
+            if identity is not None:
+                with FileLock(switcher.lock_file):
+                    data = switcher._get_sequence_data()
+                    slot = switcher._active_slot(data, identity, cached=False)[0]
+                    if slot and data.get("activeAccountNumber") != int(slot):
+                        data["activeAccountNumber"] = int(slot)
+                        data["lastUpdated"] = get_timestamp()
+                        switcher._write_json(switcher.sequence_file, data)
+    except Exception as e:  # noqa: BLE001, the pin goes on without this
+        _logger.warning("The login was not recorded ahead of the pin: %s", e)
+    try:
+        return pin_account()
+    finally:
+        try:
+            if (
+                named
+                and pinned_identity(switcher) is None
+                and switcher._read_credentials() == login
+            ):
+                with claude_config_lock():
+                    config = switcher._read_json(path)
+                    if config and config.get("oauthAccount") != named:
+                        config["oauthAccount"] = named
+                        switcher._write_json(path, config)
+        except Exception as e:  # noqa: BLE001, the pin's own error stands
+            _logger.warning("The config's account name was not put back: %s", e)
+
+
+def clear_pin(
+    switcher, everywhere: bool = False, *, purging: bool = False,
+) -> tuple[bool, str]:
     """Remove the pin AND its wiring. ``(ok, message)``.
 
     Clearing and wording it are the package's ``clear_pin``. Its answer is
@@ -1174,6 +1248,10 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
+
+    A clear that could not name the signed-in account in the config changes
+    nothing, so the pin's name stays where the record accounts for it. Not
+    ``purging``: the record is deleted next, so there is nothing to keep.
     """
     record = _raw_pin_record if everywhere else _pinned_email_now
     # All three are read before anything unwires: afterwards no receipt says
@@ -1184,6 +1262,14 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         back_to = _live_login_for_config(switcher)
     except Exception:  # noqa: BLE001 — nothing optional may block a clear
         back_to = None
+    if not purging and pinned and _name_behind_the_pin_is_unknown(switcher, pinned):
+        return False, (
+            "Kept the cloud pin: cswap cannot tell which account is signed in, "
+            "so it cannot put that account's name back in the config. Sign in "
+            "again (`/login`) or run `cswap switch <num> --force`, which "
+            "replaces the login with that account's stored one, then "
+            "`cswap pin --clear` again"
+        )
     # Not `_ask`: an exit raised while the package imports must pass too, with
     # nothing removed.
     try:
