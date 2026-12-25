@@ -7968,7 +7968,9 @@ class AutoSwitchEngine:
                 if self._stop.is_set():
                     raise _EngineStopped()
 
-                result = self.switcher.switch_to(number, json_output=True)
+                result = self.switcher.switch_to(
+                    number, json_output=True, land_on_empty=False
+                )
             finally:
                 self._switch_in_flight = False
                 if self._release_pending:

@@ -564,7 +564,8 @@ class CredentialStore:
         # Whether the current pin came from the OAuth write fallback, i.e. it
         # points at ``.credentials.json``. The managed-key fallback pins too,
         # but onto ``primaryApiKey`` — a different file, and no reason to
-        # expect the OAuth one. See _lift_pin_if_oauth_file_gone.
+        # expect the OAuth one. A landing's clear sets it too: the next login
+        # is Claude Code's to save. See _lift_pin_if_oauth_file_gone.
         self._pinned_to_oauth_file: bool = False
         # The menu bar's display worker and its engine thread share one store;
         # the lift's check-then-reset must not interleave with a fresh pin.
@@ -698,10 +699,11 @@ class CredentialStore:
         self._keychain_disabled_until = 0.0
         self._file_mode_is_ours = True
         self._residual_verdict = residual_cleared
-        # Only the OAuth write fallback may mark a pin as liftable, and it does
-        # so right after this call. Every other pin (the managed-key fallback,
-        # whose residual is the "Claude Code" item) resets it here, so a stale
-        # True can never lift a pin it does not describe.
+        # Only the OAuth write fallback may mark a new pin as liftable, right
+        # after this call (a landing's clear sets it later). Every other pin
+        # (the managed-key fallback, whose residual is the "Claude Code" item)
+        # resets it here, so a stale True can never lift a pin it does not
+        # describe.
         self._pinned_to_oauth_file = False
         if residual_cleared:
             # Settle what happened before; later failures are the flags'
@@ -893,7 +895,10 @@ class CredentialStore:
         timeout); a genuinely absent item (rc-44, returned as ``None`` without
         raising) reports ``failed=False`` and is not retried. The retry rides out
         a transient lock/contention — it does not paper over an internal race.
+        Off macOS there is no Keychain.
         """
+        if self._host.platform != Platform.MACOS:
+            return None, False
         last_error: Exception | None = None
         for attempt in range(_ACTIVE_READ_ATTEMPTS):
             try:
@@ -1465,7 +1470,7 @@ class CredentialStore:
                 cleared = False
         return cleared
 
-    def _clear_oauth_credential(self) -> bool:
+    def _clear_oauth_credential(self, *, lift_pin: bool = False) -> bool:
         """Clear the active OAuth credential — Keychain item and plaintext file.
 
         Best-effort: a down Keychain or missing file is fine. Removing
@@ -1477,10 +1482,14 @@ class CredentialStore:
 
         WE remove the file here, so its absence says nothing about Claude Code
         having moved the credential to the Keychain — the premise
-        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first.
+        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first,
+        unless ``lift_pin``: the next login is then Claude Code's to save,
+        and a pinned file mode has to ask the Keychain for it.
         """
         with self._pin_lock:
-            self._pinned_to_oauth_file = False
+            self._pinned_to_oauth_file = (
+                lift_pin and self._host.platform == Platform.MACOS
+            )
         cleared = self._delete_active_keychain_entry()
         cred_file = get_credentials_path()
         try:

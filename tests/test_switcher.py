@@ -15017,6 +15017,243 @@ class TestSwitchSkipsBrokenSlots:
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
 
+class TestALandingGuardsTheLiveLogin:
+    """What a landing on a slot with no stored login keeps, refuses and marks:
+    slot 1 is active and live, slot 2 holds no login."""
+
+    LIVE = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-live", "refreshToken": "rt-live",
+    }})
+    OTHER = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-other", "refreshToken": "rt-other",
+    }})
+
+    def _world(self, temp_home: Path, *, pinned: bool = False):
+        s = TestSwitchSkipsBrokenSlots._setup(None, temp_home)
+        TestSwitchSkipsBrokenSlots._seed(None, s, 1, "a@example.com")
+        TestSwitchSkipsBrokenSlots._seed(
+            None, s, 2, "b@example.com", creds=False
+        )
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 1
+        s._write_json(s.sequence_file, data)
+        get_credentials_path().write_text(self.LIVE)
+        get_global_config_path().write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+            },
+        }))
+        if pinned:
+            s.platform = Platform.MACOS
+            s._store._pin_file_mode(residual_cleared=True)
+        return s
+
+    @staticmethod
+    def _item(service: str = CLAUDE_CODE_KEYCHAIN_SERVICE) -> tuple[str, str]:
+        return (service, macos_keychain.keychain_account_name())
+
+    @staticmethod
+    def _state(s) -> tuple:
+        cred = get_credentials_path()
+        return (
+            cred.read_text() if cred.exists() else None,
+            json.loads(get_global_config_path().read_text()),
+            s._get_sequence_data()["activeAccountNumber"],
+        )
+
+    @staticmethod
+    def _stashed(s) -> list:
+        return sorted(
+            s._store._read_unclaimed_credential(entry)[0]
+            for entry in s._store._list_unclaimed_credentials()
+        )
+
+    @staticmethod
+    def _active_rows(s) -> list:
+        return [row[0] for row in s._build_accounts_info() if row[4]]
+
+    @staticmethod
+    def _lock_the_live_item(monkeypatch) -> None:
+        """This environment's live item alone stops answering."""
+        real = macos_keychain.get_password
+
+        def locked(service, account):
+            if service == CLAUDE_CODE_KEYCHAIN_SERVICE:
+                raise KeychainError("locked")
+            return real(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+        monkeypatch.setattr(
+            "claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0
+        )
+
+    @pytest.mark.parametrize("call", [
+        lambda s: s.switch(json_output=True),
+        lambda s: s.switch_to("2", json_output=True, land_on_empty=False),
+    ], ids=["rotation", "switch_to-refusing"])
+    def test_a_login_that_vanished_after_the_choice_is_refused(
+        self, temp_home: Path, call,
+    ):
+        s = self._world(temp_home)
+        TestSwitchSkipsBrokenSlots._seed(None, s, 2, "b@example.com")
+        perform = s._perform_switch
+
+        def vanished(*args, **kwargs):
+            s._delete_account_credentials("2", "b@example.com")
+            return perform(*args, **kwargs)
+
+        before = self._state(s)
+        with patch.object(s, "_perform_switch", vanished), pytest.raises(
+            SwitchError, match="has no stored credentials"
+        ):
+            call(s)
+
+        assert self._state(s) == before
+
+    @pytest.mark.parametrize("force", [False, True], ids=["switch", "direct"])
+    def test_an_empty_api_key_slot_is_refused(
+        self, temp_home: Path, force: bool
+    ):
+        """``/login`` cannot fill it."""
+        s = self._world(temp_home)
+        data = s._get_sequence_data()
+        data["accounts"]["2"]["kind"] = "api_key"
+        s._write_json(s.sequence_file, data)
+        before = self._state(s)
+
+        with pytest.raises(SwitchError, match="has no stored credentials"):
+            s.switch_to("2", json_output=True, force=force)
+
+        assert self._state(s) == before
+
+    def test_another_login_in_the_keychain_item_is_kept_too(
+        self, temp_home: Path, block_real_keychain
+    ):
+        """The pinned read is the file alone, and the clear deletes both."""
+        s = self._world(temp_home, pinned=True)
+        block_real_keychain.data[self._item()] = self.OTHER
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+        assert set(self._stashed(s)) == {self.LIVE, self.OTHER}
+        assert self._item() not in block_real_keychain.data
+
+    def test_an_item_that_cannot_be_read_refuses(
+        self, temp_home: Path, block_real_keychain, monkeypatch
+    ):
+        s = self._world(temp_home, pinned=True)
+        block_real_keychain.data[self._item()] = self.OTHER
+        self._lock_the_live_item(monkeypatch)
+        before = self._state(s)
+
+        with pytest.raises(CredentialReadError, match="Nothing was changed"):
+            s.switch_to("2", json_output=True, force=True)
+
+        assert self._state(s) == before
+        assert block_real_keychain.data[self._item()] == self.OTHER
+        assert self._stashed(s) == []
+
+    @pytest.mark.parametrize("meanwhile, message", [
+        ("another-login", "changed during the switch"),
+        ("key-in-keychain", "changed during the switch"),
+        ("unreadable", "could not be read again"),
+    ])
+    def test_the_item_and_the_keys_are_read_again_before_the_clear(
+        self, temp_home: Path, block_real_keychain, monkeypatch,
+        meanwhile: str, message: str,
+    ):
+        s = self._world(temp_home, pinned=True)
+        before = self._state(s)
+        write = s._write_json
+        item = self._item()
+        managed = self._item(CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE)
+
+        def writing(path, data):
+            write(path, data)
+            if path != s.sequence_file:
+                return
+            if meanwhile == "another-login":
+                block_real_keychain.data[item] = self.OTHER
+            elif meanwhile == "key-in-keychain":
+                block_real_keychain.data[managed] = "a-managed-key"
+            else:
+                self._lock_the_live_item(monkeypatch)
+
+        with patch.object(s, "_write_json", writing), pytest.raises(
+            SwitchError, match=message
+        ):
+            s.switch_to("2", json_output=True)
+
+        assert self._state(s) == before
+        if meanwhile == "another-login":
+            assert block_real_keychain.data[item] == self.OTHER
+        if meanwhile == "key-in-keychain":
+            assert block_real_keychain.data[managed] == "a-managed-key"
+
+    def test_the_next_login_is_seen_in_the_keychain(
+        self, temp_home: Path, block_real_keychain
+    ):
+        """The clear removes the file the pin points at, and Claude Code then
+        saves the next login in the Keychain."""
+        s = self._world(temp_home, pinned=True)
+        s.switch_to("2", json_output=True)
+
+        block_real_keychain.data[self._item()] = self.OTHER
+
+        assert s._store._read_active_credentials().value == self.OTHER
+
+    def test_off_macos_the_landing_never_asks_the_keychain(
+        self, temp_home: Path, monkeypatch
+    ):
+        """With no ``security`` binary an ask reads as unreadable."""
+        s = self._world(temp_home)
+
+        def no_security(service, account):
+            raise FileNotFoundError("security")
+
+        monkeypatch.setattr(macos_keychain, "get_password", no_security)
+        monkeypatch.setattr(
+            "claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0
+        )
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+    def test_a_safety_copy_that_cannot_be_read_back_refuses(
+        self, temp_home: Path
+    ):
+        s = self._world(temp_home)
+        before = self._state(s)
+
+        with patch.object(
+            s._store, "_read_unclaimed_credential", return_value=("", True)
+        ), pytest.raises(SwitchError, match="Nothing was changed"):
+            s.switch_to("2", json_output=True, force=True)
+
+        assert self._state(s) == before
+
+    def test_a_live_login_nobody_names_marks_no_row(self, temp_home: Path):
+        """A partly done clear can leave this: the config names nobody, the
+        roster is on the empty slot, and a login is still live."""
+        s = self._world(temp_home)
+        s.switch_to("2", json_output=True)
+        assert self._active_rows(s) == [2]
+
+        get_credentials_path().write_text(self.OTHER)
+
+        assert self._active_rows(s) == []
+
+    def test_a_stored_login_that_cannot_be_read_is_not_an_absent_one(
+        self, temp_home: Path
+    ):
+        s = self._world(temp_home)
+        s.switch_to("2", json_output=True)
+
+        with patch.object(
+            s, "_read_account_credentials_ex", return_value=("", True)
+        ), patch.object(s, "_read_account_credentials", return_value=""):
+            assert self._active_rows(s) == []
+
+
 class TestUsageAwareSwitch:
     """--switch --strategy best / next-available pick targets by remaining 5h/7d
     quota. `best` only switches when another account is provably better and
@@ -24334,6 +24571,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            land_on_empty=True,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -36181,6 +36419,7 @@ class TestALandingThatFailsLeavesWhatWasThere:
         """The two callers: after the outgoing backup, and direct activation."""
         return s._perform_switch(
             "2", emit_output=False, force_activate=caller == "force",
+            land_on_empty=True,
         )
 
     @staticmethod
@@ -36314,7 +36553,7 @@ class TestALandingThatFailsLeavesWhatWasThere:
 
         with patch.object(
             s._store, "_write_unclaimed_credential", full_disk
-        ), pytest.raises(OSError):
+        ), pytest.raises(SwitchError, match="No space.*Nothing was changed"):
             self._land(s, "force")
 
         assert self._state(s) == before

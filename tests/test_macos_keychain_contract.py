@@ -1442,7 +1442,9 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         )
         s._store._pin_file_mode(residual_cleared=True)  # OUR write; nothing failed
 
-        out = s._perform_switch("2", emit_output=False, force_activate=True)
+        out = s._perform_switch(
+            "2", emit_output=False, force_activate=True, land_on_empty=True
+        )
 
         # `needsLogin`, not `switched`: the other two `_perform_switch`
         # returns carry only from/to/warnings, and `_switch_result_from_op`

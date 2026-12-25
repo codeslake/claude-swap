@@ -9355,8 +9355,8 @@ class ClaudeAccountSwitcher:
                 if label_slot is not None:
                     self._active_verdict_tls.unowned = (label_slot, active.value)
         if current_identity is None:
-            # NO LIVE IDENTITY, and the slot itself is empty: only a
-            # logged-out landing produces that pair, and it is the one case
+            # NO LIVE IDENTITY, the slot is empty and so is the live store:
+            # only a logged-out landing produces that, and it is the one case
             # with no active mark anywhere else to find.
             #
             # Keyed on the CAUSE, not on `active_num is None` — a live
@@ -9364,20 +9364,28 @@ class ClaudeAccountSwitcher:
             # account never `cswap add`ed, and marking the roster's slot
             # active there records a stranger's usage under its name.
             #
-            # The emptiness test is what keeps an ordinary logged-out state
+            # The slot's emptiness is what keeps an ordinary logged-out state
             # (`/logout`, a deleted credentials file, an imported roster) out:
             # there the slot has an intact backup, and marking it active
-            # routes its read at the empty live store instead.
+            # routes its read at the empty live store instead. A live login
+            # nobody names is not this slot's, and a read that failed, on
+            # either side, shows nothing empty.
             roster_active = data.get("activeAccountNumber")
             if roster_active is not None:
                 roster_email = (
                     (data.get("accounts", {}).get(str(roster_active)) or {})
                     .get("email", "")
                 )
-                if not self._read_account_credentials(
+                if self._read_account_credentials_ex(
                     str(roster_active), roster_email
-                ):
-                    active_num = str(roster_active)
+                ) == ("", False):
+                    now = self._read_active_credentials()
+                    if (
+                        now.value == ""
+                        and not now.degraded
+                        and not now.keychain_unavailable
+                    ):
+                        active_num, active = str(roster_active), now
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # PER THREAD, not per switcher. The TUI's two refresh lanes and the
@@ -14748,6 +14756,7 @@ class ClaudeAccountSwitcher:
         json_output: bool = False,
         force: bool = False,
         manual_source: str | None = None,
+        land_on_empty: bool = True,
     ) -> dict | None:
         """Switch to specific account.
 
@@ -14758,6 +14767,9 @@ class ClaudeAccountSwitcher:
         ``"menubar"``) so the switch, or the already-active no-op, is
         recorded for the engine (:meth:`_record_manual_switch`); the engine's
         own call passes none.
+
+        A target with no stored login is switched to logged out, awaiting
+        `/login`; a caller nobody asked passes ``land_on_empty=False``.
 
         A target whose login is refused (``_perform_switch``) comes back as a
         no-op payload with ``json_output``, and otherwise raises
@@ -14881,6 +14893,7 @@ class ClaudeAccountSwitcher:
                 emit_output=not json_output,
                 force_activate=force,
                 provenance=provenance,
+                land_on_empty=land_on_empty,
             )
         except TargetCredentialDead as exc:
             if not json_output:
@@ -15460,10 +15473,11 @@ class ClaudeAccountSwitcher:
     ) -> str:
         """Preserve an unowned live credential before it is overwritten.
 
-        Raises on failure — a successful stash is the license to overwrite the
-        live store (the bytes may be the only live copy of some account's
-        refresh token). The logged evidence doubles as the instrumentation for
-        identifying what wrote the credential (#117's writer is unidentified).
+        The copy is read back. Raises on failure: a successful stash is the
+        license to overwrite the live store (the bytes may be the only live
+        copy of some account's refresh token). The logged evidence doubles as
+        the instrumentation for identifying what wrote the credential (#117's
+        writer is unidentified).
         """
         creds_mtime: str | None = None
         try:
@@ -15493,6 +15507,10 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
+        if self._store._read_unclaimed_credential(entry_id)[0] != original_creds:
+            raise CredentialWriteError(
+                f"The safety copy {entry_id} could not be read back."
+            )
         if reason in ("foreign", "alien", "known-foreign"):
             # Issue #117's corruption signature, and only these three earn it:
             # they are ownership VERDICTS — the live bytes provably are not
@@ -15745,10 +15763,12 @@ class ClaudeAccountSwitcher:
         cleared, or the slot would serve the previous account's token.
 
         In this order: everything that can refuse, the stash of every login the
-        clear removes (the caller may have no rollback), the config and roster
-        writes, and the clear last. So a failure leaves the login, the config
-        and the roster as they were, except a clear that is only partly done:
-        nothing writes a login back, and the error says where it is kept.
+        clear removes (the live login, this environment's Keychain item and
+        every managed key; the caller may have no rollback), the config and
+        roster writes, one more read of all three, and the clear last. So a
+        failure leaves the login, the config and the roster as they were,
+        except a clear that is only partly done: nothing writes a login back,
+        and the error says where it is kept.
         """
         if from_ref == to_ref:
             # `--force` on a slot with no stored login. Clearing the live one
@@ -15760,10 +15780,13 @@ class ClaudeAccountSwitcher:
             )
         active = self._store._read_active_credentials()
         live = active.value
+        # Asked directly: a pinned file mode reads the file alone, and the
+        # clear deletes this item too.
+        item, item_unreadable, _ = self._store._read_active_oauth_keychain()
         # `""` is nothing there; `None` is a login that cannot be read; a
         # degraded read may be an older generation than the one the clear
         # deletes. Neither of the last two can be stashed.
-        if live is None or active.degraded:
+        if live is None or active.degraded or item_unreadable:
             raise CredentialReadError(
                 "The live credential may exist but cannot be read, so it "
                 "cannot be preserved before this slot's logged-out landing "
@@ -15802,15 +15825,22 @@ class ClaudeAccountSwitcher:
                 "it to file mode. Then retry."
             )
         previous = str((from_ref or {}).get("number") or "unmanaged")
-        if live:
-            self._stash_live_credential(
-                live, "displaced-by-empty-slot", previous, None
-            )
-        for key in keys:
-            if key != live:  # a managed key beside the login
-                self._stash_live_credential(
-                    key, "displaced-managed-key", previous, None
-                )
+        try:
+            for login in dict.fromkeys((live, item)):
+                if login:
+                    self._stash_live_credential(
+                        login, "displaced-by-empty-slot", previous, None
+                    )
+            for key in keys:
+                if key != live:  # a managed key beside the login
+                    self._stash_live_credential(
+                        key, "displaced-managed-key", previous, None
+                    )
+        except Exception as e:
+            raise SwitchError(
+                "Could not keep the live login (safety-copy write failed: "
+                f"{e}). Nothing was changed."
+            ) from e
 
         old_config = (
             cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
@@ -15875,13 +15905,16 @@ class ClaudeAccountSwitcher:
                 ) from e
 
             before = self._store._read_active_credentials()
-            if before.value is None or before.degraded:
+            # The item too: under a pinned file mode `before` is the file alone.
+            again, unread, _ = self._store._read_active_oauth_keychain()
+            keys_now, keys_unread = self._store._read_managed_keys()
+            if before.value is None or before.degraded or unread or keys_unread:
                 raise SwitchError(
                     "The live login could not be read again before clearing "
                     "it, so it was left in place and nothing was switched. "
                     "Unlock the Keychain or fix the credentials file and retry."
                 )
-            if before.value != live:
+            if (before.value, again, keys_now) != (live, item, keys):
                 # A `/login` landed meanwhile. Clearing would delete it.
                 raise SwitchError(
                     "The live login changed during the switch and was left in "
@@ -15894,11 +15927,11 @@ class ClaudeAccountSwitcher:
             if failed:
                 self._logger.error("Could not restore %s", failed)
             raise
-        gone = self._store._clear_oauth_credential()
+        gone = self._store._clear_oauth_credential(lift_pin=True)
         # Both, and both verdicts: a managed key left live keeps billing.
         gone = self._store._clear_managed_key() and gone
-        # A read alone misses a survivor under a pinned file mode, where the
-        # Keychain is not asked; the deletes' verdicts cover that.
+        # A read alone misses a survivor in a Keychain cooldown, which reads
+        # the file and can report nothing wrong; the deletes' verdicts cover it.
         post = self._store._read_active_credentials()
         if post.value != "" or post.keychain_unavailable or not gone:
             keys_left, unread = self._store._read_managed_keys()
@@ -16125,8 +16158,12 @@ class ClaudeAccountSwitcher:
             _refresh_expiry(stored), _refresh_expiry(original_creds)
         )
 
-    def _read_target_credentials(self, account_num: str, email: str) -> str:
+    def _read_target_credentials(
+        self, account_num: str, email: str, *, allow_empty: bool = False
+    ) -> str:
         """The switch target's stored credential, or a SwitchError naming why.
+        ``allow_empty`` returns "" for an absent one, never an unreadable one,
+        and not for an API-key slot, which `/login` cannot fill.
 
         One helper because `_perform_switch` reads the target twice — the
         direct-activation branch (fresh machine, post-import, --force) and
@@ -16150,14 +16187,17 @@ class ClaudeAccountSwitcher:
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
             )
-        # GENUINELY ABSENT is not an error here: an empty slot is a
-        # destination, not a failure — it is what a roster import leaves
-        # behind, and the only way to fill one is to BE on it and log in.
-        # Returning "" lets `_perform_switch` route to
-        # `_switch_to_empty_slot`; raising would send the one slot you need to
-        # reach to "re-add the account", which fills nothing.
-        # The UNREADABLE raise above stays: that one must not become a re-add.
-        return ""
+        # GENUINELY ABSENT: for a person, an empty slot is a destination (a
+        # roster import leaves such slots, and the way to fill one from Claude
+        # Code is to be on it and `/login`), so "" routes `_perform_switch` to
+        # `_switch_to_empty_slot`. The engine and a rotation chose a slot with a
+        # login, and logging Claude Code out unasked is not theirs to do.
+        if allow_empty and self._account_kind(account_num) != "api_key":
+            return ""
+        raise SwitchError(
+            f"Account-{account_num} has no stored credentials. "
+            f"Re-add with: cswap --add-account --slot {account_num}"
+        )
 
     def _strike_dead_target(
         self, num: str, email: str, struck_fp: str | None
@@ -16385,6 +16425,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        land_on_empty: bool = False,
     ) -> dict:
         """Switch, then re-ask the org-policy question. See the body below.
 
@@ -16406,6 +16447,7 @@ class ClaudeAccountSwitcher:
             emit_output=emit_output,
             force_activate=force_activate,
             provenance=provenance,
+            land_on_empty=land_on_empty,
         )
         self._refresh_policy_cache()
         return result
@@ -16416,6 +16458,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        land_on_empty: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -16430,6 +16473,10 @@ class ClaudeAccountSwitcher:
         managed live login exists: the stored backup is written over the live
         credentials without backing the live ones up first (post-import recovery
         when the live login is stale).
+
+        ``land_on_empty``: a target with no stored login is switched to logged
+        out (:meth:`_switch_to_empty_slot`), else refused. Only a switch a
+        person names passes it.
 
         The one choke point for the switch-time liveness guard:
         every caller with more than one candidate (`switch`'s "best" ranking,
@@ -16561,7 +16608,7 @@ class ClaudeAccountSwitcher:
         probed_fp: str | None = None
         if provenance is None:
             target_creds_probe = self._read_target_credentials(
-                target_account, pre_email
+                target_account, pre_email, allow_empty=land_on_empty
             )
             if target_creds_probe:
                 live, probed_creds, proven_401, stash_state = (
@@ -16685,6 +16732,7 @@ class ClaudeAccountSwitcher:
                     data, target_account, current_identity, current_account,
                     force_activate=force_activate, emit_output=emit_output,
                     warnings_out=warnings_out, probed_fp=probed_fp,
+                    land_on_empty=land_on_empty,
                 )
 
             # The slot's stored email, not the config's: the override above
@@ -16706,7 +16754,7 @@ class ClaudeAccountSwitcher:
                 self._parsed_target_config(data, target_account, target_email)
             except SwitchError:
                 if target_account != current_account and self._read_target_credentials(
-                    target_account, target_email
+                    target_account, target_email, allow_empty=land_on_empty
                 ):
                     raise
 
@@ -16802,7 +16850,8 @@ class ClaudeAccountSwitcher:
                     except SwitchError:
                         # An empty slot stays reachable.
                         if self._read_target_credentials(
-                            target_account, target_email
+                            target_account, target_email,
+                            allow_empty=land_on_empty,
                         ):
                             raise
                 if foreign_slot is not None:
@@ -17070,7 +17119,7 @@ class ClaudeAccountSwitcher:
 
                 # Step 2: Retrieve target account
                 target_creds = self._read_target_credentials(
-                    target_account, target_email
+                    target_account, target_email, allow_empty=land_on_empty
                 )
                 validated = (
                     probed_fp is not None
@@ -17240,6 +17289,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool,
         warnings_out: list[str],
         probed_fp: str | None = None,
+        land_on_empty: bool = False,
     ) -> dict:
         """Write a slot's stored login over the live one, without first
         backing the live one up into a slot.
@@ -17273,7 +17323,7 @@ class ClaudeAccountSwitcher:
         else:
             from_ref = account_ref(int(current_account), current_identity[0])
         target_creds = self._read_target_credentials(
-            target_account, target_email
+            target_account, target_email, allow_empty=land_on_empty
         )
         validated = (
             probed_fp is not None
