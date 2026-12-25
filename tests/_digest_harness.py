@@ -200,11 +200,17 @@ def fleet(rng: random.Random, now: float):
             )
         elif roll < 0.45:
             # Collector-struck while still FRESH: the `token_dead()` half
-            # of the exclusion, which the freshness half alone admits.
+            # of the exclusion, which the freshness half alone admits. Held,
+            # so the row still has a reading to rank; a base without holds
+            # reads it anyway.
             stale_nums.add(num)
+            hold = (
+                {"held_until": now + 600.0}
+                if hasattr(UsageEntry, "held_until") else {}
+            )
             entries[num] = UsageEntry(
                 last_good=last_good, fetched_at=now, age_s=0.0,
-                auth_dead_strikes=2,
+                auth_dead_strikes=2, **hold,
             )
         elif roll < 0.55:
             # FRESH but just failed once -- `fetched_at` moves only

@@ -2698,6 +2698,8 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
     return (
         entry is not None
         and entry.sentinel is None
+        # A refused refresh counts toward failover, whatever failed after it.
+        and not entry.auth_dead_strikes
         and entry.last_error == "http-429"
         and not entry.walled
         and (entry.age_s is None or entry.age_s > STALE_OK_S)

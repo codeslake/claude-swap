@@ -4135,6 +4135,7 @@ class TestProactiveExcludesStaleUsage:
             fetched_at=h.clock.now,
             age_s=0.0,
             auth_dead_strikes=2,
+            held_until=h.clock.now + 600,  # a struck row keeps a reading only so
         )
         assert struck_entry.token_dead()
         outcome = h.tick_with_entries({"1": active_entry, "2": struck_entry})
@@ -4317,6 +4318,7 @@ class TestFailoverSkipsAStaleTopCandidate:
         struck_top = UsageEntry(
             last_good=_usage(0), fetched_at=h.clock.now, age_s=0.0,
             auth_dead_strikes=2,
+            held_until=h.clock.now + 600,  # a struck row keeps a reading only so
         )
         assert struck_top.token_dead()
         healthy_next = _entry_for(_usage(10), h.clock.now)
@@ -4383,6 +4385,7 @@ class TestFailoverSkipsAStaleTopCandidate:
         struck_top = UsageEntry(
             last_good=_usage(0), fetched_at=h.clock.now, age_s=0.0,
             auth_dead_strikes=2,
+            held_until=h.clock.now + 600,  # a struck row keeps a reading only so
         )
         assert struck_top.token_dead()
         outcome = self._drive_to_failover(

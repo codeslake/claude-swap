@@ -12117,6 +12117,28 @@ class TestAddAfterTheListIsWritten:
         assert "Added" in out
         assert out.count("re-login needed") == (failing == "clear_dead_token")
 
+    def test_a_mark_still_doubted_is_not_reported_as_re_login_needed(
+        self, temp_home, capsys
+    ):
+        switcher = _move_onto(temp_home, "another-email")
+        for record in (
+            FetchRecord(usage={"five_hour": {"pct": 1.0}}),
+            FetchRecord(error="invalid_grant"),
+        ):
+            switcher._usage_store.record({"1": record}, {"1": ("a@x.com", "")})
+
+        with patch.object(
+            switcher._usage_store, "clear_dead_token",
+            side_effect=LockError("busy"),
+        ):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        entry = switcher._usage_store.entries({"2": ("a@x.com", "")})["2"]
+        assert entry.auth_dead_strikes == 1 and not entry.token_dead()  # premise
+        out = capsys.readouterr().out
+        assert "Added" in out
+        assert "re-login needed" not in out
+
     @pytest.mark.parametrize(
         "slot, occupant, advised",
         [(5, "another-email", False), (2, "another-email", False),
@@ -12351,7 +12373,7 @@ class TestASlotChangingHands:
         _sign_in(temp_home, "a", "a@x.com")
         seen = []
 
-        def dead(num, _email, *, is_active=None):
+        def dead(num, _email, *, is_active=None, doubt=False):
             seen.append((num, is_active))
             return False
 
@@ -33533,7 +33555,7 @@ class TestALoginLandsInItsOwnSlot:
         s._usage_store.record({"1": FetchRecord(usage={"five_hour": {}})}, ids)
         clock[0] += 310
         s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, ids)
-        assert not s._slot_token_dead("1", "c@example.com"), (
+        assert not s._slot_token_dead("1", "c@example.com", doubt=True), (
             "PREMISE: a first strike 310s after a success must be doubted"
         )
 
@@ -33545,7 +33567,9 @@ class TestALoginLandsInItsOwnSlot:
         # The retry confirms it. The adopt must still be reachable.
         clock[0] += 310
         s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, ids)
-        assert s._slot_token_dead("1", "c@example.com"), "PREMISE: now dead"
+        assert s._slot_token_dead("1", "c@example.com", doubt=True), (
+            "PREMISE: now dead"
+        )
         self._resync_as_slot_2(s, self._blob("rt-live"))
         assert json.loads(s._read_account_credentials(
             "1", "c@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live", (

@@ -5586,6 +5586,7 @@ class ClaudeAccountSwitcher:
     def _session_profile_ahead(
         self, account_num: str, email: str, org_uuid: str,
         profile: str | None = None, strict: bool = False,
+        backup: str | None = None,
     ) -> str | None:
         """The session profile's credential when it is a newer generation of
         this slot's family than the stored backup, else None.
@@ -5610,9 +5611,10 @@ class ClaudeAccountSwitcher:
         the switch guard stays on its safe side; the adopting write, which
         needs positive evidence, checks the identity itself.
 
-        ``profile`` is the profile's credential when the caller has read it.
-        ``strict`` reads it with :meth:`_read_slot_profile` instead, which
-        raises ``CredentialReadError`` rather than answer from an older copy.
+        ``profile`` and ``backup`` are those credentials when the caller has
+        read them. ``strict`` reads the profile with
+        :meth:`_read_slot_profile`, which raises ``CredentialReadError`` rather
+        than answer from an older copy.
         """
         from claude_swap.session import (
             is_session_stale,
@@ -5632,9 +5634,12 @@ class ClaudeAccountSwitcher:
             return None
         if session_identity_drifted(session_dir, email, org_uuid):
             return None
-        backup, unreadable = self._read_account_credentials_ex(account_num, email)
-        if unreadable:
-            return None
+        if backup is None:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email
+            )
+            if unreadable:
+                return None
         if oauth.credential_fingerprint(profile) == oauth.credential_fingerprint(
             backup
         ):
@@ -6884,7 +6889,7 @@ class ClaudeAccountSwitcher:
             # `stored` is the owner's backup and `creds` the incoming live
             # login, so judge the backup whatever slot the live ids name.
             if stored and not self._slot_token_dead(
-                owner, owner_email, is_active=False
+                owner, owner_email, is_active=False, doubt=True
             ):
                 if not newer_login(live_at, stored_at):
                     self._store._log_detected_login(
@@ -8578,7 +8583,7 @@ class ClaudeAccountSwitcher:
                 # ``is_active`` given: working it out can ask the server, and
                 # the lock is held.
                 marked = self._slot_token_dead(
-                    num, email, is_active=adopted_live)
+                    num, email, is_active=adopted_live, doubt=True)
             except Exception:
                 marked = False
             if marked:
@@ -11805,9 +11810,13 @@ class ClaudeAccountSwitcher:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
-            dead = self._entry_token_dead(
-                entry, num, _i[1], _i[5], _i[4], self._active_read_degraded
+            # Asked without the reading, as a replaced generation heals a
+            # strike doubted or not. Asked once: it can cost a backup read.
+            held = self._entry_token_dead(
+                dataclasses.replace(entry, fetched_at=None),
+                num, _i[1], _i[5], _i[4], self._active_read_degraded,
             )
+            dead = held if entry.token_dead() else False
             if dead is False:
                 live_slots.add(num)
             if dead and may_write and self._adopt_stashed_login_for_slot(num, _i[1]):
@@ -11837,9 +11846,8 @@ class ClaudeAccountSwitcher:
                 # CANNOT DETERMINE — no stored source could be examined. Do
                 # not confirm the strike (it condemns an already-healed slot)
                 # and do not heal it below (it erases one that may still
-                # hold). No sentinel either: any sentinel here overrides
-                # decision_value()'s last_good serving, so a readable
-                # measurement stops being served over an unreadable verdict.
+                # hold). No sentinel either: it would show a verdict nobody
+                # reached in place of the reading.
                 # A struck row can still reach a fetch meanwhile: both
                 # _row_eligible and due_candidate now excuse a first strike
                 # that a success preceded (_strike_is_suspected_race). That is
@@ -11849,12 +11857,12 @@ class ClaudeAccountSwitcher:
                 # it answers, the next pass compares real bytes and the
                 # `elif` below either clears the strike or confirms it.
                 pass
-            elif may_write and entry.auth_dead_strikes and entry.token_dead():
+            elif may_write and held is False and entry.auth_dead_strikes:
                 # Struck, but no stored source still matches the condemned
                 # generation — the fingerprint healed the verdict. Clear the
-                # stale strike ROW too: display and fetch eligibility
-                # (_row_eligible gates on the raw count) must agree, or the
-                # slot silently freezes at last-good.
+                # stale strike ROW too: fetch eligibility (_row_eligible) and
+                # switch decisions (decision_value) go by the row's strike
+                # count and must agree with it.
                 #
                 # This call OBSERVES a heal, it does not cause one, and it
                 # runs lock-free from a `fetch=set()` read — which is exactly
@@ -12042,8 +12050,8 @@ class ClaudeAccountSwitcher:
                 if record.sentinel is not None:
                     sentinels[num] = record.sentinel
             entries = store.entries(identities, models)
-            # A fetch that just returned invalid_grant advances the strike to the
-            # dead threshold. The pre-fetch quarantine scan above couldn't see it,
+            # A fetch that just returned invalid_grant can make the slot dead.
+            # The pre-fetch quarantine scan above couldn't see it,
             # so surface "re-login needed" in *this* pass instead of leaving the
             # slot looking merely refresh-failed until the next refresh notices.
             for num in accepted:
@@ -12053,13 +12061,35 @@ class ClaudeAccountSwitcher:
                     fresh, unreadable = self._read_account_credentials_ex(num, _i[1])
                     if not unreadable:
                         creds = fresh
-                dead = self._entry_token_dead(
-                    entries[num], num, _i[1], creds, _i[4],
-                    self._active_read_degraded,
+                entry = entries[num]
+                degraded = self._active_read_degraded
+                if _i[4] and entry.auth_dead_strikes:
+                    # The login may have changed since this pass read it.
+                    with macos_keychain.fresh_reads():
+                        now_live = self._read_active_credentials()
+                    creds = now_live.value or ""
+                    degraded = (
+                        now_live.value is None
+                        or now_live.degraded
+                        or now_live.keychain_unavailable
+                    )
+                held = self._entry_token_dead(
+                    dataclasses.replace(entry, fetched_at=None),
+                    num, _i[1], creds, _i[4], active_read_degraded=degraded,
                 )
-                if dead:
+                if held and entry.token_dead():
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
-                # dead is None: same ambiguity as the pre-fetch scan above
+                elif may_write and held is False and entry.auth_dead_strikes:
+                    # Its generation is already gone: as in the scan above.
+                    self._usage_store.clear_dead_token(
+                        [num], {num: identities[num]},
+                        revoke_claim=False,
+                        strike_only=True,
+                        expected_fingerprints={num: entry.struck_fingerprint},
+                        claims={},
+                    )
+                    entries = store.entries(identities, models)
+                # held is None: same ambiguity as the pre-fetch scan above
                 # (unreadable backup on a struck active slot) — set no
                 # sentinel, see that scan's comment for why.
         # A re-logged slot with no recorded attempt this pass (not due, in
@@ -12106,7 +12136,7 @@ class ClaudeAccountSwitcher:
             pass                # reported by the listing below
         # The adopt overwrites the BACKUP, so judge it, not the live bytes of
         # whatever slot the live ids name (as `_adopt_into_dead_slot` does).
-        if not self._slot_token_dead(num, email, is_active=False):
+        if not self._slot_token_dead(num, email, is_active=False, doubt=True):
             return False
         lock = FileLock(self.lock_file)
         try:
@@ -12131,7 +12161,9 @@ class ClaudeAccountSwitcher:
             record = (data.get("accounts") or {}).get(str(num)) or {}
             if (record.get("email") or "").strip() != email.strip():
                 return False
-            if not self._slot_token_dead(num, email, is_active=False):
+            if not self._slot_token_dead(
+                num, email, is_active=False, doubt=True
+            ):
                 return False
             uuid = (record.get("uuid") or "").strip()
             want_email = email.strip().lower()
@@ -12493,7 +12525,9 @@ class ClaudeAccountSwitcher:
             str(foreign_slot), email)
         if unreadable:
             return False
-        if not self._slot_token_dead(str(foreign_slot), email, is_active=False):
+        if not self._slot_token_dead(
+            str(foreign_slot), email, is_active=False, doubt=True
+        ):
             # A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE. `_refresh_expiry`
             # orders LOGINS -- its docstring carries the property and what
             # breaks without it -- so a value above the slot's is a later
@@ -12632,7 +12666,8 @@ class ClaudeAccountSwitcher:
         return fp is not None and fp == getattr(entry, "struck_fingerprint", None)
 
     def _slot_token_dead(
-        self, num: str, email: str, *, is_active: bool | None = None
+        self, num: str, email: str, *, is_active: bool | None = None,
+        doubt: bool = False,
     ) -> bool:
         """Is this slot quarantined as refresh-token-dead, right now?
 
@@ -12656,6 +12691,11 @@ class ClaudeAccountSwitcher:
         direction: an ambiguous read must not silently authorize an
         overwrite the user never confirmed. A degraded live read is not
         ambiguous where the readable backup confirms the strike.
+
+        One refusal is enough here: a switch passes the slot over and a login
+        in hand replaces it without waiting for the collectors' retry. With
+        ``doubt`` the collectors' answer stands: the adopt doors overwrite a
+        stored refresh token unasked, so a suspected race is no licence.
         """
         # The org uuid is part of the row identity (UsageStore._matches
         # compares it for EQUALITY), so an empty one silently matches nothing:
@@ -12676,6 +12716,8 @@ class ClaudeAccountSwitcher:
             # credential reads below (a Keychain call per slot on macOS)
             # unconditionally reached otherwise.
             return False
+        if not doubt:
+            entry = dataclasses.replace(entry, fetched_at=None)
         if is_active is None:
             is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
@@ -13109,10 +13151,10 @@ class ClaudeAccountSwitcher:
         remains the way to force a plain rotation. ``models`` folds the named
         per-model weekly windows into every headroom comparison (see
         ``oauth.account_headroom``). ``exclude`` drops candidates this same
-        call already struck: ``_slot_token_dead`` needs a second strike
-        before it agrees (``_strike_is_suspected_race`` doubts the first one
-        whenever the row carries a prior success), so without this a
-        just-struck candidate is picked right back up next pass. With
+        call already proved dead: not every such verdict is one
+        ``_slot_token_dead`` can read back (a proven 401 with no verdict
+        records no strike, an unreadable store answers False), so without
+        this such a candidate is picked right back up next pass. With
         ``current_at_limit`` (an automated escape) a candidate carrying a live
         ``UsageStore.mark_refused`` mark is skipped unless that leaves no
         target. Returns ``(target, note)``:
@@ -14014,9 +14056,9 @@ class ClaudeAccountSwitcher:
         strategy_label = strategy if strategy in ("best", "next-available") else "rotation"
         warnings: list[str] = []
         # Struck THIS call, independent of `_slot_token_dead`: that filter
-        # needs a second strike before it agrees (see
+        # does not read back every such verdict (see
         # `_select_best_switchable`'s `exclude` docstring), so without a
-        # local memory a candidate this same call just proved dead is
+        # local memory a candidate this same call just proved dead can be
         # eligible again on the very next pass. The caller's own observed
         # walls (`exclude`) join it from the start, so no path below can land
         # on one even outside the `current_at_limit` marking arm.
@@ -14346,10 +14388,10 @@ class ClaudeAccountSwitcher:
                         self._note_lapsed_skip(num, json_output, warnings)
             # Bounded by the candidate count: a struck candidate is excluded
             # from the NEXT `_select_best_switchable` call via `struck`
-            # (`_slot_token_dead` alone is not enough here — it needs a
-            # SECOND strike before it agrees a row is dead, so within one
-            # call it would pick the same just-struck candidate right back
-            # up; see `_select_best_switchable`'s `exclude` docstring), so
+            # (`_slot_token_dead` alone is not enough here: it does not read
+            # back every such verdict, so within one call it could pick the
+            # same candidate right back up; see
+            # `_select_best_switchable`'s `exclude` docstring), so
             # this can loop at most once per slot before landing on
             # "none"/"stay"/a live target. A dead verdict from
             # `_perform_switch`'s own pre-lock liveness probe
@@ -14492,8 +14534,8 @@ class ClaudeAccountSwitcher:
         # selected candidate dead: `struck` (below) makes the same scan skip
         # that slot on the next pass, so the retry always makes progress
         # rather than reselecting it. `_slot_token_dead` alone cannot carry
-        # this within one call — it needs a SECOND strike before it agrees a
-        # row is dead (see `_select_best_switchable`'s `exclude` docstring).
+        # this within one call: it does not read back every such verdict
+        # (see `_select_best_switchable`'s `exclude` docstring).
         for _ in range(len(sequence)):
             anchor = current_num
             try:

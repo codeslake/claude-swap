@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import macos_keychain, oauth
-from claude_swap.exceptions import TransferError
+from claude_swap import macos_keychain, oauth, transfer
+from claude_swap.exceptions import CredentialReadError, TransferError
 from claude_swap.locking import FileLock
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform
@@ -1730,6 +1730,188 @@ class TestImportSessionInvalidation:
         assert json.loads(alice)["_marker"] == "NEW"
 
 
+class TestImportSparesADoubtedSlotsNewerLogin:
+    """While a strike is only doubted, a plain import must not cost the slot a
+    login newer than the bundle's, stored or held by its session profile."""
+
+    EMAIL = "bob@example.com"
+    IDENT = {"2": ("bob@example.com", "")}
+
+    @staticmethod
+    def _login(name: str, *, hours: int = 1, days: int | None = 10) -> str:
+        now = int(time.time() * 1000)
+        oauth_data = {
+            "accessToken": f"at-{name}",
+            "refreshToken": f"rt-{name}",
+            "expiresAt": now + hours * 3_600_000,
+        }
+        if days is not None:
+            oauth_data["refreshTokenExpiresAt"] = now + days * 86_400_000
+        return json.dumps({"claudeAiOauth": oauth_data})
+
+    def _refused(
+        self, home: Path, bundle: str, stored: str, *, refusals: int = 1
+    ) -> tuple[ClaudeAccountSwitcher, Path]:
+        """An export of ``bundle``, then ``stored`` in the slot with a read
+        row whose refresh was refused ``refusals`` times."""
+        s = _linux_switcher(home)
+        _seed_account(s, 2, self.EMAIL, creds=json.loads(bundle))
+        out = home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._write_account_credentials("2", self.EMAIL, stored)
+        s._usage_store.record(
+            {"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, self.IDENT
+        )
+        for _ in range(refusals):
+            s._usage_store.record(
+                {"2": FetchRecord(
+                    error="invalid_grant",
+                    struck_fp=credential_fingerprint(stored),
+                )},
+                self.IDENT,
+            )
+        entry = s._usage_store.entries(self.IDENT)["2"]
+        assert entry.auth_dead_strikes == refusals  # premise
+        assert entry.token_dead() is (refusals > 1)  # premise
+        return s, out
+
+    def _profile(self, s: ClaudeAccountSwitcher, creds: str) -> Path:
+        session_dir = s._session_dir("2", self.EMAIL)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(creds)
+        (session_dir / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": self.EMAIL, "organizationUuid": ""}
+        }))
+        return session_dir
+
+    def _assert_skipped(
+        self, s: ClaudeAccountSwitcher, stored: str, err: str
+    ) -> None:
+        assert s._read_account_credentials("2", self.EMAIL) == stored
+        assert f"Skipped {self.EMAIL} (already exists, use --force)" in err
+        assert s._usage_store.entries(self.IDENT)["2"].auth_dead_strikes == 1
+
+    def test_an_older_bundle_does_not_replace_a_newer_stored_login(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("new", days=20)
+        s, out = self._refused(temp_home, self._login("old"), stored)
+
+        import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    @pytest.mark.parametrize("live", [False, True])
+    def test_a_session_profiles_successor_is_not_replaced(
+        self, temp_home: Path, capsys, live: bool
+    ):
+        """The session renewed the grant first, so the refusal struck the
+        backup and the profile holds the only valid successor."""
+        from claude_swap.session import is_session_stale
+
+        stored = self._login("refused")
+        successor = self._login("successor", hours=8)
+        s, out = self._refused(temp_home, self._login("older", hours=0), stored)
+        session_dir = self._profile(s, successor)
+        if live:
+            (session_dir / "sessions").mkdir()
+            (session_dir / "sessions" / f"{os.getpid()}.json").write_text(
+                json.dumps({"pid": os.getpid()})
+            )
+
+        import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+        assert (session_dir / ".credentials.json").read_text() == successor
+        assert not is_session_stale(session_dir)
+
+    def test_an_unreadable_session_profile_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        s, out = self._refused(temp_home, self._login("other"), stored)
+
+        with patch.object(
+            s, "_read_slot_profile", side_effect=CredentialReadError("locked")
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    def test_a_backup_read_failing_in_the_profile_check_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        successor = self._login("successor", hours=8)
+        s, out = self._refused(temp_home, self._login("older", hours=0), stored)
+        session_dir = self._profile(s, successor)
+        ahead = s._session_profile_ahead
+
+        def backup_fails_inside(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return ahead(*args, **kwargs)
+
+        with patch.object(
+            s, "_session_profile_ahead", side_effect=backup_fails_inside
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+        assert (session_dir / ".credentials.json").read_text() == successor
+
+    def test_an_unreadable_stored_login_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        s, out = self._refused(temp_home, self._login("other"), stored)
+        keeps = transfer._keeps_doubted_login
+
+        def backup_unreadable(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return keeps(*args, **kwargs)
+
+        with patch.object(
+            transfer, "_keeps_doubted_login", side_effect=backup_unreadable
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    @pytest.mark.parametrize(
+        "bundle_days, stored_days", [(20, 10), (None, None), (10, None)]
+    )
+    def test_one_refusal_replaces_a_login_not_newer_than_the_bundle(
+        self, temp_home: Path, capsys, bundle_days, stored_days
+    ):
+        bundle = self._login("bundle", days=bundle_days)
+        s, out = self._refused(
+            temp_home, bundle, self._login("stored", days=stored_days)
+        )
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
+        assert s._read_account_credentials("2", self.EMAIL) == bundle
+
+    def test_a_confirmed_death_is_replaced_by_an_older_bundle(
+        self, temp_home: Path, capsys
+    ):
+        bundle = self._login("old")
+        s, out = self._refused(
+            temp_home, bundle, self._login("new", days=20), refusals=2
+        )
+        self._profile(s, self._login("successor", hours=8, days=20))
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
+        assert s._read_account_credentials("2", self.EMAIL) == bundle
+
+
 class TestImportClearsDeadTokenQuarantine:
     """import must lift the persisted dead-token quarantine so an imported
     credential can be re-tested — issues #136 / #138. Assertions are on the
@@ -1737,6 +1919,22 @@ class TestImportClearsDeadTokenQuarantine:
     fetch-eligibility: clear_dead_token keeps lastAttemptAt, so a row can sit
     inside its claim window right after import and an eligibility check would
     be flaky."""
+
+    def test_one_refused_refresh_of_a_read_slot_is_enough_to_replace_it(
+        self, temp_home: Path, capsys
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._usage_store.record({"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident)
+        s._usage_store.record({"2": FetchRecord(error="invalid_grant")}, ident)
+        assert not s._usage_store.entries(ident)["2"].token_dead()  # premise
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
 
     def test_import_force_lifts_quarantine(self, temp_home: Path):
         """--force over an existing quarantined slot rewrites the creds and
@@ -1869,7 +2067,10 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "Replaced bob@example.com (slot 2 was quarantined: refresh token dead)" in err
+        assert (
+            "Replaced bob@example.com (slot 2: a refresh of its stored "
+            "login failed)"
+        ) in err
         assert "1 replaced (dead token)" in err
         entry = s._usage_store.entries(ident)["2"]
         assert not entry.token_dead()
@@ -1937,7 +2138,7 @@ class TestImportClearsDeadTokenQuarantine:
 
         import_accounts(s, str(out), force=False)
 
-        assert "was quarantined: refresh token dead" in capsys.readouterr().err
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
         ident = {"2": ("bob@example.com", "")}
         assert s._usage_store.entries(ident)["2"].token_dead() is False
         creds = s._read_account_credentials("2", "bob@example.com")
@@ -2082,7 +2283,7 @@ class TestImportClearsDeadTokenQuarantine:
         # only production behaviour the fix changes, so nothing else pins it.
         activate("bob@example.com")
         import_accounts(s, str(out), force=False)
-        assert "was quarantined: refresh token dead" in capsys.readouterr().err
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
         assert json.loads(
             s._read_account_credentials("2", "bob@example.com")
         )["_marker"] == "BOB_HEALED"
@@ -2183,7 +2384,7 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "was quarantined: refresh token dead" in err, (
+        assert "a refresh of its stored login failed" in err, (
             "the import compared the strike only against the backup, so an "
             "active slot struck on its live generation is never healed"
         )

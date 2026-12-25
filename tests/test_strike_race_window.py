@@ -9,8 +9,14 @@ trades a false alarm for a silent failure if it is one line too wide.
 """
 from __future__ import annotations
 
+import json
+from dataclasses import replace
+
 import pytest
 
+from claude_swap import oauth
+from claude_swap.autoswitch import SwitchEvent, TickOutcome
+from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import (
     AUTH_DEAD_STRIKES,
     BACKOFF_BASE_S,
@@ -18,7 +24,9 @@ from claude_swap.usage_store import (
     UsageEntry,
     UsageStore,
     _row_eligible,
+    with_sentinel,
 )
+from tests.test_autoswitch import EngineHarness, _usage
 
 IDENT = {"1": ("a@x.com", "")}
 
@@ -162,10 +170,8 @@ def test_the_sentinel_tracks_the_window(
     fingerprint compare, so `_entry_token_dead` answers False and the collector
     sets no sentinel — but that is a chain of four calls, and reasoning it
     through is not the same as running it."""
-    import json
     from unittest.mock import patch
 
-    from claude_swap import oauth
     from claude_swap.credentials import ActiveCredentials
     from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -337,3 +343,264 @@ def test_a_strike_leaves_no_stale_stamp_for_an_older_build(store, clock):
                  IDENT)
     row = store._read_rows()["1"]
     assert (row.get("struckAt") or row["lastAttemptAt"]) >= row["fetchedAt"]
+
+
+# --- the engine decides on a doubted slot as on a refused one ---
+
+IDENTS = {str(n): (f"{c}@example.com", "") for n, c in ((1, "a"), (2, "b"), (3, "c"))}
+
+
+def _accounts(temp_home, monkeypatch, **settings) -> EngineHarness:
+    monkeypatch.setattr("claude_swap.oauth.fetch_oauth_profile", lambda *a, **k: None)
+    h = EngineHarness(temp_home, **settings)
+    for num, (email, _org) in IDENTS.items():
+        h.seed(int(num), email, expires_at=99_999_999_999_000)
+    h.make_live("a@example.com", 1)
+    monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+    return h
+
+
+def _record(h, num: str, **outcome) -> None:
+    h.switcher._usage_store.record({num: FetchRecord(**outcome)}, IDENTS)
+
+
+def _entries(h) -> dict:
+    return h.switcher._usage_store.entries(IDENTS)
+
+
+def _refuse(h, num: str) -> None:
+    creds = h.switcher.read_account_credentials(num, IDENTS[num][0])
+    _record(h, num, error="invalid_grant",
+            struck_fp=oauth.credential_fingerprint(creds))
+
+
+def _rotate(h, num: str) -> None:
+    h.switcher._write_account_credentials(num, IDENTS[num][0], json.dumps({
+        "claudeAiOauth": {"accessToken": "sk-new", "refreshToken": "rt-new"},
+    }))
+
+
+def _collect(h) -> dict:
+    return h.switcher._collect_usage_entries(
+        h.switcher._build_accounts_info(), set()
+    )
+
+
+def test_a_struck_row_gives_switch_decisions_no_reading(store):
+    store.record({"1": FetchRecord(usage=_usage(10))}, IDENT)
+    store.record({"1": FetchRecord(error="invalid_grant", struck_fp="sha256:a")},
+                 IDENT)
+    entry = store.entries(IDENT)["1"]
+    assert not entry.token_dead(), "PREMISE: doubted"
+
+    assert entry.decision_value() is None
+    assert with_sentinel(entry, USAGE_TOKEN_EXPIRED).decision_value() is None
+    assert with_sentinel(entry, USAGE_API_KEY).decision_value() == USAGE_API_KEY
+    walled = replace(entry, walled=True).decision_value()
+    assert walled["five_hour"]["pct"] == 100.0
+
+
+def test_a_struck_row_held_for_another_machine_keeps_its_reading(store):
+    store.record({"1": FetchRecord(error="invalid_grant", struck_fp="sha256:a")},
+                 IDENT)
+    store.adopt({"1": (_usage(10), 0.0)}, IDENT, hold_s=600.0)
+
+    assert store.entries(IDENT)["1"].decision_value() == _usage(10)
+
+
+@pytest.mark.parametrize("trigger", [
+    "proactive", "consume-first", "alternation", "failover",
+])
+def test_no_trigger_lands_on_a_doubted_slot(temp_home, monkeypatch, trigger):
+    """Slot 2 has the best stored reading and one refusal; slot 3 is healthy."""
+    settings = {
+        "consume-first": {"strategy": "consume-first"},
+        "alternation": {"strategy": "dynamic"},
+        "failover": {"unhealthy_ticks": 1},
+    }.get(trigger, {})
+    h = _accounts(temp_home, monkeypatch, **settings)
+    soon, later, last = (
+        "2024-01-05T00:00:00Z", "2024-01-08T00:00:00Z", "2024-01-09T00:00:00Z"
+    )
+    resets = (last, soon, later) if trigger == "consume-first" else (None,) * 3
+    active = {"proactive": 95, "consume-first": 40, "alternation": 50}.get(trigger)
+
+    def reading(pct, weekly_reset):
+        usage = _usage(pct)
+        if weekly_reset:
+            usage["seven_day"]["resets_at"] = weekly_reset
+        return usage
+
+    if active is not None:
+        _record(h, "1", usage=reading(active, resets[0]))
+    else:
+        _record(h, "1", error="http-403")
+    _record(h, "2", usage=reading(10, resets[1]))
+    _record(h, "3", usage=reading(30, resets[2]))
+    h.clock.advance(60)
+    _refuse(h, "2")
+    if trigger == "alternation":
+        since = {"1": h.clock.now - 60, "2": h.clock.now - 120,
+                 "3": h.clock.now - 180}
+        (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
+            "schemaVersion": 1, "lastActiveAt": since,
+            "alternation": {"account": "1", "since": since["1"],
+                            "anchor": 30.0, "rise": 0.0, "ran": False},
+        }))
+    assert not _entries(h)["2"].token_dead(), "PREMISE: doubted"
+
+    h.tick_with_entries(_entries(h))
+
+    assert h.active_number() == 3
+    assert next(
+        e for e in h.events if isinstance(e, SwitchEvent)
+    ).trigger == trigger
+
+
+def test_a_doubted_active_slot_with_an_expired_token_is_not_idle_held(
+    temp_home, monkeypatch
+):
+    h = _accounts(temp_home, monkeypatch, unhealthy_ticks=1)
+    (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live",
+                          "expiresAt": 1000},
+    }))
+    for num in IDENTS:
+        _record(h, num, usage=_usage(10))
+    h.clock.advance(10)
+    _refuse(h, "1")  # its backoff keeps this tick's fetch off the row
+    monkeypatch.setattr(
+        "claude_swap.oauth.try_fetch_usage_for_account",
+        lambda *a, **k: oauth.UsageOutcome(_usage(10)),
+    )
+
+    assert h.engine.tick() is TickOutcome.SWITCHED
+    assert h.active_number() != 1
+
+
+def test_a_doubted_active_slot_that_then_429s_fails_over(temp_home, monkeypatch):
+    h = _accounts(temp_home, monkeypatch, unhealthy_ticks=1)
+    _record(h, "1", usage=_usage(70))
+    h.clock.advance(400)
+    for num in ("2", "3"):
+        _record(h, num, usage=_usage(10))
+        _record(h, num, error="network")  # trusted, but no verified landing
+    _refuse(h, "1")
+    _record(h, "1", error="http-429")
+
+    assert h.tick_with_entries(_entries(h)) is TickOutcome.SWITCHED
+    assert next(
+        e for e in h.events if isinstance(e, SwitchEvent)
+    ).trigger == "failover"
+
+
+# --- a doubted strike goes once no stored source holds the generation ---
+
+
+def test_a_doubted_strike_clears_once_no_stored_source_holds_the_generation(
+    temp_home, monkeypatch
+):
+    h = _accounts(temp_home, monkeypatch)
+    for num in IDENTS:
+        _record(h, num, usage=_usage(10))
+    h.clock.advance(60)
+    _refuse(h, "1")  # bound to the backup's generation; the live one differs
+    _refuse(h, "2")
+    _rotate(h, "2")
+    assert _entries(h)["2"].in_backoff(h.clock.now)
+
+    entries = _collect(h)
+
+    assert entries["2"].auth_dead_strikes == 0
+    assert entries["2"].decision_value() == _usage(10)
+    # The active slot's backup still holds the refused generation.
+    assert entries["1"].auth_dead_strikes == 1
+    assert entries["1"].sentinel is None
+    assert not entries["1"].token_dead()
+
+
+def test_a_doubted_strike_is_kept_while_the_backup_cannot_be_read(
+    temp_home, monkeypatch
+):
+    h = _accounts(temp_home, monkeypatch)
+    _record(h, "2", usage=_usage(10))
+    _refuse(h, "2")
+    info = h.switcher._build_accounts_info()
+    monkeypatch.setattr(
+        h.switcher, "_read_account_credentials_ex", lambda *a, **k: ("", True)
+    )
+    _rotate(h, "2")
+
+    entry = h.switcher._collect_usage_entries(info, set())["2"]
+
+    assert entry.auth_dead_strikes == 1
+    assert entry.sentinel is None
+
+
+def test_a_strike_the_fetch_binds_to_a_gone_generation_goes_in_the_same_pass(
+    temp_home, monkeypatch
+):
+    h = _accounts(temp_home, monkeypatch)
+    _record(h, "2", usage=_usage(10))
+    h.clock.advance(1000)
+    monkeypatch.setattr(
+        h.switcher, "_fetch_account_usage",
+        lambda *a, **k: FetchRecord(error="invalid_grant", struck_fp="sha256:gone"),
+    )
+
+    entry = h.switcher._collect_usage_entries(
+        h.switcher._build_accounts_info(), {"2"}
+    )["2"]
+
+    assert entry.last_error == "invalid_grant", "PREMISE: it was fetched"
+    assert entry.auth_dead_strikes == 0
+
+
+def test_the_scan_after_the_fetch_reads_the_live_login_again(
+    temp_home, monkeypatch
+):
+    """The login rotates while its refresh is out: the refused generation is
+    gone, though the bytes this pass started with still hold it."""
+    h = _accounts(temp_home, monkeypatch)
+    _record(h, "1", usage=_usage(10))
+    h.clock.advance(1000)
+    live = h.temp_home / ".claude" / ".credentials.json"
+    struck = oauth.credential_fingerprint(live.read_text())
+
+    def refuse_a_rotated_login(*a, **k):
+        live.write_text(_dated("rotated", 4_100_000_000_000))
+        return FetchRecord(error="invalid_grant", struck_fp=struck)
+
+    monkeypatch.setattr(h.switcher, "_fetch_account_usage", refuse_a_rotated_login)
+
+    entry = h.switcher._collect_usage_entries(
+        h.switcher._build_accounts_info(), {"1"}
+    )["1"]
+
+    assert entry.last_error == "invalid_grant", "PREMISE: it was fetched"
+    assert entry.auth_dead_strikes == 0
+
+
+# --- a login in hand ---
+
+
+def _dated(tag: str, refresh_expires_at: int) -> str:
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-{tag}", "refreshToken": f"rt-{tag}",
+        "refreshTokenExpiresAt": refresh_expires_at,
+    }})
+
+
+def test_a_switch_keeps_a_newer_stored_login_over_a_doubted_strike(
+    temp_home, monkeypatch
+):
+    h = _accounts(temp_home, monkeypatch)
+    newer, older = _dated("newer", 4_200_000_000_000), _dated("older", 4_100_000_000_000)
+    h.switcher._write_account_credentials("2", IDENTS["2"][0], newer)
+    _record(h, "2", usage=_usage(10))
+    _refuse(h, "2")
+
+    assert not h.switcher._adopt_into_dead_slot(
+        "2", older, h.switcher._get_sequence_data()
+    )
+    assert h.switcher.read_account_credentials("2", IDENTS["2"][0]) == newer
