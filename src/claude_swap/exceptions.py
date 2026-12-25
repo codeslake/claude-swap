@@ -42,7 +42,8 @@ class TargetCredentialDead(SwitchError):
     401 followed by a refresh that answered a permanent auth error), raised
     by ``_perform_switch``'s pre-lock liveness probe after striking the slot.
     Callers with more than one candidate catch this and advance; a caller
-    with only one target converts it to a ``target-credential-dead`` noop.
+    with only one target converts it to a ``target-credential-dead`` noop in
+    JSON mode and lets it propagate otherwise.
     """
 
     pass

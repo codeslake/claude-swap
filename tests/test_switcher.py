@@ -38,6 +38,7 @@ from claude_swap.exceptions import (
     LockError,
     SessionError,
     SwitchError,
+    TargetCredentialDead,
     ValidationError,
 )
 from claude_swap.locking import FileLock
@@ -16243,6 +16244,117 @@ class TestSwitchTargetLivenessGuard:
         )
         assert live["claudeAiOauth"]["accessToken"] == "sk-2-stashed"
 
+    _FRESH = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-2-fresh", "refreshToken": "rt-2-fresh",
+    }})
+
+    def _two(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        return s
+
+    def _switch_after_401(
+        self, s: ClaudeAccountSwitcher, outcome: oauth.RefreshOutcome,
+        second: bool | None = False,
+    ) -> dict:
+        """Switch to slot 2, whose token answers 401; ``outcome`` is the
+        gate's answer and ``second`` the answer about its new token."""
+
+        def gate(num: str, email: str, creds: str) -> oauth.RefreshOutcome:
+            if outcome.error is None:
+                s._write_account_credentials(num, email, outcome.credentials)
+            return outcome
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live",
+            side_effect=lambda token: second if token == "sk-2-fresh" else False,
+        ), patch.object(s, "consume_backup_grant", side_effect=gate):
+            return s.switch_to("2", json_output=True)
+
+    def _strikes(self, s: ClaudeAccountSwitcher) -> int:
+        identity = self._identity("b@example.com")
+        entry = s._usage_store.entries({"2": identity})["2"]
+        return entry.auth_dead_strikes
+
+    @pytest.mark.parametrize("kind", ["store-unmirrored", "invalid_client"])
+    def test_a_refresh_that_cannot_be_tried_does_not_block_the_switch(
+        self, temp_home: Path, kind: str
+    ):
+        """Neither says anything about the target's login."""
+        s = self._two(temp_home)
+
+        result = self._switch_after_401(s, oauth.RefreshOutcome(None, kind))
+
+        assert result["switched"] is True
+        assert self._strikes(s) == 0
+
+    @pytest.mark.parametrize(
+        "kind", ["stash-unreadable", "foreign-lineage", "lineage-condemned"]
+    )
+    def test_a_fault_of_the_slot_is_refused_with_its_own_remedy(
+        self, temp_home: Path, kind: str
+    ):
+        s = self._two(temp_home)
+
+        result = self._switch_after_401(s, oauth.RefreshOutcome(None, kind))
+
+        assert result["reason"] == "target-credential-unconfirmed"
+        assert oauth.ERROR_NOTES[kind] in result["message"]
+        assert "Try again" not in result["message"]
+        assert self._strikes(s) == 0
+
+    def test_a_new_login_that_gets_no_answer_is_activated(
+        self, temp_home: Path
+    ):
+        """Nobody has rejected it, and the gate has stored it."""
+        s = self._two(temp_home)
+
+        result = self._switch_after_401(
+            s, oauth.RefreshOutcome(self._FRESH, None), second=None
+        )
+
+        assert result["switched"] is True
+        live = (temp_home / ".claude" / ".credentials.json").read_text()
+        assert json.loads(live)["claudeAiOauth"]["accessToken"] == "sk-2-fresh"
+        assert self._strikes(s) == 0
+
+    @pytest.mark.parametrize(
+        "held, switched", [(True, True), (None, False)],
+        ids=["held", "unreadable"],
+    )
+    def test_a_new_login_the_live_store_may_hold_is_not_struck(
+        self, temp_home: Path, held: bool | None, switched: bool
+    ):
+        """A login Claude Code holds is its own to renew."""
+        s = self._two(temp_home)
+
+        with patch.object(s, "_live_login_holds", return_value=held) as asked:
+            result = self._switch_after_401(
+                s, oauth.RefreshOutcome(self._FRESH, None)
+            )
+
+        asked.assert_called_once_with(self._FRESH)
+        assert result["switched"] is switched
+        if not switched:
+            assert result["reason"] == "target-credential-unconfirmed"
+        assert self._strikes(s) == 0
+
+    def test_without_json_a_refusal_raises(self, temp_home: Path, capsys):
+        """A command chained on the switch must not run on the old account."""
+        s = self._two(temp_home)
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ), pytest.raises(TargetCredentialDead, match="rejected by the API"):
+            s.switch_to("2")
+
+        assert "Switched" not in capsys.readouterr().out
+
     def test_slot_token_dead_skips_credential_read_with_no_strikes(
         self, temp_home: Path
     ):
@@ -26919,8 +27031,32 @@ class TestProbeTargetCredentialReprobe:
         s._write_json(s.sequence_file, sample_sequence_data)
         return s
 
-    def test_unchanged_reprobe_token_is_not_struck(
+    def test_a_stored_login_that_got_no_answer_is_the_one_handed_back(
         self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The store holds what the gate answered, not what the caller read."""
+        s = self._switcher(sample_sequence_data)
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-stale", "refreshToken": "rt-old",
+        }})
+        rotated = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-fresh", "refreshToken": "rt-new",
+        }})
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live",
+            side_effect=[False, None],
+        ), patch.object(
+            s, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(rotated, None),
+        ):
+            answer = s._probe_target_credential("1", "test@example.com", creds)
+
+        assert answer == (None, rotated, False, None)
+
+    @pytest.mark.parametrize("second", [False, None], ids=["401", "silent"])
+    def test_unchanged_reprobe_token_is_not_struck(
+        self, temp_home: Path, sample_sequence_data: dict, second: bool | None
     ):
         """The escalation answered success (`error is None`) but its
         credentials carry the SAME access token that just answered the
@@ -26946,7 +27082,8 @@ class TestProbeTargetCredentialReprobe:
         })
 
         with patch(
-            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+            "claude_swap.oauth.probe_oauth_profile_live",
+            side_effect=[False, second],
         ) as mock_probe, patch.object(
             s, "consume_backup_grant",
             return_value=oauth.RefreshOutcome(unchanged, None),
