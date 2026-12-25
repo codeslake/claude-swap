@@ -645,62 +645,12 @@ def _live_login_for_config(switcher) -> "dict | None":
     SERVING is the one the config should name once the pin is gone.
 
     None on any doubt, which the package reads as "leave the field alone".
-    While the config names the pin over a login, only proof answers
-    (:func:`_login_behind_the_pin`).
     """
-    if _spliced_name(switcher) is not None and _holds_a_login(switcher):
-        return _login_behind_the_pin(switcher)
     live = switcher._live_login_identity()
     if not live:
         return None
     return identity_for_config(switcher, email=live[0],
                                num=switcher.current_account_number())
-
-
-def _spliced_name(switcher) -> "tuple[str, str] | None":
-    """The config's ``(email, organizationUuid)`` while it is a pin splice,
-    else None. No slot is derived from it."""
-    try:
-        identity = switcher._get_current_account()
-        if identity and switcher._config_names_the_pin(*identity):
-            return identity
-    except Exception:  # noqa: BLE001, nothing optional may block a clear
-        pass
-    return None
-
-
-def _login_behind_the_pin(switcher) -> "dict | None":
-    """The ``oauthAccount`` of the live login, on proof only: the slot its ids
-    or a stored backup show, else the server's answer. None when neither says.
-
-    Not the recorded active slot, which ``_live_login_identity`` falls back to:
-    that one can name another account than the login's.
-    """
-    data = switcher._get_sequence_data() or {}
-    num, _ = switcher._active_slot(data, ("", ""), cached=False)
-    if num:
-        return identity_for_config(
-            switcher, email=data["accounts"][num]["email"], num=num)
-    owner = switcher._login_identity_from_the_oracle()
-    if not owner:
-        return None
-    email, org_uuid, account_uuid = owner
-    slot = _slot_for(switcher, email, org_uuid)
-    return (slot and identity_for_config(switcher, email=email, num=slot)) or {
-        "emailAddress": email, "accountUuid": account_uuid,
-        "organizationUuid": org_uuid,
-    }
-
-
-def _holds_a_login(switcher) -> bool:
-    """Whether the live store holds a login whose owner a name could be of, or
-    cannot be read. Signed out and an API key have none."""
-    from claude_swap import oauth
-
-    active = switcher._read_active_credentials()
-    if active.keychain_unavailable or active.degraded or active.value is None:
-        return True
-    return bool((oauth.extract_oauth_data(active.value) or {}).get("refreshToken"))
 
 
 def identity_move_is_not_a_login(switcher, before, now) -> bool:
@@ -1257,39 +1207,21 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
-
-    A clear always undoes the wiring. The record alone stays, with ``ok``
-    False, while the config names the pinned account over a login that neither
-    a stored slot nor the server identifies: it then still accounts for that
-    name, and a later clear can finish. Not for an account no slot holds.
     """
     record = _raw_pin_record if everywhere else _pinned_email_now
-    # All of this is read before anything unwires: afterwards no receipt says
+    # All three are read before anything unwires: afterwards no receipt says
     # which keys were wired, and no record says whom the config may name.
     pinned = record(switcher)
     before = wired_env_keys(switcher)
     _pinned_accounts(switcher)  # while the record still says which
-    spliced = pinned is not None and _spliced_name(switcher) == pinned
     try:
         back_to = _live_login_for_config(switcher)
     except Exception:  # noqa: BLE001 — nothing optional may block a clear
         back_to = None
-    untold = False
-    try:
-        untold = (
-            spliced and back_to is None
-            and _slot_for(switcher, *pinned) is not None
-            and _holds_a_login(switcher)
-        )
-    except Exception:  # noqa: BLE001
-        _logger.warning("Whether the login is named could not be told",
-                        exc_info=True)
     # Not `_ask`: an exit raised while the package imports must pass too, with
     # nothing removed.
-    # Not over an untold login: the package drops the record.
     try:
-        answer = None if untold else _impl().clear_pin(
-            switcher, everywhere=everywhere)
+        answer = _impl().clear_pin(switcher, everywhere=everywhere)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
@@ -1305,14 +1237,6 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
     # with the record kept converges on a re-run. With the record gone first, a
     # re-run still finds the receipt but has no name to take out of the config.
-    if untold and not survivors:
-        return False, (
-            f"Removed the cloud pin wiring but kept the record: cswap cannot "
-            f"tell which account is signed in, so the config still names "
-            f"{pinned[0]}. Run `cswap pin --clear` again once the server can "
-            "be reached, or run `cswap switch <num> --force` first, which "
-            "replaces the login with that account's stored one"
-        )
     if not survivors:
         _clear_pin_record(switcher, everywhere=everywhere)
     still_pinned = record(switcher) is not None

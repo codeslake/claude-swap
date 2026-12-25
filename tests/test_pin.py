@@ -7631,8 +7631,6 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # so it cannot call it. It takes the roster's slot where the file
             # names the pin.
             "switcher.py:_file_login_may_replace_blank",
-            # Asks only whether the file names the pin. No slot is derived.
-            "pin.py:_spliced_name",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12433,116 +12431,6 @@ class TestRemovingTheSignedInPinnedAccount:
         assert "2" not in s._get_sequence_data()["accounts"]
         assert pin._raw_pin_record(s) is None
         assert not pin.wired_env_keys(s)
-
-
-class TestAClearOverALoginNothingIdentifies:
-    """The config names the pin, so only the login and the server can say
-    whose name goes back. With neither, the record stays."""
-
-    _PINNED = ("pin@example.com", "org-pin")
-
-    @staticmethod
-    def _login(rt):
-        return json.dumps({"claudeAiOauth": {
-            "accessToken": f"sk-{rt}", "refreshToken": rt,
-            "expiresAt": 9_999_999_999_999}})
-
-    def _world(self, home, monkeypatch, *, live="rt-unknown", recorded=1,
-               pinned_slot=True):
-        from claude_swap.switcher import ClaudeAccountSwitcher
-        from tests.test_tui_pin import use_package
-
-        use_package(monkeypatch, None)
-        s = ClaudeAccountSwitcher()
-        s._setup_directories()
-        rows = {"1": ("a@example.com", ""), "2": ("b@example.com", "")}
-        if pinned_slot:
-            rows["3"] = self._PINNED
-        s._write_json(s.sequence_file, {
-            "activeAccountNumber": recorded,
-            "lastUpdated": "2024-01-01T00:00:00Z",
-            "sequence": [int(n) for n in rows],
-            "accounts": {
-                num: {"email": email, "organizationUuid": org,
-                      "uuid": f"uuid-{num}", "added": "2024-01-01T00:00:00Z"}
-                for num, (email, org) in rows.items()},
-        })
-        for num, (email, org) in rows.items():
-            s._write_account_credentials(num, email, self._login(f"rt-{num}"))
-            s._write_account_config(num, email, json.dumps({"oauthAccount": {
-                "emailAddress": email, "accountUuid": f"uuid-{num}",
-                "organizationUuid": org}}))
-        (s.backup_dir / "settings.json").write_text(json.dumps({
-            "remoteControl": {"pinnedEmail": self._PINNED[0],
-                              "pinnedOrganizationUuid": self._PINNED[1]}}))
-        (home / ".claude.json").write_text(json.dumps({"oauthAccount": {
-            "emailAddress": self._PINNED[0], "accountUuid": "uuid-3",
-            "organizationUuid": self._PINNED[1]}}))
-        s._write_credentials(self._login(live))
-        return s
-
-    @staticmethod
-    def _named(home):
-        config = json.loads((home / ".claude.json").read_text())
-        return config["oauthAccount"]["emailAddress"]
-
-    @staticmethod
-    def _server(profile=None):
-        return _patch("claude_swap.oauth.fetch_oauth_profile",
-                      return_value=profile)
-
-    def test_the_record_stays_and_the_message_says_how_to_finish(
-        self, temp_home, monkeypatch,
-    ):
-        from claude_swap import pin
-
-        s = self._world(temp_home, monkeypatch)
-        with self._server():
-            ok, message = pin.clear_pin(s)
-
-        assert not ok and "cswap pin --clear" in message
-        assert pin.pinned_identity(s) == self._PINNED
-        assert self._named(temp_home) == self._PINNED[0], (
-            "the recorded slot's name was written over a login nothing shows "
-            "to be its own")
-
-    @pytest.mark.parametrize(("live", "answer"), [
-        # The login a slot stores names it, whatever slot is recorded.
-        ("rt-2", None),
-        ("rt-unknown", {"uuid": "uuid-2", "email": "b@example.com",
-                        "organizationUuid": None}),
-    ], ids=["stored-login", "server"])
-    def test_a_name_that_is_shown_is_written_and_the_pin_goes(
-        self, temp_home, monkeypatch, live, answer,
-    ):
-        from claude_swap import pin
-
-        s = self._world(temp_home, monkeypatch, live=live)
-        with self._server(answer):
-            ok, _message = pin.clear_pin(s)
-
-        assert ok
-        assert pin.pinned_identity(s) is None
-        assert self._named(temp_home) == "b@example.com"
-
-    @pytest.mark.parametrize("case", ["removed", "cleared-here", "signed-out"])
-    def test_a_clear_with_nothing_to_keep_goes_on(
-        self, temp_home, monkeypatch, case,
-    ):
-        from claude_swap import pin
-
-        s = self._world(temp_home, monkeypatch, pinned_slot=case != "removed")
-        everywhere = case == "cleared-here"
-        if everywhere:
-            pin._pin_cleared_path(s.backup_dir).touch()
-        if case == "signed-out":
-            s._write_credentials(json.dumps({"claudeAiOauth": {
-                "accessToken": "", "refreshToken": ""}}))
-        with self._server():
-            ok, message = pin.clear_pin(s, everywhere=everywhere)
-
-        assert ok, message
-        assert pin._raw_pin_record(s) is None
 
 
 class TestTheIdsOfAnyAccountPinnedHereSayNothing:
