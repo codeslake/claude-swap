@@ -351,7 +351,7 @@ The pin keeps those on one account of your choosing while `cswap switch` / [`csw
 ```bash
 cswap pin 2          # Remote Control / artifacts → account 2
 cswap pin            # show the current pin
-cswap pin --clear    # remove it (this host only, if settings.json is shared); refused in the cases below
+cswap pin --clear    # remove it (this host only, if settings.json is shared; see below)
 cswap pin --clear --everywhere  # ...and drop the shared pin record too
 cswap pin --heal     # restart a pin proxy that died, or unwire it
 cswap pin --get_port # the serving port, bare digits (exit 1 if none)
@@ -365,13 +365,6 @@ cswap pin --ensure   # repair a stale wiring before a launch, for rc hooks
 `--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` also work without
 the cswap-pin package; the rest need it.
 
-While `.claude.json` names the pinned account, `--clear` puts the signed-in account's name back. It is refused, and changes nothing, when it cannot:
-
-- **The stored login cannot be read.** On macOS, unlock the Keychain, or run the command from a terminal in the desktop session, not over ssh. Elsewhere, fix the credential file's permissions.
-- **cswap cannot tell which account is signed in, or holds no name for it.** Run `cswap add` if cswap does not hold the login. Otherwise sign in again with `/login`, or run `cswap switch <num> --force`, which replaces the login with that account's stored one.
-
-Then run `cswap pin --clear` again. A signed-out host or an API-key login has no name to put back, so it clears, and `cswap purge` is never refused.
-
 `--get_port` exists so scripts stop reading our files: a pinned session's
 `HTTPS_PROXY` names the pin's own dynamic port, and without a way to ask for it
 the on-disk layout becomes a compatibility surface. It prints bare digits and
@@ -381,7 +374,7 @@ probes the port first, so a stale record cannot report a dead daemon as live.
 
 `pin.connectorsFollowPin` (default off) lets claude.ai MCP connectors follow the pinned account. It is set the same way, with `cswap pin --connectors on|off` or `o` in the TUI's Auto view; bare `cswap pin` prints `Connectors follow pin: on|off`. The `CSWAP_PIN_CONNECTORS_FOLLOW_PIN` environment variable, which the pin honors, overrides the setting for that process.
 
-`settings.json` may be a symlink into a repository shared across machines, so the pin record is one file for every host that links it. `cswap pin --clear` then unpins **this host only**: it unwires the host and writes a `pin-cleared` marker beside `settings.json`, leaving the shared record untouched for the other hosts (and for a commit of that repository). `cswap pin --clear --everywhere` drops the shared record and removes the marker; `cswap pin N` on a cleared host pins it again. The marker is per host: another host's `--clear --everywhere` followed by a re-pin leaves it standing here, and this host keeps reading as unpinned until `cswap pin N` runs on it. A `settings.json` that is not a symlink has no other hosts, so `--clear` drops its record as before. A refused clear (see above) writes no marker and keeps the record, with `--everywhere` too.
+`settings.json` may be a symlink into a repository shared across machines, so the pin record is one file for every host that links it. `cswap pin --clear` then unpins **this host only**: it unwires the host and writes a `pin-cleared` marker beside `settings.json`, leaving the shared record untouched for the other hosts (and for a commit of that repository). `cswap pin --clear --everywhere` drops the shared record and removes the marker; `cswap pin N` on a cleared host pins it again. The marker is per host: another host's `--clear --everywhere` followed by a re-pin leaves it standing here, and this host keeps reading as unpinned until `cswap pin N` runs on it. A `settings.json` that is not a symlink has no other hosts, so `--clear` drops its record as before.
 
 The pinned account is re-read per request, so re-pinning takes effect without restarting anything. The one thing a re-pin cannot move is a Remote Control session that is **already open** — the server fixed its owner when the session was created, so reconnecting inside it (`/rc` → Disconnect → `/rc`) is what moves it.
 
