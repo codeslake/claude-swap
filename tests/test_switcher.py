@@ -11534,6 +11534,24 @@ class TestAccountListUnderTheLock:
         }
         assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
 
+    def test_remove_refuses_a_slot_swapped_once_an_alias_resolved(self, temp_home):
+        switcher = _managing(_TWO_ORGS)
+        switcher.set_alias("1", "dev")
+        resolve = switcher._resolve_account_identifier
+
+        def resolve_then_swap(*args):
+            num = resolve(*args)
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            return num
+
+        with patch.object(
+                 switcher, "_resolve_account_identifier", resolve_then_swap
+             ), \
+             pytest.raises(ClaudeSwitchError, match="Slot 1 now holds"):
+            switcher.remove_account("dev", assume_yes=True)
+
+        assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
+
     def test_a_refusal_tells_two_organizations_of_one_name_apart(self, temp_home):
         switcher = _managing(_TWO_ORGS)
         data = switcher._get_sequence_data()
