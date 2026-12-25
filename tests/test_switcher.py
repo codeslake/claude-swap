@@ -35842,6 +35842,44 @@ class TestLoginRestore:
             "N's own backup must still hold its login"
         )
 
+    @pytest.mark.parametrize("held", ["running", "newer"])
+    def test_a_session_that_holds_the_account_stops_the_restore(
+        self, temp_home: Path, sample_sequence_data: dict, held,
+    ):
+        """One grant used in two places ends in a sign-in prompt."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        profile = s._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        if held == "running":
+            _start_session(profile)
+        else:
+            (profile / ".credentials.json").write_text(json.dumps({
+                "claudeAiOauth": {
+                    "accessToken": "sk-2b", "refreshToken": "rt-2b",
+                    "expiresAt": 999_999_999_999_999}}))
+            (profile / ".claude.json").write_text(json.dumps({"oauthAccount": {
+                "emailAddress": "b@example.com", "accountUuid": "u-2",
+                "organizationUuid": "o-2"}}))
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+        assert s._read_credentials() == login
+
+    def test_a_switch_to_the_account_signed_in_to_is_recorded(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """Answered "Already on" with the list left as it was, the restore
+        then put the other account's login back."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+
+        result = s.switch_to("1", json_output=True)
+
+        assert result["reason"] == "already-active"
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+        assert s._read_credentials() == login
+
     def test_the_pass_that_saw_it_need_not_be_by_the_same_switcher(
         self, temp_home: Path, sample_sequence_data: dict,
     ):

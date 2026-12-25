@@ -11517,6 +11517,8 @@ class ClaudeAccountSwitcher:
         only where any pass would, and NONE where it would write: nothing
         would clear that for it.
         """
+        from claude_swap.session import profile_is_quiescent
+
         active = self._read_active_credentials()
         live = active.value
         if active.degraded or not live or looks_like_api_key(live):
@@ -11678,6 +11680,13 @@ class ClaudeAccountSwitcher:
                     return _left("no numeric expiresAt")
                 if oauth.is_oauth_token_expired(expires_at):
                     return _left("inside the refresh margin")
+                # One grant used in two places ends in a sign-in prompt.
+                if not profile_is_quiescent(self._session_dir(a_num, a_email)):
+                    return _left("a cswap run session has the account")
+                if self._session_profile_ahead(
+                    a_num, a_email, a_account.get("organizationUuid", "") or ""
+                ):
+                    return _left("its session profile holds a newer login")
                 consume_lock = FileLock(
                     self.credentials_dir / f".consume-{a_num}.lock"
                 )
@@ -15207,6 +15216,8 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
+                    if action == "noop":
+                        self._record_live_account(target_account, email)
                     ref = account_ref(int(target_account), email)
                     self._record_manual_switch(manual_source, ref, ref)
                     if not json_output:
@@ -15329,6 +15340,31 @@ class ClaudeAccountSwitcher:
             oauth.credential_fingerprint(live)
             == oauth.credential_fingerprint(backup)
         )
+
+    def _record_live_account(self, num: str, email: str) -> None:
+        """Record slot ``num`` as the active account when the live login is
+        its stored one and the config names it. After a ``/login`` the list
+        still names another account, whose login the restore would put back.
+        """
+        with FileLock(self.lock_file):
+            data = self._get_sequence_data() or {}
+            recorded = data.get("activeAccountNumber")
+            if recorded is None or str(recorded) == num:
+                return
+            identity = self._live_login_identity(ask_server=False)
+            read = self._read_active_credentials()
+            if (
+                identity is None
+                or self._find_account_slot(data, *identity) != num
+                or read.degraded
+                or read.keychain_unavailable
+                or not self._live_matches_slot_backup(num, email)
+            ):
+                return
+            self._refuse_session_shell()
+            data["activeAccountNumber"] = int(num)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
 
     def _self_switch_action(self, slot: str, email: str) -> tuple[str, dict | None]:
         """How to treat a switch that targets the already-active slot.
