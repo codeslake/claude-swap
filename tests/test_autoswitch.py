@@ -7793,6 +7793,53 @@ class TestLoopObeysThePollPlan:
             f"the configured 360s cadence"
         )
 
+    def test_a_live_session_candidate_left_unfetched_never_pins_the_floor(
+        self, harness, monkeypatch
+    ):
+        """With a `cswap run` session and an expired token the row can only be
+        answered "token expired", which writes no new plan."""
+        harness.engine.settings = replace(
+            harness.engine.settings, interval_seconds=360.0
+        )
+        harness.seed(2, "b@example.com", expires_at=0)
+        monkeypatch.setattr(
+            harness.switcher, "_live_session_pids",
+            lambda num, email: [1] if num == "2" else [],
+        )
+        harness.switcher._usage_store.set_poll_plan(
+            {"2": (harness.clock.now - 500.0, 300.0)},
+            {"2": ("b@example.com", "")},
+        )
+        entries = harness.switcher.usage_entries_by_account(fetch={"2"})
+        assert entries["2"].next_poll_at == harness.clock.now - 500.0, "premise"
+
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+
+        assert 0.9 * 360 <= delay <= 1.1 * 360
+
+    def test_a_held_candidate_still_wakes_the_loop_when_its_hold_ends(
+        self, harness
+    ):
+        """Attempted since its plan fell due, but the hold ends later: the row
+        can be fetched then."""
+        harness.engine.settings = replace(
+            harness.engine.settings, interval_seconds=360.0
+        )
+        path = harness.switcher._usage_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = harness.clock.now
+        path.write_text(json.dumps({"schemaVersion": 2, "accounts": {"2": {
+            "email": "b@example.com",
+            "organizationUuid": "",
+            "fetchedAt": now - 100.0,
+            "lastGood": {"five_hour": {"pct": 10.0}},
+            "nextPollAt": now - 500.0,
+            "lastAttemptAt": now - 200.0,
+            "heldUntil": now + 100.0,
+        }}}))
+
+        assert harness.engine._next_delay(TickOutcome.NO_ACTION) == 100.0
+
     def test_a_disabled_slots_frozen_plan_never_pins_the_floor(self, harness):
         """A slot taken out of rotation by `cswap disable` is dropped from
         `switchable_account_numbers()`, not from the usage store — its own

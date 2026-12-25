@@ -8905,6 +8905,9 @@ class AutoSwitchEngine:
           (``ATTEMPTS_PER_HOUR_MAX`` — ``reserve()`` would refuse it too)
           even though it passed the structural test — same reason, a
           different mechanism recording it.
+        - at the last attempt: a candidate attempted since its plan fell due
+          and given no new one could not be fetched (a ``cswap run`` session
+          with an expired token writes nothing at all).
 
         A row held for another machine's reading votes no earlier than the end
         of its hold, which bars its fetch until then, the active's included.
@@ -8972,6 +8975,8 @@ class AutoSwitchEngine:
                         entry.sentinel
                         or entry.in_backoff(now)
                         or entry.token_dead()
+                        or (entry.last_attempt_at or 0.0)
+                        >= max(entry.next_poll_at, entry.held_until or 0.0)
                     )
                 )
             ]
