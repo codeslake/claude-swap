@@ -175,6 +175,10 @@ NO_RESET_FALLBACK_S = 300.0
 # falls back to normal unhealthy counting.
 IDLE_HOLD_MAX_S = 30 * 60.0
 
+# How long an identity lookup that settled nothing for a set-aside login waits
+# before the same token is sent again.
+PROFILE_RETRY_S = 10 * 60.0
+
 # Margin on the reset axis for the no-return bar's release
 # (`_left_account_recovered`): the account we left counts as recovered only
 # once its binding reset has moved at least this much nearer. Five minutes is
@@ -3624,6 +3628,8 @@ class AutoSwitchEngine:
         # Fingerprint of the login the last freshen judged, for the record of
         # a refusal.
         self._refused_fp: str | None = None
+        # Slot -> (access token, when) of an identity lookup not yet settled.
+        self._unanswered: dict[str, tuple[str, float]] = {}
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -3792,7 +3798,8 @@ class AutoSwitchEngine:
 
         A changed refresh-token fingerprint (or a removed/re-added slot) means
         the user re-logged in and re-captured the account — the dead lineage
-        is gone, so it re-enters rotation.
+        is gone, so it re-enters rotation. An identity conflict needs more:
+        the slot comes back only with a login of its own account.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
@@ -3868,16 +3875,30 @@ class AutoSwitchEngine:
             if unreadable:
                 continue
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            if entry.get("refreshTokenFingerprint") is None:
+            recorded_fp = entry.get("refreshTokenFingerprint")
+            if fingerprint == recorded_fp:
+                continue  # still the refused login, or none either time
+            if entry.get("reason") == "identity-conflict":
+                # A refused login that works is renewed, which changes the
+                # fingerprint too: only its account says it was replaced.
+                try:
+                    own = self._holds_own_login(number, creds)
+                except Exception as e:  # the uuid backfill locks and writes
+                    _logger.debug("identity check of account %s: %r", number, e)
+                    continue
+                if own:
+                    to_release.append((number, email_now, "credentials-replaced"))
+                elif own is False:
+                    to_bind.append((number, fingerprint))  # refused as well
+                continue
+            if recorded_fp is None:
                 # The refused login was never read (a failed read, or a record
                 # an earlier version wrote while the slot was unreadable). A
                 # difference from nothing is no replacement: bind the stored
                 # login, and the next one stored lifts the bar.
-                if fingerprint:
-                    to_bind.append((number, fingerprint))
+                to_bind.append((number, fingerprint))
                 continue
-            if fingerprint != entry.get("refreshTokenFingerprint"):
-                to_release.append((number, email_now, "credentials-replaced"))
+            to_release.append((number, email_now, "credentials-replaced"))
         if not to_release and not to_bind and not to_rekey:
             return state
 
@@ -3915,6 +3936,50 @@ class AutoSwitchEngine:
         for number, email, reason in released:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
+
+    def _holds_own_login(self, number: str, creds: str) -> bool | None:
+        """Whether the login in a slot set aside for an identity conflict is
+        the slot's own account. ``False``: it is another's. ``None``: not
+        shown, judged again at a later tick.
+        """
+        if not creds:
+            return None
+        data = oauth.extract_oauth_data(creds)
+        if data is None:
+            # An API-key slot holds a bare key. Anything else is not a login.
+            return self.switcher.account_kind_for(number) == "api_key" or None
+        if not data.get("refreshToken"):
+            # A person stored it: no renewal makes one. Both empty is no login.
+            return True if data.get("accessToken") else None
+        ids = self.switcher._login_ids_without_pin_stamp(creds)
+        if ids:
+            account, org = ids
+            # One account has one uuid in every organisation, so ids naming
+            # none do not settle a slot that records one.
+            slot_org = self.switcher.account_identity(number)["organizationUuid"]
+            if org or not slot_org:
+                verdict = self.switcher._resolved_matches_slot_identity(number, {
+                    "uuid": account, "email": None,
+                    "organizationUuid": org or None,
+                })
+                if verdict is not None:
+                    return verdict  # judging ids again is free
+        token = data.get("accessToken")
+        if not token or oauth.is_oauth_token_expired(data.get("expiresAt")):
+            return None
+        asked, at = self._unanswered.get(number, (None, 0.0))
+        if token == asked and 0 <= self.clock() - at < PROFILE_RETRY_S:
+            return None
+        # Forgotten only once the answer settles it: no answer, a partial one
+        # and a failed uuid record all wait.
+        self._unanswered[number] = (token, self.clock())
+        profile = oauth.fetch_oauth_profile(token)
+        if profile is None:
+            return None
+        verdict = self.switcher._resolved_matches_slot_identity(number, profile)
+        if verdict is not None:
+            del self._unanswered[number]
+        return verdict
 
     # -- freshening -----------------------------------------------------------
 
@@ -4007,7 +4072,7 @@ class AutoSwitchEngine:
                 # account — activating it would put the user on the wrong
                 # account with every gauge reading normal. Not a viable
                 # target; the caller quarantines it (released automatically
-                # once the credential is replaced by a re-add).
+                # once the slot holds its own account's login again).
                 return "identity-conflict"
             return "ok"
         if outcome.error in ("invalid_grant", "no_refresh_token"):
@@ -6354,8 +6419,8 @@ class AutoSwitchEngine:
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
                 # account — switching onto it would silently run the wrong
-                # account. Quarantine (auto-released once a re-add replaces
-                # the credential).
+                # account. Quarantine (auto-released once the slot holds its
+                # own account's login again).
                 self._quarantine(num, email, "identity-conflict", self._refused_fp)
                 continue
             if status == "invalid_grant":
