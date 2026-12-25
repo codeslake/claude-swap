@@ -2338,6 +2338,18 @@ class TestALoginTheNewerFileHides:
         assert self._kept(s) == [a]
         assert "rt-b-renewed" in self._item(block_real_keychain)
 
+    def test_the_active_refresh_keeps_the_hidden_login_before_a_restore(
+        self, temp_home, sample_sequence_data, block_real_keychain,
+    ):
+        """The backup is a later, valid rotation of the file's login: it is
+        written back with no POST, over the login the item holds."""
+        a, b = self._a(), self._b(expires_at=1_000)
+        renewed = self._b("rt-b-renewed")
+        s = self._hidden(sample_sequence_data, a, b, backups={"1": renewed})
+        self._refresh_active(s, b, AssertionError).assert_not_called()
+        assert "rt-b-renewed" in self._item(block_real_keychain)
+        assert self._kept(s) == [a]
+
     def test_the_active_refresh_is_deferred_when_the_hidden_login_cannot_be_kept(
         self, temp_home, sample_sequence_data, block_real_keychain,
     ):
@@ -40583,6 +40595,14 @@ class TestLoginOnlyInTheCredentialsFile:
         backup = s._read_account_credentials("1", self._E1)
         return json.loads(backup)["claudeAiOauth"]["refreshToken"]
 
+    def _stashed(self, s):
+        return [
+            oauth.extract_oauth_data(
+                s._store._read_unclaimed_credential(entry_id)[0]
+            )["refreshToken"]
+            for entry_id in s._store._list_unclaimed_credentials()
+        ]
+
     @contextlib.contextmanager
     def _server(self):
         """The endpoints: usage accepts, the token endpoint records the POST."""
@@ -40679,12 +40699,7 @@ class TestLoginOnlyInTheCredentialsFile:
                         file=file, backup=self._old)
         with self._server():
             s.switch_to("2", json_output=True)
-        assert [
-            oauth.extract_oauth_data(
-                s._store._read_unclaimed_credential(entry_id)[0]
-            )["refreshToken"]
-            for entry_id in s._store._list_unclaimed_credentials()
-        ] == ["rt-other"]
+        assert self._stashed(s) == ["rt-other"]
 
     def test_a_file_login_that_cannot_be_stashed_is_not_written_over(
         self, temp_home, block_real_keychain
@@ -40718,6 +40733,48 @@ class TestLoginOnlyInTheCredentialsFile:
         post.assert_called_once()
         file = temp_home / ".claude" / ".credentials.json"
         assert "rt-renewed" in file.read_text()
+
+    def _kept(self, s):
+        return [
+            oauth.extract_oauth_data(
+                s._store._read_unclaimed_credential(entry_id)[0]
+            )["refreshToken"]
+            for entry_id in s._store._list_unclaimed_credentials()
+        ]
+
+    @pytest.mark.parametrize("landed", [False, True], ids=["served", "landed"])
+    @pytest.mark.parametrize(
+        "backup_exp", [1_100_000_000_000, _FUTURE], ids=["post", "restore"])
+    def test_a_refresh_keeps_only_a_file_login_it_did_not_serve(
+        self, temp_home, block_real_keychain, backup_exp, landed
+    ):
+        """File mode: the file's login is served though it has expired, and the
+        backup's later sign-in replaces it. A login saved there as the write
+        begins was served to nobody."""
+        backup = self._login("rt-later", "sk-later", backup_exp)
+        spent = self._login("rt-old", "sk-old", 1_000_000_000_000,
+                            signed_in=self._FUTURE - 1_000_000)
+        other = self._login("rt-other", "sk-other", self._FUTURE, uuid="uuid-9")
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=spent, backup=backup)
+        s._keychain_usable_cache = False
+        file = temp_home / ".claude" / ".credentials.json"
+        compose = s._prepare_credentials_for_activation
+
+        def at_the_write(*args):
+            if landed:
+                file.write_text(other)
+            return compose(*args)
+
+        renewed = self._login("rt-renewed", "sk-renewed", self._FUTURE)
+        with self._server() as post, patch.object(
+            s, "_prepare_credentials_for_activation", side_effect=at_the_write
+        ):
+            post.return_value = oauth.RefreshOutcome(renewed, None)
+            s._fetch_active_usage("1", self._E1, spent)
+        held = "rt-later" if backup_exp == self._FUTURE else "rt-renewed"
+        assert held in file.read_text()
+        assert self._stashed(s) == (["rt-other"] if landed else [])
 
     def test_a_blank_item_stays_beside_an_unreadable_backup(
         self, temp_home, block_real_keychain
