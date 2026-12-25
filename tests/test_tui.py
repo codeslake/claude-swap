@@ -1727,6 +1727,23 @@ class TestDashboard:
             assert "th 80%" in panel and "th 85%" in panel
             assert len(re.findall(r"th \d+%", panel)) == 2  # the default-line one is unmarked
 
+    async def test_the_active_cards_tick_stands_at_its_own_threshold(self, tmp_path):
+        from claude_swap.tui.widgets import AccountsPanel
+        from claude_swap.usage_bars import BAR_TICK
+
+        async def tick(policy) -> int:
+            app = make_app(FakeSwitcher(
+                [make_account(1, active=True, policy=policy), make_account(2)],
+                tmp_path,
+            ))
+            async with app.run_test(size=(100, 32)) as pilot:
+                await settle(pilot)
+                panel = app.screen.query_one(AccountsPanel).render().plain
+            row = next(r for r in panel.splitlines() if r.strip().startswith("5h"))
+            return row.index(BAR_TICK)
+
+        assert await tick(AccountPolicy(threshold=60.0)) < await tick(AccountPolicy())
+
     async def test_an_idle_5h_that_is_the_only_window_is_drawn(self, tmp_path):
         def idle():
             entry = make_entry(pct5=0.0, pct7=None)
