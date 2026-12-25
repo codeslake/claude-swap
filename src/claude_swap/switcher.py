@@ -4381,7 +4381,7 @@ class ClaudeAccountSwitcher:
         the GET must not widen the window between the grant POST and the
         persist. The write back is a compare-and-swap under the slot lock: a
         slot that differs from ``creds`` in more than the tier keys keeps what
-        it holds. Both are compared without the pinned account's ids, which the
+        it holds. Both are compared without a pinned account's ids, which the
         slot write drops. Best effort.
         """
         from claude_swap import pin
@@ -6471,11 +6471,11 @@ class ClaudeAccountSwitcher:
         return identity is not None and identity == (email, org_uuid or "")
 
     def _login_ids_without_pin_stamp(self, creds: str):
-        """The account ids a login carries, minus the pinned account's stamp.
+        """The account ids a login carries, minus a pinned account's stamp.
 
         Under a pin Claude Code stamps the pinned account's ids on whatever
-        login is live, so they say nothing about whose login it is. Without a
-        pin the ids are read as they are.
+        login is live, and copies them on at each refresh, so the ids of an
+        account pinned here say nothing about whose login it is.
         """
         from claude_swap import pin
 
@@ -6509,7 +6509,7 @@ class ClaudeAccountSwitcher:
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
         owner, and a slot they rule out is not, whatever the config names.
-        Under a pin the pinned account's stamp is not counted as ids.
+        The stamp of an account pinned here is not counted as ids.
         The config cannot decide for such a login. Another host can relabel
         it while the login stays (see ``_active_slot``), and going by it
         would leave an expired login that never moved unrefreshed for as long
@@ -7321,8 +7321,8 @@ class ClaudeAccountSwitcher:
         account in use, so it decides, in this order:
 
         1. the account ids the login carries (``oauth.login_account_ids``),
-           when they fit one slot; under a pin the pinned account's stamp is
-           not counted as ids;
+           when they fit one slot; the stamp of an account pinned here is not
+           counted as ids;
         2. the stored backup that holds the login's lineage: the labelled
            slot's if it does, else another slot's if exactly one does;
         3. for a login without ids that no backup holds, as a renewal by
@@ -12651,7 +12651,7 @@ class ClaudeAccountSwitcher:
                 # Ids inside the login outrank a stamp that fits, and a uuid
                 # match that names no organization. Ids the strip removed from
                 # it before, or that the row's lookup disproves, are not its own,
-                # nor is the pinned account's stamp under a pin.
+                # nor is the stamp of an account pinned here.
                 ids = self._login_ids_without_pin_stamp(
                     self._store._without_stripped_ids(creds))
                 if ids and self._login_ids_fit_slot(record, *ids) is False:

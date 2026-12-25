@@ -909,29 +909,58 @@ def splice_live_tier(switcher, credentials: str) -> str:
     return credentials
 
 
+def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
+    """``(accountUuid, organizationUuid)`` of every account pinned on this host,
+    the present one added. Never raises.
+
+    Claude Code copies a login's ids on at each refresh, so an old pin's stay
+    after the pin moved or was cleared. A file of its own, beside
+    ``pin-cleared``: ``sequence.json`` is copied whole between hosts.
+    """
+    from claude_swap import settings as _s
+
+    listed: list = []
+    try:
+        path = switcher.backup_dir / "pin-accounts.json"
+        if path.exists():
+            listed = [(u, o) for u, o in json.loads(path.read_text("utf-8"))]
+        pinned = pinned_identity(switcher)
+        if pinned:
+            key = _slot_for(switcher, *pinned)
+            uuid = ((switcher._get_sequence_data() or {}).get("accounts", {})
+                    .get(key, {}).get("uuid"))
+            if uuid and (uuid, pinned[1]) not in listed:
+                listed.append((uuid, pinned[1]))
+                _s.atomic_write_json(path, listed)
+    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
+        _logger.warning("The accounts pinned here could not be listed: %r", e)
+    return listed
+
+
 def without_pinned_ids(switcher, credentials: str) -> str:
-    """``credentials`` for a slot backup, without the PINNED account's ids.
+    """``credentials`` for a slot backup, without a PINNED account's ids.
 
     Under a pin Claude Code stamps the pinned account's ids on whatever login
     is live; a backup that keeps them names the wrong account for its slot.
-    Only ids equal to the pinned slot's own are dropped: a slot's legitimate
-    ids stay. Unchanged on no pin and on any failure.
+    Only ids of an account pinned here (:func:`_pinned_accounts`) are dropped.
+    Unchanged where none was and on any failure.
     """
     try:
-        pinned = pinned_identity(switcher)
-        if pinned is None:
+        pinned = _pinned_accounts(switcher)
+        if not pinned:
             return credentials
         from claude_swap.credentials import IDENTITY_ID_KEYS, _credential_object
 
-        key = _slot_for(switcher, *pinned)
-        uuid = ((switcher._get_sequence_data() or {}).get("accounts", {})
-                .get(key, {}).get("uuid"))
         data = _credential_object(credentials) or {}
         login = data.get("claudeAiOauth")
-        if not uuid or not isinstance(login, dict) or login.get("accountUuid") != uuid:
+        if not isinstance(login, dict):
             return credentials
         org = login.get("organizationUuid")
-        if org and pinned[1] and org != pinned[1]:
+        if not any(
+            login.get("accountUuid") == uuid
+            and not (org and pinned_org and org != pinned_org)
+            for uuid, pinned_org in pinned
+        ):
             return credentials
         data["claudeAiOauth"] = {k: v for k, v in login.items() if k not in IDENTITY_ID_KEYS}
         return json.dumps(data)
@@ -1295,6 +1324,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # which keys were wired, and no record says whom the config may name.
     pinned = record(switcher)
     before = wired_env_keys(switcher)
+    _pinned_accounts(switcher)  # while the record still says which
     spliced = pinned is not None and _spliced_name(switcher) == pinned
     try:
         back_to = _live_login_for_config(switcher)

@@ -12674,3 +12674,74 @@ class TestAClearOverALoginNothingIdentifies:
 
         assert ok, message
         assert pin._raw_pin_record(s) is None
+
+
+class TestTheIdsOfAnyAccountPinnedHereSayNothing:
+    """Claude Code copies a login's ids on at each refresh, so an old pin's
+    stay on it after the pin moved or was cleared."""
+
+    @pytest.mark.parametrize("then", ["cleared", "moved"])
+    def test_an_old_pins_ids_are_still_dropped(self, temp_home, then):
+        from claude_swap import oauth, pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1, 2],
+            "accounts": {
+                num: {"email": f"{num}@example.com", "uuid": f"uuid-{num}",
+                      "organizationUuid": "", "added": "2024-01-01T00:00:00Z"}
+                for num in ("1", "2")},
+        })
+        roster = s.sequence_file.read_bytes()
+        record = s.backup_dir / "settings.json"
+
+        def pin_on(num):
+            record.write_text(json.dumps({"remoteControl": {
+                "pinnedEmail": f"{num}@example.com"}}))
+
+        def ids_of(num):
+            login = json.dumps({"claudeAiOauth": {
+                "accessToken": "a", "refreshToken": "r",
+                "accountUuid": f"uuid-{num}"}})
+            return oauth.login_account_ids(pin.without_pinned_ids(s, login))
+
+        pin_on("1")
+        assert ids_of("1") is None
+        assert ids_of("2") is not None
+        if then == "cleared":
+            record.write_text("{}")
+        else:
+            pin_on("2")
+            assert ids_of("2") is None
+
+        assert ids_of("1") is None
+        assert s.sequence_file.read_bytes() == roster, (
+            "the list of pinned accounts is this host's, and the roster is "
+            "copied between hosts")
+
+    def test_a_clear_lists_the_account_it_unpins(self, temp_home, monkeypatch):
+        from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+        from tests.test_tui_pin import use_package
+
+        use_package(monkeypatch, None)
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1],
+            "accounts": {"1": {"email": "1@example.com", "uuid": "uuid-1",
+                               "organizationUuid": "",
+                               "added": "2024-01-01T00:00:00Z"}},
+        })
+        (s.backup_dir / "settings.json").write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "1@example.com"}}))
+
+        pin.clear_pin(s)
+
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
+        assert "uuid-1" not in pin.without_pinned_ids(s, login)
