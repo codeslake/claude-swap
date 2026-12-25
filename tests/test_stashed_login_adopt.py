@@ -22,6 +22,7 @@ from claude_swap import switcher as switcher_module
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeCodeLockTimeout, LockError
 from claude_swap.locking import FileLock
+from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import AUTH_DEAD_STRIKES, FetchRecord as FR
@@ -811,20 +812,38 @@ class TestTheCollectPassReachesTheStash:
         read (``oauth.extract_oauth_data`` + ``is_oauth_token_expired``), so
         read-only must still surface ``USAGE_TOKEN_EXPIRED`` for it rather
         than silently serving stale last-good usage."""
-        sw = ClaudeAccountSwitcher()
-        sw._setup_directories()
-        sample_sequence_data["accounts"]["1"]["email"] = "owner@example.com"
-        sw._write_json(sw.sequence_file, sample_sequence_data)
-        past_ms = int((time.time() - 3600) * 1000)
-        expired_creds = json.dumps({"claudeAiOauth": {
-            "accessToken": "old-access", "refreshToken": "old-refresh",
-            "expiresAt": past_ms,
-        }})
-        info = (1, "owner@example.com", "", "", True, expired_creds, "")
+        sw, info = self._expired_active_slot(sample_sequence_data)
 
         entries = sw._collect_usage_entries([info], fetch=set(), read_only=True)
 
         assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
+
+    def test_a_read_only_pass_reads_an_expired_no_plan_slot_by_its_failure(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """In its day-long wait a no-plan row reports why it has no usage,
+        not the expired token, as on the write-capable path."""
+        sw, info = self._expired_active_slot(sample_sequence_data)
+        sw._usage_store.record(
+            {"1": FR(error=NO_PLAN_ERROR)}, {"1": ("owner@example.com", "")})
+
+        entry = sw._collect_usage_entries(
+            [info], fetch=set(), read_only=True)["1"]
+
+        assert entry.last_error == NO_PLAN_ERROR
+        assert entry.sentinel is None
+
+    @staticmethod
+    def _expired_active_slot(sequence_data):
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sequence_data["accounts"]["1"]["email"] = "owner@example.com"
+        sw._write_json(sw.sequence_file, sequence_data)
+        expired_creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": int((time.time() - 3600) * 1000),
+        }})
+        return sw, (1, "owner@example.com", "", "", True, expired_creds, "")
 
     def test_the_adopt_runs_before_the_sweep_that_follows_it(
         self, temp_home, mock_claude_config, sample_sequence_data, monkeypatch
