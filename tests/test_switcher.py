@@ -15652,19 +15652,26 @@ class TestSwitchTargetLivenessGuard:
         assert entry.auth_dead_strikes == 0
 
     @pytest.mark.parametrize(
-        "live_grant, reason, gate_answer",
+        "blocker, live_grant, note, gate_answer",
         [
-            ("rt-1", "activated", "live-login"),
-            ("rt-1-later", "target-credential-unconfirmed", "live-store-current"),
+            (None, "rt-1", None, "live-login"),
+            (None, "rt-1-later", "live-store-current", "live-store-current"),
+            ("variable", "rt-1", None, "store-unmirrored"),
+            ("variable", "rt-1-later", "live-store-current", "store-unmirrored"),
+            ("variable", None, "live-store-unreadable", "store-unmirrored"),
+            ("session", "rt-1", None, None),
+            ("session", "rt-1-later", "live-store-current", None),
+            ("session", None, "live-store-unreadable", None),
         ],
-        ids=["same-grant", "later-generation"],
     )
     def test_force_on_the_active_slot_after_a_401(
-        self, temp_home: Path, live_grant: str, reason: str, gate_answer: str
+        self, temp_home: Path, monkeypatch, blocker: str | None,
+        live_grant: str | None, note: str | None, gate_answer: str | None,
     ):
         """The same grant live is Claude Code's to renew, so the switch goes
-        on. A later generation live must not be overwritten by the older
-        stored login."""
+        on. A later generation live, or a live store cut short, must not be
+        overwritten by the older stored login, whether or not the gate got to
+        compare them."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._make_live(temp_home, "a@example.com", 1)
@@ -15676,8 +15683,22 @@ class TestSwitchTargetLivenessGuard:
 
         s._write_account_credentials("1", "a@example.com", expired("rt-1"))
         creds_path = temp_home / ".claude" / ".credentials.json"
-        creds_path.write_text(expired(live_grant))
+        creds_path.write_text(
+            expired(live_grant) if live_grant else '{"claudeAiOauth": '
+        )
         before = creds_path.read_bytes()
+        if blocker == "variable":
+            monkeypatch.setenv(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+            )
+        if blocker == "session":
+            monkeypatch.setattr(
+                "claude_swap.session.scan_live_sessions",
+                lambda _dir: (
+                    [ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")],
+                    0,
+                ),
+            )
         answers: list[str | None] = []
         gate = s.consume_backup_grant
 
@@ -15695,13 +15716,47 @@ class TestSwitchTargetLivenessGuard:
             result = s.switch_to("1", json_output=True, force=True)
 
         refresh.assert_not_called()
-        assert answers == [gate_answer]
-        assert result["reason"] == reason
+        assert answers == ([gate_answer] if gate_answer else [])
+        if note:
+            assert result["reason"] == "target-credential-unconfirmed"
+            assert oauth.ERROR_NOTES[note] in result["message"]
+        else:
+            assert result["reason"] == "activated"
         assert creds_path.read_bytes() == before
         entry = s._usage_store.entries(
             {"1": self._identity("a@example.com")}
         )["1"]
         assert entry.auth_dead_strikes == 0
+
+    @pytest.mark.parametrize("live", ["another-account", "signed-out"])
+    @pytest.mark.parametrize("blocker", ["variable", "session"])
+    def test_a_401_with_no_refresh_does_not_block_a_switch_from_another_login(
+        self, temp_home: Path, monkeypatch, blocker: str, live: str
+    ):
+        """The live store holds nothing of the target's to lose."""
+        s = self._two(temp_home)
+        if live == "signed-out":
+            (temp_home / ".claude" / ".credentials.json").write_text("{}")
+        if blocker == "variable":
+            monkeypatch.setenv(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+            )
+        else:
+            monkeypatch.setattr(
+                "claude_swap.session.scan_live_sessions",
+                lambda _dir: (
+                    [ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")],
+                    0,
+                ),
+            )
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        assert self._strikes(s) == 0
 
     def test_profile_401_but_refresh_token_still_good_activates_refreshed(
         self, temp_home: Path

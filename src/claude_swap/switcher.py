@@ -14873,7 +14873,8 @@ class ClaudeAccountSwitcher:
         # raises `TargetCredentialDead` after striking the slot, and an
         # undetermined one (a real 401, no verdict from the escalation)
         # raises `TargetCredentialUnconfirmed` without striking it, unless a
-        # running Claude Code may hold that login: the switch then goes on.
+        # running Claude Code may hold that login and the live store loses
+        # nothing to it: the switch then goes on.
         try:
             op = self._perform_switch(
                 target_account,
@@ -16175,6 +16176,41 @@ class ClaudeAccountSwitcher:
             {num: (email, org)},
         )
 
+    def _live_store_refusal(
+        self, num: str, email: str, creds: str
+    ) -> str | None:
+        """The gate kind that bars writing ``creds`` over the live store, or None.
+
+        The gate compares its grant with the live store before it sends it. A
+        refresh never handed to the gate, or one it declined before comparing,
+        needs the same comparison before the stored login is activated.
+        """
+        held = self._live_login_holds(creds)
+        if held:
+            return None  # the very grant: nothing to lose
+        if held is None:
+            return "live-store-unreadable"
+        live = self._read_active_credentials()
+        value = live.value
+        if (
+            value is None
+            or live.keychain_unavailable
+            or live.degraded
+            or _half_written(value)
+        ):
+            return "live-store-unreadable"
+        if not (oauth.extract_oauth_data(value) or {}).get("refreshToken"):
+            return None  # signed out: no login of this account to lose
+        try:
+            ours = self._live_login_is_slots(
+                value, num, email,
+                self.account_identity(num)["organizationUuid"],
+                ask_backups=True, strict=True,
+            )
+        except ConfigError:
+            return "live-store-unreadable"
+        return "live-store-current" if ours else None
+
     def _probe_target_credential(
         self, num: str, email: str, creds: str
     ) -> tuple[bool | None, str | None, bool, bool | str | None]:
@@ -16215,6 +16251,9 @@ class ClaudeAccountSwitcher:
           cswap's OAuth client rejected), or a 401 on a login a running
           Claude Code may hold (the live login, or a session on the slot, its
           records readable or not): no verdict at all, proceed as before.
+          Where the gate has not compared the login with the live store (a
+          session on the slot, the variable set), a live store that holds this
+          account on another grant, or cannot be read, refuses as below.
           When the gate answered with a new token that got no answer, or
           that was rejected while the live store holds its grant, ``creds``
           is what the gate answered.
@@ -16248,10 +16287,14 @@ class ClaudeAccountSwitcher:
         # A grant a running Claude Code holds is its own to renew: a refresh
         # here would replace the token under it.
         if not profile_is_quiescent(self._session_dir(num, email)):
-            return None, creds, False, None
+            barred = self._live_store_refusal(num, email, creds)
+            return None, creds, barred is not None, barred
         outcome = self.consume_backup_grant(num, email, creds)
+        if outcome.error == "store-unmirrored":
+            barred = self._live_store_refusal(num, email, creds)
+            return None, creds, barred is not None, barred
         # These say nothing about the target's login.
-        if outcome.error in ("live-login", "store-unmirrored", "invalid_client"):
+        if outcome.error in ("live-login", "invalid_client"):
             return None, creds, False, None
         if outcome.error is None and outcome.credentials:
             reprobe_oauth = oauth.extract_oauth_data(outcome.credentials) or {}
@@ -16394,7 +16437,8 @@ class ClaudeAccountSwitcher:
         (after striking the slot through ``_probe_target_credential``); an
         undetermined one (a real 401 whose escalation gave no verdict) raises
         ``TargetCredentialUnconfirmed`` without striking it, unless a running
-        Claude Code may hold that login: the switch then goes on. A
+        Claude Code may hold that login and the live store loses nothing to
+        it: the switch then goes on. A
         multi-candidate caller catches either (the latter subclasses the
         former) and advances; `switch_to` tells them apart to report a
         distinct reason/message. Skipped when
