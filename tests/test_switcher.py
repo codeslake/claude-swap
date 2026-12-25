@@ -30234,6 +30234,63 @@ class TestGateUltraReviewFixes:
             "unknown profile generation"
         )
 
+    def _beside_an_unreadable_identity(self, sample_sequence_data, profile: str):
+        """Slot 1's profile holding ``profile`` beside a ``.claude.json`` that
+        cannot be read."""
+        from claude_swap.session import session_dir_for
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(profile)
+        (sdir / ".claude.json").write_text("not json")
+        return s, sdir
+
+    def test_an_unreadable_identity_beside_no_login_does_not_defer(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s, _ = self._beside_an_unreadable_identity(
+            sample_sequence_data, json.dumps({"mcpOAuth": {"a": {}}}),
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            outcome = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert outcome.error is None
+        post.assert_called_once()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="chmod(0o000) does not deny root or Windows",
+    )
+    def test_an_unreadable_identity_beside_an_unreadable_login_file_defers(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """It may hold this slot's own rotation. A new sign-in stored for the
+        slot retires the profile, and the deferral ends."""
+        s, sdir = self._beside_an_unreadable_identity(
+            sample_sequence_data, self._NEW
+        )
+        (sdir / ".credentials.json").chmod(0o000)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            outcome = s.consume_backup_grant("1", "test@example.com", self._OLD)
+            post.assert_not_called()
+            signed_in = json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-in", "refreshToken": "rt-in",
+                "expiresAt": 1}})
+            s._write_account_credentials("1", "test@example.com", signed_in)
+            after = s.consume_backup_grant("1", "test@example.com", signed_in)
+
+        assert outcome.error == "identity-unreadable"
+        note = oauth.ERROR_NOTES[outcome.error]
+        assert ".credentials.json" in note and "cswap login" in note
+        assert after.error is None
+
     def test_an_unreadable_identity_with_a_non_numeric_expiry_still_defers(
         self, temp_home: Path, sample_sequence_data: dict
     ):

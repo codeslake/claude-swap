@@ -397,8 +397,9 @@ ERROR_NOTES = {
         "files readable, then retry; `cswap unclaimed` lists them"
     ),
     "identity-unreadable": (
-        "the session's identity file could not be read; try again, and if this "
-        "repeats, the slot is not refreshed until that file is readable"
+        "the session profile's .claude.json or .credentials.json could not be "
+        "read, so the refresh is held back; make it readable, or run `cswap "
+        "login` with the slot's number (`cswap add-token` for a token slot)"
     ),
     "profile-unreadable": (
         "the session profile's Keychain item cannot be read; unlock the "

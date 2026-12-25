@@ -649,6 +649,40 @@ def session_identity_unreadable(session_dir: Path) -> bool:
     return corrupt
 
 
+def unidentified_session_login(session_dir: Path) -> str | None:
+    """The profile's login when its ``.claude.json`` cannot say whose it is.
+
+    ``None`` when the identity is readable or absent, or when the profile's
+    store holds no access or refresh token, wrapped or not. Bytes that do not
+    parse are unknown, so they are returned. An unreadable Keychain item or
+    credentials file raises ``CredentialReadError``. A stale mark is the
+    caller's to judge.
+    """
+    if not session_identity_unreadable(session_dir):
+        return None
+    creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+    if not creds:
+        # That read answers None for a file it could not read, too.
+        try:
+            creds = (session_dir / ".credentials.json").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise CredentialReadError(f"Profile login is unreadable: {e}") from e
+        if not creds:
+            return None
+    try:
+        blob = json.loads(creds)
+        login = blob.get("claudeAiOauth", blob)
+        if login.get("accessToken") or login.get("refreshToken"):
+            return creds
+    except (ValueError, AttributeError):  # AttributeError: not an object
+        return creds
+    return None
+
+
 def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bool:
     """Whether the profile is logged in as a *different* account than its slot.
 
@@ -663,8 +697,8 @@ def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bo
     on_unreadable_identity`` pins this: failing closed here reopens the
     destructive #224 cleanup on every loaded launch). That is a read-side
     policy. A caller that must fail closed on CORRUPT specifically (a write,
-    not a reuse fallback) uses ``session_identity_unreadable`` instead,
-    alongside this check; ``_adopt_session_credential``, which writes the
+    not a reuse fallback) uses ``session_identity_unreadable`` or
+    ``unidentified_session_login`` alongside this check; ``_adopt_session_credential``, which writes the
     profile's credential into the backup, requires ``read_session_identity``
     to succeed on top of this (ABSENT included).
     """
@@ -1726,14 +1760,21 @@ class SessionManager:
                     "to save it to the slot. The profile is left as it is. Run "
                     "this again."
                 )
-        elif not (
+        else:
             # A stale mark means cswap has stored another login since.
-            not is_session_stale(session_dir)
-            and session_identity_unreadable(session_dir)
-            and _may_have_credential_material(session_dir)
-            and not switcher._profile_strictly_holds(session_dir, backup)
-        ):
-            return
+            try:
+                login = (
+                    None if is_session_stale(session_dir)
+                    else unidentified_session_login(session_dir)
+                )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
+            from claude_swap import oauth as _oauth
+
+            if not login or _oauth.credential_fingerprint(
+                login
+            ) == _oauth.credential_fingerprint(backup):
+                return
         remedy = self._sign_in_remedy(account_num, email, backup)
         sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
@@ -1772,10 +1813,10 @@ class SessionManager:
     @staticmethod
     def _unreadable_profile_error(account_num: str) -> SessionError:
         return SessionError(
-            f"Account-{account_num}: the session profile's Keychain item "
-            "cannot be read right now (locked or no GUI session), and it may "
-            "hold a newer login than the stored one. Retry from a GUI "
-            "terminal; do not re-add."
+            f"Account-{account_num}: the session profile's login cannot be "
+            "read right now (locked Keychain, no GUI session, or the "
+            "permissions of its .credentials.json), and it may be newer than "
+            "the stored one. Make it readable, then retry; do not re-add."
         )
 
     def _bootstrap(

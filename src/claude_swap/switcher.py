@@ -4253,27 +4253,6 @@ class ClaudeAccountSwitcher:
         ) == "profile":
             self._fill_slot_tier(account_num, email, creds)
 
-    @staticmethod
-    def _profile_strictly_holds(session_dir: Path, creds: str) -> bool:
-        """Whether the session profile's strict read holds ``creds``' login.
-
-        Not ``read_session_credentials``: with the profile's Keychain item
-        unreadable it answers the plaintext seed, which may be level with a
-        backup claude has rotated past. Unreadable is unknown, and unknown is
-        False.
-        """
-        from claude_swap.session import read_config_dir_credentials
-
-        try:
-            strict = read_config_dir_credentials(
-                str(session_dir), strict_keychain=True
-            )
-        except CredentialReadError:
-            return False
-        return bool(strict) and oauth.credential_fingerprint(
-            strict
-        ) == oauth.credential_fingerprint(creds)
-
     def _consume_backup_grant_locked(
         self,
         account_num: str,
@@ -4287,7 +4266,7 @@ class ClaudeAccountSwitcher:
             mark_session_stale,
             session_dir_for,
             session_identity_drifted,
-            session_identity_unreadable,
+            unidentified_session_login,
         )
 
         try:
@@ -4412,11 +4391,20 @@ class ClaudeAccountSwitcher:
                         prof_oauth = None
                     cur_exp = (input_oauth or {}).get("expiresAt") or 0
                     prof_exp = (prof_oauth or {}).get("expiresAt")
-                    if (
-                        profile
-                        and not is_session_stale(sdir)
-                        and session_identity_unreadable(sdir)
-                    ):
+                    try:
+                        unnamed = (
+                            None if is_session_stale(sdir)
+                            else unidentified_session_login(sdir)
+                        )
+                    except CredentialReadError:
+                        # It may hold this slot's own rotation.
+                        self._logger.info(
+                            "Account %s's session profile login could not be "
+                            "read beside an unreadable identity; deferring the "
+                            "refresh.", account_num,
+                        )
+                        return oauth.RefreshOutcome(None, "identity-unreadable")
+                    if unnamed:
                         # Present but unparseable/corrupt .claude.json: a
                         # real window (Claude Code rewrites it on every
                         # login), and "unknown" is not "trust it" — refuse

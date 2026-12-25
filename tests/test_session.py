@@ -1055,6 +1055,35 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
+    @pytest.mark.parametrize("profile, unreadable", [
+        ('{"mcpOAuth": {}}', False),
+        (ROTATED_CREDS, True),
+    ], ids=["no-login", "unreadable-file"])
+    def test_an_unreadable_identity_beside_what_is_in_the_profile(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        profile, unreadable,
+    ):
+        """No login there: the run seeds. A file that cannot be read may hold
+        one: the run stops."""
+        session_dir = self._newer_login_in_the_profile(
+            seeded_switcher, monkeypatch, config="{not json"
+        )
+        credentials = session_dir / ".credentials.json"
+        credentials.write_text(profile)
+        if not unreadable:
+            manager.setup_session("2", share=False)
+            assert credentials.read_text() != profile
+            return
+        if sys.platform == "win32" or os.geteuid() == 0:
+            pytest.skip("chmod(0) does not deny root or Windows")
+        credentials.chmod(0)
+        try:
+            with pytest.raises(SessionError, match="do not re-add"):
+                manager.setup_session("2", share=False)
+        finally:
+            credentials.chmod(0o600)
+        assert credentials.read_text() == profile
+
     @pytest.mark.parametrize("expires_at, token_slot, remedy", [
         (9999999999999, False, f"cswap login {ACCOUNT_NUM}"),
         (0, False, f"cswap login {ACCOUNT_NUM}"),
