@@ -47,7 +47,8 @@ from claude_swap.usage_store import (
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
-from claude_swap.session import mark_session_stale
+from claude_swap.process_detection import ClaudeSession
+from claude_swap.session import mark_session_stale, session_dir_for
 from claude_swap.settings import AutoSwitchSettings, save_settings, set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials, CredentialStore, without_identity_ids
 from claude_swap.credentials import (
@@ -15535,6 +15536,101 @@ class TestSwitchTargetLivenessGuard:
         assert s._usage_store.entries(
             {"2": self._identity("b@example.com")}
         )["2"].token_dead()
+
+    @pytest.mark.parametrize(
+        "scan, said",
+        [
+            (
+                ([ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")], 0),
+                "a live session-mode Claude instance (PID 123)",
+            ),
+            (([], 1), "1 session record(s) that could not be read"),
+        ],
+        ids=["live-session", "unreadable-record"],
+    )
+    def test_a_401_on_a_login_a_session_may_hold_is_not_refreshed(
+        self, temp_home: Path, scan, said: str
+    ):
+        """A refresh would replace the token under the running session."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        profile = session_dir_for(s.backup_dir, "2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(
+            s._read_account_credentials("2", "b@example.com")
+        )
+        refresh = MagicMock(
+            return_value=oauth.RefreshOutcome(None, "invalid_grant")
+        )
+
+        with patch(
+            "claude_swap.session.scan_live_sessions", return_value=scan
+        ), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch("claude_swap.oauth.try_refresh_oauth_credentials", refresh):
+            result = s.switch_to("2", json_output=True)
+
+        refresh.assert_not_called()
+        assert result["switched"] is True
+        assert any(said in w for w in result["warnings"])
+        entry = s._usage_store.entries(
+            {"2": self._identity("b@example.com")}
+        )["2"]
+        assert entry.auth_dead_strikes == 0
+
+    @pytest.mark.parametrize(
+        "live_grant, reason, gate_answer",
+        [
+            ("rt-1", "activated", "live-login"),
+            ("rt-1-later", "target-credential-unconfirmed", "live-store-current"),
+        ],
+        ids=["same-grant", "later-generation"],
+    )
+    def test_force_on_the_active_slot_after_a_401(
+        self, temp_home: Path, live_grant: str, reason: str, gate_answer: str
+    ):
+        """The same grant live is Claude Code's to renew, so the switch goes
+        on. A later generation live must not be overwritten by the older
+        stored login."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+
+        def expired(grant: str) -> str:
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-1", "refreshToken": grant, "expiresAt": 1,
+            }})
+
+        s._write_account_credentials("1", "a@example.com", expired("rt-1"))
+        creds_path = temp_home / ".claude" / ".credentials.json"
+        creds_path.write_text(expired(live_grant))
+        before = creds_path.read_bytes()
+        answers: list[str | None] = []
+        gate = s.consume_backup_grant
+
+        def spy(*args, **kwargs):
+            outcome = gate(*args, **kwargs)
+            answers.append(outcome.error)
+            return outcome
+
+        refresh = MagicMock(
+            return_value=oauth.RefreshOutcome(None, "invalid_grant")
+        )
+        with patch.object(s, "consume_backup_grant", spy), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch("claude_swap.oauth.try_refresh_oauth_credentials", refresh):
+            result = s.switch_to("1", json_output=True, force=True)
+
+        refresh.assert_not_called()
+        assert answers == [gate_answer]
+        assert result["reason"] == reason
+        assert creds_path.read_bytes() == before
+        entry = s._usage_store.entries(
+            {"1": self._identity("a@example.com")}
+        )["1"]
+        assert entry.auth_dead_strikes == 0
 
     def test_profile_401_but_refresh_token_still_good_activates_refreshed(
         self, temp_home: Path
