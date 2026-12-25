@@ -1131,6 +1131,8 @@ class TestUsageRows:
         last_good = {"five_hour": {"pct": 0.0}}  # no resets_at at all
         # The only limit the reading carries, so it is drawn.
         assert usage_rows(last_good, now) == [("5h", 0.0, "resets 5h", "resets 5h")]
+        beside = {**last_good, "seven_day": {"pct": 12.0}}
+        assert [row[0] for row in usage_rows(beside, now)] == ["7d"]
 
         entry = UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
         card = account_card_text(make_account(1, active=True, entry=entry), 80).plain
@@ -1294,6 +1296,8 @@ class TestMiniAccountText:
         acc = make_account(1, entry=entry)
         # The only limit the reading carries, so it is drawn.
         assert "5h(⟳5h00m)" in mini_account_text(acc, now).plain
+        beside = dataclasses.replace(entry, last_good={**entry.last_good, "seven_day": {"pct": 12.0}})
+        assert "5h" not in mini_account_text(make_account(1, entry=beside), now).plain
 
     def test_a_live_5h_window_with_no_reported_reset_keeps_unknown_marker_on_the_dashboard(
         self,
@@ -10569,7 +10573,9 @@ async def test_next_best_shows_spend_beside_the_windows(tmp_path, fake_engine):
         make_account(3, entry=make_entry(30.0, 10.0)),
         make_account(4, entry=idle[0]),
         make_account(5, entry=idle[1]),
+        make_account(6, entry=make_entry(0.0, 10.0)),
     ], tmp_path, 160)
+    assert "5h" not in rows[6] and re.search(r"7d\S+:\s*10%", rows[6]), rows[6]
     assert re.search(r"5h\S+:\s*20% · 7d\S+:\s*10% · \$\$ 95% · \$19\.00 / \$20\.00$", rows[2]), rows[2]
     assert "$$" not in rows[3], rows[3]
     assert "$$ 95% · $19.00 / $20.00" in rows[4], rows[4]

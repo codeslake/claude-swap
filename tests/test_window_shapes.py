@@ -3,7 +3,7 @@
 Running means ``five_hour`` carries a utilization above 0; its ``resets_at``
 may be withheld. Everything else (idle ``{0, null}``, a rolling ``{0, +1h}``, a
 null or an absent key) is "no running 5h window" and must neither bind a
-decision, be drawn as a bar (unless it is the only limit the reading carries),
+decision, be drawn as a bar (unless it is the only limit a view has to show),
 nor be synthesized as full by a 429 wall.
 
 Shapes ``live``, ``idle`` and ``removed`` are real captures. ``live`` and
@@ -208,6 +208,41 @@ def test_an_idle_5h_that_is_the_only_limit_is_still_drawn():
 def test_an_idle_5h_stays_beside_a_7d_that_has_no_figure():
     got = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": None}}
     assert menubar.usage_summary(got).startswith("5h 0%")
+
+
+_FABLE = [{"name": "Fable", "pct": 20.0}]
+_SPEND = {"used": 1.0, "limit": 10.0, "pct": 10.0}
+_REFUSED = {"retry_after_s": None, "resets_at": None}
+
+
+@pytest.mark.parametrize(
+    "title_pct, others, title",
+    [
+        ("both", {"spend": _SPEND}, "5h 0%"),
+        ("both", {"seven_day": {"pct": None}, "scoped": _FABLE}, "5h 0%"),
+        ("5h", {"seven_day": {"pct": 12.0}}, "0%"),
+        ("both", {"seven_day": {"pct": 12.0}}, "7d 12%"),
+        ("both", {"rejected": _REFUSED}, "rejected (!)"),
+        ("5h", {"rejected": _REFUSED, "seven_day": {"pct": 100.0}}, "rejected (!)"),
+    ],
+)
+def test_the_title_draws_an_idle_5h_only_with_nothing_else_to_show(title_pct, others, title):
+    settings = menubar.MenuBarSettings(show_account_name=False, title_pct=title_pct)
+    got = {"five_hour": {"pct": 0.0}, **others}
+    assert menubar.format_title("a@x.com", got, settings) == f"{menubar.ICON} {title}"
+
+
+@pytest.mark.parametrize(
+    "others, line",
+    [
+        ({"scoped": _FABLE}, "5h 0%"),
+        ({"spend": _SPEND}, "5h 0%"),
+        ({"seven_day": {"pct": 12.0}}, "7d 12%"),
+    ],
+)
+def test_the_log_line_keeps_an_idle_5h_when_it_names_no_other_window(others, line):
+    got = {"five_hour": {"pct": 0.0}, **others}
+    assert menubar.format_usage_log("a@x.com", got) == f"usage a@x.com: {line}"
 
 
 def test_the_both_title_labels_its_numbers():
