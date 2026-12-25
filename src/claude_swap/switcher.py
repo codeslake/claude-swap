@@ -15819,9 +15819,10 @@ class ClaudeAccountSwitcher:
         cleared, or the slot would serve the previous account's token.
 
         In this order: everything that can refuse, the stash of every login the
-        clear removes (the live login, this environment's Keychain item and
-        every managed key; the caller may have no rollback), the config and
-        roster writes, one more read of all three, and the clear last. So a
+        clear removes (the live login, this environment's Keychain item, the
+        credentials file and every managed key; the caller may have no
+        rollback), the config and roster writes, one more read of all of
+        them, and the clear last. So a
         failure leaves the login, the config and the roster as they were,
         except a clear that is only partly done: nothing writes a login back,
         and the error says where it is kept.
@@ -15839,10 +15840,24 @@ class ClaudeAccountSwitcher:
         # Asked directly: a pinned file mode reads the file alone, and the
         # clear deletes this item too.
         item, item_unreadable, _ = self._store._read_active_oauth_keychain()
+
+        def _file_login() -> str | None:
+            """The file the clear unlinks, which the read above passes over
+            while the Keychain item answers: "" when there is none, None when
+            it cannot be read."""
+            try:
+                text = get_credentials_path().read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return ""
+            except (OSError, ValueError):
+                return None
+            return text if text.strip() else ""
+
+        filed = _file_login()
         # `""` is nothing there; `None` is a login that cannot be read; a
         # degraded read may be an older generation than the one the clear
         # deletes. Neither of the last two can be stashed.
-        if live is None or active.degraded or item_unreadable:
+        if live is None or active.degraded or item_unreadable or filed is None:
             raise CredentialReadError(
                 "The live credential may exist but cannot be read, so it "
                 "cannot be preserved before this slot's logged-out landing "
@@ -15882,7 +15897,7 @@ class ClaudeAccountSwitcher:
             )
         previous = str((from_ref or {}).get("number") or "unmanaged")
         try:
-            for login in dict.fromkeys((live, item)):
+            for login in dict.fromkeys((live, item, filed)):
                 if login:
                     self._stash_live_credential(
                         login, "displaced-by-empty-slot", previous, None
@@ -15963,14 +15978,20 @@ class ClaudeAccountSwitcher:
             before = self._store._read_active_credentials()
             # The item too: under a pinned file mode `before` is the file alone.
             again, unread, _ = self._store._read_active_oauth_keychain()
+            filed_now = _file_login()
             keys_now, keys_unread = self._store._read_managed_keys()
-            if before.value is None or before.degraded or unread or keys_unread:
+            if (
+                before.value is None or before.degraded or unread
+                or filed_now is None or keys_unread
+            ):
                 raise SwitchError(
                     "The live login could not be read again before clearing "
                     "it, so it was left in place and nothing was switched. "
                     "Unlock the Keychain or fix the credentials file and retry."
                 )
-            if (before.value, again, keys_now) != (live, item, keys):
+            if (before.value, again, filed_now, keys_now) != (
+                live, item, filed, keys
+            ):
                 # A `/login` landed meanwhile. Clearing would delete it.
                 raise SwitchError(
                     "The live login changed during the switch and was left in "

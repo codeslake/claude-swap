@@ -15138,6 +15138,66 @@ class TestALandingGuardsTheLiveLogin:
         assert set(self._stashed(s)) == {self.LIVE, self.OTHER}
         assert self._item() not in block_real_keychain.data
 
+    def _world_with_a_file_beside_the_item(
+        self, temp_home: Path, block_real_keychain
+    ):
+        """macOS: the Keychain item answers, and the file holds another login
+        that the read passes over (it carries no date)."""
+        s = self._world(temp_home)
+        s.platform = Platform.MACOS
+        block_real_keychain.data[self._item()] = self.LIVE
+        get_credentials_path().write_text(self.OTHER)
+        return s
+
+    def test_another_login_in_the_file_beside_the_item_is_kept_too(
+        self, temp_home: Path, block_real_keychain
+    ):
+        s = self._world_with_a_file_beside_the_item(
+            temp_home, block_real_keychain
+        )
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+        assert set(self._stashed(s)) == {self.LIVE, self.OTHER}
+        assert not get_credentials_path().exists()
+
+    def test_a_file_beside_the_item_that_cannot_be_read_refuses(
+        self, temp_home: Path, block_real_keychain
+    ):
+        s = self._world_with_a_file_beside_the_item(
+            temp_home, block_real_keychain
+        )
+        get_credentials_path().write_bytes(b"\xff\xfe")
+
+        with pytest.raises(CredentialReadError, match="Nothing was changed"):
+            s.switch_to("2", json_output=True, force=True)
+
+        assert get_credentials_path().read_bytes() == b"\xff\xfe"
+        assert block_real_keychain.data[self._item()] == self.LIVE
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_the_file_beside_the_item_is_read_again_before_the_clear(
+        self, temp_home: Path, block_real_keychain, monkeypatch
+    ):
+        s = self._world_with_a_file_beside_the_item(
+            temp_home, block_real_keychain
+        )
+        write = s._write_json
+        later = self.OTHER.replace("other", "later")
+
+        def writing(path, data):
+            write(path, data)
+            if path == s.sequence_file:
+                get_credentials_path().write_text(later)
+
+        monkeypatch.setattr(s, "_write_json", writing)
+
+        with pytest.raises(SwitchError, match="changed during the switch"):
+            s.switch_to("2", json_output=True)
+
+        assert get_credentials_path().read_text() == later
+        assert block_real_keychain.data[self._item()] == self.LIVE
+
     def test_an_item_that_cannot_be_read_refuses(
         self, temp_home: Path, block_real_keychain, monkeypatch
     ):
