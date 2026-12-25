@@ -1190,7 +1190,7 @@ class TestBootstrap:
         assert token_endpoint.posted == []
 
     @pytest.mark.parametrize("kind,says", [
-        ("live-store-current", f"cswap --switch-to {ACCOUNT_NUM}"),
+        ("live-store-current", f"cswap add --slot {ACCOUNT_NUM}"),
         ("lineage-condemned", f"cswap login {ACCOUNT_NUM}"),
         ("stash-unreadable", "cswap unclaimed --purge ID"),
         ("stash-write-failed", "storage failure"),
@@ -1212,6 +1212,44 @@ class TestBootstrap:
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         assert not (session_dir / ".credentials.json").exists()
+
+    def test_the_live_accounts_other_grant_is_answered_with_add_not_a_switch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+    ):
+        """With no account in .claude.json a switch writes the stored login over
+        the live one, so the refusal sends the user to log in and store it."""
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "live-access", "refreshToken": "live-refresh",
+            "expiresAt": 9999999999999,
+            "accountUuid": "uuid-2", "organizationUuid": ORG_UUID,
+        }})
+        # As Claude Code's own sign-in writes it: cswap's writer drops the ids.
+        get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+        get_credentials_path().write_text(live)
+
+        with pytest.raises(SessionError) as raised:
+            manager.setup_session("2", share=False)
+
+        said = str(raised.value)
+        assert "--switch-to" not in said
+        assert f"log in as {ACCOUNT_EMAIL} and run: cswap add --slot 2" in said
+        assert token_endpoint.posted == []
+
+    def test_an_unreadable_live_store_names_the_config_too(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        capsys,
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "live-store-unreadable"
+            ),
+        )
+
+        manager.setup_session("2", share=False)
+
+        out = capsys.readouterr()
+        assert ".claude.json" in out.out + out.err
 
     def test_an_unreadable_stash_is_answered_with_its_files_not_a_keychain(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch

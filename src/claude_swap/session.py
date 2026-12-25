@@ -1464,8 +1464,9 @@ class SessionManager:
             unfit = {
                 "live-store-current": (
                     "login is the one Claude Code is using now, and the stored "
-                    "copy may be older. Run 'cswap --switch-to "
-                    f"{account_num}', then start claude normally."
+                    "copy may be older. Start claude normally to use this "
+                    f"account. To store its login here, log in as {email} and "
+                    f"run: cswap add --slot {account_num}"
                 ),
                 "lineage-condemned": (
                     "stored login is another account's. Sign in again: "

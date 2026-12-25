@@ -406,8 +406,8 @@ ERROR_NOTES = {
     ),
     "lineage-condemned": _ANOTHER_ACCOUNTS_LOGIN,
     "live-store-unreadable": (
-        "the live credential store could not be read — unlock the keychain "
-        "or fix the file, then retry"
+        "the live login, or the .claude.json that names its account, could "
+        "not be read; unlock the keychain or fix the file, then retry"
     ),
     "live-store-current": (
         "the live credential store already holds this slot's lineage — "
