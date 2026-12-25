@@ -3959,19 +3959,9 @@ class AutoSwitchEngine:
         if not data.get("refreshToken"):
             # A person stored it: no renewal makes one. Both empty is no login.
             return True if data.get("accessToken") else None
-        ids = self.switcher._login_ids_without_pin_stamp(creds)
-        if ids:
-            account, org = ids
-            # One account has one uuid in every organisation, so ids naming
-            # none do not settle a slot that records one.
-            slot_org = self.switcher.account_identity(number)["organizationUuid"]
-            if org or not slot_org:
-                verdict = self.switcher._resolved_matches_slot_identity(number, {
-                    "uuid": account, "email": None,
-                    "organizationUuid": org or None,
-                })
-                if verdict is not None:
-                    return verdict  # judging ids again is free
+        verdict = self.switcher._login_ids_verdict(number, creds)
+        if verdict is not None:
+            return verdict  # judging ids again is free
         token = data.get("accessToken")
         if not token or oauth.is_oauth_token_expired(data.get("expiresAt")):
             return None

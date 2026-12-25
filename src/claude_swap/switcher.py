@@ -6401,6 +6401,22 @@ class ClaudeAccountSwitcher:
 
         return oauth.login_account_ids(pin.without_pinned_ids(self, creds))
 
+    def _login_ids_verdict(self, account_num: str, creds: str) -> bool | None:
+        """Whether the ids stored in ``creds`` name the slot's account, asking
+        no server. ``None``: they do not settle it.
+        """
+        ids = self._login_ids_without_pin_stamp(creds)
+        if not ids:
+            return None
+        account, org = ids
+        # One account has one uuid in every organisation, so ids naming none
+        # do not settle a slot that records one.
+        if not org and self.account_identity(account_num)["organizationUuid"]:
+            return None
+        return self._resolved_matches_slot_identity(account_num, {
+            "uuid": account, "email": None, "organizationUuid": org or None,
+        })
+
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str, *,
         ask_backups: bool = False, strict: bool = False,
@@ -11292,10 +11308,11 @@ class ClaudeAccountSwitcher:
         ``AutoSwitchEngine._release_recovered_quarantines``: it follows that
         account to another number before the engine has carried it there,
         unless it recorded no organisation. Of the account's bars, an identity
-        conflict bars the slot until the engine releases it, whatever login it
-        holds now, since only the engine judges whose that is. One that records
-        no login bars it until the engine binds one, and else the fingerprints
-        decide.
+        conflict bars every login of the slot until the engine releases it, but
+        one: a login it never refused whose stored ids name the slot's own
+        account, as there may be no live engine to end the record. One that
+        records no login bars it until the engine binds one, and else the
+        fingerprints decide.
 
         ``fingerprint`` is the caller's OWN fingerprint of ``num``'s backup,
         from a read already done under :attr:`lock_file`: a second, unlocked
@@ -11329,11 +11346,22 @@ class ClaudeAccountSwitcher:
                 recorded_org = org
             if (entry.get("email"), recorded_org) != (email, org):
                 continue
-            if (
-                entry.get("reason") == "identity-conflict"
-                or entry.get("refreshTokenFingerprint") in (None, fingerprint)
+            recorded = entry.get("refreshTokenFingerprint")
+            if entry.get("reason") != "identity-conflict":
+                if recorded in (None, fingerprint):
+                    return True
+            elif fingerprint in (
+                recorded, entry.get("setAsideFingerprint", recorded)
             ):
                 return True
+            else:
+                creds, unreadable = self._read_account_credentials_ex(num, email)
+                if (
+                    unreadable
+                    or oauth.credential_fingerprint(creds) != fingerprint
+                    or self._login_ids_verdict(num, creds) is not True
+                ):
+                    return True
         return False
 
     def _settle_login_restore(self) -> LoginRestoreOutcome:

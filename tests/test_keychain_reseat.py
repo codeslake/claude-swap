@@ -386,3 +386,36 @@ def test_a_stale_same_lineage_keychain_item_is_reseated_and_nothing_else_is(
 
     assert json.loads(block_real_keychain.data[KEY]) == (_reseated(_login()) if reseated else item)
     no_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("ids", "extra", "pinned", "reseated"),
+    [
+        (IDS, {}, None, True),
+        ({"accountUuid": "uuid-2"}, {}, None, False),
+        ({}, {}, None, False),
+        (IDS, {"setAsideFingerprint": oauth.credential_fingerprint(json.dumps(_login()))},
+         None, False),
+        (IDS, {}, (EMAIL, ""), False),
+    ],
+    ids=["own-ids", "another-accounts-ids", "no-ids", "the-set-aside-login", "pinned-ids"],
+)
+def test_a_conflict_bar_lets_a_login_that_names_its_own_account_be_reseated(
+    temp_home: Path, block_real_keychain, no_refresh, monkeypatch,
+    ids, extra, pinned, reseated,
+):
+    """Only a LIVE engine ends the record, and none may be running."""
+    s, _live = _mac(temp_home, block_real_keychain, item=_blank())
+    s._write_account_credentials("1", EMAIL, json.dumps(_login(**ids)))
+    monkeypatch.setattr("claude_swap.pin.pinned_identity", lambda _s: pinned)
+    ledger = s.backup_dir / "autoswitch_state.json"
+    record = {"quarantine": {"1": {
+        "email": EMAIL, "organizationUuid": "", "reason": "identity-conflict",
+        "refreshTokenFingerprint": "the-refused-login", **extra}}}
+    ledger.write_text(json.dumps(record), encoding="utf-8")
+
+    s._build_accounts_info()
+
+    assert (json.loads(block_real_keychain.data[KEY]) != _blank()) is reseated
+    assert json.loads(ledger.read_text(encoding="utf-8")) == record
+    no_refresh.assert_not_called()
