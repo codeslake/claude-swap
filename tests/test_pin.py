@@ -7623,6 +7623,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # `_reject_identity_drift_since_verify` above is exempt,
             # and neither PR branch alone defines this call site.
             "switcher.py:_live_identity_matches",
+            # Asks only whether the file names the pin, to tell whether the
+            # resolver's answer rests on more than the record. No slot is
+            # derived from what the file names.
+            "switcher.py:_live_login_is_shown",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
