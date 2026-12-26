@@ -60,7 +60,14 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 17
+        # From the schema, not a literal: a bare count drifts every time a
+        # setting is added or removed, and its failure names no key.
+        from claude_swap.settings import SETTING_SPECS
+
+        assert out.count("(default)") == len(SETTING_SPECS), (
+            f"{len(SETTING_SPECS)} settings declared, "
+            f"{out.count('(default)')} listed as default"
+        )
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -86,8 +93,10 @@ class TestConfigList:
         payload = json.loads(out)
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
+        from claude_swap.settings import SETTING_SPECS
+
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 17
+        assert set(by_key) == set(SETTING_SPECS)
         assert by_key["claude.disableAccountDialog"]["value"] is False
         assert by_key["claude.disableAccountDialog"]["isSet"] is False
         assert by_key["autoswitch.threshold"]["value"] == 90.0
@@ -175,14 +184,37 @@ class TestConfigSetGet:
         assert set(raw["autoswitch"]) == {"threshold"}
         assert raw["autoswitch"]["threshold"] == 80.0
 
-    def test_set_bool_words(self, temp_home, capsys):
+    @pytest.mark.parametrize(
+        "word, expected", [("no", False), ("on", True), ("off", False)]
+    )
+    def test_set_bool_words(self, temp_home, capsys, word, expected):
         code, out, _ = _run(
-            ["set", "autoswitch.includeApiKeyAccounts", "no"], capsys
+            ["set", "autoswitch.includeApiKeyAccounts", word], capsys
         )
         assert code == 0
-        assert "= false" in out
+        assert f"= {str(expected).lower()}" in out
         raw = json.loads(_settings_file(capsys).read_text())
-        assert raw["autoswitch"]["includeApiKeyAccounts"] is False
+        assert raw["autoswitch"]["includeApiKeyAccounts"] is expected
+
+    @pytest.mark.parametrize(
+        "key, value",
+        [
+            ("pin.desktopFollows", "on"),
+            ("pin.connectorsFollowPin", "on"),
+            ("autoswitch.cacheAware", "true"),
+        ],
+    )
+    def test_a_key_the_pin_reads_is_not_a_setting(
+        self, temp_home, capsys, key, value
+    ):
+        path = _settings_file(capsys)
+        code, _, err = _run(["set", key, value], capsys)
+        assert code == 1
+        assert f"unknown setting '{key}'" in err
+        assert not path.exists()
+        code, out, _ = _run([], capsys)
+        assert code == 0
+        assert key not in out
 
     def test_fable_probe_alone_says_it_needs_the_header_probe(
         self, temp_home, capsys

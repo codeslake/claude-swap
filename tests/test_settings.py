@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import stat
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -122,11 +122,11 @@ class TestLoadSettings:
         )
         assert load_settings(tmp_path).include_api_key_accounts is False
 
-    def test_unsupported_strategy_falls_back_to_best(self, tmp_path: Path):
+    def test_unsupported_strategy_falls_back_to_the_default(self, tmp_path: Path):
         settings_path(tmp_path).write_text(
             json.dumps({"autoswitch": {"strategy": "chaos"}})
         )
-        assert load_settings(tmp_path).strategy == "best"
+        assert load_settings(tmp_path).strategy == "consume-first"
 
     def test_consume_first_is_a_valid_strategy(self, tmp_path: Path):
         settings_path(tmp_path).write_text(
@@ -137,6 +137,16 @@ class TestLoadSettings:
     def test_set_strategy_consume_first(self, tmp_path: Path):
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
+
+    def test_dynamic_is_a_valid_strategy(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"strategy": "dynamic"}})
+        )
+        assert load_settings(tmp_path).strategy == "dynamic"
+
+    def test_set_strategy_dynamic(self, tmp_path: Path):
+        set_setting(tmp_path, "autoswitch.strategy", "dynamic")
+        assert load_settings(tmp_path).strategy == "dynamic"
 
 
 class TestSaveSettings:
@@ -162,6 +172,130 @@ class TestSaveSettings:
         save_settings(tmp_path, AutoSwitchSettings())
         mode = stat.S_IMODE(settings_path(tmp_path).stat().st_mode)
         assert mode == 0o600
+
+    def test_overwrite_backs_up_the_old_file_to_prev(self, tmp_path: Path):
+        save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
+        old_bytes = settings_path(tmp_path).read_bytes()
+
+        save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
+
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert prev.read_bytes() == old_bytes
+        assert load_settings(tmp_path).threshold == 85.0
+
+    def test_first_save_writes_no_backup(self, tmp_path: Path):
+        save_settings(tmp_path, AutoSwitchSettings())
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert not prev.exists()
+
+    def test_identical_second_save_leaves_prev_unchanged(self, tmp_path: Path):
+        # A repeated identical save must not overwrite a real `.prev` with
+        # a duplicate of the bytes already on disk.
+        save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
+        save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        first_prev_bytes = prev.read_bytes()
+
+        save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
+
+        assert prev.read_bytes() == first_prev_bytes
+
+    def test_backup_failure_does_not_block_the_save(self, tmp_path: Path, monkeypatch, caplog):
+        save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
+        real_replace = os.replace
+
+        def _raise_for_prev(src, dst):
+            if str(dst).endswith(".prev"):
+                raise OSError("disk full")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", _raise_for_prev)
+        with caplog.at_level(logging.WARNING):
+            save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
+
+        assert "back up" in caplog.text.lower()
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert not prev.exists()
+        assert load_settings(tmp_path).threshold == 85.0
+
+    def test_a_short_write_leaves_the_old_prev_whole(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A full disk takes part of the copy, then nothing."""
+        set_setting(tmp_path, "autoswitch.threshold", "80")
+        set_setting(tmp_path, "autoswitch.threshold", "81")
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        older = prev.read_bytes()
+        current = settings_path(tmp_path).read_bytes()
+        half = len(current) // 2
+        real = os.write
+
+        def full_disk(fd, data):
+            if bytes(data) == current:
+                return real(fd, data[:half])
+            if bytes(data) == current[half:]:
+                raise OSError(28, "No space left on device")
+            return real(fd, data)
+
+        monkeypatch.setattr(os, "write", full_disk)
+
+        set_setting(tmp_path, "autoswitch.threshold", "82")
+
+        assert prev.read_bytes() == older
+        assert load_settings(tmp_path).threshold == 82
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_prev_mode_is_0600(self, tmp_path: Path):
+        save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
+        save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert stat.S_IMODE(prev.stat().st_mode) == 0o600
+
+    def test_non_settings_file_gets_no_prev_backup(self, tmp_path: Path):
+        other = tmp_path / "state.json"
+        atomic_write_json(other, {"a": 1})
+        atomic_write_json(other, {"a": 2})
+        assert not other.with_name("state.json.prev").exists()
+
+    def test_symlinked_settings_prev_sits_beside_the_link(self, tmp_path: Path):
+        repo = tmp_path / "repo"; repo.mkdir()
+        live = tmp_path / "live"; live.mkdir()
+        tracked = repo / "settings.json"
+        tracked.write_text(json.dumps({"autoswitch": {"threshold": 70.0}}))
+        old_bytes = tracked.read_bytes()
+        link = live / "settings.json"
+        link.symlink_to(tracked)
+
+        atomic_write_json(link, {"autoswitch": {"threshold": 85.0}})
+
+        prev = live / "settings.json.prev"
+        assert prev.exists()
+        assert prev.read_bytes() == old_bytes
+        assert not (repo / "settings.json.prev").exists()
+
+
+class TestReadRawReturnsDict:
+    """Regression: callers outside this module expect a dict back."""
+
+    def test_read_raw_returns_a_dict(self, tmp_path: Path):
+        from claude_swap.settings import _read_raw
+
+        settings_path(tmp_path).write_text(
+            json.dumps({"remoteControl": {"pinned": True}})
+        )
+        raw = _read_raw(settings_path(tmp_path))
+        assert isinstance(raw, dict)
+        assert raw["remoteControl"]["pinned"] is True
+
+    def test_read_raw_for_write_returns_a_dict(self, tmp_path: Path):
+        from claude_swap.settings import _read_raw_for_write
+
+        settings_path(tmp_path).write_text(
+            json.dumps({"remoteControl": {"pinned": True}})
+        )
+        raw = _read_raw_for_write(settings_path(tmp_path))
+        assert isinstance(raw, dict)
+        assert raw["remoteControl"]["pinned"] is True
 
 
 class TestUiSettings:
@@ -265,6 +399,94 @@ class TestUpdateSettings:
         assert load_update_settings(tmp_path).check is False
         assert unset_setting(tmp_path, "updates.check") is True
         assert "updates" not in json.loads(settings_path(tmp_path).read_text())
+
+
+class TestKeysThePinReads:
+    """`pin.*` and `autoswitch.cacheAware` sit in cswap's file for another reader."""
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"pin": {"desktopFollows": True, "connectorsFollowPin": False},
+             "autoswitch": {"cacheAware": True}},
+            {"pin": {"desktopFollows": "x", "later": [1]},
+             "autoswitch": {"cacheAware": "on"}},
+            {"pin": True, "autoswitch": {"cacheAware": None}},
+        ],
+    )
+    def test_none_is_unrecognized(self, tmp_path: Path, raw):
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert unrecognized_keys(tmp_path) == []
+
+    def test_no_typo_is_offered_one_and_no_other_answer_changes(
+        self, tmp_path: Path
+    ):
+        settings_path(tmp_path).write_text(json.dumps({
+            "autoswitch": {
+                "cacheAwar": 1,
+                # short for two keys, so it was answered with neither
+                "cache": 1,
+                "cacheTtlSecond": 1,
+            },
+            "Pin": {},
+            "pin.desktopFollows": True,
+            "autoswitch.cacheAware": True,
+        }))
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("autoswitch.cacheAwar"),
+            UnrecognizedKey("autoswitch.cache"),
+            UnrecognizedKey(
+                "autoswitch.cacheTtlSecond", "autoswitch.cacheTtlSeconds"
+            ),
+            UnrecognizedKey("Pin"),
+            UnrecognizedKey("pin.desktopFollows"),
+            UnrecognizedKey("autoswitch.cacheAware"),
+        ]
+
+    @pytest.mark.parametrize("local", [False, True], ids=["shared", "local"])
+    @pytest.mark.parametrize(
+        "stored",
+        [
+            {"pin": {"desktopFollows": True, "connectorsFollowPin": False},
+             "autoswitch": {"cacheAware": "on", "cooldownSeconds": 5.0}},
+            # one set, two not
+            {"pin": {"connectorsFollowPin": "x", "later": [1]},
+             "autoswitch": {"cooldownSeconds": 5.0}},
+        ],
+        ids=["all", "some"],
+    )
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda root: set_setting(root, "autoswitch.threshold", "80"),
+            lambda root: set_setting(root, "ui.theme", "dark"),
+            lambda root: unset_setting(root, "autoswitch.cooldownSeconds"),
+            lambda root: save_settings(root, load_settings(root)),
+        ],
+        ids=["set-same-section", "set-other-section", "unset", "save"],
+    )
+    def test_every_write_keeps_them(self, tmp_path: Path, local, stored, write):
+        def theirs(path):
+            raw = json.loads(path.read_text())
+            # as text: a value rewritten as an equal one would still show
+            return (
+                json.dumps(raw.get("pin"), indent=2),
+                json.dumps(raw.get("autoswitch", {}).get("cacheAware", "absent")),
+            )
+
+        shared = settings_path(tmp_path)
+        shared.write_text(json.dumps({"schemaVersion": 1, **stored}, indent=2))
+        target = shared
+        if local:
+            target = tmp_path / "settings.local.json"
+            target.write_bytes(shared.read_bytes())
+        before, untouched = theirs(target), shared.read_bytes()
+        written = target.read_bytes()
+        write(tmp_path)
+        assert target.read_bytes() != written, "nothing was written"
+        assert theirs(target) == before
+        if local:
+            assert shared.read_bytes() == untouched
 
 
 class TestUsageSettings:
@@ -435,6 +657,27 @@ class TestSetUnsetSetting:
         assert unset_setting(tmp_path, "autoswitch.threshold") is False
         assert not settings_path(tmp_path).exists()
 
+    def test_set_setting_backs_up_existing_file_to_prev(self, tmp_path: Path):
+        # set_setting is a live writer (cli.py, tui/app.py, menubar.py); it
+        # must leave a `.prev` recovery copy like save_settings does.
+        set_setting(tmp_path, "autoswitch.threshold", "70")
+        old_bytes = settings_path(tmp_path).read_bytes()
+
+        set_setting(tmp_path, "autoswitch.threshold", "85")
+
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert prev.read_bytes() == old_bytes
+
+    def test_unset_setting_backs_up_existing_file_to_prev(self, tmp_path: Path):
+        set_setting(tmp_path, "autoswitch.threshold", "70")
+        set_setting(tmp_path, "autoswitch.cooldownSeconds", "60")
+        old_bytes = settings_path(tmp_path).read_bytes()
+
+        unset_setting(tmp_path, "autoswitch.cooldownSeconds")
+
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        assert prev.read_bytes() == old_bytes
+
 
 class TestEffectiveSettings:
     def test_missing_file_reports_all_defaults(self, tmp_path: Path):
@@ -568,6 +811,14 @@ class TestUnrecognizedKeys:
         settings_path(tmp_path).write_text(json.dumps({"autoswitch": "best"}))
         assert unrecognized_keys(tmp_path) == []
 
+    def test_pin_record_section_is_not_reported(self, tmp_path: Path):
+        """pin.py reads and writes `remoteControl`; it is read, just not here."""
+        settings_path(tmp_path).write_text(json.dumps({
+            "schemaVersion": 1,
+            "remoteControl": {"pinnedEmail": "a@b.c", "pinnedOrganizationUuid": "u"},
+        }))
+        assert unrecognized_keys(tmp_path) == []
+
     def test_log_names_each_ignored_key(self, tmp_path: Path, caplog):
         settings_path(tmp_path).write_text(json.dumps({
             "autoswitch": {"hysteresisPCT": 5, "futureKnob": True},
@@ -686,7 +937,10 @@ class TestAtomicWriteThroughSymlink:
 
         atomic_write_json(link, {"x": 1})
 
-        assert seen == [str(repo)], f"tmp must land beside the target, got {seen}"
+        # First the `.prev` copy's temp, beside the link like `.prev` itself.
+        assert seen == [str(live), str(repo)], (
+            f"tmp must land beside the target, got {seen}"
+        )
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
     def test_hardening_stays_on_the_directory_cswap_owns(self, tmp_path):
@@ -782,6 +1036,49 @@ class TestWeeklyThreshold:
         assert merged.weekly_threshold == 99.9
 
 
+class TestAlternationChunkPct:
+    """`autoswitch.alternationChunkPct`, the percent step `dynamic`
+    alternates on. 20 by default (the replay's winner; the order's 3 never
+    passed the acceptance), 0 turns the step off (time-only alternation)."""
+
+    def test_default_and_zero_disables(self, tmp_path: Path):
+        assert AutoSwitchSettings().alternation_chunk_pct == 20.0
+        assert load_settings(tmp_path).alternation_chunk_pct == 20.0
+        assert set_setting(tmp_path, "autoswitch.alternationChunkPct", "0") == 0.0
+        assert load_settings(tmp_path).alternation_chunk_pct == 0.0
+
+    def test_load_clamps_and_drops_garbage(self, tmp_path: Path):
+        for raw, expected in ((150, 100.0), (-5, 0.0), ("big", 20.0), (None, 20.0)):
+            settings_path(tmp_path).write_text(
+                json.dumps({"autoswitch": {"alternationChunkPct": raw}})
+            )
+            assert load_settings(tmp_path).alternation_chunk_pct == expected, raw
+
+    def test_set_rejects_out_of_range(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="between 0 and 100"):
+            set_setting(tmp_path, "autoswitch.alternationChunkPct", "101")
+
+
+class TestSwitchCostPct:
+    """`autoswitch.switchCostPct`, the 7d room a candidate needs to be worth a real
+    switch (the cache rewrite, ~1 Ultra point). 0 prices nothing."""
+
+    def test_default_and_zero_disables(self, tmp_path: Path):
+        assert AutoSwitchSettings().switch_cost_pct == 1.0
+        assert load_settings(tmp_path).switch_cost_pct == 1.0
+        assert set_setting(tmp_path, "autoswitch.switchCostPct", "0") == 0.0
+        assert load_settings(tmp_path).switch_cost_pct == 0.0
+
+    def test_load_clamps_and_drops_garbage(self, tmp_path: Path):
+        for raw, expected in ((150, 100.0), (-5, 0.0), ("big", 1.0), (None, 1.0)):
+            settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"switchCostPct": raw}}))
+            assert load_settings(tmp_path).switch_cost_pct == expected, raw
+
+    def test_set_rejects_out_of_range(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="between 0 and 100"):
+            set_setting(tmp_path, "autoswitch.switchCostPct", "101")
+
+
 def _local(root: Path) -> Path:
     return root / "settings.local.json"
 
@@ -830,6 +1127,15 @@ class TestLocalOverlay:
         assert settings_path(tmp_path).read_bytes() == before
         assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
         assert load_settings(tmp_path).threshold == 70.0
+
+    def test_a_write_into_the_overlay_keeps_its_previous_bytes_as_prev(self, tmp_path: Path):
+        # The `.prev` backup is of the file a write overwrites, which is the overlay once it exists.
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        _local(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 70}}))
+        before = _local(tmp_path).read_bytes()
+        set_setting(tmp_path, "autoswitch.threshold", "75")
+        assert _local(tmp_path).with_name("settings.local.json.prev").read_bytes() == before
+        assert not settings_path(tmp_path).with_name("settings.json.prev").exists()
 
     def test_unset_with_an_overlay_shows_the_base_value(self, tmp_path: Path):
         before = json.dumps({"autoswitch": {"threshold": 80}})

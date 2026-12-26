@@ -13,13 +13,16 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import signin
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import (
     ConfigError,
     SignInError,
     SwitchError,
     ValidationError,
 )
+from claude_swap.oauth import credential_fingerprint
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.usage_store import FetchRecord
 
 REQUIRE_CODE_INPUT = signin.require_code_input
 
@@ -142,6 +145,36 @@ def test_a_new_account_with_no_live_login_says_how_to_start_using_it(
     assert s._get_sequence_data()["activeAccountNumber"] is None
     out = capsys.readouterr().out
     assert "Claude Code is not signed in" in out and "cswap switch 1" in out
+
+
+@pytest.mark.parametrize("live, said", [
+    (None, "Claude Code is not signed in."),
+    ('{"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}',
+     "Claude Code is not signed in."),
+    (_creds("old1"),
+     "Claude Code is still signed in; whose account that is could not be told."),
+    ('{"claudeAiOauth": {"accessToken": "sk-x", "accountUuid": "u-9", '
+     '"organizationUuid": "o-9"}}',
+     "Claude Code is still signed in, to an account that is not managed."),
+    ('{"claudeAiOauth": {', "Claude Code's live login could not be read."),
+], ids=["empty", "blank", "unnamed", "another-s-ids", "unreadable"])
+def test_under_a_pin_the_live_login_is_said_as_the_store_shows_it(
+    temp_home: Path, capsys, live, said
+):
+    """No record and no answer from the server: nobody is named."""
+    s = _switcher(temp_home)
+    (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": A[0], "pinnedOrganizationUuid": A[1]}}))
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = None
+    s._write_json(s.sequence_file, data)
+    if live is not None:
+        (temp_home / ".claude" / ".credentials.json").write_text(live)
+
+    with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+        _login(s, _sign_in(*B))
+
+    assert said in capsys.readouterr().out
 
 
 def test_the_same_address_in_another_organization_is_a_new_account(temp_home: Path):
@@ -436,6 +469,29 @@ def test_the_live_account_with_a_healthy_login_is_left_alone(
     assert "cswap login 1" in out
 
 
+def test_one_refused_refresh_is_enough_to_replace_the_live_accounts_login(
+    temp_home: Path,
+):
+    """A row with a reading gets a second try from the collectors. A login in
+    hand does not wait for it."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("old1"))
+    ident = {"1": ("a@example.com", "org-a")}
+    s._usage_store.record(
+        {"1": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident
+    )
+    s._usage_store.record({"1": FetchRecord(
+        error="invalid_grant",
+        struck_fp=credential_fingerprint(_creds("old1")),
+    )}, ident)
+    assert not s._usage_store.entries(ident)["1"].token_dead()  # premise
+
+    with patch.object(s, "_activate_stored_login"):
+        _login(s, _sign_in(*A))
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+
+
 def test_renewing_the_live_account_rewrites_the_live_login_from_the_slot(
     temp_home: Path, capsys
 ):
@@ -488,6 +544,62 @@ def test_renewing_the_live_account_really_replaces_the_live_credential(
     assert live["oauthAccount"]["emailAddress"] == "a@example.com"
     assert live["numStartups"] == 7
     assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+def test_renewing_the_live_account_probes_refreshes_and_strikes_nothing(
+    temp_home: Path,
+):
+    """A login just minted has nothing to probe: the activation gets no
+    ``probed_fp``, so it spends no refresh grant, adds no mark, and its
+    result carries no ``validated`` key. The quarantine the login repairs is
+    cleared; the wall (the account's usage cap, which a login does not lift)
+    stands."""
+    from claude_swap.usage_store import FetchRecord
+
+    s = _switcher(temp_home)
+    identity = ("a@example.com", "org-a")
+    s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, {"1": identity})
+    s._usage_store.mark_at_limit("1", {"1": identity}, account_uuid="u-a")
+    before = s._usage_store.entries({"1": identity})["1"]
+    assert before.token_dead() and before.walled, "premise: struck and walled"
+    seen = {}
+    activate = s._activate_stored_login
+
+    def spy(*args, **kwargs):
+        seen["result"] = activate(*args, **kwargs)
+        return seen["result"]
+
+    with patch.object(s, "_activate_stored_login", side_effect=spy), \
+         patch("claude_swap.oauth.probe_oauth_profile_live") as probe, \
+         patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+         patch.object(s, "consume_backup_grant") as consume, \
+         patch.object(s, "_probe_target_credential") as guard, \
+         patch.object(s, "_strike_dead_target") as strike:
+        _login(s, _sign_in(*A), "1")
+
+    for seam in (probe, refresh, consume, guard, strike):
+        seam.assert_not_called()
+    assert "validated" not in seen["result"]
+    assert s._read_active_credentials().value == _creds("new")
+    after = s._usage_store.entries({"1": identity})["1"]
+    assert not after.token_dead() and not s._slot_token_dead("1", identity[0])
+    assert after.walled and after.walled_until == before.walled_until
+
+
+def test_a_slot_read_that_comes_back_empty_does_not_clear_the_live_login(
+    temp_home: Path,
+):
+    """The activation lands on an empty slot by clearing the live login. From
+    a login just stored for the slot Claude Code is using, that would clear
+    the login the sign-in was meant to renew: it refuses instead."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("live-old"))
+
+    with patch.object(s, "_read_target_credentials", return_value=""):
+        with pytest.raises(SwitchError, match="cswap switch 1 --force"):
+            _login(s, _sign_in(*A), "1")
+
+    assert s._read_active_credentials().value == _creds("live-old")
 
 
 def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
@@ -605,6 +717,152 @@ def test_the_live_account_without_a_slot_is_left_to_add(temp_home: Path, capsys)
 
     assert s._get_sequence_data()["accounts"] == {}
     assert "cswap add" in capsys.readouterr().out
+
+
+# -- a slot with no stored login (a roster import leaves one) -----------------
+
+
+def _with_empty_slot_2(temp_home: Path) -> ClaudeAccountSwitcher:
+    """Slots 1 (live, active) and 2, which holds no login."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live-old"))
+    s._delete_account_credentials("2", "b@example.com")
+    return s
+
+
+def test_a_login_on_an_empty_slot_is_stored_not_kept(temp_home: Path, capsys):
+    s = _with_empty_slot_2(temp_home)
+    live_before = s._get_claude_config_path().read_bytes()
+
+    _login(s, _sign_in(*B))
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    out = capsys.readouterr().out
+    assert "Updated credentials" in out
+    # Slot 2 is not the account Claude Code is using: that login is untouched.
+    assert s._read_active_credentials().value == _creds("live-old")
+    assert s._get_claude_config_path().read_bytes() == live_before
+
+
+def test_a_slot_read_that_failed_is_not_an_empty_slot(temp_home: Path, capsys):
+    """A Keychain nobody can read answers "nothing" for a slot that has a
+    login: the login Claude Code is using is kept, never replaced on the
+    guess. (A saved account not in use is replaced either way.)"""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    with patch.object(s, "_read_account_credentials_ex", return_value=("", True)):
+        _login(s, _sign_in(*A))
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
+    assert "Its login was kept" in capsys.readouterr().out
+
+
+def test_a_bare_login_on_the_live_accounts_empty_slot_is_stored_and_activated(
+    temp_home: Path, capsys
+):
+    """The account Claude Code is using, whose slot holds no login: a bare
+    sign-in is saved to the slot and rewrites the live login, never "kept"
+    with the slot left empty."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("live-old"))
+    s._delete_account_credentials("1", "a@example.com")
+
+    with patch.object(
+        s, "_activate_stored_login", wraps=s._activate_stored_login
+    ) as activate:
+        _login(s, _sign_in(*A))
+
+    activate.assert_called_once()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    out = capsys.readouterr().out
+    assert "Claude Code now uses the new login" in out
+    assert "Its login was kept" not in out
+
+
+@pytest.mark.parametrize("named", [("2",), ()], ids=["named", "bare"])
+def test_a_login_on_the_empty_slot_claude_code_was_landed_on_is_activated(
+    temp_home: Path, capsys, named
+):
+    """`_switch_to_empty_slot` logs Claude Code out and records the slot as
+    active. A login stored for it and left in the slot would leave Claude Code
+    logged out, with nothing saying how to activate it."""
+    s = _with_empty_slot_2(temp_home)
+    assert s.switch_to("2", json_output=True)["needsLogin"] is True
+    capsys.readouterr()
+
+    _login(s, _sign_in(*B), *named)
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "b@example.com"
+    assert s._get_sequence_data()["activeAccountNumber"] == 2
+    assert "Claude Code now uses the new login" in capsys.readouterr().out
+
+
+def test_activating_a_slot_left_logged_out_restores_no_live_login(
+    temp_home: Path,
+):
+    """There is no live login to put back if the activation fails part-way:
+    it is asked for as on a machine with none, not as a renewal."""
+    s = _with_empty_slot_2(temp_home)
+    s.switch_to("2", json_output=True)
+
+    with patch.object(
+        s, "_activate_stored_login", wraps=s._activate_stored_login
+    ) as activate:
+        _login(s, _sign_in(*B), "2")
+
+    assert activate.call_args.args[2:4] == (None, None)
+
+
+def test_an_empty_slot_recorded_active_does_not_overwrite_another_live_login(
+    temp_home: Path,
+):
+    """Claude Code was logged in as someone else after the landing: the login
+    stored for the empty slot is not written over it."""
+    s = _with_empty_slot_2(temp_home)
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = 2
+    s._write_json(s.sequence_file, data)
+
+    _login(s, _sign_in(*B), "2")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("live-old")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "a@example.com"
+
+
+@pytest.mark.parametrize(
+    "read",
+    [ActiveCredentials("", True, True), ActiveCredentials(None, False, False)],
+    ids=["degraded", "failed"],
+)
+def test_an_unanswered_live_read_does_not_activate_the_empty_slot_recorded_active(
+    temp_home: Path, capsys, read
+):
+    """A locked Keychain or a credentials file that will not read is not
+    "Claude Code is logged out": a login may sit behind it, and activating
+    would write over it with no safety copy. The slot keeps the new login."""
+    s = _with_empty_slot_2(temp_home)
+    s.switch_to("2", json_output=True)
+    s._write_credentials(_creds("unseen-live"))
+    capsys.readouterr()
+
+    with patch.object(s._store, "_read_active_credentials", return_value=read), \
+         patch.object(
+             s, "_activate_stored_login", wraps=s._activate_stored_login
+         ) as activate:
+        _login(s, _sign_in(*B), "2")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("unseen-live")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert "oauthAccount" not in live
+    assert "now uses the new login" not in capsys.readouterr().out
 
 
 # -- refusals before and after the sign-in -----------------------------------

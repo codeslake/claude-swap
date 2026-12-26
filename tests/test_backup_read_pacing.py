@@ -167,7 +167,8 @@ class TestBackupReadCooldown:
         assert keychain.backup_calls(2) == 1
 
     def test_a_cooldown_is_announced_once_and_its_skips_are_silent(
-        self, temp_home: Path, block_real_keychain, keychain: _Keychain, caplog
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain, caplog,
+        monkeypatch,
     ):
         """Skipped reads are expected, not failures: no per-lookup warning
         (31 per snapshot at 11 accounts, ~600/min on the 3 s tick), one info
@@ -193,8 +194,11 @@ class TestBackupReadCooldown:
             assert len(announced) == 1, "one announcement per cooldown"
 
             # The cooldown lapses, the re-probe fails again: a new cooldown,
-            # announced again — once.
-            s._store._keychain_disabled_until = time.monotonic() - 1
+            # announced again, once. The clock advances rather than the
+            # deadline rewinding: on a coarse tick (Windows, 15.6 ms) a rewound
+            # deadline lets both cooldowns start in one tick, equal floats.
+            real = time.monotonic
+            monkeypatch.setattr(time, "monotonic", lambda: real() + 61)
             s.accounts_snapshot(fetch=set())
             s.accounts_snapshot(fetch=set())
             announced = [
@@ -367,17 +371,36 @@ class TestBackupReadCache:
 
 
 class TestDisplaySitesUseTheCache:
+    @pytest.mark.parametrize("under_a_pin", [False, True])
     def test_a_snapshot_pass_spawns_once_per_slot_then_only_the_live_read(
-        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        under_a_pin: bool,
     ):
         """The probe from #496 as a test: 2N+1 spawns per pass became N+1 on
-        the first pass and 1 (the live item) on every pass within the TTL."""
+        the first pass and 1 (the live item) on every pass within the TTL.
+        Under a pin one more live read names the login before the read whose
+        bytes the pass uses."""
         n = 5
         s = _switcher(temp_home, block_real_keychain, n)
+        live = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        if under_a_pin:
+            # The config names the pinned account and the live login is a
+            # renewal of slot 2's, known by its sign-in stamp alone, so the
+            # pass has to ask whose it is.
+            (s.backup_dir / "settings.json").write_text(json.dumps(
+                {"remoteControl": {"pinnedEmail": _email(1),
+                                   "pinnedOrganizationUuid": "org-1"}}))
+            stamped = {_backup_key(i): i for i in range(1, n + 1)} | {live: 2}
+            for key, num in stamped.items():
+                login = json.loads(block_real_keychain.data[key])
+                login["claudeAiOauth"]["refreshTokenExpiresAt"] = (
+                    5_000_000_000_000 + 100_000 * num)
+                block_real_keychain.data[key] = json.dumps(login)
+        passes = 2 if under_a_pin else 1
         snap = s.accounts_snapshot(fetch=set())
         assert [a.switchable for a in snap.accounts] == [True] * n
         assert [a.usage.sentinel for a in snap.accounts] == [None] * n
-        assert keychain.live_calls() == 1
+        assert keychain.live_calls() == passes
         # N-1 idle backups (_build_accounts_info) + the active slot's backup
         # (_account_is_switchable). Not N+2: with no strike on the row the
         # strike scan reads nothing (it used to read the active backup every
@@ -388,9 +411,12 @@ class TestDisplaySitesUseTheCache:
         keychain.calls.clear()
         snap = s.accounts_snapshot(fetch=set())
         assert [a.switchable for a in snap.accounts] == [True] * n
-        assert keychain.calls == [
-            (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
-        ], "a repaint within the TTL must spawn for the live item only"
+        assert keychain.calls == [live] * passes, (
+            "a repaint within the TTL must spawn for the live item only")
+
+        keychain.calls.clear()
+        assert s.current_account_number() == "1"
+        assert keychain.calls == [live]
 
     def test_a_locked_keychain_is_probed_once_per_cooldown(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain
@@ -492,3 +518,55 @@ class TestStrikeBindingReadsFresh:
         assert row.usage.sentinel == USAGE_RELOGIN_REQUIRED
         assert cleared == []
         assert keychain.backup_calls(2) == 0
+
+
+class TestResyncDecidesOnAFreshRead:
+    """`_resync_rotated_backup` pre-checks drift through the display cache
+    (the steady state costs no spawn), but once the cached read says drift it
+    re-reads fresh before it can write: the cache may only over-hold."""
+
+    def _arm(self, temp_home, block_real_keychain, monkeypatch):
+        s = _switcher(temp_home, block_real_keychain, 2)
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda _t: {
+            "uuid": "acct-1", "email": _email(1), "organizationUuid": "org-1",
+        })
+        s._read_account_credentials("1", _email(1), cached=True)  # fills the cache
+        lines: list[str] = []
+        monkeypatch.setattr(
+            s._store, "_log_detected_login",
+            lambda _c, *, outcome, **_k: lines.append(outcome),
+        )
+        return s, lines
+
+    def test_a_fresh_read_that_matches_live_writes_nothing(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain, monkeypatch
+    ):
+        s, lines = self._arm(temp_home, block_real_keychain, monkeypatch)
+        rotated = _cred("rotated")
+        # Another process rotated the backup without touching the registry:
+        # the cache still holds generation A, the item holds the live bytes.
+        block_real_keychain.data[_backup_key(1)] = rotated
+        before = keychain.backup_calls(1)
+
+        s._resync_rotated_backup("1", _email(1), "org-1", rotated)
+
+        assert keychain.backup_calls(1) == before + 1, "one fresh read decided it"
+        assert lines == [], "the stale cached read must not reach the lock"
+
+    def test_a_drift_is_decided_on_the_fresh_backup_not_the_cached_one(
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain, monkeypatch
+    ):
+        s, lines = self._arm(temp_home, block_real_keychain, monkeypatch)
+        rotated = _cred("rotated")
+        block_real_keychain.data[
+            (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        ] = rotated
+        # The cache holds generation A, the item moved to B (neither is live):
+        # a pre-lock read served from the cache hands the locked re-read a
+        # backup that "moved" and the write is refused.
+        block_real_keychain.data[_backup_key(1)] = _cred("B")
+
+        s._resync_rotated_backup("1", _email(1), "org-1", rotated)
+
+        assert lines == ["adopted into slot 1"]
+        assert block_real_keychain.data[_backup_key(1)] == rotated

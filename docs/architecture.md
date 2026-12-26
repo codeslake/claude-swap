@@ -65,6 +65,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
+| `.auto-live.lock` | `autoswitch.py` | Held by the live auto-switch engine |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
 | `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
@@ -78,7 +79,7 @@ Every surface gets usage from one function, `_collect_usage_entries` in `switche
 
 A caller only nominates accounts. Whether a request is actually sent is decided in one place, `UsageStore.reserve`, which checks freshness, backoff, another process's claim and the stored poll plan under the store lock, then hands out a lease. This is why a dashboard that repaints every few seconds sends no more requests than one `cswap list`.
 
-The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
+The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading (except that a window which fell far while its earlier reset is still ahead keeps its earlier value for one read) and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
 
@@ -98,7 +99,7 @@ Read next: the module docstring of `claude_locks.py`, and the docstring of `_cla
 
 ### Token refresh
 
-A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile. The usage poll uses it for an idle account only after the usage endpoint has answered 401 to the stored token, so a refresh token is not sent over a network that has just failed a cheaper request.
+A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, a switch when the API rejects its target's stored token and no running Claude Code holds it, and session mode before seeding a profile. The usage poll uses it for an idle account only after the usage endpoint has answered 401 to the stored token, so a refresh token is not sent over a network that has just failed a cheaper request.
 
 The active account is the one exception. Its expired token is refreshed in `_fetch_active_usage`, inside Claude Code's own credential lock, so a running Claude Code adopts the new token instead of colliding with it.
 
@@ -122,7 +123,7 @@ Read next: the module docstring of `signin.py`, and the docstring of `login_acco
 
 ### Auto-switch
 
-`AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
+`AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Only one engine per machine is live; a second one runs dry-run until the lock is free. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
 
 Read next: the module docstring of `autoswitch.py`. The rules as users see them are in [auto-switch.md](auto-switch.md).
 

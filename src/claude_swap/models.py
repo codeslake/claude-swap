@@ -59,6 +59,27 @@ ACCOUNT_THRESHOLD_MIN = 40.0
 ACCOUNT_THRESHOLD_MAX = 99.9
 
 
+def _normalize_pct(value: object, name: str, lo: float, hi: float) -> float:
+    """The shared range check behind the per-account percentage validators."""
+    range_text = f"must be between {lo:g} and {hi:g}"
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{name} {range_text}, got {value!r}")
+    if isinstance(value, str):
+        try:
+            pct = float(value.strip())
+        except ValueError:
+            raise ValueError(f"{name} {range_text}, got {value!r}") from None
+    else:
+        pct = float(value)
+    # NaN fails every comparison and infinity passes the lower bound, so both
+    # are rejected by name rather than left to the range test to catch by luck.
+    if math.isnan(pct) or math.isinf(pct):
+        raise ValueError(f"{name} {range_text}, got {value!r}")
+    if not lo <= pct <= hi:
+        raise ValueError(f"{name} {range_text}, got {pct:g}")
+    return pct
+
+
 def normalize_account_threshold(value: object) -> float:
     """Validate a per-account switch-away threshold; raise ValueError if invalid.
 
@@ -84,25 +105,22 @@ def normalize_account_threshold(value: object) -> float:
         ValueError: If the value is not numeric, is NaN or infinite, or falls
             outside the valid range. The message always names the range.
     """
-    range_text = (
-        f"must be between {ACCOUNT_THRESHOLD_MIN:g} and {ACCOUNT_THRESHOLD_MAX:g}"
+    return _normalize_pct(
+        value, "threshold", ACCOUNT_THRESHOLD_MIN, ACCOUNT_THRESHOLD_MAX
     )
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        raise ValueError(f"threshold {range_text}, got {value!r}")
-    if isinstance(value, str):
-        try:
-            pct = float(value.strip())
-        except ValueError:
-            raise ValueError(f"threshold {range_text}, got {value!r}") from None
-    else:
-        pct = float(value)
-    # NaN fails every comparison and infinity passes the lower bound, so both
-    # are rejected by name rather than left to the range test to catch by luck.
-    if math.isnan(pct) or math.isinf(pct):
-        raise ValueError(f"threshold {range_text}, got {value!r}")
-    if not ACCOUNT_THRESHOLD_MIN <= pct <= ACCOUNT_THRESHOLD_MAX:
-        raise ValueError(f"threshold {range_text}, got {pct:g}")
-    return pct
+
+
+#: Per-account weekly cap bounds, in utilization percent of any weekly window.
+#: 100 means "use to exhaustion": the account is never capped.
+ACCOUNT_WEEKLY_CAP_MIN = 50.0
+ACCOUNT_WEEKLY_CAP_MAX = 100.0
+
+
+def normalize_account_weekly_cap(value: object) -> float:
+    """Validate a per-account weekly cap; raise ValueError if invalid."""
+    return _normalize_pct(
+        value, "weekly cap", ACCOUNT_WEEKLY_CAP_MIN, ACCOUNT_WEEKLY_CAP_MAX
+    )
 
 
 ACCOUNT_PRIORITY_MAX = 1000
@@ -140,12 +158,20 @@ class AccountPolicy:
         on one shared account no longer means taxing the whole fleet with a
         global line set to the strictest member's.
 
+    ``weekly_cap``
+        A ceiling on the weekly-resetting windows (7d and per-model), in
+        percent used. Unlike ``threshold`` it is a veto: auto-switch neither
+        stays on nor lands on the account while a weekly window reads at or
+        past it, even when every other account is walled. ``None`` or 100 is
+        no cap. Stored as ``weeklyCap`` in the same record.
+
     Frozen because ``AccountSnapshot`` is frozen — a mutable member would
     silently break that guarantee for the whole row.
     """
 
     threshold: float | None = None
     priority: int = 0
+    weekly_cap: float | None = None
 
 
 class Platform(Enum):
@@ -249,7 +275,20 @@ class AccountSnapshot:
     switchable: bool
     usage: UsageEntry
     alias: str = ""
-    disabled: bool = False  # held out of auto-rotation (still a valid explicit target)
+    # Held out of auto-rotation. Still an explicit `cswap switch` target, but a
+    # RUNNING engine leaves a disabled ACTIVE on its next tick if another account
+    # can take over, so the explicit switch is only sure to hold while auto is
+    # stopped.
+    disabled: bool = False
+    # The access token's fingerprint (oauth.access_token_fingerprint), taken
+    # fresh every snapshot. Lets a reconciler require it to match before
+    # carrying a stale "token expired" sentinel forward: unchanged bytes mean
+    # the rejected credential is still what's on disk (worth carrying even
+    # while a 429 backoff blocks every usage fetch), while a changed
+    # fingerprint means Claude Code already refreshed it, so the label drops
+    # on the next pass regardless of whether that refresh happened to land
+    # before or after the token's own local expiry.
+    access_token_fp: str | None = None
     #: Per-account auto-switch overrides. Appended last and defaulted, so every
     #: pre-existing construction site keeps working and yields the default.
     policy: AccountPolicy = AccountPolicy()
@@ -261,16 +300,21 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
-    # Fingerprint (oauth.access_token_fingerprint) of the access token in the
-    # credential this snapshot read: the live login for the active slot, the
-    # stored copy for an idle one, also while the usage fetch goes by the own
-    # token of a live `cswap run` session.
-    access_token_fp: str | None = None
 
     @property
     def display_tag(self) -> str:
         """Org tag for display: the org name, or 'personal'."""
         return self.org_name if self.org_name else "personal"
+
+    @property
+    def row(self) -> dict:
+        """This account in the account list's keys: what a confirmation that
+        shows it hands to remove or add as ``shown``."""
+        return {
+            "email": self.email,
+            "organizationName": self.org_name,
+            "organizationUuid": self.org_uuid,
+        }
 
 
 @dataclass(frozen=True)
@@ -312,6 +356,8 @@ class SwitchTransaction:
         for step in reversed(self.completed_steps):
             try:
                 if step == "credentials_written":
+                    # The Keychain item holds the target's login, which its
+                    # slot's backup stores: the writer finds it there.
                     switcher._write_credentials(self.original_credentials)
                 elif step == "config_written":
                     # By rename, never in place (#419): see atomic_write_text.

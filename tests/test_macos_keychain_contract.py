@@ -126,6 +126,42 @@ class TestBackupCredentialsSecurity:
                 call("claude-swap", "account-None-bob@example.com.prev"),
             ])
 
+    def test_unbacked_slot_read_does_not_resweep_when_roster_is_unchanged(
+        self, macos_switcher: ClaudeAccountSwitcher, sample_sequence_data: dict
+    ):
+        """A read of a slot with no stored login costs one renumber-fallback
+        sweep (one `security` call per candidate slot) the first time. A
+        second read of the SAME unbacked slot, with the roster unchanged,
+        must not repeat the sweep — it converges nothing new every time."""
+        data = dict(sample_sequence_data)
+        data["accounts"] = {
+            "1": {"email": "account1@example.com"},
+            "2": {"email": "account2@example.com"},
+            "3": {"email": "account3@example.com"},
+        }
+        data["sequence"] = [1, 2, 3]
+        macos_switcher._setup_directories()
+        macos_switcher._write_json(macos_switcher.sequence_file, data)
+        # The sweep probes only keys with a config record, like a renumbered slot's old key.
+        for old_num in ("4", "5"):
+            macos_switcher._write_account_config(old_num, "account3@example.com", "{}")
+
+        with patch("claude_swap.credentials.macos_keychain") as mock_kc:
+            mock_kc.get_password.return_value = None
+
+            macos_switcher._read_account_credentials("3", "account3@example.com")
+            first_calls = mock_kc.get_password.call_count
+
+            mock_kc.get_password.reset_mock()
+            macos_switcher._read_account_credentials("3", "account3@example.com")
+            second_calls = mock_kc.get_password.call_count
+
+        assert first_calls > 1, "the sweep should probe more than one slot"
+        assert second_calls == 1, (
+            f"expected only the direct read (1 call) on a repeat read of an "
+            f"unchanged unbacked slot, got {second_calls}"
+        )
+
 
 def _login(tag: str, *, mcp_bytes: int = 0) -> str:
     """A stored login; ``mcp_bytes`` of MCP sign-in material makes it long."""
@@ -1366,14 +1402,16 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         )
         assert verdict == USAGE_NO_CREDENTIALS, verdict
 
-    def test_switch_to_an_empty_slot_says_re_add_after_our_file_mode_write(
+    def test_switch_to_an_empty_slot_lands_after_our_file_mode_write(
         self, macos_switcher, temp_home: Path
     ):
-        """The third sibling: ``_perform_switch``'s ``backup_unreadable``.
+        """The third sibling: the guard in front of ``_perform_switch``.
 
-        Reading the raw flag there sends the user to the one remedy that
-        cannot work — "retry from a GUI terminal; do not re-add" for a slot
-        that has no backup at all — and hides the one that can.
+        Reading the raw flag there refuses the switch with "retry from a GUI
+        terminal; do not re-add" — advice that cannot work for a slot with no
+        backup at all, and which blocks the one thing that fills it: being ON
+        the slot to log in. An empty slot is a destination, so the switch must
+        LAND rather than raise.
         """
         s = macos_switcher
         s._setup_directories()
@@ -1397,9 +1435,16 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         )
         s._store._pin_file_mode(residual_cleared=True)  # OUR write; nothing failed
 
-        with pytest.raises(SwitchError) as exc:
-            s._perform_switch("2", emit_output=False, force_activate=True)
-        assert "has no stored credentials" in str(exc.value), exc.value
+        out = s._perform_switch(
+            "2", emit_output=False, force_activate=True, land_on_empty=True
+        )
+
+        # `needsLogin`, not `switched`: the other two `_perform_switch`
+        # returns carry only from/to/warnings, and `_switch_result_from_op`
+        # derives `switched` from `from != to`. Asserting a key one of three
+        # paths happens to add tests the shape, not the landing.
+        assert out["needsLogin"] is True, out
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
 
 
 class TestPinnedFileModeEndsWhenTheFileIsGone:

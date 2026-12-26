@@ -18,6 +18,7 @@ from claude_swap.json_output import (
     USAGE_TOKEN_EXPIRED,
     account_row,
     error_envelope,
+    last_good_usage_fields,
     usage_fields,
     usage_to_json,
 )
@@ -133,6 +134,17 @@ class TestJsonHelpers:
         out = usage_to_json(usage)
         assert "aheadOfPace" not in out["sevenDay"]
 
+    def test_usage_to_json_no_pace_fields_for_an_unknown_time(self):
+        # Counted from 1970, this reset is four days into its week.
+        reset = datetime.fromtimestamp(3000 * 604800 + 3 * 86400, tz=timezone.utc)
+        usage = {"seven_day": {"pct": 90.0, "resets_at": reset.isoformat()}}
+        for out in (
+            usage_to_json(usage, 0.0),
+            last_good_usage_fields(usage, 0.0, 60.0)["lastGoodUsage"],
+        ):
+            assert "expectedPct" not in out["sevenDay"]
+            assert "aheadOfPace" not in out["sevenDay"]
+
     def test_usage_to_json_no_pace_fields_within_suppression_window(self):
         now = 1_700_000_000.0
         resets_at = (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=7, hours=-1)).isoformat()
@@ -217,11 +229,20 @@ class TestListJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
+        # Reset instant must stay FUTURE: a reading whose own reset has
+        # already elapsed is nulled, and a hardcoded calendar date only
+        # stays future until the wall clock catches up to it.
+        from datetime import datetime, timedelta, timezone
+
+        resets_at = (
+            (datetime.now(timezone.utc) + timedelta(hours=1))
+            .isoformat().replace("+00:00", "Z")
+        )
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
         backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
         usage = {
-            "five_hour": {"pct": 10.0, "resets_at": "2026-01-01T00:00:00Z",
+            "five_hour": {"pct": 10.0, "resets_at": resets_at,
                           "countdown": "1h", "clock": "01:00"},
         }
 
@@ -242,7 +263,61 @@ class TestListJson:
         acct1 = next(a for a in payload["accounts"] if a["number"] == 1)
         assert acct1["active"] is True
         assert acct1["usageStatus"] == "ok"
-        assert acct1["usage"]["fiveHour"]["resetsAt"] == "2026-01-01T00:00:00Z"
+        assert acct1["usage"]["fiveHour"]["resetsAt"] == resets_at
+
+    def test_read_only_list_names_the_live_slot_without_fetching(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """A read-only pass must answer 'which slot is live' from local reads
+        only: no fetch, no stashed-login adopt, no stash sweep, no reserve
+        claim — and, on an unchanged tree, the same content an ordinary pass
+        would have reported."""
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
+        usage = {
+            "five_hour": {"pct": 10.0, "resets_at": "2026-01-01T00:00:00Z",
+                          "countdown": "1h", "clock": "01:00"},
+        }
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
+            ordinary_payload = switcher.list_accounts(json_output=True)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch_mock, \
+             patch.object(switcher, "_adopt_stashed_login_for_slot") as adopt_mock, \
+             patch.object(switcher, "_sweep_unclaimed_stash") as sweep_mock, \
+             patch.object(switcher._usage_store, "reserve") as reserve_mock:
+            read_only_payload = switcher.list_accounts(json_output=True, read_only=True)
+
+        fetch_mock.assert_not_called()
+        adopt_mock.assert_not_called()
+        sweep_mock.assert_not_called()
+        reserve_mock.assert_not_called()
+        assert read_only_payload["activeAccountNumber"] == 1
+        acct1 = next(a for a in read_only_payload["accounts"] if a["number"] == 1)
+        assert acct1["active"] is True
+
+        assert (read_only_payload["activeAccountNumber"]
+                == ordinary_payload["activeAccountNumber"])
+        ordinary_by_num = {a["number"]: a for a in ordinary_payload["accounts"]}
+        assert {a["number"] for a in read_only_payload["accounts"]} == \
+            set(ordinary_by_num)
+        for acct in read_only_payload["accounts"]:
+            other = ordinary_by_num[acct["number"]]
+            assert acct["active"] == other["active"]
+            assert acct["usageStatus"] == other["usageStatus"]
+            assert acct["usage"] == other["usage"]
 
     def test_list_payload_includes_alias(
         self, temp_home: Path, mock_claude_config: Path,
@@ -317,7 +392,7 @@ class TestListJson:
         assert by_num[2]["usageStatus"] == "no_credentials"
 
     @pytest.mark.parametrize(
-        "age_s,expected_status", [(100.0, "ok"), (400.0, "ok"), (4000.0, "unavailable")]
+        "age_s,expected_status", [(100.0, "ok"), (350.0, "ok"), (4000.0, "unavailable")]
     )
     def test_stale_usage_is_decision_gated_in_json(
         self, temp_home: Path, mock_claude_config: Path,
@@ -328,8 +403,10 @@ class TestListJson:
         With the refetch failing, staleness past STALE_OK_S is deliberate
         (stale-on-error) and stays decision-grade — but a script keying on
         usageStatus == "ok" must never act on arbitrarily old data: past
-        TRUST_MAX_AGE_S the row reports unavailable even though the human
-        view still shows the last-seen numbers with age.
+        poll_policy.POST_429_MIN_INTERVAL_S (the trust of a failed row below
+        its limits is capped there, not at the much longer TRUST_MAX_AGE_S) the row reports
+        unavailable even though the human view still shows the last-seen
+        numbers with age.
         """
         import time as time_mod
 
@@ -374,6 +451,43 @@ class TestListJson:
             # The failed refetch is why the row is unavailable, so it says so.
             assert row["usageError"] == "timeout"
             assert row["usageRetryAt"].endswith("Z")
+
+
+    def test_a_reading_from_a_clock_since_set_back_is_skipped_by_an_import(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Its time is read as 0, so the row carries no age. ``import-usage``
+        refuses a whole document for an "ok" row without one, so it must not
+        be "ok"."""
+        from claude_swap.usage_store import FetchRecord, UsageStore
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        UsageStore(
+            switcher.backup_dir / "cache", clock=lambda: time.time() + 6 * 3600
+        ).record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 25.0}})},
+            {"1": ("test@example.com", "")},
+        )
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=""), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None, error="timeout")):
+            payload = switcher.list_accounts(json_output=True)
+
+        row = next(a for a in payload["accounts"] if a["number"] == 1)
+        assert row["usageStatus"] == "unavailable"
+        assert row["usage"] is None
+        assert row["lastGoodUsage"]["fiveHour"]["pct"] == 25.0
+        assert "lastGoodFetchedAt" not in row
+        assert "lastGoodAgeSeconds" not in row
 
 
 def _iso_in(seconds: float) -> str:
@@ -453,6 +567,109 @@ class TestListJsonUsableAt:
         assert row["usageStatus"] == "unavailable"
         assert "usableAt" not in row
 
+    @pytest.mark.parametrize(
+        ("strategy", "blocked"), [("dynamic", False), ("best", True)]
+    )
+    def test_a_model_window_binding_every_account_blocks_only_where_the_engine_agrees(
+        self, switcher, strategy, blocked
+    ):
+        """``dynamic`` drops the model set when the model window binds every
+        account while 5h/7d are open, so the list must not read that as
+        a blackout; ``best`` never drops it, so the list keeps the block."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", strategy)
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": reset}],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [1, 2, 3, 4]
+        for row in payload["accounts"]:
+            if blocked:
+                assert row["usableAt"] == reset
+            else:
+                assert "usableAt" not in row
+
+    @pytest.mark.parametrize(
+        ("line", "fable_1", "kept"), [(99.0, 95.0, True), (80.0, 85.0, False)]
+    )
+    def test_the_model_window_is_judged_on_each_accounts_own_line(
+        self, switcher, line, fable_1, kept
+    ):
+        """The global line is 90. Slot 1 on a 99 line is open at Fable 95, so
+        the engine keeps the model set and slots 2 to 4 wait for Fable. On an
+        80 line the same slot is walled at Fable 85, so the window binds every
+        account and the engine drops the set, which the list must follow."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", "dynamic")
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        switcher.set_account_threshold("1", line)
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [
+                        {
+                            "name": "Fable",
+                            "pct": fable_1 if n == 1 else 100.0,
+                            "resets_at": reset,
+                        }
+                    ],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        rows = {
+            a["number"]: a
+            for a in self._payload(switcher, entries, usable_first=True)["accounts"]
+        }
+        assert "usableAt" not in rows[1]
+        for num in (2, 3, 4):
+            if kept:
+                assert rows[num]["usableAt"] == reset
+            else:
+                assert "usableAt" not in rows[num]
+
+    def test_a_lapsed_model_window_on_a_trust_extended_reading_is_unknown(self, switcher):
+        # The engine reads such a reading as unknown (``decision_value`` with
+        # the configured models); the list must not rank it as usable.
+        from claude_swap.usage_store import STALE_OK_S, UsageEntry
+
+        age_s = STALE_OK_S + 60.0
+        entries = self._entries()
+        entries["1"] = UsageEntry(
+            last_good={
+                "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+                "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(-600)}],
+            },
+            fetched_at=time.time() - age_s,
+            age_s=age_s,
+            trust_extended=True,
+        )
+        switcher._poll_inputs_override = (95.0, None, ("Fable",))
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 3, 1, 2]
+        assert "usableAt" not in payload["accounts"][2]
+
 
 # --------------------------------------------------------------------------- #
 # --status --json
@@ -474,9 +691,18 @@ class TestStatusJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
+        # Reset instant must stay FUTURE: a reading whose own reset has
+        # already elapsed is nulled, and a hardcoded calendar date only
+        # stays future until the wall clock catches up to it.
+        from datetime import datetime, timedelta, timezone
+
+        resets_at = (
+            (datetime.now(timezone.utc) + timedelta(hours=1))
+            .isoformat().replace("+00:00", "Z")
+        )
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
-        usage = {"five_hour": {"pct": 25.0, "resets_at": "2026-01-01T00:00:00Z",
+        usage = {"five_hour": {"pct": 25.0, "resets_at": resets_at,
                                "countdown": "1h", "clock": "01:00"}}
 
         switcher = ClaudeAccountSwitcher()
@@ -493,8 +719,118 @@ class TestStatusJson:
         assert active["number"] == 1
         assert active["managed"] is True
         assert active["usageStatus"] == "ok"
-        assert active["usage"]["fiveHour"]["resetsAt"] == "2026-01-01T00:00:00Z"
+        assert active["usage"]["fiveHour"]["resetsAt"] == resets_at
         assert payload["totalManagedAccounts"] == 2
+
+    def test_read_only_finds_an_account_without_organization_fields(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """A roster saved before those fields existed, an organization login,
+        and a live token that has rotated past the backup: listed and active,
+        and the roster file is left as it was."""
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "test@example.com",
+            "organizationUuid": "org-a", "organizationName": "A",
+        }}))
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        for account in sample_sequence_data["accounts"].values():
+            account.pop("organizationUuid", None)
+            account.pop("organizationName", None)
+        live = json.dumps({"claudeAiOauth": {"accessToken": "sk-new"}})
+        backup = json.dumps({"claudeAiOauth": {"accessToken": "sk-old"}})
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        before = switcher.sequence_file.read_bytes()
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(live, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup):
+            listed = switcher.list_accounts(json_output=True, read_only=True)
+            status = switcher.status(json_output=True, read_only=True)
+
+        assert [a["number"] for a in listed["accounts"]] == [1, 2]
+        assert listed["activeAccountNumber"] == 1
+        assert (status["active"]["managed"], status["active"]["number"]) == (True, 1)
+        assert switcher.sequence_file.read_bytes() == before
+
+    def test_a_read_only_pass_surfaces_an_expired_active_token(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Expiry is a pure read, so read-only reports it rather than serving
+        the last reading as current."""
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        expired = json.dumps({"claudeAiOauth": {
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": int((time.time() - 3600) * 1000),
+        }})
+        info = (1, "owner@example.com", "", "", True, expired, "")
+
+        entries = sw._collect_usage_entries([info], read_only=True)
+
+        assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
+        assert entries["1"].last_attempt_at is None  # no fetch was claimed
+
+    def test_read_only_status_reads_the_live_login_without_the_server(
+        self, temp_home: Path, mock_claude_config: Path, monkeypatch,
+    ):
+        switcher = ClaudeAccountSwitcher()
+        asked = []
+        monkeypatch.setattr(
+            switcher, "_live_login_identity",
+            lambda *, ask_server=True: asked.append(ask_server), raising=False,
+        )
+        switcher.status(read_only=True)
+        switcher.status(json_output=True, read_only=True)
+        assert True not in asked
+
+    def test_read_only_list_with_no_store_asks_nothing(
+        self, temp_home: Path, mock_claude_config: Path, capsys,
+    ):
+        switcher = ClaudeAccountSwitcher()
+        with patch("builtins.input", side_effect=AssertionError("asked")):
+            assert switcher.list_accounts(read_only=True) is None
+        assert "No accounts are managed yet." in capsys.readouterr().out
+
+    def test_status_read_only_reaches_the_switcher_unfetched(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """The real chain end to end, not a mocked ``status``/switcher class:
+        ``status(read_only=True)`` -> ``_active_account_usage(read_only=True)``
+        -> ``_collect_usage_entries(read_only=True)`` must reach the store
+        without a fetch. The store is seeded first so an empty-store early
+        return could not pass this by coincidence: the served pct must be
+        the seeded one, not merely absent."""
+        from claude_swap.usage_store import FetchRecord
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        switcher._usage_store.record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 25.0}})},
+            {"1": ("test@example.com", "")},
+        )
+        before = switcher._usage_store.path.read_bytes()
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch_mock:
+            payload = switcher.status(json_output=True, read_only=True)
+
+        fetch_mock.assert_not_called()
+        assert switcher._usage_store.path.read_bytes() == before  # writes nothing
+        active = payload["active"]
+        assert active["number"] == 1
+        assert active["managed"] is True
+        assert active["usageStatus"] == "ok"
+        assert active["usage"]["fiveHour"]["pct"] == 25.0
 
     def test_status_managed_includes_display_grade_last_good(
         self, temp_home: Path, mock_claude_config: Path,
@@ -550,6 +886,37 @@ class TestStatusJson:
 
         assert payload["active"]["alias"] == "dev"
 
+    def test_status_and_list_agree_for_a_walled_active_slot(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """status --json must use the same decision-grade projection as
+        list --json: a walled row's synthetic full reading (built only for
+        the switch decision) must never surface as "ok" from either
+        payload."""
+        from claude_swap.usage_store import UsageEntry
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        entry = UsageEntry(walled=True, walled_until=time.time() + 3600)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_active_account_usage", return_value=(entry, None)):
+            status_payload = switcher.status(json_output=True)
+
+        list_row = switcher._build_list_payload(
+            [(1, "test@example.com", "", "", True, active_creds, "")],
+            {"1": entry},
+        )["accounts"][0]
+
+        active = status_payload["active"]
+        assert active["usageStatus"] == list_row["usageStatus"] == "unavailable"
+        assert active["usage"] == list_row["usage"] is None
+
 
 # --------------------------------------------------------------------------- #
 # --switch / --switch-to --json
@@ -600,7 +967,7 @@ def _install_patches(switcher, creds_store, configs_store, live_state):
         patch.object(switcher, "_read_credentials",
                      side_effect=lambda: live_state.get("creds", "")),
         patch.object(switcher, "_write_credentials",
-                     side_effect=lambda c: live_state.__setitem__("creds", c)),
+                     side_effect=lambda c, **_: live_state.__setitem__("creds", c)),
         # Don't make network calls from the (suppressed) post-switch usage path.
         patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(None)),
     ]
@@ -801,6 +1168,31 @@ class TestAccountRowFailure:
         assert row["usageError"] == "http-429"
         assert row["usageRetryAt"] == "2027-01-15T08:00:00Z"
 
+    def test_a_no_plan_row_reports_the_end_of_its_day_long_plan(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        from claude_swap.poll_policy import NO_PLAN_ERROR
+        from claude_swap.usage_store import UsageEntry
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        # The backoff has lapsed; the plan is what holds the next ask.
+        entry = UsageEntry(last_error=NO_PLAN_ERROR, next_poll_at=4_000_000_000.0)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_active_account_usage", return_value=(entry, None)), \
+             patch.object(switcher, "_collect_usage_entries",
+                          return_value={"1": entry, "2": entry}):
+            rows = [switcher.status(json_output=True)["active"]]
+            rows += switcher.list_accounts(json_output=True)["accounts"]
+
+        assert [r.get("usageRetryAt") for r in rows] == ["2096-10-02T07:06:40Z"] * 3
+
     def test_lapsed_backoff_leaves_only_the_error(self):
         row = account_row(2, "b@example.com", "", "", False, None, last_error="timeout")
         assert row["usageError"] == "timeout"
@@ -836,6 +1228,18 @@ class TestAccountRowDisabled:
     def test_disabled_absent_by_default(self):
         row = account_row(1, "a@example.com", "", "", False, None)
         assert "disabled" not in row
+
+
+def test_the_relogin_remedy_runs_from_any_active_slot():
+    """A slot is normally quarantined while some OTHER account is active.
+    `cswap add` captures the ACTIVE credential and refuses then, which is why
+    the remedy once named a switch first. `cswap login` signs a slot in
+    without touching the active login, so the remedy needs no switch."""
+    from claude_swap.switcher import SENTINEL_NOTES
+    from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+    relogin = SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
+    assert relogin.endswith("cswap login"), relogin
+    assert "switch" not in relogin.lower(), relogin
 
 
 class TestUsageFromJson:
@@ -975,3 +1379,54 @@ class TestUsageFromJson:
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+class TestStatusJsonLoginExpiry:
+    @pytest.mark.parametrize("days", [4, None])
+    def test_login_end_of_the_active_slot(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, days,
+    ):
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        blob = {"accessToken": "sk-active"}
+        if days is not None:
+            blob["refreshTokenExpiresAt"] = int((time.time() + days * 86400) * 1000)
+        creds = json.dumps({"claudeAiOauth": blob})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)):
+            active = switcher.status(json_output=True)["active"]
+
+        assert active.get("loginExpiresAt") == oauth.login_expires_at_iso(creds)
+        assert ("loginExpiresAt" in active) is (days is not None)
+
+    @pytest.mark.parametrize("stamp", [10**20, 10**400])
+    def test_a_stamp_no_date_can_hold_reads_as_unknown(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stamp,
+    ):
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-active", "refreshTokenExpiresAt": stamp,
+        }})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        for num, info in sample_sequence_data["accounts"].items():
+            switcher._write_account_credentials(num, info["email"], creds)
+            switcher._write_account_config(num, info["email"], "{}")
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)):
+            active = switcher.status(json_output=True)["active"]
+
+        assert "loginExpiresAt" not in active
+        assert oauth.login_expires_at_epoch(creds) is None
+        assert "1" in switcher.switchable_account_numbers()

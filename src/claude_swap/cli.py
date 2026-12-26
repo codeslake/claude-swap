@@ -5,18 +5,27 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import math
 import os
 import sys
 from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
+from claude_swap.exceptions import (
+    ClaudeSwitchError,
+    ConfigError,
+    CredentialReadError,
+    LockError,
+    SessionError,
+)
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    ACCOUNT_WEEKLY_CAP_MAX,
+    ACCOUNT_WEEKLY_CAP_MIN,
 )
 from claude_swap.printer import (
     abbreviate_path,
@@ -110,6 +119,214 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
         return [flag, *rest]
 
     return argv
+
+
+# The verbs of `cswap pin` that cswap answers itself, so that they work with the
+# pin package broken or absent. Every other command line is the package's.
+_PIN_ACTIONS = frozenset(
+    {"--clear", "--heal", "--ensure", "--state", "--get_certdir"})
+
+
+def _pin_own_parser(prog: str) -> argparse.ArgumentParser:
+    """The parser for cswap's own verbs: exact spellings only."""
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        description=(
+            "Keep Remote Control and Artifacts on one account while inference "
+            "follows the account swap."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--clear", action="store_true", help="Remove the pin")
+    parser.add_argument(
+        "--everywhere",
+        action="store_true",
+        help=(
+            "With --clear: when settings.json is a symlink shared across "
+            "machines, also drop the shared pin record. Without it --clear "
+            "unpins this host only and leaves the record for the others"
+        ),
+    )
+    parser.add_argument(
+        "--heal",
+        action="store_true",
+        help=(
+            "Restart the pin proxy if it died; if it cannot be restarted, "
+            "remove the wiring so sessions fall back instead of failing"
+        ),
+    )
+    # A path the caller would otherwise search for: it differs by platform.
+    parser.add_argument(
+        "--get_certdir",
+        action="store_true",
+        help=(
+            "Print this host's pin state directory, and nothing else. For "
+            "scripts: D=$(cswap pin --get_certdir). Answers whether or not a "
+            "daemon is running; diagnosing a dead pin is when it is asked."
+        ),
+    )
+    # The launch hook: `--heal` prints its verdict for a human, while this is
+    # called by an rc hook before every hand-launched `claude`. Silent, always
+    # exit 0, free when nothing is wired.
+    parser.add_argument(
+        "--ensure",
+        action="store_true",
+        help=(
+            "Repair a stale pin wiring before a launch. Silent, never fails, "
+            "and does nothing when no pin is set. For rc hooks."
+        ),
+    )
+    # A monitor's `grep -c OK` collapses a broken pin and an unreachable host
+    # into one number, so this reads with a third word rather than a nonzero
+    # exit: UNKNOWN must stay distinguishable from NOT-OK. Exits 0 always.
+    parser.add_argument(
+        "--state",
+        action="store_true",
+        help=(
+            "Print the pin's health as one word (OK/NOT-OK/UNKNOWN) on "
+            "stdout, detail on stderr, and always exit 0."
+        ),
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    return parser
+
+
+def _pin_own_verb(switcher: ClaudeAccountSwitcher, args: argparse.Namespace) -> int:
+    """The call the package's `command` makes for the same verbs."""
+    from claude_swap.pin import run
+
+    return run(
+        switcher,
+        None,
+        clear=args.clear,
+        everywhere=args.everywhere,
+        heal_only=args.heal,
+        get_certdir=args.get_certdir,
+        ensure=args.ensure,
+        state=args.state,
+    )
+
+
+def _pin_package(argv: list[str], prog: str):
+    """The pin package's `command_args` and `command`.
+
+    Without them `--get_port` stays silent (a script reads it), help lists
+    cswap's own verbs, and everything else raises.
+    """
+    from claude_swap.pin import _impl, _install_hint, _safe
+
+    try:
+        impl = _impl()
+        pair = getattr(impl, "command_args", None), getattr(impl, "command", None)
+        if None in pair:
+            raise ClaudeSwitchError(_install_hint())
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 (a broken binding is not an Exception)
+        if set(argv) - {"--debug"} == {"--get_port"}:
+            sys.exit(1)
+        if "-h" in argv or "--help" in argv:
+            why = _safe(exc)
+            if not isinstance(exc, ClaudeSwitchError):
+                why = f"installed but not usable: {why}"
+            parser = _pin_own_parser(prog)
+            parser.epilog = f"The rest of `{prog}` needs the 'pin' extra.\n{why}"
+            parser.print_help()
+            sys.exit(0)
+        raise
+    return pair
+
+
+@contextlib.contextmanager
+def _pin_errors():
+    """Render what a `cswap pin` command raises."""
+    try:
+        yield
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 (a broken binding is not an Exception)
+        # A broken package root is not a ClaudeSwitchError: `_impl` re-raises
+        # the underlying ImportError so "installed but unusable" stays distinct
+        # from "not installed", and unrendered it reaches the user as a
+        # traceback. Through `_safe`, because the proxy's own URL carries
+        # userinfo and would otherwise print verbatim.
+        from claude_swap.pin import _safe
+
+        error(f"Error: the cloud pin is installed but not usable: {_safe(e)}")
+        # NOT an unconditional promise: `cswap pin --clear` works without the
+        # package, but a contended config lock can still make it skip a
+        # config it never got to try (see clear_wiring's budget), so the line
+        # below promises no outcome the code cannot guarantee.
+        error("  `cswap pin --clear` still works, and removes the wiring unless the config is locked.")
+        sys.exit(1)
+
+
+def _pin_command(argv: list[str]) -> None:
+    """Handle `cswap pin ...`.
+
+    Pre-dispatched like `run`/`auto`: a positional subcommand cannot coexist
+    with main()'s mutually-exclusive flag group. One of cswap's own verbs,
+    spelled out, is parsed here, so that `--ensure` (run before every launch)
+    never imports the pin package to parse it. Anything else is the package's
+    to parse and run.
+    """
+    prog = f"{_prog_name()} pin"
+    own = (
+        len(_PIN_ACTIONS.intersection(argv)) == 1
+        and set(argv) <= _PIN_ACTIONS | {"--everywhere", "--debug"}
+        and ("--everywhere" not in argv or "--clear" in argv)
+    )
+    with _pin_errors():
+        if own:
+            args = _pin_own_parser(prog).parse_args(argv)
+            command = _pin_own_verb
+        else:
+            command_args, command = _pin_package(argv, prog)
+            args = command_args(argv, prog=prog)
+
+    # `--ensure` promises silence and exit 0, and the promise has to cover
+    # everything it runs, not only the verb. Both lines below sit outside it:
+    # `_guard_root` raises SystemExit, which passes through every handler here,
+    # and a switcher that cannot be constructed raises ClaudeSwitchError into
+    # the printing handler. In a bare-metal root shell that meant an error line
+    # on every launch, and under `set -e` it aborted the rc file. The promise
+    # is about FAILURE, not output.
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        # And the print, not only the exit: `_guard_root` calls `error()`
+        # BEFORE `sys.exit(1)` and a handler can only catch the second half.
+        # Ask the same question instead of running the printing guard.
+        if args.ensure and _is_refused_root(switcher):
+            sys.exit(0)
+        _guard_root(switcher)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 (SystemExit is the point)
+        # NOT BaseException: a Ctrl-C during construction must still reach the
+        # user as one, even under a flag that promises never to fail.
+        if args.ensure:
+            sys.exit(0)
+        # Render what the siblings render: `_pin_errors` wraps only the
+        # package's two calls and the verb, so without this a fault here is a
+        # traceback while `cswap run` prints one line for the same cause.
+        # SystemExit passes through untouched -- it carries its own exit code
+        # and was raised by a guard that already printed.
+        if isinstance(exc, ClaudeSwitchError):
+            error(f"Error: {exc}")
+            sys.exit(1)
+        raise
+    from claude_swap import pin
+
+    pins = getattr(args, "account", None) is not None
+    with _pin_errors(), (
+        pin.around_a_pin(switcher) if pins else contextlib.nullcontext()
+    ):
+        sys.exit(command(switcher, args))
 
 
 def _run_command(argv: list[str]) -> None:
@@ -364,16 +581,14 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 "email), or map this directory with `cswap map <NUM|EMAIL>`."
             )
         if email is not None:
-            warning(
+            manager._warn(
                 f"Mapped account {email} no longer exists — "
                 "launching the default account."
             )
         else:
-            print(
-                dimmed(
-                    f"No account mapped for {os.getcwd()} — "
-                    "launching the default account."
-                )
+            manager._note(
+                f"No account mapped for {os.getcwd()} — "
+                "launching the default account."
             )
         manager.exec_default(tail)
     except ClaudeSwitchError as e:
@@ -384,12 +599,23 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         sys.exit(130)
 
 
+def _is_refused_root(switcher: ClaudeAccountSwitcher) -> bool:
+    """The state :func:`_guard_root` refuses, as a question rather than an act.
+
+    One rule, two reactions: `--ensure` also has to know about root and its
+    contract is to say nothing, so it cannot call the printing guard, and
+    re-deriving the rule at its call site would be a second copy of it.
+    """
+    if sys.platform == "win32":  # no euid; the guard does not apply
+        return False
+    return os.geteuid() == 0 and not switcher._is_running_in_container()
+
+
 def _guard_root(switcher: ClaudeAccountSwitcher) -> None:
     """Refuse to run as root outside a container (shared by run/map/unmap)."""
-    if sys.platform != "win32":
-        if os.geteuid() == 0 and not switcher._is_running_in_container():
-            error("Error: Do not run this script as root (unless running in a container)")
-            sys.exit(1)
+    if _is_refused_root(switcher):
+        error("Error: Do not run this script as root (unless running in a container)")
+        sys.exit(1)
 
 
 def _person_at_terminal(args: argparse.Namespace) -> bool:
@@ -715,11 +941,12 @@ def _unclaimed_command(argv: list[str]) -> None:
 
     The stash holds credential bytes a switch or a consume gate could not
     attribute to a slot. Rows normally clear themselves (the next gate pass
-    adopts or retires them), but two states need a human: a row whose bytes
-    are unreadable until a keychain is unlocked or a mode is fixed, and one
-    whose metadata was lost, which no pass can ever adopt. ``--json`` lists
-    only bare ids, so without this there is nothing to look at and nothing to
-    drop short of hand-editing the manifest.
+    adopts or retires them), but three states need a human: a row whose bytes
+    are unreadable until a keychain is unlocked or a mode is fixed, one whose
+    metadata was lost, which no pass can ever adopt, and one already adopted
+    whose removal failed, which keeps its bytes. ``--json`` lists only bare
+    ids, so without this there is nothing to look at and nothing to drop short
+    of hand-editing the manifest.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} unclaimed",
@@ -745,7 +972,14 @@ def _unclaimed_command(argv: list[str]) -> None:
             if args.purge not in entries:
                 error(f"Error: no unclaimed entry {args.purge}")
                 sys.exit(1)
-            switcher._store._remove_unclaimed_credential(args.purge)
+            try:
+                switcher._store._remove_unclaimed_credential(args.purge)
+            except (CredentialReadError, LockError):
+                error(
+                    "Error: the list of stashed logins (.unclaimed-manifest.json) "
+                    "cannot be locked or read, so nothing was deleted."
+                )
+                sys.exit(1)
             print(f"{accent('Purged')} {args.purge}")
             return
 
@@ -1105,7 +1339,7 @@ Examples:
 
 
 def _threshold_command(argv: list[str]) -> None:
-    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
+    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--weekly-cap] [--unset]`.
 
     With no arguments, prints the global `autoswitch.threshold` and every
     per-account override. Otherwise sets (or, with --unset, removes) one
@@ -1130,9 +1364,12 @@ Examples:
   cswap threshold 2 85
   cswap threshold user@example.com 99.9
   cswap threshold 2 --unset           # back to the global default
-  cswap threshold                     # list the global default and overrides
+  cswap threshold 2 90 --weekly-cap   # never use account 2 past 90% on a weekly window
+  cswap threshold 2 --weekly-cap --unset
+  cswap threshold                     # list the global default, overrides and caps
 
-Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
+Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used);
+{ACCOUNT_WEEKLY_CAP_MIN:g}-{ACCOUNT_WEEKLY_CAP_MAX:g} with --weekly-cap (100 means no cap).
         """,
     )
     parser.add_argument(
@@ -1153,6 +1390,14 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
     parser.add_argument(
         "--unset", action="store_true", help="Remove the account's override"
     )
+    parser.add_argument(
+        "--weekly-cap",
+        action="store_true",
+        help=(
+            "Set (or --unset) a weekly cap instead: auto-switch never stays on "
+            "or lands on the account while a weekly window reads at or past PCT."
+        ),
+    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
@@ -1171,11 +1416,13 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
             _print_threshold_table(switcher)
             return
 
-        switcher.set_account_threshold(
-            args.account, None if args.unset else args.threshold
+        setter = (
+            switcher.set_account_weekly_cap if args.weekly_cap
+            else switcher.set_account_threshold
         )
+        setter(args.account, None if args.unset else args.threshold)
     except ValueError as e:
-        # normalize_account_threshold's message; it always names the range.
+        # The validator's message; it always names the range.
         error(f"Error: {e}")
         sys.exit(1)
     except ClaudeSwitchError as e:
@@ -1198,19 +1445,27 @@ def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
     print(bolded("Switch-away thresholds:"))
     print(f"  {dimmed('global default')}  {default:g}%")
 
-    rows = sorted(
-        (
-            (num, policy.threshold)
-            for num, policy in switcher.account_policies().items()
-            if policy.threshold is not None
-        ),
-        key=lambda row: (not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0),
-    )
-    if not rows:
-        print(dimmed("  No per-account overrides set"))
-        return
-    for num, value in rows:
+    def rows(field: str) -> list[tuple[str, float]]:
+        return sorted(
+            (
+                (num, getattr(policy, field))
+                for num, policy in switcher.account_policies().items()
+                if getattr(policy, field) is not None
+            ),
+            key=lambda row: (
+                not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0
+            ),
+        )
+
+    thresholds, caps = rows("threshold"), rows("weekly_cap")
+    for num, value in thresholds:
         print(f"  Account-{num}  {value:g}%")
+    if not thresholds and not caps:
+        print(dimmed("  No per-account overrides set"))
+    if caps:
+        print(bolded("Weekly caps:"))
+        for num, value in caps:
+            print(f"  Account-{num}  {value:g}%")
 
 
 def _priority_command(argv: list[str]) -> None:
@@ -1271,8 +1526,9 @@ def _auto_command(argv: list[str]) -> None:
         prog="cswap auto",
         description=(
             "Automatically switch accounts when the active one nears its "
-            "5h/7d rate limit. Runs a foreground polling loop; use --once "
-            "for a single tick (cron-friendly)."
+            "5h/7d rate limit.\nBy default it also switches earlier, to an "
+            "account whose week resets sooner.\nRuns a foreground polling "
+            "loop; use --once for a single tick (cron-friendly)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -1283,7 +1539,7 @@ Exit codes with --once:
   3  blocked: wanted to switch but no viable target / all exhausted
 
 Examples:
-  cswap auto                       # foreground loop, switch at 90% used
+  cswap auto                       # switch at 90% used, or earlier to a sooner weekly reset
   cswap auto --threshold 80        # switch earlier
   cswap auto --weekly-threshold 97 # let the weekly window run higher before switching
   cswap auto --model Fable         # also switch when the Fable weekly limit is hit
@@ -1317,7 +1573,10 @@ Defaults live in settings.json in the backup root; flags override them.
         help=(
             "Switch when the active account's 5h window (or any window, "
             "without a weekly line) reaches this utilization (40-99.9; "
-            "default 90)"
+            "default 90). Under --strategy dynamic the real switch point is "
+            "fixed near 97%%; this value still decides the --model "
+            "fleet-wide blackout, poll cadence, and the exhausted-fleet "
+            "recovery hold"
         ),
     )
     parser.add_argument(
@@ -1360,18 +1619,28 @@ Defaults live in settings.json in the backup root; flags override them.
         choices=AUTOSWITCH_STRATEGIES,
         default=None,
         help=(
-            "Target selection: 'best' (most quota left; default), "
+            "Target selection: 'best' (most quota left), "
             "'weekly-first' (switch at the threshold like best, onto the "
-            "account whose weekly window resets soonest), "
+            "account whose weekly window resets soonest, among those with "
+            "quota left), "
             "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest), or 'priority-consume-first' (highest account "
-            "priority, then soonest weekly reset; only targets below all switch lines)"
+            "resets soonest; default), 'dynamic' (spends the weekly window "
+            "that resets soonest to 99%%, moving to a sooner one only when its "
+            "quota could lapse; other accounts leave at a fixed ~97%%; with no "
+            "weekly reset to go by, rotates after 20 points of use; leaving at "
+            "its bar, lands on a "
+            "recently used account first, then one whose weekly window resets "
+            "within a day, else the one with the most quota left; never on one "
+            "with no room on the window in force), or "
+            "'priority-consume-first' (highest account priority, then soonest "
+            "weekly reset; only targets below all switch lines)"
         ),
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Evaluate and report, but never switch or write state",
+        help="Evaluate and report, but never switch and never change a login "
+        "or the account list",
     )
     parser.add_argument(
         "--debug",
@@ -1380,7 +1649,12 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     args = parser.parse_args(argv)
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.autoswitch import (
+        AutoSwitchEngine,
+        AutoSwitchEvent,
+        pct_label,
+        proactive_switch_bar_pct,
+    )
     from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
@@ -1403,8 +1677,25 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def _say_stopped():
+        with contextlib.suppress(OSError):
+            print(
+                f"\n{dimmed('Auto-switch stopped')}",
+                file=sys.stderr if args.json else sys.stdout,
+            )
+
+    def exit_auto(code: int) -> None:
+        # Text a failed write left buffered would make Python's exit flush exit 120.
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        sys.exit(code)
+
     try:
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        # read_only: a dry run runs no migration either.
+        switcher = ClaudeAccountSwitcher(debug=args.debug, read_only=args.dry_run)
         if sys.platform != "win32":
             if os.geteuid() == 0 and not switcher._is_running_in_container():
                 error("Error: Do not run this script as root (unless running in a container)")
@@ -1418,51 +1709,93 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
-        if args.once:
-            sys.exit(engine.tick().value)
+        # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
+        # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
+        # promises) must be handled wherever `_perform` can run, and `--once`
+        # runs it. KeyboardInterrupt is a BaseException — neither `except
+        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it — so
+        # it propagates out of `_perform` between `switch_to` and the state
+        # write: the account switched, `lastSwitchAt` never recorded, the LIVE
+        # lock still held. The next engine then sees no cooldown and can
+        # switch again immediately.
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop("SIGTERM"))
+        interrupted = []
 
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        def _interrupt(*_):
+            # ESCALATE. `stop()` again would do nothing. Restoring the default
+            # makes a second Ctrl-C abort the check with KeyboardInterrupt.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            interrupted.append(True)
+            engine.stop("SIGINT")
+
+        signal.signal(signal.SIGINT, _interrupt)
+
+        if args.once:
+            exit_auto(engine.tick().value)
+
         if not args.json:
+            switch_bar = proactive_switch_bar_pct(
+                settings.strategy, settings.threshold
+            )
+            # The lead prints only the bar in force: `threshold <n>%` when
+            # the configured threshold IS that bar (`switch_bar ==
+            # settings.threshold`), else just `switch at <bar>%`.
+            show_threshold = switch_bar == settings.threshold
+            parts = []
+            if show_threshold:
+                parts.append(f"threshold {pct_label(settings.threshold)}%")
+            if switch_bar != settings.threshold:
+                parts.append(f"switch at {pct_label(switch_bar)}%")
+            lead = ", ".join(parts)
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
                 if settings.weekly_threshold is not None
                 else ""
             )
-            print(
-                dimmed(
-                    f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: {lead}{weekly}, "
+                        f"every {settings.interval_seconds:.0f}s"
+                        # THE ENGINE, NOT THE REQUEST. A demoted engine has
+                        # `dry_run` True while `args.dry_run` is False, and this
+                        # line then announces switching to somebody watching a
+                        # process that will switch nothing. `tui/autoview.py`
+                        # already reads it this way.
+                        f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             # Only here: --json and --once feed scripts and cron logs, and a
             # dry run never changes the login.
             if not args.dry_run and account_dialog_hint_due(
                 switcher.backup_dir, get_claude_settings_path()
             ):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. For unattended use, run `cswap config set "
-                        "claude.disableAccountDialog true` before starting "
-                        "Claude Code, or set it to false to hide this note."
-                    ),
-                    file=sys.stderr,
-                )
-        sys.exit(engine.run_loop())
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. For unattended use, run `cswap config set "
+                            "claude.disableAccountDialog true` before starting "
+                            "Claude Code, or set it to false to hide this note."
+                        ),
+                        file=sys.stderr,
+                    )
+        code = engine.run_loop()
+        if interrupted:
+            # Said here, not in the handler, which may run inside a print.
+            _say_stopped()
+        exit_auto(code)
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        exit_auto(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-        sys.exit(130)
+        _say_stopped()
+        exit_auto(130)
 
 
 def _config_command(argv: list[str]) -> None:
@@ -1710,7 +2043,10 @@ Examples:
         sys.exit(130)
 
 
-def _use_native_tls() -> None:
+_logger = logging.getLogger("claude-swap")
+
+
+def _use_native_tls(quiet: bool = False) -> None:
     """Route TLS trust decisions through the OS-native verifier.
 
     Claude's token endpoint (``platform.claude.com``) serves a Let's Encrypt
@@ -1725,14 +2061,33 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety.
+    the CLI over a TLS-trust nicety -- but SAY SO, because the fallback is not
+    trust-neutral. Measured on macOS, the OS keychains carry 173 unique roots
+    against stdlib's 128, and 67 are trusted by the OS and not by stdlib, four
+    of them in the system keychain where an administrator installs a corporate
+    MITM CA. A swallowed failure can withdraw the exact root the machine was
+    configured with, and ``ERROR_NOTES["tls-cert"]`` then sends the user to a
+    store nothing is reading.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception:
-        pass
+    except Exception as e:
+        if quiet:
+            # See `main`: an rc-hook invocation whose contract is silence. The
+            # fallback still happened and is still worth knowing about, so it
+            # goes to debug rather than nowhere.
+            _logger.debug("native TLS trust unavailable (%s: %s)",
+                          type(e).__name__, e)
+            return
+        _logger.warning(
+            "native TLS trust unavailable (%s: %s); falling back to stdlib "
+            "ssl, which does not read the OS certificate store; a CA trusted "
+            "only there will not verify",
+            type(e).__name__,
+            e,
+        )
 
 
 def _menubar_settings_path():
@@ -2003,8 +2358,16 @@ def _menubar_service(args) -> int:
 def main() -> None:
     """Main entry point for the CLI."""
     force_utf8_output()
-    _use_native_tls()
     argv = sys.argv[1:]
+    # Quiet for the invocations that promise silence. The failure branch logs
+    # a WARNING with no handler configured, so `logging.lastResort` puts it on
+    # stderr -- and `pin --ensure` runs from an rc hook before EVERY
+    # hand-launched `claude` while `--get_port`/`--get_certdir` print a bare
+    # value into `$(...)`. Suppressed, not moved: running it after the dispatch
+    # would leave the pin commands themselves on stdlib trust.
+    from claude_swap.appearance import pin_invocation_is_script_consumed
+
+    _use_native_tls(quiet=pin_invocation_is_script_consumed(argv))
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2017,6 +2380,9 @@ def main() -> None:
         pass  # theme is cosmetic; never block the CLI on it
 
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
+    if argv and argv[0] == "pin":
+        _pin_command(argv[1:])
+        return
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
@@ -2107,17 +2473,19 @@ Commands:
   %(prog)s alias                      list all aliases
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
-  %(prog)s auto                       auto-switch when nearing rate limits
+  %(prog)s auto                       auto-switch between accounts by their usage
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
+  %(prog)s tui [--auto]               interactive dashboard (--auto: auto-switch view, LIVE)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
+  %(prog)s pin [num|email]            pin Remote Control/artifacts to one account
+  %(prog)s pin --clear                unpin
   %(prog)s upgrade                    self-upgrade to latest
   %(prog)s purge                      remove all claude-swap data
 
@@ -2174,6 +2542,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=(
             "Emit machine-readable JSON to stdout (use with 'list', 'status', "
             "or 'switch'). See README 'JSON output for scripting'."
+        ),
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help=(
+            "Refresh nothing, save nothing and ask nothing, except that a "
+            "legacy state folder still moves (use with 'list' or 'status')"
         ),
     )
     parser.add_argument(
@@ -2405,6 +2781,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    # `cswap tui --auto`. Not in the mutually-exclusive group: it modifies --tui.
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        dest="tui_auto",
+        help=argparse.SUPPRESS,
+    )
     group.add_argument(
         "--menubar",
         action="store_true",
@@ -2483,6 +2866,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.usable_first and not args.list:
         parser.error("--usable-first can only be used with 'list'")
 
+    # Only the tui branch consults it, so anywhere else it parsed cleanly and
+    # did nothing — `cswap watch --auto` opened the watch page in silence.
+    if args.tui_auto and not args.tui:
+        parser.error("--auto can only be used with 'tui'")
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -2490,6 +2878,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         # Token status is not part of the JSON v1 schema; reject rather than
         # silently ignore it (a future additive field can add it).
         parser.error("--token-status cannot be combined with --json")
+
+    if args.read_only and not (args.list or args.status):
+        parser.error("--read-only can only be used with 'list' or 'status'")
 
     if args.strategy is not None and not args.switch:
         parser.error("--strategy can only be used with bare 'switch'")
@@ -2580,7 +2971,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            read_only=args.read_only,
         )
 
         # Check for root (unless in container) - POSIX only
@@ -2617,6 +3010,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 show_token_status=args.token_status,
                 json_output=args.json,
                 usable_first=args.usable_first,
+                read_only=args.read_only,
             )
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
@@ -2636,16 +3030,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 json_output=args.json,
                 models=models,
                 model_source=model_source,
+                manual_source="cli",
             )
             if payload is not None and models:
                 payload["models"] = list(models)
                 payload["modelSource"] = model_source
         elif args.switch_to:
             payload = switcher.switch_to(
-                args.switch_to, json_output=args.json, force=args.force
+                args.switch_to,
+                json_output=args.json,
+                force=args.force,
+                manual_source="cli",
             )
         elif args.status:
-            payload = switcher.status(json_output=args.json)
+            payload = switcher.status(json_output=args.json, read_only=args.read_only)
         elif args.purge:
             switcher.purge()
             if sys.platform == "darwin":
@@ -2676,7 +3074,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
+            sys.exit(tui_run(
+                switcher,
+                start="auto" if args.tui_auto else "dashboard",
+                mouse=not args.no_mouse,
+            ))
         elif args.watch:
             from claude_swap.tui import run as tui_run
 
@@ -2721,11 +3123,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # don't immediately recreate <backup_root>/cache/update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
-    # `updates.check` is false, so no request goes to PyPI at all.
+    # `updates.check` is false, so no request goes to PyPI at all, and with
+    # --read-only, since the lookup is saved in the store.
     if (
         not args.purge
         and not args.upgrade
         and not args.json
+        and not args.read_only
         and load_update_settings(paths.get_backup_root()).check
     ):
         from claude_swap.update_check import check_for_update

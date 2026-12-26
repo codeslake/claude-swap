@@ -37,6 +37,45 @@ class SwitchError(ClaudeSwitchError):
     pass
 
 
+class TargetCredentialDead(SwitchError):
+    """A switch target's stored credential was just proven dead (a profile
+    401 followed by a refresh that answered a permanent auth error), raised
+    by ``_perform_switch``'s pre-lock liveness probe after striking the slot.
+    Callers with more than one candidate catch this and advance; a caller
+    with only one target converts it to a ``target-credential-dead`` noop in
+    JSON mode and lets it propagate otherwise.
+    """
+
+    pass
+
+
+class TargetCredentialUnconfirmed(TargetCredentialDead):
+    """A switch target's profile probe got a real 401, but the escalation
+    through ``consume_backup_grant`` (or the re-probe of a freshened
+    credential) came back with no verdict: lock contention, a transient
+    refresh failure, a fault that has its own note, or a live store the
+    stored login must not be written over. Not proven dead, so
+    ``_perform_switch`` does not strike the slot; but a proven refusal all the
+    same, so it must not be activated blind. Subclasses
+    ``TargetCredentialDead`` so every multi-candidate caller's existing
+    ``except TargetCredentialDead`` advances past it unchanged; ``switch_to``
+    tells the two apart to report a distinct reason/message (there is no
+    next candidate to advance to).
+    """
+
+    pass
+
+
+class TargetSlotError(SwitchError):
+    """A fact about the target slot alone, found before anything was written to
+    the live login: auto-switch passes over the slot and tries the next."""
+
+
+class TargetLoginGone(TargetSlotError):
+    """The target slot holds no stored login any more: a rotation passes over
+    it too."""
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 
@@ -60,7 +99,11 @@ class ClaudeCodeLockTimeout(LockError):
 
     Raised when ``~/.claude.lock`` / ``~/.claude.json.lock`` stays held past
     our bounded wait — usually Claude Code mid-token-refresh. Nothing has been
-    mutated when this raises; the operation is safe to retry.
+    mutated when this raises.
+
+    RETRY IS USUALLY, NOT ALWAYS, THE ANSWER. The same type is raised at once
+    for a lock path that is a SYMLINK, which no wait can clear -- the message
+    says which, and a retrying caller should surface it rather than swallow it.
     """
 
     pass

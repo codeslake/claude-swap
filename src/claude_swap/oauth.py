@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -24,6 +25,13 @@ OAUTH_BETA_HEADER = "oauth-2025-04-20"
 OAUTH_EXPIRY_BUFFER_MS = 5 * 60 * 1000
 OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+# Claude Code's own organization_type -> subscriptionType mapping.
+_SUBSCRIPTION_BY_ORG_TYPE = {
+    "claude_max": "max",
+    "claude_pro": "pro",
+    "claude_team": "team",
+    "claude_enterprise": "enterprise",
+}
 
 # What ``claude setup-token`` grants (and what ``cswap add-token`` stores).
 # Such a token can run inference but cannot read the usage endpoint.
@@ -111,7 +119,11 @@ def _no_redirect_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_NoRedirect)
 
 
-def open_no_redirect(req: urllib.request.Request, timeout: float):
+def open_no_redirect(
+    req: urllib.request.Request,
+    timeout: float,
+    context: ssl.SSLContext | None = None,
+):
     """``urlopen`` for a request that carries a token: a redirect is an
     ``HTTPError`` with the 3xx status, and no second request is made.
 
@@ -129,8 +141,18 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     caller gets the 302 and the second server gets no request; with urllib's
     own, the refresh came back as ``invalid_grant`` or with the second
     server's token, as that server answered.
+
+    ``context`` replaces the default TLS context for this call; its opener is
+    built each time, as ``urlopen(context=...)`` builds its own.
     """
-    return _no_redirect_opener().open(req, timeout=timeout)
+    opener = (
+        _no_redirect_opener()
+        if context is None
+        else urllib.request.build_opener(
+            _NoRedirect, urllib.request.HTTPSHandler(context=context)
+        )
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -204,20 +226,42 @@ def login_account_ids(credentials: str) -> tuple[str, str] | None:
     return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
-def _refresh_token_expires_at_ms(credentials: str) -> float | None:
-    """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
-    absent/unreadable. Shared parse behind :func:`login_expires_at_iso` and
-    :func:`login_expires_at_epoch` so there is one reader of the field."""
-    data = extract_oauth_data(credentials)
-    value = data.get("refreshTokenExpiresAt") if data else None
+# Outside these a number is not epoch milliseconds: the floor is 1973 (epoch
+# seconds fall below it), the ceiling keeps the date printable.
+_EPOCH_MS_FLOOR = 1e11
+_EPOCH_MS_CEILING = 1e14
+
+
+def _millisecond_stamp(value: object) -> float | None:
+    """A login's expiry stamp where it is evidence, else None: a number of
+    epoch milliseconds that a date can hold. Zero, NaN, a bool and epoch
+    seconds are not."""
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
+        or not _EPOCH_MS_FLOOR <= value < _EPOCH_MS_CEILING
     ):
         return None
+    try:
+        # A stamp no datetime can hold (infinity included) is as unknown as
+        # any other malformed value; which error says so depends on the platform.
+        datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return None
     return float(value)
+
+
+def refresh_token_expiry_ms(credentials: str) -> float | None:
+    """``refreshTokenExpiresAt`` where it says when the login ends, else None.
+    The one reader of the field."""
+    data = extract_oauth_data(credentials)
+    return _millisecond_stamp(data.get("refreshTokenExpiresAt") if data else None)
+
+
+def access_token_expiry_ms(credentials: str) -> float | None:
+    """``expiresAt`` where it says when the access token ends, else None."""
+    data = extract_oauth_data(credentials)
+    return _millisecond_stamp(data.get("expiresAt") if data else None)
 
 
 def login_expires_at_iso(credentials: str) -> str | None:
@@ -231,7 +275,7 @@ def login_expires_at_iso(credentials: str) -> str | None:
     is the date worth showing *before* that happens. Logins issued before Claude
     Code recorded the field carry nothing, which means "unknown", never "now".
     """
-    value = _refresh_token_expires_at_ms(credentials)
+    value = refresh_token_expiry_ms(credentials)
     if value is None:
         return None
     return (
@@ -245,7 +289,7 @@ def login_expires_at_epoch(credentials: str) -> float | None:
     """Epoch-seconds twin of :func:`login_expires_at_iso`: what
     ``AccountSnapshot.login_expires_at`` and :func:`format_login_expiry` want,
     without an ISO round-trip."""
-    value = _refresh_token_expires_at_ms(credentials)
+    value = refresh_token_expiry_ms(credentials)
     return value / 1000 if value is not None else None
 
 
@@ -305,13 +349,103 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
     return reset_clock_string(datetime.fromtimestamp(expires_at, tz=timezone.utc), now_utc)
 
 
-def is_oauth_token_expired(expires_at: object) -> bool:
+def is_oauth_token_expired(expires_at: object, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
     """Return whether an OAuth token is expired or about to expire."""
-    if not isinstance(expires_at, (int, float)):
+    if not isinstance(expires_at, (int, float)) or (
+        isinstance(expires_at, float) and not math.isfinite(expires_at)
+    ):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
+    return now_ms + buffer_ms >= int(expires_at)
+
+
+def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
+    """Has this credential's own refresh token expired?
+
+    Unknown is not expired: non-JSON, JSON with no ``claudeAiOauth`` object,
+    and a missing or unusable stamp all answer False. ``None`` raises
+    ``TypeError``.
+    """
+    return is_oauth_token_expired(
+        refresh_token_expiry_ms(credentials), buffer_ms=buffer_ms
+    )
+
+
+_ANOTHER_ACCOUNTS_LOGIN = (
+    "this slot's stored login is confirmed another account's: log in to "
+    "this slot's account, then run `cswap add --slot` with its number"
+)
+
+# Error KINDS carrying a remedy. Every surface that shows one renders it
+# through here, so they describe the same state identically.
+ERROR_NOTES = {
+    "tls-cert": (
+        "the TLS certificate was refused — if a proxy re-signs traffic, "
+        "trust its CA in the OS certificate store or via SSL_CERT_FILE "
+        "(NODE_EXTRA_CA_CERTS is not read); otherwise check for a captive "
+        "portal or a wrong system clock"
+    ),
+    "store-unmirrored": (
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR set — unset it or run from a "
+        "normal shell"
+    ),
+    "no_refresh_token": (
+        "this slot's stored credential carries no refresh token — log in as "
+        "this account again, then re-add the slot"
+    ),
+    "invalid_grant": (
+        "this slot's refresh lineage is dead — log in as this account "
+        "again, then re-add the slot"
+    ),
+    "invalid_client": (
+        "cswap's OAuth client was rejected — systemic, not this account"
+    ),
+    "consume-busy": (
+        "another cswap surface holds the slot — retries next pass"
+    ),
+    "stash-unreadable": (
+        "this slot's stashed successor is unreadable: make the .unclaimed-* "
+        "files readable, then retry; `cswap unclaimed` lists them"
+    ),
+    "identity-unreadable": (
+        "the session profile's .claude.json or .credentials.json could not be "
+        "read, so the refresh is held back; make it readable, or run `cswap "
+        "login` with the slot's number (`cswap add-token` for a token slot)"
+    ),
+    "profile-unreadable": (
+        "the session profile's Keychain item cannot be read, or its "
+        ".credentials.json; unlock the keychain or retry from a GUI terminal, "
+        "make the file readable, or run `cswap login` with the slot's number"
+    ),
+    "lineage-condemned": _ANOTHER_ACCOUNTS_LOGIN,
+    "live-store-unreadable": (
+        "the live login, or the .claude.json that names its account, could "
+        "not be read; unlock the keychain or fix the file, then retry"
+    ),
+    "live-store-current": (
+        "the live credential store already holds this slot's lineage — "
+        "refreshes once another account is switched to"
+    ),
+    "foreign-lineage": _ANOTHER_ACCOUNTS_LOGIN,
+    "stash-write-failed": (
+        "this slot's saved successor could not be written back: fix "
+        "the storage failure, then retry"
+    ),
+    "live-login": (
+        "the live login is this account's, so Claude Code renews it — "
+        "switch to this account to realign"
+    ),
+    "oauth_not_allowed_for_organization": (
+        "this account's organization does not allow OAuth sign-in (a lapsed "
+        "plan or an org policy), so its usage cannot be read — renewing the "
+        "plan restores it"
+    ),
+    "setup-token": (
+        "setup-tokens cannot read the usage endpoint — "
+        "`cswap config set usage.headerProbe true` reads it from a 1-token request"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -324,8 +458,9 @@ class RefreshOutcome:
     (transient: retry later):
 
     - ``None`` — success (``credentials`` is set)
-    - ``"invalid_grant"`` — the token endpoint rejected the grant; this refresh
-      token is dead and re-login is required
+    - ``"invalid_grant"``: the token endpoint rejected the grant, or its own
+      end date has passed and it was not sent; this refresh token is dead and
+      re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
     - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
@@ -342,10 +477,10 @@ class RefreshOutcome:
     credentials: str | None
     error: str | None
     token_account: dict | None = None
-    # Fingerprint of the generation actually consumed (POSTed). Set by the
+    # Fingerprint of the generation consumed or judged. Set by the
     # consume gate, which may substitute a fresher re-read or a session
     # profile for the caller's snapshot — strike binding must follow the
-    # POSTed bytes, not the snapshot.
+    # gate's bytes, not the snapshot.
     consumed_fp: str | None = None
     # Did the consumed successor actually reach the stash? Only meaningful on
     # a demoted (`transient` WITH credentials) outcome from the consume gate.
@@ -359,11 +494,15 @@ class RefreshOutcome:
     # it says nothing about the token. The same rule as the usage path's
     # ``"network"`` kind: a timeout or a TLS refusal is not marked.
     offline: bool = False
+    # The usage store already counts this refusal (the consume gate recorded
+    # it, or the login was condemned). Another record would read as one more.
+    struck: bool = False
 
 
 def try_refresh_oauth_credentials(
     credentials: str, timeout_s: float = 10.0,
-    *, condemned: "Callable[[str], bool] | None" = None,
+    *, slot: str | None = None,
+    condemned: "Callable[[str], bool] | None" = None,
 ) -> RefreshOutcome:
     """Refresh an OAuth access token via direct token endpoint POST.
 
@@ -374,8 +513,22 @@ def try_refresh_oauth_credentials(
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
 
-    ``condemned``, when given, is asked about the credential's fingerprint
-    right before the POST; ``True`` refuses with ``"foreign-lineage"``.
+    ``slot`` is logging only (an account number, when the caller has one) —
+    without it the "Refresh POST for account" line reads None, and the log
+    cannot tell which slot's grant was posted.
+
+    ``condemned``, when given, is consulted with ``credentials``'
+    ``credential_fingerprint`` right before the POST: a confirmed
+    ``True`` refuses without sending a single byte over the wire
+    (``"foreign-lineage"``, no strike). This is the ONE place every
+    in-tree caller's refresh POST passes through, so a caller that wants
+    the "never POST another slot's grant" guarantee holds it here rather
+    than re-implementing its own pre-POST check — a second call site that
+    forgot to would otherwise reopen exactly this hole. Never refuses on
+    ``condemned`` returning False OR on no ``condemned`` at all: absence of
+    evidence is not a mismatch (see the module's ``_probe_verdicts``
+    convention), and refusing a refresh this codebase cannot prove is
+    foreign is the very re-login this guard exists to prevent.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -395,6 +548,7 @@ def try_refresh_oauth_credentials(
     if condemned is not None and condemned(credential_fingerprint(credentials)):
         return RefreshOutcome(None, "foreign-lineage")
 
+    started = time.monotonic()
     try:
         body = json.dumps({
             "grant_type": "refresh_token",
@@ -415,14 +569,65 @@ def try_refresh_oauth_credentials(
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        oauth["accessToken"] = resp_data["access_token"]
-        oauth["expiresAt"] = now_ms + resp_data["expires_in"] * 1000
-        if resp_data.get("refresh_token"):
-            oauth["refreshToken"] = resp_data["refresh_token"]
-        if resp_data.get("scope"):
-            oauth["scopes"] = resp_data["scope"].split()
+        if not isinstance(resp_data, dict):
+            resp_data = {}
+        # The grant is consumed the instant the server answers 200, whatever
+        # the body's shape — read `refresh_token` FIRST and apply it
+        # unconditionally, so a malformed `access_token`/`expires_in` below
+        # can never discard a rotation the server already committed. A
+        # caller that got "transient" here would retry with the refresh
+        # token the server just spent, and the very next response
+        # invalid_grants a live account.
+        new_rt = resp_data.get("refresh_token")
+        access_token = resp_data.get("access_token")
+        got_rt = isinstance(new_rt, str) and bool(new_rt)
+        got_at = isinstance(access_token, str) and bool(access_token)
+        if not (got_rt or got_at):
+            # Nothing to save: a failure to retry, not a success.
+            _warn_grant_fate_unknown(credentials, "200 with no token")
+            _logger.info(
+                "Refresh POST for account %s: failed (transient): "
+                "200 with no token in %.1f s",
+                slot, time.monotonic() - started,
+            )
+            return RefreshOutcome(None, "transient")
+        if got_rt:
+            oauth["refreshToken"] = new_rt
+        expires_in = resp_data.get("expires_in")
+        # A valid access_token is kept even when expires_in is missing or
+        # bad: the server DID issue it, and discarding a good token because
+        # a sibling field is malformed loses it for nothing (the caller
+        # would keep serving the OLD, possibly-revoked access token).
+        if got_at:
+            oauth["accessToken"] = access_token
+        if (
+            got_at
+            and isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            # False for Infinity and NaN, and makes no float of a huge int:
+            # a raise here would lose the successor.
+            and 0 < expires_in < 1e11
+        ):
+            oauth["expiresAt"] = now_ms + int(expires_in) * 1000
+        else:
+            # No usable access token or lifetime. The higher ``expiresAt`` marks
+            # the newer login, so it is never below the old one: where that had
+            # passed or was about to, the login reads as expired and the next
+            # use refreshes.
+            old = oauth.get("expiresAt")
+            oauth["expiresAt"] = (
+                max(now_ms, old + 1) if isinstance(old, (int, float)) else now_ms
+            )
+        scope = resp_data.get("scope")
+        if isinstance(scope, str) and scope:
+            oauth["scopes"] = scope.split()
 
+        # Keep the tier: CC refills it only in its own refresh, which this one pre-empts.
         data["claudeAiOauth"] = oauth
+        _logger.info(
+            "Refresh POST for account %s: ok in %.1f s",
+            slot, time.monotonic() - started,
+        )
         return RefreshOutcome(
             json.dumps(data), None, _parse_token_account(resp_data)
         )
@@ -464,11 +669,19 @@ def try_refresh_oauth_credentials(
         # (client_id rotated/blocked), no evidence about any slot, so it
         # keeps its own kind and lands no strike.
         if err in ("invalid_grant", "invalid_client"):
+            _logger.info(
+                "Refresh POST for account %s: failed (%s) in %.1f s",
+                slot, err, time.monotonic() - started,
+            )
             return RefreshOutcome(None, err)
         if e.code >= 500:
             # Not a verdict on the grant either: a gateway can report an error
             # for a request the origin already acted on.
             _warn_grant_fate_unknown(credentials, f"HTTP {e.code}")
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
     except urllib.error.URLError as e:
         # urllib wraps every failure before the reply is read in URLError:
@@ -499,7 +712,29 @@ def try_refresh_oauth_credentials(
         # name only: a decode error's repr holds the reply bytes.
         _logger.debug("OAuth refresh failed: %s", type(e).__name__)
         _warn_grant_fate_unknown(credentials, type(e).__name__)
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
+
+
+def _transient_cause(e: Exception) -> str:
+    """Log-safe cause of a transient refresh failure: never the body or ``str(e)``.
+
+    Header values are server-controlled, so only a safe character set is kept
+    (a folded header can carry CR/LF and would forge a log line) and capped.
+    """
+    if not isinstance(e, urllib.error.HTTPError):
+        return type(e).__name__
+    parts = [f"HTTP {e.code}"]
+    headers = e.headers or {}  # None when the error was built without hdrs
+    for name in ("retry-after", "x-request-id"):
+        raw = str(headers.get(name) or "")
+        value = "".join(c for c in raw if c.isascii() and (c.isalnum() or c in " ._:-"))[:64].strip()
+        if value:
+            parts.append(f"{name}={value}")
+    return ", ".join(parts)
 
 
 def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
@@ -555,9 +790,85 @@ def _parse_token_account(resp_data: dict) -> dict | None:
     }
 
 
-def refresh_oauth_credentials(credentials: str) -> str | None:
+TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource", "subscriptionTypeVerifiedAt")
+
+
+def equal_but_tier(a: str, b: str) -> bool:
+    """Whether two blobs are byte-equal or differ only in the tier keys under ``claudeAiOauth``.
+
+    Unparseable content (or no ``claudeAiOauth`` object) is equal only byte for byte.
+    """
+    if a == b:
+        return True
+    try:
+        pair = [json.loads(x) for x in (a, b)]
+        for data in pair:
+            data["claudeAiOauth"] = {k: v for k, v in data["claudeAiOauth"].items() if k not in TIER_KEYS}
+        return pair[0] == pair[1]
+    except Exception:
+        return False
+
+
+def carry_tier(credentials: str, *donors: str) -> str:
+    """Give a blob with no ``subscriptionType`` the tier of the first donor blob that has one.
+
+    The donor's source and verifiedAt travel with its tier, so a Claude Code sourced donor keeps its source.
+    Pure, no request, never raises: it runs under the credential locks and
+    right after a grant POST, where a failure must not cost the successor.
+    """
+    try:
+        data = json.loads(credentials)
+        blob = data["claudeAiOauth"]
+        if blob.get("subscriptionType") is None:
+            for donor in donors:
+                tier = extract_oauth_data(donor) or {}
+                if tier.get("subscriptionType") is not None:
+                    blob.update({k: tier[k] for k in TIER_KEYS if k in tier})
+                    return json.dumps(data)
+    except Exception as e:
+        _logger.debug("Tier carry skipped: %r", e)
+    return credentials
+
+
+def fill_missing_tier(credentials: str) -> str:
+    """Fill a blob's tier from the slot's own profile and stamp it ``sign_in``.
+
+    Claude Code fills the tier only from ``GET /api/oauth/profile`` inside its
+    own token refresh, which cswap's refreshes pre-empt; without it it shows
+    "Claude API" and can hide /remote-control. It also fetches that profile for
+    a blob with a ``subscriptionType`` and no source, and through the pin the
+    profile is the PINNED account's: the stamp keeps that tier off the slot.
+    So does source ``profile``, CC's own writer (cswap never writes it): a login
+    CC completed under a pin saved the pinned account's tier. A blob with any
+    other source and a ``rateLimitTier`` is returned as is, with no
+    request, and so is any failure or an organization type with no
+    ``subscriptionType`` mapping. One network request: never call it between
+    a grant POST and the successor's persist, or under a lock.
+    """
+    try:
+        data = json.loads(credentials)
+        blob = data["claudeAiOauth"]
+        source = blob.get("subscriptionTypeSource")
+        if source and source != "profile" and blob.get("rateLimitTier") is not None:
+            return credentials
+        profile = fetch_oauth_profile(blob["accessToken"]) or {}
+        if "subscriptionType" not in profile:
+            return credentials
+        blob = data["claudeAiOauth"] = {k: v for k, v in blob.items() if k not in TIER_KEYS}  # no old tier key
+        blob.update({k: profile[k] for k in ("subscriptionType", "rateLimitTier") if k in profile})
+        # No verifiedAt: CC's own sign_in writer stores none and its save helpers drop it.
+        blob["subscriptionTypeSource"] = "sign_in"
+        return json.dumps(data)
+    except Exception as e:
+        _logger.debug("Tier fill skipped: %r", e)
+        return credentials
+
+
+def refresh_oauth_credentials(
+    credentials: str, slot: str | None = None
+) -> str | None:
     """Refresh an OAuth access token; None on any failure (see RefreshOutcome)."""
-    return try_refresh_oauth_credentials(credentials).credentials
+    return try_refresh_oauth_credentials(credentials, slot=slot).credentials
 
 
 def fetch_oauth_profile(access_token: str) -> dict | None:
@@ -565,7 +876,8 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
 
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
-    "organizationUuid"}`` or None on any failure — callers treat None as
+    "organizationUuid"}`` (plus ``"subscriptionType"`` / ``"rateLimitTier"``
+    when the response names them) or None on any failure: callers treat None as
     "unresolvable", never as an error. On None a switch judges the live
     login by its bytes, and stashes it when that settles nothing. A response
     counts as resolved only when it carries a non-empty string
@@ -583,7 +895,9 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     }
     req = bearer_request(url, access_token, headers)
     try:
-        with open_no_redirect(req, timeout=5) as resp:
+        with open_no_redirect(
+            req, timeout=5, context=_pin_aware_ssl_context()
+        ) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -593,8 +907,8 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
             # expired on an idle machine). Log-file only — the caller falls
             # back to pre-fix behavior and the user sees nothing.
             _logger.warning(
-                "OAuth profile returned 401 while resolving credential "
-                "ownership; proceeding without identity (pre-fix behavior)."
+                "OAuth profile returned 401; the caller proceeds without it "
+                "(pre-fix behavior)."
             )
         else:
             _logger.debug("OAuth profile fetch failed: %r", e)
@@ -613,12 +927,54 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     email = account.get("email")
     organization = data.get("organization")
     org_uuid = organization.get("uuid") if isinstance(organization, dict) else None
-    return {
+    profile = {
         "uuid": uuid.strip(),
         "email": email if isinstance(email, str) else None,
         "organizationUuid": org_uuid if isinstance(org_uuid, str) else None,
     }
+    # Optional, present only when the response names them: the blob's tier fields.
+    if isinstance(organization, dict):
+        subscription = _SUBSCRIPTION_BY_ORG_TYPE.get(str(organization.get("organization_type")))
+        if subscription:
+            profile["subscriptionType"] = subscription
+        tier = organization.get("rate_limit_tier")
+        if isinstance(tier, str) and tier:
+            profile["rateLimitTier"] = tier
+    return profile
 
+
+def probe_oauth_profile_live(access_token: str, timeout_s: float = 5.0) -> bool | None:
+    """Is this access token still accepted by the API, right now?
+
+    Same endpoint as ``fetch_oauth_profile``, but that oracle deliberately
+    collapses every failure to ``None`` ("unresolvable, proceed as before") —
+    exactly wrong for a caller who needs to tell "this credential is dead"
+    (401: the server itself rejected it) from "no answer either way"
+    (timeout, connection error, 5xx). Returns ``True`` (live), ``False``
+    (dead — a 401), or ``None`` (transport failure — no verdict). Must not be
+    called while any credential/config lock is held (network under locks is
+    forbidden).
+    """
+    url = "https://api.anthropic.com/api/oauth/profile"
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "claude-swap/1.0",
+    }
+    req = bearer_request(url, access_token, headers)
+    try:
+        with open_no_redirect(
+            req, timeout=timeout_s, context=_pin_aware_ssl_context()
+        ) as resp:
+            resp.read()
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return False
+        _logger.debug("OAuth profile liveness probe failed: %r", e)
+        return None
+    except Exception as e:
+        _logger.debug("OAuth profile liveness probe failed: %r", e)
+        return None
 
 
 def build_token_status(credentials: str) -> str | None:
@@ -728,7 +1084,9 @@ def request_usage_data(
     req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with open_no_redirect(req, timeout=5) as resp:
+        with open_no_redirect(
+            req, timeout=5, context=_pin_aware_ssl_context()
+        ) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -921,6 +1279,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     with its Retry-After.
     """
     try:
+        # shortcut: no pin-aware context: through the pin this POST reaches the pin's wall logic and moves live sessions' state; add it once the pin relays cswap's own probe untouched.
         with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
@@ -1382,7 +1741,9 @@ def build_usage_result(data: dict) -> dict | None:
             model = scope.get("model") if isinstance(scope, dict) else None
             name = model.get("display_name") if isinstance(model, dict) else None
             pct = lim.get("percent")
-            if not name or not isinstance(pct, (int, float)):
+            if not isinstance(name, str) or not name:
+                continue
+            if not isinstance(pct, (int, float)):
                 continue
             scoped_entry: dict = {"name": name, "pct": float(pct)}
             if lim.get("resets_at"):
@@ -1403,6 +1764,68 @@ def build_usage_result(data: dict) -> dict | None:
 # differently (``lines.window_line``, the TUI's per-row switch-line tick) keys
 # on this constant, so the label is spelled in one place.
 FIVE_HOUR_LABEL = "5h"
+
+
+def five_hour_live(usage: dict | str | None) -> bool:
+    """Whether the reading carries a RUNNING 5-hour window: a utilization above 0.
+
+    An absent or null ``five_hour`` and the idle ``{0, resets_at: null}`` are
+    "no running 5h window", and so is a ``{0, rolling resets_at}``. A reset
+    time is not required: a running window whose reset the API withholds is
+    still running. The plan name never decides this: the 5h window is being
+    removed account by account.
+
+    shortcut: a window that rounds to 0% on its first poll draws no 5h chip for
+    one poll, upgrade when the API names a removed window.
+    """
+    window = usage.get("five_hour") if isinstance(usage, dict) else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    return isinstance(pct, (int, float)) and pct > 0
+
+
+def display_usage(
+    usage: dict | str | None, also: tuple[str, ...] = ("scoped", "spend", "rejected")
+) -> dict | str | None:
+    """``usage`` as a view draws it: a 5h window that is not running is left out
+    when a 7d figure, or one of the ``also`` keys that view draws, is there to
+    show. A window reported without a figure (``pct`` None) is unknown, not
+    idle: it stays."""
+    if (
+        isinstance(usage, dict)
+        and "five_hour" in usage
+        and not five_hour_live(usage)
+        and (
+            (usage.get("seven_day") or {}).get("pct") is not None
+            or any(usage.get(k) for k in also)
+        )
+    ):
+        window = usage["five_hour"]
+        if not (isinstance(window, dict) and "pct" in window and window["pct"] is None):
+            return {k: v for k, v in usage.items() if k != "five_hour"}
+    return usage
+
+
+_PLAN_BY_SUBSCRIPTION = {
+    "pro": "Pro", "team": "Team", "enterprise": "Enterprise", "max": "Max",
+}
+
+
+def plan_label(subscription_type: object, rate_limit_tier: object) -> str:
+    """The plan a stored credential names, for display only.
+
+    Read from the blob's own ``subscriptionType`` / ``rateLimitTier`` and never
+    a decision input. A tier naming max_20x or ultra reads "Ultra" (the 20x
+    plan was renamed), max_5x reads "Max 5x"; else the subscription type's name;
+    else whatever the blob says, as given; else "".
+    """
+    tier = rate_limit_tier.strip() if isinstance(rate_limit_tier, str) else ""
+    sub = subscription_type.strip() if isinstance(subscription_type, str) else ""
+    lowered = tier.lower()
+    if "max_20x" in lowered or "ultra" in lowered:
+        return "Ultra"
+    if "max_5x" in lowered:
+        return "Max 5x"
+    return _PLAN_BY_SUBSCRIPTION.get(sub.lower()) or tier or sub
 
 
 # Label of the window a refused header probe adds (see relevant_windows).
@@ -1508,6 +1931,44 @@ def account_headroom(
     if not pcts:
         return None
     return 100.0 - max(pcts)
+
+
+def binding_window_label(
+    usage: dict | None, models: Sequence[str] = ()
+) -> str | None:
+    """Label of the window this account is closest to hitting, or ``None``.
+
+    The companion to :func:`account_headroom`, which returns the binding
+    window's headroom and throws away WHICH window it was. An escape needs the
+    label: a 5-hour limit and a weekly limit want different targets, and a
+    ranking that cannot tell them apart optimises the wrong axis for one of
+    them. A tie goes to a scoped window: a wall on one forces 7d to 100 beside
+    it, and the scoped window is the one that walled us.
+    """
+    windows = relevant_windows(usage, models)
+    if not windows:
+        return None
+    return max(
+        windows, key=lambda w: (w[1], w[0] not in (FIVE_HOUR_LABEL, "7d"))
+    )[0]
+
+
+def headroom_on_window(
+    usage: dict | None, label: str, models: Sequence[str] = ()
+) -> float | None:
+    """Headroom on ONE named window, or ``None`` when it is not reported.
+
+    Deliberately NOT a floor on the others, and NOT a usability test: a high
+    number here says only that one window is clear. An account can score 50
+    on it and hold a single point overall. Callers must therefore rank with
+    it and decide usability with :func:`account_headroom` — the engine's
+    escape key tiers on that first, because ordering by this number alone
+    lands on an account that stops answering on the next request.
+    """
+    for name, pct, _ in relevant_windows(usage, models):
+        if name == label:
+            return 100.0 - pct
+    return None
 
 
 @dataclass(frozen=True)
@@ -1617,8 +2078,10 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
+    "stash-write-failed", "identity-unreadable", "lineage-condemned",
+    "live-store-unreadable", "live-store-current", "live-login",
+    "profile-unreadable",
     "foreign-lineage",
-    "live-login",
 )
 
 
@@ -1697,10 +2160,29 @@ def try_fetch_usage_for_account(
         # refresh-token lineage is permanently dead — surface it distinctly
         # (not the generic "refresh-failed") so the store can quarantine
         # instead of retrying a dead token forever.
+        # The gate judges an expired refresh token itself, on the login the
+        # slot holds now.
+        if refresh_via is None and refresh_token_spent(
+            working_credentials, buffer_ms=0
+        ):
+            _log_usage_failure(context, e, kind)
+            _logger.info(
+                "Account %s: refresh-token grant already past its own "
+                "expiry — decided locally from the stored expiry, no "
+                "retry request made. Reporting invalid_grant without a "
+                "POST.",
+                account_num,
+            )
+            return UsageOutcome(
+                None, error="invalid_grant",
+                struck_fp=credential_fingerprint(working_credentials),
+            )
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
+            refresh = try_refresh_oauth_credentials(
+                working_credentials, slot=account_num,
+            )
         if not refresh.credentials:
             _log_usage_failure(context, e, kind)
             dead = refresh.error in ("invalid_grant", "no_refresh_token")
@@ -1780,3 +2262,57 @@ def _persist(
             f"If the next refresh fails, re-run `cswap --add-account` after logging in.",
             file=sys.stderr,
         )
+
+
+_POLICY_LIMITS_URL = "https://api.anthropic.com/api/claude_code/policy_limits"
+
+
+def fetch_policy_limits(access_token: str,
+                        timeout_s: float = 10.0) -> dict | None:
+    """The org-policy document the SERVER returns for this credential.
+
+    Claude Code caches this at `<config home>/policy-limits.json` and reads it
+    once per process into a session cache; every gate check — `/remote-control`
+    among them — resolves against that copy. The fetch carries whichever
+    account is ACTIVE and the file is machine-wide, so the answer has to be
+    re-asked when the active account changes or one account's restrictions go
+    on gating every session on the machine.
+
+    ``None`` when it could not be asked, which the caller must keep distinct
+    from an empty document: ABSENT IS DENIED on the reader's side
+    (`Ms()` returns false for a gated capability when no document is present),
+    so writing nothing is never the safe default.
+    """
+    req = bearer_request(_POLICY_LIMITS_URL, access_token, {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "anthropic-client-platform": "cli",
+    })
+    try:
+        with open_no_redirect(
+            req, timeout=timeout_s, context=_pin_aware_ssl_context()
+        ) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception as e:  # noqa: BLE001 — a switch must not fail on this
+        _logger.debug("policy_limits fetch failed: %r", e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+@functools.cache
+def _default_ssl_context() -> ssl.SSLContext:
+    # Loads the whole system trust store, and this sits on the polling path.
+    return ssl.create_default_context()
+
+
+def _pin_aware_ssl_context() -> ssl.SSLContext:
+    """The context for a call to the API host: the pin's, else the default one.
+
+    The pin re-signs that host, so the pin's own call answers what to trust,
+    and adding its CA to the roots rather than replacing them is the pin's to
+    keep. The token refresh does not use this: it goes to another host.
+    """
+    from claude_swap import pin as _pin
+
+    ctx = _pin.client_ssl_context()
+    return ctx if ctx is not None else _default_ssl_context()

@@ -8,19 +8,25 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterable, NamedTuple
 
 from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import ListItem, Static
 
-from claude_swap import oauth, pace, subscription
-from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap import oauth, pace, pin, subscription
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
+)
+from claude_swap.lines import weekly_capped
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
-from claude_swap.usage_store import STALE_OK_S
+from claude_swap.usage_store import STALE_OK_S, UsageEntry
 from claude_swap.tui import data
 from claude_swap.usage_bars import BAR_MAX, BAR_MIN, Palette, bar_cells, switch_line
 
@@ -51,15 +57,27 @@ def usage_bar(
     return text
 
 
-def _reset_parts(window: dict, now: float) -> tuple[str | None, str | None]:
+def _reset_parts(
+    window: dict, now: float, fetched_at: float | None = None,
+    entry: UsageEntry | None = None,
+) -> tuple[str, str]:
     """Countdown suffix and its clock-extended variant for one window.
 
     ``("resets 2h 13m", "resets 2h 13m · 20:39")`` — the second form is what
     a row shows when it has the width for it. Equal when no clock is known.
+
+    A window with no countdown to show reads "reset unknown" rather than
+    going blank, which reads as "nothing to report" on the account's
+    own detail card, so the reset column never disappears merely because
+    the reset is unmeasured.
+
+    ``entry``, when given, is what tells a rolled reset's "refetching" from
+    its retry/backoff naming (see ``data.reset_text``) — this card's own
+    copy of the same naming the chips carry.
     """
-    reset = data.reset_text(window, now)
+    reset = data.reset_text(window, now, fetched_at, entry=entry)
     if not reset:
-        return None, None
+        return "reset unknown", "reset unknown"
     clock = data.reset_clock(window, now)
     return reset, f"{reset} · {clock}" if clock else reset
 
@@ -85,7 +103,8 @@ def _pace_suffix(window: dict, fetched_at: float | None) -> str:
 
 
 def usage_rows(
-    last_good: dict | None, now: float, fetched_at: float | None = None
+    last_good: dict | None, now: float, fetched_at: float | None = None,
+    entry: UsageEntry | None = None,
 ) -> list[tuple[str, float | None, str, str]]:
     """(label, pct, suffix, suffix_full) rows mirroring the CLI's
     ``_format_usage_lines``. ``pct`` is None for a 5h/7d window reported
@@ -102,24 +121,39 @@ def usage_rows(
     the latter marked ``(!)`` at/over their limit. The weekly (7d) and scoped
     rows also carry a "(ahead of pace)" marker when meaningfully ahead of the
     week's expected usage (issue #125) — never the 5h row.
+
+    ``entry``, when given, is threaded to every ``_reset_parts`` call so a
+    rolled reset names its retry/backoff wait instead of resting on
+    "refetching". It is the same object ``fetched_at`` came
+    from, passed alongside it rather than in place of it.
     """
+    last_good = oauth.display_usage(last_good)
     if not isinstance(last_good, dict):
         return []
     rows: list[tuple[str, float | None, str, str]] = []
     spend = last_good.get("spend")
     if spend:
         amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
-        reset, reset_full = _reset_parts(spend, now)
-        suffix = f"{reset}  {amounts}" if reset else amounts
-        suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
-        rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
+        # A monthly budget the server never reported a reset for has no
+        # usage-window reset to name at all -- unlike 5h/7d/scoped, this
+        # is not a gap in a real countdown, so it reads its own truth
+        # (the amounts alone) instead of borrowing "reset unknown".
+        suffix = suffix_full = amounts
+        if spend.get("resets_at"):
+            reset, reset_full = _reset_parts(spend, now, fetched_at, entry=entry)
+            suffix, suffix_full = f"{reset}  {amounts}", f"{reset_full}  {amounts}"
+        rows.append((SPEND_LABEL, float(spend["pct"]), suffix, suffix_full))
     for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
         window = last_good.get(key)
         if window:
             if oauth.window_reset_passed(window, now):
                 rows.append((label, None, *_passed_reset_parts(window, now)))
                 continue
-            reset, reset_full = _reset_parts(window, now)
+            reset, reset_full = _reset_parts(window, now, fetched_at, entry=entry)
+            # A lapsed 5h window (no reported reset, no usage) has nothing
+            # withheld -- "reset unknown" would assert a gap that isn't one.
+            if key == "five_hour" and not window.get("resets_at") and window["pct"] == 0:
+                reset = reset_full = "resets 5h"
             suffix, suffix_full = reset or "", reset_full or ""
             if key == "seven_day":
                 marker = _pace_suffix(window, fetched_at)
@@ -134,11 +168,13 @@ def usage_rows(
                 suffix_full,
             ))
     for window in last_good.get("scoped") or []:
+        if not isinstance(window.get("name"), str):
+            continue
         if oauth.window_reset_passed(window, now):
             rows.append((window["name"], None, *_passed_reset_parts(window, now)))
             continue
         pct = float(window["pct"])
-        suffix, suffix_full = _reset_parts(window, now)
+        suffix, suffix_full = _reset_parts(window, now, fetched_at, entry=entry)
         suffix, suffix_full = suffix or "", suffix_full or ""
         if pct >= 100:
             suffix = f"{suffix}  (!)" if suffix else "(!)"
@@ -160,10 +196,36 @@ def usage_rows(
     return rows
 
 
+def pin_is_broken(acc: AccountSnapshot) -> bool:
+    """Whether pinning to ``acc`` currently cannot produce a bearer.
+
+    Only the states where the pinned account genuinely has no usable
+    credential count. ``token expired`` deliberately does not: the proxy
+    refreshes that itself, and flagging it would cry wolf on the normal case.
+    ``keychain unavailable`` is a read problem on THIS process, not evidence
+    about the credential, so it is left alone too — a warning that fires on
+    "I could not look" teaches people to ignore warnings.
+    """
+    # An API-key account can never produce one: `sk-ant-api…` is not OAuth
+    # JSON, so the provider returns None for every request and each one fails
+    # open. `kind` rather than the sentinel — the sentinel is derived and reads
+    # something else entirely for an unreadable backup blob or a locked macOS
+    # keychain, while `kind` is the same fact set_pin refuses on.
+    if getattr(acc, "kind", None) == "api_key":
+        return True
+    return acc.usage.sentinel in (
+        USAGE_NO_CREDENTIALS,      # nothing stored for the slot
+        USAGE_RELOGIN_REQUIRED,    # refresh lineage dead; only a human fixes it
+        USAGE_FOREIGN_CREDENTIAL,  # the stored credential is another account's
+    )
+
+
 # Login-note forms, fullest first: "re-login in 5d 12h", "re-login in 5d",
 # nothing. A row carries one only while its login is due
 # (``oauth.login_time_left``), so most rows read as if there were no note.
 LOGIN_FORMS = ("full", "short", None)
+# The narrowest a name or email column is cut to, in display columns, when a row is over its panel.
+NAME_FLOOR = 12
 
 
 def login_segment(
@@ -180,13 +242,24 @@ def login_segment(
     return f"{gap}{note}" if note else ""
 
 
-def fit_login(build: Callable[[str | None], list[Text]], budget: int) -> list[Text]:
+def fit_login(
+    build: Callable[..., list[Text]], budget: int, squeeze: bool = False
+) -> list[Text]:
     """``build(form)`` for the fullest login form in which every row's first
     line fits ``budget`` columns; usage figures are never cut, so with no
-    fitting form the login goes."""
+    fitting form the login goes. With ``squeeze``, ``build(form, cut)`` also
+    cuts ``cut`` columns off the fields it can shorten: a form that does not
+    fit is built again with the columns it is over by, before the next form
+    (the login itself goes last) is tried."""
+
+    def over(rows: list[Text]) -> int:
+        return max((cell_len(row.plain.strip("\n").partition("\n")[0]) for row in rows), default=0) - budget
+
     for form in LOGIN_FORMS:
-        rows = build(form)
-        if all(cell_len(row.plain.strip("\n").partition("\n")[0]) <= budget for row in rows):
+        rows = build(form, 0) if squeeze else build(form)
+        if squeeze and form != "full" and over(rows) > 0:
+            rows = build(form, over(rows))
+        if over(rows) <= 0:
             break
     return rows
 
@@ -217,14 +290,19 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
     account in a store that has never used the feature — that is what keeps
     those rows byte-identical to their pre-policy render.
 
-    ``gap`` is the leading separator each render path already uses for its own
-    badges (three spaces on the card, two on the minimized row).
+    ``gap`` is the leading separator the render path puts before its badges
+    (three spaces on the card; none on the compact row, whose marker field
+    joins its own).
     """
     badges: list[str] = []
     if acc.policy.threshold is not None:
         # ``:g`` so 75.0 reads as "75%" and 82.5 keeps its fraction — the store
         # accepts one decimal place and the row shows back exactly what was set.
         badges.append(f"{gap}th {acc.policy.threshold:g}%")
+    cap = acc.policy.weekly_cap
+    if cap is not None:
+        capped = " CAPPED" if weekly_capped(cap, acc.usage.last_good) else ""
+        badges.append(f"{gap}cap {cap:g}%{capped}")
     return badges
 
 
@@ -236,6 +314,7 @@ def account_card_text(
     weekly_threshold: float | None = None,
     now: float | None = None,
     palette: Palette = Palette.DARK,
+    cloud_pinned: bool = False,
     show_tag: bool = True,
     login: str | None = "full",
 ) -> Text:
@@ -243,7 +322,13 @@ def account_card_text(
     tick is the switch line that row is judged against: ``threshold`` on the
     5h (and spend) rows, ``weekly_threshold`` — when set — on the 7d and
     per-model rows, which reset weekly. ``login`` is the form of the re-login
-    note that ends the header while the login is due (see ``LOGIN_FORMS``)."""
+    note that ends the header while the login is due (see ``LOGIN_FORMS``).
+
+    ``cloud_pinned`` marks the account that owns the claude.ai-side assets
+    (Remote Control sessions, Artifacts). It is independent of ``is_active``
+    — inference follows the active account while those stay pinned — so both
+    badges can appear, on different accounts or the same one.
+    """
     now = now if now is not None else time.time()
 
     text = Text()
@@ -257,12 +342,26 @@ def account_card_text(
         text.append(f"  [{acc.display_tag}]", style=palette.muted)
     if acc.is_active:
         text.append("   ● active", style=f"bold {palette.accent}")
+    if cloud_pinned:
+        # Same marker shape as "● active" — the two are sibling states of one
+        # account, and a lone glyph read as decoration next to the usage
+        # figures rather than as a label.
+        text.append("   ○ cloud", style=f"bold {palette.sev_warn}")
+        if pin_is_broken(acc):
+            # The pin is FAIL-OPEN: an account that cannot mint a bearer sends
+            # RC and Artifacts back to whichever account is active, silently.
+            # The account's own row says "re-login needed"; the cloud marker
+            # beside it says "(not applying)", so the one place that claims
+            # "your claude.ai side lives here" also says when that does
+            # not hold.
+            text.append(" (not applying)", style=f"bold {palette.sev_crit}")
     if acc.disabled:
         text.append("   (disabled)", style=palette.muted)
     for badge in _policy_badges(acc, "   "):
         text.append(badge, style=palette.muted)
     _append_plan(text, acc, "   ", palette)
-    age = data.format_age(acc.usage.age_s)
+    # A reading time of 0 is unknown, so it has no age.
+    age = None if acc.usage.fetched_at == 0 else data.format_age(acc.usage.age_s)
     if age:
         text.append(f"   {age}", style=palette.muted)
     text.append(login_segment(acc, login, now, "   "), style=palette.muted)
@@ -285,7 +384,7 @@ def account_card_text(
                 text.append(f"└ {last_seen}", style=palette.muted)
         return text
 
-    rows = usage_rows(acc.usage.last_good, now, acc.usage.fetched_at)
+    rows = usage_rows(acc.usage.last_good, now, acc.usage.fetched_at, entry=acc.usage)
     if not rows:
         text.append("\n    ")
         text.append("usage unavailable", style=palette.muted)
@@ -324,6 +423,19 @@ def account_card_text(
     return text
 
 
+SPEND_LABEL = "$$"
+
+
+def spend_row(rows: list[tuple]) -> tuple | None:
+    """The pay-as-you-go spend row out of :func:`usage_rows`, or ``None``.
+
+    Both compact surfaces render spend, so the label lives here rather than
+    as a literal in each of them — the same reason `data.chip_label`
+    exists for a window.
+    """
+    return next((r for r in rows if r[0] == SPEND_LABEL), None)
+
+
 def fitted_card_text(acc: AccountSnapshot, width: int, budget: int, **kwargs) -> Text:
     """``account_card_text`` with the login-note form its header has room for in ``budget`` columns."""
     (card,) = fit_login(
@@ -341,104 +453,328 @@ def _end_mini(text: Text, acc: AccountSnapshot, form: str | None, now: float, pa
     return text
 
 
+_MINI_TAG_CAP = 24  # widest "[tag]" a compact row shows, brackets included
+_MINI_NOTE_CAP = 30  # widest sentinel label that widens the body column; longer is ellipsized
+_MINI_GAP = "  "
+
+
+class MiniWidths(NamedTuple):
+    """Column widths the compact rows share, from :func:`mini_widths`."""
+
+    name: int
+    tag: int
+    cells: dict[str, int]  # window label -> cell width, in display order
+    note: int  # widest note shown: a spend note whole, a sentinel / "usage unknown" note capped
+    marker: int  # widest marker field shown, whichever kinds the rows carry
+    chip: dict[str, int]  # window label -> widest chip label, so its pct starts at one column
+
+
+def _fit(text: Text, width: int) -> Text:
+    text.truncate(width, overflow="ellipsis", pad=True)
+    return text
+
+
+def _mini_name(acc: AccountSnapshot, palette: Palette) -> Text:
+    name = Text()
+    if acc.alias:
+        name.append(acc.alias, style=f"bold {palette.accent}")
+        name.append(f" ({acc.email})", style=palette.foreground)
+    else:
+        name.append(acc.email, style=palette.foreground)
+    return name
+
+
+def _mini_tag(acc: AccountSnapshot, palette: Palette) -> Text:
+    tag = Text(acc.display_tag)
+    tag.truncate(_MINI_TAG_CAP - 2, overflow="ellipsis")
+    return Text.assemble("[", tag, "]", style=palette.muted)
+
+
+def _mini_marks(
+    acc: AccountSnapshot, ahead: bool, cloud_pinned: bool, palette: Palette
+) -> Text:
+    """The row's one trailing marker field: ``(ahead)``, ``○ cloud``,
+    ``(not applying)``, ``(disabled)``, the account's policy badges, then its
+    subscription plan."""
+    marks = [Text("(ahead)", style=palette.sev_warn)] if ahead else []
+    if cloud_pinned:
+        # Labelled, like the full card: a bare glyph sitting between the
+        # org tag and the usage figures read as decoration, not as a state.
+        marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
+        if pin_is_broken(acc):
+            marks.append(Text("(not applying)", style=f"bold {palette.sev_crit}"))
+    if acc.disabled:
+        marks.append(Text("(disabled)", style=palette.muted))
+    marks.extend(Text(b, style=palette.muted) for b in _policy_badges(acc, ""))
+    plan = Text()
+    _append_plan(plan, acc, "", palette)
+    if plan:
+        marks.append(plan)
+    return Text(" ").join(marks)
+
+
+def _mini_body(
+    acc: AccountSnapshot, now: float, palette: Palette
+) -> tuple[dict[str, Text], Text | None, bool]:
+    """A compact row's window cells (label -> cell), or the note that stands in
+    for them when it has no window to show, and whether the weekly window is
+    ahead of pace and not yet full (a row state, shown in the marker field, not
+    in a cell)."""
+    sentinel = acc.usage.sentinel
+    if sentinel is not None:
+        style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
+        return {}, Text(data.sentinel_label(sentinel, acc.number), style=style), False
+    if acc.usage.last_error == "oauth_not_allowed_for_organization":  # lapsed plan
+        return {}, Text("no plan", style=palette.sev_warn), False
+    last_good = oauth.display_usage(acc.usage.last_good)
+    if not isinstance(last_good, dict):
+        last_good = {}
+    fetched_at = acc.usage.fetched_at
+    entry = acc.usage
+    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+    cells: dict[str, Text] = {}
+    ahead = False
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        window = last_good.get(key)
+        if not window:
+            continue
+        if not isinstance(
+            window.get("pct"), (int, float)
+        ) or oauth.window_reset_passed(window, now):
+            # No figure, or one for a window that has ended: unknown, not 0%.
+            # Padded to the width of "NNN%".
+            cells[label] = Text.assemble(
+                (f"{label} ", palette.muted), (f"{'?':>4}", palette.muted)
+            )
+            continue
+        pct = float(window["pct"])
+        color = palette.severity(pct)
+        # Same chip the auto view's Next-best rows draw, from the same
+        # helper — one account must not read two ways on two screens.
+        cell = Text(
+            data.chip_label(
+                label, data.reset_text(window, now, fetched_at, entry=entry),
+                pct,
+            ),
+            style=palette.muted,
+        )
+        cell.append(f"{pct:3.0f}%", style=f"{color} dim" if stale else color)
+        if key == "seven_day":
+            result = pace.compute_pace(window, fetched_at=fetched_at)
+            ahead = pct < 100 and bool(result and result.ahead)
+        cells[label] = cell
+    for window in last_good.get("scoped") or []:
+        if not isinstance(window["name"], str):
+            continue  # it keys a cell; `oauth.relevant_windows` skips it too
+        if oauth.window_reset_passed(window, now):
+            # an ended window has no figure (upstream #625): `Fable ?`, as a passed
+            # 5h or 7d reads and the panel draws it
+            cells[window["name"]] = Text.assemble(
+                (f"{window['name']} ", palette.muted), (f"{'?':>4}", palette.muted)
+            )
+            continue
+        pct = float(window["pct"])
+        color = palette.severity(pct)
+        # Same chip helper the 5h/7d loop above uses — a scoped window reads
+        # the same way whether it is the account's only window or sits
+        # beside 5h/7d.
+        cell = Text(
+            data.chip_label(
+                window["name"], data.reset_text(window, now, fetched_at, entry=entry)
+            ),
+            style=palette.muted,
+        )
+        cell.append(f"{pct:3.0f}%", style=f"{color} dim" if stale else color)
+        if pct >= 100:
+            cell.append(" (!)", style=palette.sev_crit)
+        cells[window["name"]] = cell
+    rejected = last_good.get("rejected")
+    if isinstance(rejected, dict):  # a refused setup-token probe
+        chip = data.chip_label("rejected", data.reset_text(rejected, now, fetched_at, entry=entry))
+        cells["rejected"] = Text(f"{chip.removesuffix(':')} (!)", style=palette.sev_crit)
+    # Spend is a separate axis from a rate-limit window (never enters the
+    # ranking — see oauth.relevant_windows) so it must show whether or not a
+    # 5h/7d window already rendered above, not only as a last-resort fallback
+    # when nothing else was shown; a budget can be 95% spent behind a window
+    # that still reads perfectly healthy. From `usage_rows`, not a third
+    # spelling of the same amounts.
+    spend = spend_row(usage_rows(last_good, now, fetched_at, entry=entry))
+    if spend is not None:
+        _label, pct, suffix, _full = spend
+        color = palette.severity(pct)
+        cell = Text("$$ ", style=palette.muted)
+        cell.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
+        cell.append(f" · {suffix}", style=palette.muted)
+        cells[SPEND_LABEL] = cell
+        if len(cells) == 1:
+            # spend alone is the row's whole usage, like `no plan`: a note, so it starts at
+            # the 5h column and opens no `$$` column for the rows that carry windows
+            return {}, cell, ahead
+    # Nothing above rendered — every source `usage_rows` draws from
+    # (spend, 5h, 7d, scoped, rejected) uses the same truthiness test as
+    # the loops above, so `usage_rows` is provably empty here too.
+    return cells, None if cells else Text("usage unknown", style=palette.muted), ahead
+
+
+def _chip_len(cell: Text) -> int:
+    """Where a window cell's pct starts: just past its chip's ``):`` (the end of
+    every ``data.chip_label``), or 0 for a cell with no chip, like the spend one."""
+    chip, sep, _pct = cell.plain.partition("):")
+    return len(chip) + 2 if sep else 0
+
+
+def _chip_pad(cell: Text, chip: int) -> Text:
+    """``cell`` with blanks after its chip, so its pct starts ``chip`` cells in."""
+    at = _chip_len(cell)
+    if not at or at >= chip:
+        return cell
+    head, tail = cell.divide([at])
+    return head.append(" " * (chip - at)).append(tail)
+
+
+def mini_widths(
+    accs: Iterable[AccountSnapshot],
+    now: float,
+    show_tag: Callable[[AccountSnapshot], bool] = lambda _acc: True,
+    pinned_identity: tuple[str, str] | None = None,
+) -> MiniWidths:
+    """Column widths that fit every one of ``accs``, the compact rows shown.
+    The tag column fits the tags ``show_tag`` keeps, and is absent (0) when
+    none is.
+
+    A window's cell is its widest chip (``chip``) plus the widest of what
+    follows it, so every pct of that window starts at one column, a back-off
+    chip (``7d(⟳429 30m):``) included. ``pinned_identity``
+    (``pin.pinned_identity``) says which row carries the ``○ cloud`` marker,
+    which the marker field's width counts.
+    """
+    palette = Palette.DARK  # widths do not depend on style
+    name = tag = note = marker = 0
+    chip = {"5h": 0, "7d": 0}  # fixed order; scoped windows follow as seen
+    rest = dict(chip)
+    for acc in accs:
+        name = max(name, _mini_name(acc, palette).cell_len)
+        if show_tag(acc):
+            tag = max(tag, _mini_tag(acc, palette).cell_len)
+        row_cells, row_note, ahead = _mini_body(acc, now, palette)
+        cloud = pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
+        marker = max(marker, _mini_marks(acc, ahead, cloud, palette).cell_len)
+        for label, cell in row_cells.items():
+            at = _chip_len(cell)
+            chip[label] = max(chip.get(label, 0), at)
+            rest[label] = max(rest.get(label, 0), cell.cell_len - at)
+        if row_note:
+            # a spend note is the row's whole usage and stays whole, as the spend cell it replaced did
+            whole = row_note.plain.startswith(SPEND_LABEL)
+            note = max(note, row_note.cell_len if whole else min(row_note.cell_len, _MINI_NOTE_CAP))
+    # spend is its own cell after every window, wherever it was first seen
+    order = sorted(rest, key=lambda label: label == SPEND_LABEL)
+    cells = {label: chip[label] + rest[label] for label in order if rest[label]}
+    return MiniWidths(name, tag, cells, note, marker, chip)
+
+
 def mini_account_text(
     acc: AccountSnapshot,
     now: float,
     *,
     palette: Palette = Palette.DARK,
+    widths: MiniWidths | None = None,
+    width: int | None = None,
     login: str | None = "full",
+    cloud_pinned: bool = False,
     show_tag: bool = True,
 ) -> Text:
-    """One minimized line for an inactive account.
+    """One minimized line for an inactive account, in fixed columns.
 
-    ``2  work@acme.dev [personal]   5h 92% · 7d 63%`` — pcts only, severity
-    colored; a window at/over 100% brings its reset countdown along, and a
-    maxed per-model window shows as ``Fable (!)``. Sentinel states show
-    their label instead. ``login`` is the form of the ``· re-login in …``
-    note that ends the row while the login is due (see ``LOGIN_FORMS``).
+    ``2  work@acme.dev  [personal]  5h(⟳2h28m): 92%  7d(⟳3d04h): 63%  Fable(⟳?):100% (!)  (ahead) ○ cloud (disabled)``
+    — slot, name, tag, one cell per window, then one marker field:
+    ``(ahead)`` (the weekly window is ahead of pace and not yet full),
+    ``○ cloud`` and ``(not applying)`` (the pinned account, #210),
+    ``(disabled)``, ``th 75%`` (a per-account threshold) and ``· Max 20x``
+    (the subscription plan), any of them together.
+    Pcts only, severity colored; a window reads as the chip the auto view
+    draws, padded so every pct of a window starts at one column, a maxed
+    per-model window carries ``(!)``, the spend is a cell of its own after the
+    windows, and a refused setup-token probe reads ``rejected(⟳2h01m) (!)``. A window whose
+    reset has passed shows ``?``, a per-model one too. A
+    window the account lacks is a blank cell, and a sentinel state shows its
+    label in place of the cells (ellipsized past ``_MINI_NOTE_CAP`` and the
+    cells' width; the expanded card and the CLI carry the full text). Every
+    row's body is as wide as the wider of the cells and the longest such
+    note, so the marker field keeps one column.
+    ``widths`` (from :func:`mini_widths` over the rows shown) lines the
+    columns up across rows; alone, a row fits itself. ``show_tag=False``
+    blanks the tag cell (``ui.orgTag``), and the column itself goes when
+    ``widths`` has none. A row wider than
+    ``width`` is ellipsized before the marker field, which stays whole and
+    starts where the widest field shown would, so the markers still share
+    one column. ``login`` is the form of the ``· re-login in …`` note that
+    ends the row while the login is due (see ``LOGIN_FORMS``); it follows
+    the marker field, padded so the notes share one column, and is cut with
+    it, never before it.
     """
+    widths = widths or mini_widths([acc], now, lambda _acc: show_tag)
+    cells, note, ahead = _mini_body(acc, now, palette)
+    marks = _mini_marks(acc, ahead, cloud_pinned, palette)
+    grid = Text(_MINI_GAP).join(
+        _fit(_chip_pad(cells.get(label) or Text(), widths.chip[label]), width)
+        for label, width in widths.cells.items()
+    )
+    fields = [_fit(_mini_name(acc, palette), widths.name)]
+    if widths.tag:  # a hidden tag is a blank cell, unless no row shows one
+        fields.append(_fit(_mini_tag(acc, palette) if show_tag else Text(), widths.tag))
+    fields.append(_fit(note or grid, max(grid.cell_len, widths.note)))
     text = Text(no_wrap=True, overflow="ellipsis")
     text.append(f"{acc.number:>2}  ", style=f"bold {palette.muted}")
-    if acc.alias:
-        text.append(acc.alias, style=f"bold {palette.accent}")
-        text.append(f" ({acc.email})", style=palette.foreground)
-    else:
-        text.append(acc.email, style=palette.foreground)
-    if show_tag:
-        text.append(f"  [{acc.display_tag}]", style=palette.muted)
-    if acc.disabled:
-        text.append("  (disabled)", style=palette.muted)
-    for badge in _policy_badges(acc, "  "):
-        text.append(badge, style=palette.muted)
-    _append_plan(text, acc, "  ", palette)
-    text.append("   ")
-
-    sentinel = acc.usage.sentinel
-    if sentinel is not None:
-        style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
-        text.append(data.sentinel_label(sentinel, acc.number), style=style)
-        return _end_mini(text, acc, login, now, palette)
-
-    last_good = acc.usage.last_good
-    fetched_at = acc.usage.fetched_at
-    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
-    parts = 0
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = last_good.get(key) if isinstance(last_good, dict) else None
-        if not window:
-            continue
-        if parts:
-            text.append(" · ", style=palette.track)
-        if not isinstance(
-            window.get("pct"), (int, float)
-        ) or oauth.window_reset_passed(window, now):
-            # No figure, or one for a window that has ended: unknown, not 0%.
-            text.append(f"{label} ", style=palette.muted)
-            text.append("?", style=palette.muted)
-            parts += 1
-            continue
-        pct = float(window["pct"])
-        color = palette.severity(pct)
-        text.append(f"{label} ", style=palette.muted)
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
-        if pct >= 100:
-            reset = data.reset_text(window, now)
-            if reset:
-                text.append(f" ({reset})", style=palette.muted)
-        elif key == "seven_day":
-            result = pace.compute_pace(window, fetched_at=fetched_at)
-            if result and result.ahead:
-                text.append(" (ahead)", style=palette.sev_warn)
-        parts += 1
-    maxed = [
-        w["name"]
-        for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
-    ]
-    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
-        maxed.append("rejected")  # a refused setup-token probe
-    for name in maxed:
-        if parts:
-            text.append(" · ", style=palette.track)
-        text.append(f"{name} (!)", style=palette.sev_crit)
-        parts += 1
-    if not parts:
-        text.append("usage unknown", style=palette.muted)
-    return _end_mini(text, acc, login, now, palette)
+    text.append(Text(_MINI_GAP).join(fields))
+    end = _end_mini(Text(), acc, login, now, palette)
+    marker_w = max(widths.marker, marks.cell_len)
+    if end:
+        marks = _fit(marks, marker_w)  # pad the marker field: the notes share a column
+    tail = Text.assemble(_MINI_GAP, marks) if marks else Text()
+    tail.append(end)
+    if not tail:
+        text.rstrip()
+    # a cut row reserves the widest marker field shown, so cut markers align too
+    reserve = (len(_MINI_GAP) + marker_w if marks else 0) + end.cell_len
+    if width is not None and text.cell_len + reserve > width:
+        room = width - reserve
+        if room < 1:  # no room for the marker: cut the whole row
+            tail, room = Text(), width
+        # blank padding is no content: the ellipsis marks a real cut only
+        text.rstrip()
+        text.truncate(room, overflow="ellipsis", pad=True)
+    return text.append(tail)
 
 
 class AccountsPanel(Static):
-    """Static account overview: the active account full-size, others as
-    one-line minis (in slot order, expanded in place). The dashboard's — and
-    with ``show_minis=False`` the auto screen's — always-visible monitor."""
+    """Static account overview: the active full-size and pinned first,
+    others as minis in the shared ranked order (``data.ordered_accounts``).
+    The dashboard's — and with ``show_minis=False`` the auto screen's."""
 
     def __init__(self, *, show_minis: bool = True, id: str | None = None) -> None:
         super().__init__(id=id)
         self._show_minis = show_minis
+        self._pinned_identity: "tuple[str, str] | None" = None
 
     def on_mount(self) -> None:
-        self.watch(self.app, "snapshot", lambda _snap: self.refresh(layout=True))
+        self.watch(self.app, "snapshot", lambda _snap: self._resolve_and_refresh())
+        # THEME ONLY REPAINTS. The pin did not move, so re-resolving it here
+        # would put the package lookup back on a path that is not a snapshot.
         self.watch(self.app, "theme", lambda _t: self.refresh(layout=True))
+
+    def _resolve_and_refresh(self) -> None:
+        """Ask the pin ONCE per snapshot, like AccountCard's owner does.
+
+        `render()` does not ask it. It is one widget, but the argument in
+        `AccountCard`'s docstring is about WHEN `render()` fires, not how
+        many widgets fire it: resize and reflow, not the 3s poll. This
+        widget watches `snapshot`, so the answer lives there:
+        this method asks once per snapshot, and
+        `render()` reads what it stored.
+        """
+        self._pinned_identity = pin.pinned_identity(self.app.switcher)
+        self.refresh(layout=True)
 
     def render(self) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
@@ -453,37 +789,56 @@ class AccountsPanel(Static):
                 "current Claude Code login, or use a setup-token / API key.",
                 style=palette.muted,
             )
+        # Read before the clock: a tick that lands after `now` reads as no burn.
+        state = data.read_engine_state(app.switcher.backup_dir)
         now = time.time()
         panel_width = self.size.width or 80
         width = panel_width - 2
-        # One login-note form for all the minis, so the rows that carry one
-        # read alike; the card's header also carries the plan and age, so it
-        # fits its own.
-        inactive = [acc for acc in snap.accounts if not acc.is_active and self._show_minis]
-        minis = iter(
-            fit_login(
-                lambda login: [
-                    mini_account_text(
-                        acc, now, palette=palette, login=login,
-                        show_tag=app.tag_shown(acc),
-                    )
-                    for acc in inactive
-                ],
-                panel_width,
-            )
-        )
+        def is_pinned(acc: AccountSnapshot) -> bool:
+            return pin.account_is_pinned(self._pinned_identity, acc.email, acc.org_uuid)
+
+        inactive = [a for a in snap.accounts if not a.is_active and self._show_minis]
+        widths = mini_widths(inactive, now, app.tag_shown, self._pinned_identity)
+        # One login-note form for all the minis, so the rows that carry one read alike (#392); the card's header also carries the plan and age, so it fits its own.
+        # The probe rows are built uncut: `width=` ellipsizes a row, so every probe would fit and the login would never step down. A form that
+        # does not fit is built again with `cut` columns off the name column, one width for every row, down to NAME_FLOOR: the pcts, the countdown
+        # chips and the marker field are never cut. Only a row still too wide with the name there (and no login) gets the panel's width, where cutting
+        # the usage is all that is left. A def, not a lambda in the assignment below:
+        # tests/test_tui_pin reads an assignment whose value names `self._pinned_identity` as a pin value and refuses to index it (`mini_rows[number]`).
+        def minis_in(login, cut=0):
+            name = max(min(widths.name, NAME_FLOOR), widths.name - cut)
+            return [
+                mini_account_text(
+                    acc, now, palette=palette, widths=widths._replace(name=name),
+                    width=width if login is None and cut > widths.name - name else None,
+                    cloud_pinned=is_pinned(acc),
+                    show_tag=app.tag_shown(acc),
+                    login=login,
+                )
+                for acc in inactive
+            ]
+
+        mini_rows = dict(zip(
+            (acc.number for acc in inactive), fit_login(minis_in, panel_width, squeeze=True)
+        ))
         blocks: list[Text] = []
-        for acc in snap.accounts:
+        by_number = {acc.number: acc for acc in snap.accounts}
+        plan: dict = {}
+        order = data.ordered_accounts(snap, app.auto_settings, now, state=state, hold_out=plan)
+        for number in order:
+            acc = by_number[number]
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=app.threshold_pct,
+                        acc, width, panel_width,
+                        threshold=app.threshold_pct and plan.get("switch_bar", app.threshold_pct),
                         weekly_threshold=app.weekly_threshold_pct, now=now,
-                        palette=palette, show_tag=app.tag_shown(acc),
+                        palette=palette, cloud_pinned=is_pinned(acc),
+                        show_tag=app.tag_shown(acc),
                     )
                 )
             elif self._show_minis:
-                blocks.append(next(minis))
+                blocks.append(mini_rows[number])  # never wraps
         if not blocks:
             return Text("no active managed login", style=palette.muted)
         text = Text()
@@ -499,15 +854,31 @@ class AccountsPanel(Static):
 
 
 class AccountCard(Static):
-    """One account rendered full-size (used by the switch screen's list)."""
+    """One account rendered full-size (used by the switch screen's list).
 
-    def __init__(self, acc: AccountSnapshot, *, threshold: float | None = None) -> None:
+    ``cloud_pinned`` IS HANDED IN, not asked for. A call to
+    ``pin.pinned_identity`` from ``render()`` is per-widget and not on the
+    poll: it fires on every repaint, resize and reflow, so N accounts cost N
+    package resolutions per frame (measured 450us each with the extra absent,
+    the majority case). Steady state that is 0.15% of a 3s tick and would not
+    be worth a line, but a held arrow key repaints at key-repeat rate and the
+    same work becomes ~13% of a core. The panel beside this resolves it
+    once per snapshot too, and passes it down; this is the same fact,
+    resolved once per SNAPSHOT one frame further up.
+    """
+
+    def __init__(
+        self, acc: AccountSnapshot, *, threshold: float | None = None,
+        cloud_pinned: bool = False,
+    ) -> None:
         super().__init__()
         self._acc = acc
         self._threshold = threshold
+        self._cloud_pinned = cloud_pinned
 
-    def set_account(self, acc: AccountSnapshot) -> None:
+    def set_account(self, acc: AccountSnapshot, *, cloud_pinned: bool = False) -> None:
         self._acc = acc
+        self._cloud_pinned = cloud_pinned
         self.refresh(layout=True)
 
     def render(self) -> Text:
@@ -515,6 +886,7 @@ class AccountCard(Static):
         return fitted_card_text(
             self._acc, width, width, threshold=self._threshold,
             palette=Palette.from_theme(self.app.current_theme),
+            cloud_pinned=self._cloud_pinned,
             show_tag=self.app.tag_shown(self._acc),
         )
 
@@ -522,23 +894,34 @@ class AccountCard(Static):
 class AccountItem(ListItem):
     """ListView row wrapping an :class:`AccountCard`; remembers its slot."""
 
-    def __init__(self, acc: AccountSnapshot) -> None:
-        super().__init__(AccountCard(acc))
+    def __init__(self, acc: AccountSnapshot, *, cloud_pinned: bool = False) -> None:
+        super().__init__(AccountCard(acc, cloud_pinned=cloud_pinned))
         self.number = acc.number
         self.email = acc.email
 
-    def set_account(self, acc: AccountSnapshot) -> None:
+    def set_account(self, acc: AccountSnapshot, *, cloud_pinned: bool = False) -> None:
         self.number = acc.number
         self.email = acc.email
-        self.query_one(AccountCard).set_account(acc)
+        self.query_one(AccountCard).set_account(acc, cloud_pinned=cloud_pinned)
 
 
 class MenuItem(ListItem):
-    """One menu row: a label plus an action id the screen dispatches on."""
+    """One menu row: a label plus an action id the screen dispatches on.
 
-    def __init__(self, label: str, action_id: str, *, muted: bool = False) -> None:
+    ``account`` is the account a line was drawn from, where it names one.
+    """
+
+    def __init__(
+        self,
+        label: str,
+        action_id: str,
+        account: AccountSnapshot | None = None,
+        *,
+        muted: bool = False,
+    ) -> None:
         item = Static(label, markup=False)
         if muted:
             item.add_class("menu-item-muted")
         super().__init__(item)
         self.action_id = action_id
+        self.account = account

@@ -23,7 +23,7 @@ Claude Code's own configuration still applies, as it does to any login, and deci
 
 ## Profiles
 
-A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. When the token endpoint refuses that login (`invalid_grant`), the run starts nothing, leaves the profile as it is and says to sign in again with `cswap login N`. Later launches reuse the profile after a local check that it is still signed in to the right account.
+A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. When that login can no longer be renewed (the token endpoint refuses it, or its refresh token has expired), the run starts nothing, leaves the profile as it is and says to sign in again with `cswap login N`. Later launches reuse the profile after a local check that it is still signed in to the right account.
 
 On macOS, Claude Code keeps each profile's login in a Keychain item of its own, separate from the default login's.
 
@@ -84,7 +84,7 @@ A bare `cswap run` in a directory with no mapping also starts plain `claude` on 
 
 ## Tokens
 
-A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
+A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart. A later `cswap run` that has to write the profile again saves that login first, and stops with the reason when it cannot. While a profile's login cannot be read (on macOS a locked Keychain or no GUI session, anywhere the permissions of its `.credentials.json`), `cswap swap`, `cswap move` and `cswap switch` change nothing, a usage check does not refresh the account's stored login while the account is inactive, and a `cswap run` that cannot reuse the profile stops. A profile signed in as another account does not stop a switch or a usage check, and one that is due to be set up again stops nothing. While a session profile's `.claude.json` cannot be read, cswap leaves a login in that profile alone: a `cswap run` that would have to set the profile up again stops, and a usage check does not refresh the account's stored login. When that login is the stored one, or is provably no newer and nothing runs there, the profile is set up again and both go ahead. `cswap login N` gets past it too once no session runs there (for an account added from a token, `cswap add-token` with a new token).
 
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 

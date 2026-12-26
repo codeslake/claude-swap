@@ -35,7 +35,7 @@ wake-from-sleep catch-up, and the bounded urgent mode below.
 
 Health invariant to watch in the logs: steady state shows zero http-429.
 A post-burst 429 does NOT reliably clear at its stated horizon — measured
-over one machine's full log (re-measured 2026-08-03; re-derive rather than
+over one machine's full log (re-derive rather than
 trust this verbatim, it ages as the log grows — method recorded next to
 ``usage_store.RETRY_AFTER_MARGIN_S``), 20 of 35 lapsed blocks re-blocked
 within 900s of their own deadline (+2s..+887s), each for a fresh full hour
@@ -68,7 +68,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 from claude_swap import oauth
-from claude_swap.lines import window_line
+from claude_swap.lines import weekly_capped, window_line
 
 # Freshness floor shared by every collector: an entry younger than this is
 # served from the store without any fetch, so the maximum sustained rate on
@@ -91,11 +91,39 @@ MIN_INTERVAL_S = 180.0
 # steady traffic is absorbed by the post-429 floor below.
 URGENT_INTERVAL_S = 60.0
 
+# The active account this close below its weekly cap polls at CAP_BAND_INTERVAL_S
+# while that reading keeps moving, even when a step is under urgent mode's bar: a
+# slow burn never trips urgent mode, a cap is a stop. A flat reading ends it (the
+# normal decay takes over), so an idle active cannot sit on the shared budget.
+CAP_BAND_PCT = 3.0
+# 120 s, not 60: 60 s is twice the budget above.
+CAP_BAND_INTERVAL_S = 120.0
+
 # Decay ceilings for an account whose usage is not moving: the active account
 # stays reasonably fresh, an idle alternate drifts out to ten minutes.
 ACTIVE_MAX_INTERVAL_S = 300.0
 CANDIDATE_DEFAULT_INTERVAL_S = 300.0
 CANDIDATE_MAX_INTERVAL_S = 600.0
+
+# A just-activated account's stale candidate plan (``_replan_new_active``) is
+# never pulled all the way to "now": an immediate deadline would leave the
+# row already due for the moment an ON-DEMAND caller (e.g. the statusline's
+# `cswap list`) next reads it, and that caller re-fetches on its own. The
+# pin's own per-slot header throttle (``record_header_reading``, called at
+# most once per 30s per slot) does NOT delay the FIRST reading on a newly
+# live slot -- the very first ``/v1/messages`` reply already records one --
+# so this window is only a chance for that reply's traffic to arrive before
+# an on-demand caller is allowed to poll on its own; a header reading only
+# ever pushes ``nextPollAt`` OUT (``max(existing, lastAttemptAt +
+# CANDIDATE_MAX_INTERVAL_S)``, never earlier; a row never attempted keeps a
+# plan in place, and with none is given ``now``, i.e. due), so once the last endpoint
+# attempt is already >= 570s old that floor lands at or before this window's
+# own deadline and the deferred poll fires on schedule regardless. Measured:
+# with header readings already
+# wired in, slot 6 still logged 8 usage-endpoint attempts in one hour
+# against a target of at most 6, traced to the statusline's own fetch
+# landing 0.55s after the switch.
+POST_SWITCH_REPLAN_DEFER_S = 30.0
 
 # Exhaustion is stable enough to poll slowly, but not to stop polling until a
 # reported reset. Quota grants and provider-side corrections can make an
@@ -106,6 +134,16 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # forward.
 EXHAUSTED_INTERVAL_S = 600.0
 
+# The usage endpoint answers 403 with this kind for a slot whose organization
+# has no plan to read. Re-asking sooner only converts those 403s into an
+# hour-long 429 on the same token. Measured on three hosts: an enabled slot
+# re-asked every 900 s drew three or four 403s and then 429 Retry-After 3600,
+# in 12 of 12 cycles, so no sub-day rate is in evidence as safe. Every such
+# row, enabled or not, is planned once a day (through the plan, not a backoff)
+# and keeps this kind through later failures.
+NO_PLAN_ERROR = "oauth_not_allowed_for_organization"
+NO_PLAN_POLL_INTERVAL_S = 86_400.0
+
 # An account whose binding (max) pct moved at least this much between polls
 # is being consumed somewhere (this machine, another PC, session mode) →
 # tighten; an unmoved one backs off toward its ceiling. Urgent mode reads the
@@ -115,6 +153,18 @@ MOVEMENT_DELTA_PCT = 1.0
 # ±fraction applied to each scheduled interval so independent processes
 # (watch + menu bar + auto) drift apart instead of fetching in lockstep.
 JITTER_FRAC = 0.1
+
+# Hard cap on raw fetch attempts per identity per trailing hour — refuses
+# eligibility outright (``usage_store._row_eligible``), independent of and in
+# addition to every cadence/backoff decision above, so no caller (forced or
+# scheduled) can push a burst past what the endpoint itself allows. Measured:
+# probe3 (see the module docstring) admitted 30 from a rested
+# identity; 27-32 per host per trailing hour read clean over the same window
+# in the live fleet's logs. The steady scheduled cadence runs ~18/h on the
+# active account, so this only binds during a burst (switch flapping,
+# escalation, pre-switch refetch).
+ATTEMPTS_PER_HOUR_MAX = 28
+ATTEMPT_WINDOW_S = 3600.0
 
 # Reaction to a 429 with ``Retry-After: 0`` (the saturated-window edge):
 # probe at most every 5 minutes (≤12/hour) so aging-out — up to ~30/hour —
@@ -261,6 +311,7 @@ def plan_after_fetch(
     recent_429: bool,
     now: float,
     weekly_threshold: float | None = None,
+    weekly_cap: float | None = None,
     rng: Callable[[], float] = random.random,
 ) -> tuple[float, float]:
     """``(next_poll_at, interval_s)`` for an account just fetched successfully.
@@ -271,7 +322,10 @@ def plan_after_fetch(
     that much into the escalation band under its own line (``threshold`` for
     the 5h window, ``weekly_threshold`` when set for the weekly ones). No
     movement backs off ×1.5 toward the account's ceiling;
-    unknown utilization uses the default. A recent 429 on this token floors
+    unknown utilization uses the default. The active account within
+    ``CAP_BAND_PCT`` below its ``weekly_cap`` (under 100) drops to
+    ``CAP_BAND_INTERVAL_S`` while its weekly reading moved since the previous
+    poll. A recent 429 on this token floors
     the cadence at ``POST_429_MIN_INTERVAL_S`` (and suppresses urgent mode)
     until ``RECENT_429_WINDOW_S`` has passed. The scheduled time gets
     ``JITTER_FRAC`` noise, is never later than the account's next window
@@ -308,8 +362,16 @@ def plan_after_fetch(
         and pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
         for label, pct, _ in oauth.relevant_windows(new_usage, models)
     )
-    if is_active and rising_in_band and not recent_429:
-        interval = URGENT_INTERVAL_S
+    near_cap = (
+        weekly_cap is not None
+        and weekly_cap < 100.0
+        # Moved since the last poll: a flat reading decays like any other.
+        and (in_band := weekly_capped(weekly_cap - CAP_BAND_PCT, new_usage)) is not None
+        and in_band != weekly_capped(weekly_cap - CAP_BAND_PCT, prev_usage)
+        and weekly_capped(weekly_cap, new_usage) is None  # past it, the engine leaves
+    )
+    if is_active and (rising_in_band or near_cap) and not recent_429:
+        interval = URGENT_INTERVAL_S if rising_in_band else CAP_BAND_INTERVAL_S
     if recent_429:
         # AIMD additive-increase: grow the interval multiplicatively from the
         # last one toward the wider 429 ceiling, so machines sharing a

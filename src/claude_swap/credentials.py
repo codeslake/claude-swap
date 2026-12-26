@@ -21,20 +21,25 @@ import base64
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
-from typing import NamedTuple, Protocol
+from typing import Callable, NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
+from claude_swap.claude_locks import claude_credentials_lock, claude_storage_write_lock
 from claude_swap.exceptions import (
+    ClaudeSwitchError,
+    ConfigError,
     CredentialError,
     CredentialReadError,
     CredentialWriteError,
 )
 from claude_swap.fsutil import atomic_write_text
-from claude_swap.models import Platform
+from claude_swap.models import Platform, get_timestamp
 from claude_swap.paths import (
     get_claude_config_home,
     get_credentials_path,
@@ -156,6 +161,37 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
+# The server re-mints refreshTokenExpiresAt on every refresh of the SAME
+# lineage, with sub-second jitter — a stamp later by less than this is a
+# rotation, not a newer login.
+LINEAGE_STAMP_JITTER_MS = 5_000
+
+
+def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
+    """Whether ``a_at`` is a NEWER LOGIN than ``b_at``, not a same-lineage rotation.
+
+    Both are ``refreshTokenExpiresAt`` stamps. The server re-mints this field on
+    every refresh of the same lineage, with sub-second jitter (sign arbitrary),
+    so a stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is that jitter,
+    not a later login. Undated on either side is no evidence.
+    """
+    return (
+        a_at is not None
+        and b_at is not None
+        and a_at - b_at > LINEAGE_STAMP_JITTER_MS
+    )
+
+
+def _credential_stamp(blob: str, field: str) -> "int | float | None":
+    """Read one numeric field off a credential's ``claudeAiOauth`` payload."""
+    try:
+        obj = json.loads(blob)
+        obj = obj.get("claudeAiOauth") or obj
+        v = obj.get(field)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return v if isinstance(v, (int, float)) else None
+
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
@@ -203,11 +239,20 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
+    ``hidden_login`` is the login the Keychain item still holds when the
+    plaintext file of another, later-written sign-in was served instead, and
+    ``""`` otherwise. Claude Code reads the item first, so that login's refresh
+    token is in use, and a write of the live store replaces it.
+    ``item_behind`` is the Keychain item wherever ``value`` holds the login of
+    the plaintext file in its place, else None: Claude Code reads the item
+    first, so it does not have that login yet.
     """
 
     value: str | None
     keychain_unavailable: bool
     degraded: bool = False
+    hidden_login: str = ""
+    item_behind: str | None = None
 
 
 # Prefixes of Anthropic OAuth tokens: the access/setup-token and the refresh token.
@@ -264,6 +309,69 @@ def _credential_object(credentials: str | None) -> dict | None:
     except (json.JSONDecodeError, TypeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+# The two ids a newer Claude Code stamps on ``claudeAiOauth``. It reads them
+# ahead of ``~/.claude.json`` ``oauthAccount``, so a login carrying them names
+# a second identity.
+_STAMPED_ID_KEYS = ("accountUuid", "organizationUuid")
+# Bound on each lock the observed-login strip takes: the next pass retries.
+_STRIP_LOCK_TIMEOUT_S = 2.0
+# Fingerprints `.ids-stripped` remembers (A -> B -> A must not strip A twice).
+_STRIPPED_KEEP = 8
+
+
+def _drop_stamped_ids(credentials: str) -> str:
+    """``credentials`` without the stamped ids; anything else as given."""
+    data = _credential_object(credentials)
+    login = data.get("claudeAiOauth") if data else None
+    if not isinstance(login, dict) or not any(k in login for k in _STAMPED_ID_KEYS):
+        return credentials
+    data["claudeAiOauth"] = {k: v for k, v in login.items() if k not in _STAMPED_ID_KEYS}
+    return json.dumps(data)
+
+
+def _seatable_login(credentials: str) -> "dict | None":
+    """``credentials``' ``claudeAiOauth`` without the stamped ids, when it is a
+    complete pair with an unexpired access token; else None."""
+    login = oauth.extract_oauth_data(_drop_stamped_ids(credentials))
+    expires = login.get("expiresAt") if login else None
+    if (
+        login and login.get("accessToken") and login.get("refreshToken")
+        and isinstance(expires, (int, float)) and not oauth.is_oauth_token_expired(expires)
+    ):
+        return login
+    return None
+
+
+def _blank_item(stored: "str | None") -> "dict | None":
+    """The parsed Keychain item when its ``claudeAiOauth`` has both tokens empty
+    (what Claude Code's invalid_grant handler leaves), else None."""
+    data = _credential_object(stored)
+    login = data.get("claudeAiOauth") if data else None
+    blank = isinstance(login, dict) and not login.get("accessToken") and not login.get("refreshToken")
+    return data if blank else None
+
+
+def _undated_blank_item(stored: str) -> bool:
+    """A blanked item with no sign-in date, so no rule of
+    ``CredentialStore._fresher_plaintext_login`` can order the file against it."""
+    return (
+        _blank_item(stored) is not None
+        and _credential_stamp(stored, "refreshTokenExpiresAt") is None
+    )
+
+
+def _login_beside_undated_blank(item: str) -> str | None:
+    """``.credentials.json`` where ``item`` is an undated blank one and the
+    file holds a complete, unexpired login; else None."""
+    if not _undated_blank_item(item):
+        return None
+    try:
+        text = get_credentials_path().read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text if _seatable_login(text) else None
 
 
 # The credential object's siblings of claudeAiOauth are not uniformly owned:
@@ -363,6 +471,24 @@ def merge_shared_credential_fields(
     return json.dumps(composed)
 
 
+IDENTITY_ID_KEYS = frozenset({"accountUuid", "organizationUuid"})
+
+
+def without_identity_ids(credentials: str) -> str:
+    """Drop the ids a newer Claude Code stamps on ``claudeAiOauth``.
+
+    It prefers them over ``~/.claude.json`` ``oauthAccount``, so ids carried
+    in from another login would name a second identity. Anything else is
+    returned as given.
+    """
+    data = _credential_object(credentials) or {}
+    login = data.get("claudeAiOauth")
+    if not isinstance(login, dict) or IDENTITY_ID_KEYS.isdisjoint(login):
+        return credentials
+    data["claudeAiOauth"] = {k: v for k, v in login.items() if k not in IDENTITY_ID_KEYS}
+    return json.dumps(data)
+
+
 def approved_form(api_key: str) -> str:
     """The value Claude Code stores in ``customApiKeyResponses.approved``.
 
@@ -371,6 +497,22 @@ def approved_form(api_key: str) -> str:
     check miss and re-prompt the user to approve the key.
     """
     return api_key.strip()[-20:]
+
+
+def _credential_generation(credentials: str) -> float:
+    """Sort key for picking the NEWEST of several same-slot copies.
+
+    Never-delete means multiple same-email backups can legitimately coexist
+    on disk; "newest wins" is decided the same way ``switcher.py``'s session-
+    vs-backup drift check decides it: by ``expiresAt`` (every refresh and
+    every login issues a token that expires later than the last). Anything
+    that doesn't parse sorts as the oldest rather than raising.
+    """
+    try:
+        data = oauth.extract_oauth_data(credentials) or {}
+        return float(data.get("expiresAt") or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def approve_api_key(config: dict, api_key: str) -> None:
@@ -395,17 +537,21 @@ def approve_api_key(config: dict, api_key: str) -> None:
 class _StoreHost(Protocol):
     """The live configuration view ``CredentialStore`` reads from its owner.
 
-    Data only — the store reads these attributes at call time so post-construction
-    overrides (e.g. tests setting ``switcher.platform``) are honored. The store
-    must not reach for any *method* here.
+    Mostly data — the store reads these attributes at call time so post-construction
+    overrides (e.g. tests setting ``switcher.platform``) are honored. The one
+    method, ``_get_sequence_data``, reuses the roster read the owner already
+    performs rather than duplicating it as a second data attribute.
     """
 
     platform: Platform
     credentials_dir: Path
+    configs_dir: Path
     # The account registry (``sequence.json``): its stat is the "did the
     # account set change?" signal the backup read cache is keyed on.
     sequence_file: Path
     _logger: logging.Logger
+
+    def _get_sequence_data(self) -> dict | None: ...
 
 
 class CredentialStore:
@@ -432,6 +578,18 @@ class CredentialStore:
         # stick, but only the failure means the file may be behind Claude
         # Code's own writes — see _read_active_credentials.
         self._file_mode_is_ours: bool = False
+        # Set by the MANAGED-KEY read when THAT read could not reach the
+        # Keychain. The two credential axes fail asymmetrically — an API-key
+        # account has no OAuth item to deny, so the OAuth flag cannot stand in
+        # for this one. Cleared at the top of each active read.
+        # PER THREAD. The TUI's two refresh lanes, the auto engine's worker
+        # and the fetch pool share one store, and this verdict lives across
+        # several statements inside one read. As a plain attribute a sibling
+        # entering `_read_active_credentials` reset it mid-flight, and the
+        # first reader then returned ('', False, False) — a live, billing
+        # managed key reported as a genuinely empty slot, which is the exact
+        # lie this flag was added to stop.
+        self._managed_read_tls = threading.local()
         # Whether any Keychain op has actually FAILED this process. Distinct
         # from _keychain_usable_cache, which is where ops should be ROUTED and
         # which _pin_file_mode sets deliberately: a routing choice must not
@@ -455,7 +613,8 @@ class CredentialStore:
         # Whether the current pin came from the OAuth write fallback, i.e. it
         # points at ``.credentials.json``. The managed-key fallback pins too,
         # but onto ``primaryApiKey`` — a different file, and no reason to
-        # expect the OAuth one. See _lift_pin_if_oauth_file_gone.
+        # expect the OAuth one. A landing's clear sets it too: the next login
+        # is Claude Code's to save. See _lift_pin_if_oauth_file_gone.
         self._pinned_to_oauth_file: bool = False
         # The menu bar's display worker and its engine thread share one store;
         # the lift's check-then-reset must not interleave with a fresh pin.
@@ -463,6 +622,23 @@ class CredentialStore:
         # taken inside _pin_file_mode itself, so callers can hold it across it.
         self._pin_lock = threading.Lock()
         self._last_active_credentials_backend: str | None = None
+        # The audit trail: one INFO "login:" line per (fingerprint,
+        # outcome) the collect/resync path sees, so a masked login is never
+        # silent again. Bounded so the 3s TUI tick's repeats of an unchanged
+        # verdict can't grow this without limit; a full clear rather than an
+        # LRU eviction, since this is a dedup window, not a correctness
+        # record — losing it early only costs one repeated log line.
+        self._login_line_seen: set[tuple[str, str]] = set()
+        # (account_num, email, probe_reassigned_slots) -> the `accounts`
+        # snapshot under which the renumber-fallback sweep in
+        # `_read_account_credentials` last found nothing. The roster is
+        # exactly what the sweep depends on (see that method's docstring);
+        # unchanged roster means an unchanged candidate set and an unchanged
+        # verdict, so a hit skips the sweep's per-slot backend reads
+        # entirely. Keyed on the flag too: it changes the candidate set, so
+        # a negative found under one value says nothing about the other.
+        # See `_read_account_credentials`.
+        self._sweep_negative_cache: dict[tuple[str, str, bool], dict] = {}
         # Per-slot cache for DISPLAY reads of backup Keychain items (see
         # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at).
         # The lock guards dict and epoch; the epoch voids fills that raced a
@@ -572,10 +748,11 @@ class CredentialStore:
         self._keychain_disabled_until = 0.0
         self._file_mode_is_ours = True
         self._residual_verdict = residual_cleared
-        # Only the OAuth write fallback may mark a pin as liftable, and it does
-        # so right after this call. Every other pin (the managed-key fallback,
-        # whose residual is the "Claude Code" item) resets it here, so a stale
-        # True can never lift a pin it does not describe.
+        # Only the OAuth write fallback may mark a new pin as liftable, right
+        # after this call (a landing's clear sets it later). Every other pin
+        # (the managed-key fallback, whose residual is the "Claude Code" item)
+        # resets it here, so a stale True can never lift a pin it does not
+        # describe.
         self._pinned_to_oauth_file = False
         if residual_cleared:
             # Settle what happened before; later failures are the flags'
@@ -698,19 +875,20 @@ class CredentialStore:
         """
         return self._read_active_credentials().value
 
-    def _read_active_oauth_keychain(self) -> tuple[str | None, bool]:
+    def _read_active_oauth_keychain(self) -> tuple[str | None, bool, "str | None"]:
         """Read the OAuth Keychain item claude reads for this environment.
 
         That is the first name :func:`_active_oauth_keychain_services` resolves.
 
-        Returns ``(value, failed)``: ``value`` is the credential string, or
+        Returns ``(value, failed, service)``: ``value`` is the credential string, or
         ``None`` when the item was absent (rc-44) or the Keychain was
-        unreadable. ``failed`` is True only for unreadable.
+        unreadable. ``failed`` is True only for unreadable. ``service``
+        names the item ``value`` came from (``None`` when nothing was found),
+        for :meth:`_active_oauth_keychain_mdat`.
         """
-        value, failed = self._read_one_oauth_keychain(
-            _active_oauth_keychain_services()[0]
-        )
-        return (value or None), failed
+        service = _active_oauth_keychain_services()[0]
+        value, failed = self._read_one_oauth_keychain(service)
+        return (value or None), failed, (service if value else None)
 
     def _read_fallback_oauth_keychain(self) -> tuple[str | None, bool]:
         """Read the fallback OAuth Keychain item, when this environment has one.
@@ -719,14 +897,43 @@ class CredentialStore:
         one: the unsuffixed item, for a user who has never logged in with the
         variable set. See :func:`_active_oauth_keychain_services`. Returns
         ``(value, failed)`` as :meth:`_read_active_oauth_keychain` does.
+
+        Off macOS there is no Keychain. On macOS while it is not in use (a
+        pinned file mode, a cooldown) the item is not asked, and an unasked
+        fallback is an unreadable Keychain, not an empty slot: ``failed`` is
+        True. Asking anyway goes through :meth:`_kc_call`, which re-arms or
+        clears the routing state the pin exists to keep.
         """
-        for service in _active_oauth_keychain_services()[1:]:
+        if self._host.platform != Platform.MACOS:
+            return None, False
+        services = _active_oauth_keychain_services()[1:]
+        if services and not self._use_keychain():
+            return None, True
+        for service in services:
             value, failed = self._read_one_oauth_keychain(service)
             if value:
                 return value, False
             if failed:
                 return None, True
         return None, False
+
+    def _active_oauth_keychain_mdat(self, service: "str | None" = None) -> "float | None":
+        """``mdat`` of an active-profile OAuth Keychain item, for the
+        file/Keychain write-time comparison in :meth:`_fresher_plaintext_login`.
+        Non-raising.
+
+        ``service`` pins the lookup to the exact item a prior
+        :meth:`_read_active_oauth_keychain` call served its value from —
+        required whenever such a value is in hand, since re-scanning the
+        try-order independently could stop at a different item than the one
+        that produced it. With none given (no prior read to pin to), the item
+        claude reads for this environment, the first name: a later one is
+        another login's, and its write time says nothing about this store.
+        """
+        return macos_keychain.item_modified_at(
+            service or _active_oauth_keychain_services()[0],
+            macos_keychain.keychain_account_name(),
+        )
 
     def _read_one_oauth_keychain(self, service: str) -> tuple[str | None, bool]:
         """Read one OAuth Keychain item with a bounded retry.
@@ -737,7 +944,10 @@ class CredentialStore:
         timeout); a genuinely absent item (rc-44, returned as ``None`` without
         raising) reports ``failed=False`` and is not retried. The retry rides out
         a transient lock/contention — it does not paper over an internal race.
+        Off macOS there is no Keychain.
         """
+        if self._host.platform != Platform.MACOS:
+            return None, False
         last_error: Exception | None = None
         for attempt in range(_ACTIVE_READ_ATTEMPTS):
             try:
@@ -758,6 +968,107 @@ class CredentialStore:
         )
         return None, True
 
+    def _fresher_plaintext_login(
+        self,
+        keychain_value: str,
+        *,
+        same_lineage_only: bool = False,
+        kc_mdat: "Callable[[], float | None] | None" = None,
+        path: "Path | None" = None,
+    ) -> "str | None":
+        """The plaintext file's credential when it is a NEWER login, else None.
+        ``path`` is that file for another profile than the active one.
+
+        The stamps decide which arm applies, so they are read FIRST: a pair
+        within the jitter window is the SAME lineage whatever the mtimes
+        say, and only the same-lineage arm may answer for it.
+
+        The same-lineage arm (within the jitter window) orders two stamps
+        naming the SAME login by ``expiresAt``, which moves forward on every
+        rotation — the newer GENERATION of it. mtime plays no part here: a
+        file copied or touched after the write it holds can carry a later
+        mtime than a Keychain item that was in fact written after it, and
+        letting mtime override ``expiresAt`` for a same-lineage pair would
+        serve that stale generation as if it were fresher.
+
+        The cross-lineage arm (a DIFFERENT login, skipped when
+        ``same_lineage_only``) asks which STORE WAS WRITTEN LAST: the file's
+        mtime vs the Keychain item's ``mdat`` (``kc_mdat``, a lazy callable
+        the caller's job to supply — this method has no service/account to
+        query it with — resolved only here, never for a same-lineage pair or
+        a pair this arm will refuse anyway, since it shells out to
+        ``security``). ``refreshTokenExpiresAt`` is NOT this arm's test:
+        the server re-mints it per-account from that account's own token
+        TTL, so it is not ordered across two DIFFERENT logins (measured: a
+        later login carried an earlier stamp than one made 91 s
+        before it). File wins only when its mtime (floored to seconds) is
+        strictly later than ``kc_mdat``; ``kc_mdat is None`` is no evidence,
+        so the Keychain keeps it, same as an unreadable file.
+
+        Reached whenever BOTH stamps are present and more than the jitter
+        apart, in EITHER direction: the stamps are not ordered ACROSS
+        accounts (a later login can carry an earlier
+        ``refreshTokenExpiresAt`` -- each account's own token TTL sets it
+        independently), so which side is later says nothing about which
+        STORE was written last -- only mtime vs ``kc_mdat`` does. An UNDATED
+        side (either stamp missing) is no evidence and keeps the Keychain.
+
+        Any read or parse failure answers None: this decides which of two
+        readable credentials to serve, and an unreadable one is not a claim.
+
+        ``same_lineage_only`` restricts the verdict to the within-jitter arm —
+        a later GENERATION of the same login — and never answers on a later
+        write that names a DIFFERENT login. A caller that means "is the file
+        a newer generation of what I'm about to write" must not read "the
+        file holds someone else's later login" as that.
+        """
+        try:
+            cred_file = path or get_credentials_path()
+            if not cred_file.exists():
+                return None
+            text = cred_file.read_text(encoding="utf-8")
+            file_mtime = cred_file.stat().st_mtime
+            if text.strip():
+                json.loads(text)  # a torn file belongs in the log line
+        except Exception as e:  # noqa: BLE001, the Keychain value still stands
+            self._host._logger.debug(
+                "Unreadable .credentials.json, the Keychain item stays: %s",
+                type(e).__name__,
+            )
+            return None
+        if not text.strip():
+            return None
+
+        kc_at = _credential_stamp(keychain_value, "refreshTokenExpiresAt")
+        file_at = _credential_stamp(text, "refreshTokenExpiresAt")
+        same_lineage = (
+            kc_at is not None
+            and file_at is not None
+            and abs(file_at - kc_at) <= LINEAGE_STAMP_JITTER_MS
+        )
+        if same_lineage:
+            kc_exp = _credential_stamp(keychain_value, "expiresAt")
+            file_exp = _credential_stamp(text, "expiresAt")
+            if kc_exp is not None and file_exp is not None and file_exp > kc_exp:
+                # An access token alone is half a login: a switch would store
+                # it over the slot's complete one.
+                login = oauth.extract_oauth_data(text) or {}
+                if login.get("accessToken") and login.get("refreshToken"):
+                    return text
+            return None
+
+        stamps_confidently_apart = (
+            kc_at is not None
+            and file_at is not None
+            and abs(file_at - kc_at) > LINEAGE_STAMP_JITTER_MS
+        )
+        if same_lineage_only or kc_mdat is None or not stamps_confidently_apart:
+            return None
+        resolved_mdat = kc_mdat()
+        if resolved_mdat is not None and int(file_mtime) > int(resolved_mdat):
+            return text
+        return None
+
     def _read_active_credentials(self) -> ActiveCredentials:
         """Read Claude Code's active credential, classifying the outcome.
 
@@ -771,6 +1082,13 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
+        A Keychain item that answers is served, unless the file holds a newer
+        login (:meth:`_fresher_plaintext_login`), or a working one beside a
+        blank item with no sign-in date: then the file's login is served, with
+        the item's machine-shared keys and the item itself in ``item_behind``.
+        With ``hidden_login`` the item held a login of another sign-in, so a
+        write must keep it; a blank item holds none.
+
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
         nothing else answered (see :func:`_active_oauth_keychain_services`).
@@ -781,6 +1099,7 @@ class CredentialStore:
         otherwise nudge the user into an unnecessary re-login.
         """
         keychain_failed = False
+        self._managed_read_tls.failed = False
         # 1. OAuth Keychain (macOS, when usable), with a bounded retry.
         #
         # READ THE ITEM FOR *THIS* PROFILE, NOT THE FIXED NAME.
@@ -805,12 +1124,61 @@ class CredentialStore:
         self._lift_pin_if_oauth_file_gone()
         keychain_asked = self._use_keychain()
         if keychain_asked:
-            val, keychain_failed = self._read_active_oauth_keychain()
+            val, keychain_failed, kc_service = self._read_active_oauth_keychain()
             # THIS read's own verdict, kept so a later success on some OTHER
             # item cannot erase it. Sticky until this read succeeds again,
             # which is what makes it self-heal without being erasable.
             self._active_read_failed = keychain_failed
             if val:
+                # EITHER STORE CAN BE THE NEWER ONE. Taking the Keychain and
+                # stopping is right only while the two agree, and they come
+                # apart: one failed Keychain WRITE sends Claude Code to the
+                # plaintext file while later Keychain READS keep succeeding
+                # with the older item. Measured on a host where every login
+                # appeared to vanish — file 09-26, Keychain 09-06, and the
+                # read took the Keychain, after which cswap wrote what it had
+                # read back over both stores.
+                #
+                # `refreshTokenExpiresAt`, not `expiresAt`: a refresh moves
+                # the access token every poll without extending the refresh
+                # lifetime, so comparing access expiry would flip backends on
+                # ordinary rotation. The server re-mints this stamp on every
+                # refresh of the SAME lineage, to within seconds of jitter --
+                # but it does NOT order two DIFFERENT logins (each account's
+                # own token TTL sets it independently), so only a STORE
+                # write (`kc_mdat` vs the file's mtime) orders those, once
+                # both stamps are dated and more than the jitter apart in
+                # EITHER direction. Undated on either side is no evidence and
+                # keeps the Keychain either way.
+                #
+                # The mdat lookup shells out to `security` again; resolved
+                # lazily by `_fresher_plaintext_login` itself, only when it
+                # reaches that arm, so a same-lineage pair or one this arm
+                # would refuse anyway never pays for it.
+                fresher = None
+                if get_credentials_path().exists():
+                    fresher = self._fresher_plaintext_login(
+                        val, kc_mdat=lambda: self._active_oauth_keychain_mdat(kc_service)
+                    )
+                if fresher is None:
+                    fresher = _login_beside_undated_blank(val)
+                if fresher is not None:
+                    # A later generation of the item's own sign-in has spent
+                    # its token. Another sign-in's is still in use.
+                    kc_at = _credential_stamp(val, "refreshTokenExpiresAt")
+                    file_at = _credential_stamp(fresher, "refreshTokenExpiresAt")
+                    other = newer_login(kc_at, file_at) or newer_login(file_at, kc_at)
+                    login = oauth.extract_oauth_data(val) or {}
+                    # The item's machine-shared keys are the live ones.
+                    shared = shared_credential_fields(val)
+                    if shared is not None and shared != shared_credential_fields(fresher):
+                        fresher = merge_shared_credential_fields(fresher, shared)
+                    return ActiveCredentials(
+                        fresher,
+                        False,
+                        hidden_login=val if other and login.get("refreshToken") else "",
+                        item_behind=val,
+                    )
                 return ActiveCredentials(val, False)
         elif self._residual_verdict is False or (
             self._active_read_failed or self._keychain_unreadable
@@ -856,20 +1224,16 @@ class CredentialStore:
             and not keychain_failed
             and len(_active_oauth_keychain_services()) > 1
         ):
-            if self._use_keychain():
-                val, keychain_failed = self._read_fallback_oauth_keychain()
-            else:
-                # The Keychain answered for this environment's own item and has
-                # stopped since: the managed-key lookup above failed. The
-                # fallback item was never asked, so finding nothing is an
-                # unreadable Keychain, not an empty slot.
-                val, keychain_failed = None, True
+            val, keychain_failed = self._read_fallback_oauth_keychain()
             self._active_read_failed = keychain_failed
             if val:
                 return ActiveCredentials(val, False)
-        # Nothing anywhere. Flag a failed-and-uncovered OAuth Keychain read so the
-        # UI distinguishes it from a real empty slot.
-        return ActiveCredentials("", keychain_failed, keychain_failed)
+        # Nothing anywhere — but "nothing" from a DENIED read is not the same
+        # claim as "nothing" from a clean one, on EITHER axis. Folding the
+        # managed read's own failure in is what stops an API-key account's live
+        # key reading as a genuinely empty slot.
+        unreachable = keychain_failed or self._managed_read_tls.failed
+        return ActiveCredentials("", unreachable, unreachable)
 
     def _read_managed_key(self) -> str:
         """Read the active managed API key, or "" when absent. Non-mutating.
@@ -903,6 +1267,14 @@ class CredentialStore:
                     macos_keychain.keychain_account_name(),
                 )
             except macos_keychain.KEYCHAIN_ERRORS as e:
+                # The caller needs this, not just the log. An API-key
+                # account has NO OAuth Keychain item, so the OAuth read
+                # answers rc-44 without decrypting and never raises —
+                # only this one is denied. Swallowing it made
+                # `_read_active_credentials` return ('', False, False),
+                # indistinguishable from an empty slot, while the key kept
+                # authenticating and billing per token.
+                self._managed_read_tls.failed = True
                 self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
                 val = None
             if val:
@@ -913,6 +1285,34 @@ class CredentialStore:
             if isinstance(key, str) and key:
                 return key
         return ""
+
+    def _read_managed_keys(self) -> tuple[list[str], bool]:
+        """Every managed API key :meth:`_clear_managed_key` would remove, and
+        whether one of its places could not be read.
+
+        The Keychain item is asked whatever the profile and the routing state,
+        as the clear deletes it whatever they are.
+        """
+        keys: list[str] = []
+        unreadable = False
+        if self._host.platform == Platform.MACOS:
+            try:
+                value = macos_keychain.get_password(
+                    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                    macos_keychain.keychain_account_name(),
+                )
+            except macos_keychain.KEYCHAIN_ERRORS as e:
+                self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
+                unreadable = True
+            else:
+                if value:
+                    keys.append(value)
+        cfg = self._read_global_config()
+        if cfg is None:
+            unreadable = unreadable or get_global_config_path().exists()
+        elif isinstance(cfg.get("primaryApiKey"), str) and cfg["primaryApiKey"]:
+            keys.append(cfg["primaryApiKey"])
+        return keys, unreadable
 
     def _read_global_config(self) -> dict | None:
         """Read and parse ``~/.claude.json``, or None when absent/unreadable."""
@@ -960,7 +1360,7 @@ class CredentialStore:
         """Atomically write Claude Code's plaintext active-credentials file."""
         cred_file = get_credentials_path()
         cred_file.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(cred_file, credentials)
+        atomic_write_text(cred_file, _drop_stamped_ids(credentials))
 
     def _delete_active_keychain_entry(self) -> bool:
         """Best-effort removal of the active-credential Keychain item (macOS only).
@@ -983,7 +1383,9 @@ class CredentialStore:
         Returns whether no active item can shadow the file. ``delete_password``
         returns only on rc 0 or rc 44 (already absent) and raises otherwise, so
         a return is proof — which is the fact ``_pin_file_mode`` needs and used
-        to discard. Off macOS there is no Keychain item, hence ``True``.
+        to discard. Callers that must VERIFY a clear need this: a read cannot
+        answer for them once file mode is pinned, because then nothing asks the
+        Keychain at all. Off macOS there is no Keychain item, hence ``True``.
         """
         if self._host.platform != Platform.MACOS:
             return True
@@ -1082,7 +1484,7 @@ class CredentialStore:
             "keychain" if wrote_to_keychain else "file"
         )
 
-    def _clear_managed_key(self) -> None:
+    def _clear_managed_key(self) -> bool:
         """Clear any active managed API key (Claude Code ``removeApiKey`` semantics).
 
         Deletes the macOS Keychain "Claude Code" item (best-effort) and drops
@@ -1091,17 +1493,24 @@ class CredentialStore:
         it either, and removing it would force recovering ``key[-20:]`` from the
         Keychain for no benefit. A no-op (no config rewrite) when no key is present.
 
-        I-2 (round 9): ``_read_global_config`` collapses ABSENT and UNREADABLE
-        into the same ``None`` — without the distinction below, an unreadable
-        config (permissions, mid-unmount) reads exactly like a genuinely
-        keyless profile, so the clear is silently skipped. Best-effort stays
+        Returns whether no managed item can still shadow the config, the same
+        verdict :meth:`_delete_active_keychain_entry` reports for OAuth. Claude
+        Code reads the "Claude Code" Keychain item BEFORE ``primaryApiKey``, so
+        a survivor keeps authenticating; and under a pinned file mode a
+        post-clear READ never asks the Keychain, so nothing else can see it.
+
+        ``_read_global_config`` collapses ABSENT and UNREADABLE into the same
+        ``None`` — without the distinction below, an unreadable config
+        (permissions, mid-unmount) reads exactly like a genuinely keyless
+        profile, so the clear is silently skipped. Best-effort stays
         best-effort here (never raises — the write path this feeds must not
-        block on a transient read glitch), but a distinguishing warning
-        matters: a stale ``primaryApiKey`` surviving alongside a freshly
-        activated OAuth credential is a live cross-account key that bills
-        per token while it lies, and a caller/log reader must be able to
-        tell "nothing to clear" from "could not check".
+        block on a transient read glitch), but the two must not report the
+        same: a stale ``primaryApiKey`` surviving alongside a freshly
+        activated OAuth credential is a live cross-account key that bills per
+        token while it lies, and a caller must be able to tell "nothing to
+        clear" from "could not check".
         """
+        cleared = True
         if self._host.platform == Platform.MACOS:
             try:
                 macos_keychain.delete_password(
@@ -1109,15 +1518,20 @@ class CredentialStore:
                     macos_keychain.keychain_account_name(),
                 )
             except Exception:
-                pass  # best-effort; a down Keychain can't be cleaned now
+                cleared = False  # best-effort; a down Keychain can't be cleaned
         cfg = self._read_global_config()
         if cfg is None and get_global_config_path().exists():
+            # UNREADABLE, not absent — the same distinction this branch keeps
+            # having to make. The re-read is no help: `_read_managed_key` goes
+            # through the same reader and answers "", so every refusal term
+            # passed over a live `primaryApiKey`. An ABSENT config has nothing
+            # to clear and is a genuine success. The config is left in place
+            # rather than overwritten unread.
             self._host._logger.warning(
-                "Could not clear primaryApiKey: the global config exists "
-                "but could not be read (unreadable, not absent) — leaving "
-                "it in place rather than overwriting it unread"
+                "Cannot confirm the managed key was cleared: "
+                f"{get_global_config_path()} is unreadable"
             )
-            return
+            return False
         if cfg is not None and cfg.get("primaryApiKey") is not None:
             def _drop(c: dict) -> None:
                 c.pop("primaryApiKey", None)
@@ -1126,27 +1540,37 @@ class CredentialStore:
                 self._update_global_config(_drop)
             except Exception as e:
                 self._host._logger.warning(f"Failed to clear primaryApiKey: {e}")
+                cleared = False
+        return cleared
 
-    def _clear_oauth_credential(self) -> None:
+    def _clear_oauth_credential(self, *, lift_pin: bool = False) -> bool:
         """Clear the active OAuth credential — Keychain item and plaintext file.
 
         Best-effort: a down Keychain or missing file is fine. Removing
         ``.credentials.json`` stops Claude Code from falling back to a stale OAuth
         login over the just-activated API key.
 
+        Returns the Keychain half's own verdict — see
+        :meth:`_delete_active_keychain_entry` for why a caller needs it.
+
         WE remove the file here, so its absence says nothing about Claude Code
         having moved the credential to the Keychain — the premise
-        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first.
+        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first,
+        unless ``lift_pin``: the next login is then Claude Code's to save,
+        and a pinned file mode has to ask the Keychain for it.
         """
         with self._pin_lock:
-            self._pinned_to_oauth_file = False
-        self._delete_active_keychain_entry()
+            self._pinned_to_oauth_file = (
+                lift_pin and self._host.platform == Platform.MACOS
+            )
+        cleared = self._delete_active_keychain_entry()
         cred_file = get_credentials_path()
         try:
             if cred_file.exists():
                 cred_file.unlink()
         except OSError as e:
             self._host._logger.warning(f"Failed to remove credentials file: {e}")
+        return cleared
 
     def _write_oauth_credentials(self, credentials: str) -> None:
         """Write Claude Code's active OAuth credentials.
@@ -1180,6 +1604,7 @@ class CredentialStore:
         Raises:
             CredentialWriteError: If writing credentials fails.
         """
+        credentials = without_identity_ids(credentials)
         keychain_usable = self._use_keychain()
         default_store = keychain_usable and _active_store_is_the_default_secure_store()
         # The Keychain answers and the file is where this profile's write
@@ -1191,7 +1616,7 @@ class CredentialStore:
                     macos_keychain.set_password,
                     CLAUDE_CODE_KEYCHAIN_SERVICE,
                     macos_keychain.keychain_account_name(),
-                    credentials,
+                    _drop_stamped_ids(credentials),
                 )
             except macos_keychain.KEYCHAIN_ERRORS as e:
                 # _kc_call flipped routing to file mode; fall through to the file.
@@ -1254,6 +1679,445 @@ class CredentialStore:
                 f"Could not refresh .credentials.json after Keychain write ({e}); "
                 "a running session may not hot-reload until restart"
             )
+
+    def _live_ids_strippable(self) -> bool:
+        """False for a macOS custom profile, whose Keychain item cswap never
+        authors: `_strip_stamped_ids_from_live` leaves its login alone."""
+        return not (self._use_keychain() and not _active_store_is_the_default_secure_store())
+
+    def _strip_stamped_ids_from_live(self, active: ActiveCredentials) -> str:
+        """The live login ``active`` was read as, with the stamped ids dropped
+        from the live store first when it carries them.
+
+        cswap only observes a login Claude Code wrote, and every other observe
+        path ends in a slot backup, so the ids would stay live until a switch.
+        Holds the refresh pair then ``.storage-write.lock`` (Claude Code's own
+        nesting) and writes only when a fresh re-read of the store it writes
+        still equals the bytes read, so a login that landed in between is never
+        overwritten. The Keychain route writes the item alone, never through
+        ``_write_oauth_credentials`` or ``_kc_call``: their failure arm moves
+        the login into the plaintext file and flips routing; an existing
+        ``.credentials.json`` only has its mtime set to the item's mdat. Skipped
+        for a degraded read and a macOS custom profile. A failure keeps the
+        original bytes and is logged once per generation. A login is stripped
+        once per fingerprint (``.ids-stripped``, written after a strip that
+        succeeded): Claude Code re-stamps ids under a pin, and writing the
+        live store again for each would be a write per pass. Every later read
+        of that login is answered without them (`_without_stripped_ids`).
+        """
+        creds = active.value or ""
+        stripped = _drop_stamped_ids(creds)
+        if stripped == creds or active.degraded or active.keychain_unavailable:
+            return creds
+        fp = oauth.credential_fingerprint(creds)
+        if fp and fp in self._stripped_fingerprints():
+            return stripped
+        keychain = self._use_keychain()
+        if not self._live_ids_strippable():
+            return creds
+        item = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        try:
+            with (
+                claude_credentials_lock(timeout=_STRIP_LOCK_TIMEOUT_S),
+                claude_storage_write_lock(timeout=_STRIP_LOCK_TIMEOUT_S),
+            ):
+                with macos_keychain.fresh_reads():
+                    again = self._read_active_credentials()
+                    # That read can serve a newer plaintext login, and a
+                    # Keychain write replaces the item, not the file.
+                    stored = macos_keychain.get_password(*item) if keychain else again.value
+                if again.degraded or again.value != creds or stored != creds:
+                    return creds
+                if keychain:
+                    macos_keychain.set_password(*item, stripped)
+                    self._stamp_credentials_file_to_item_mdat("the strip")
+                else:
+                    self._write_active_credentials_file(stripped)
+                if fp:
+                    with suppress(OSError):  # unset: the next pass strips again
+                        atomic_write_text(
+                            self._stripped_ids_marker(),
+                            "\n".join([*self._stripped_fingerprints(), fp][-_STRIPPED_KEEP:]),
+                        )
+        except (ClaudeSwitchError, *macos_keychain.KEYCHAIN_ERRORS) as e:
+            self._log_detected_login(
+                creds, slot=None,
+                outcome=f"ids left in the live store: {type(e).__name__}",
+            )
+            return creds
+        # Every strip is a live write: never folded into an earlier line.
+        self._log_detected_login(
+            creds, slot=None, outcome="stripped the stamped ids from the live store",
+            dedupe=False,
+        )
+        return stripped
+
+    def _stripped_ids_marker(self) -> Path:
+        return self._host.credentials_dir / ".ids-stripped"
+
+    def _stripped_fingerprints(self) -> list[str]:
+        try:
+            return self._stripped_ids_marker().read_text(encoding="utf-8").split()
+        except (OSError, UnicodeDecodeError):
+            return []
+
+    def _without_stripped_ids(self, creds: str) -> str:
+        """``creds`` as the strip leaves them when this login was stripped
+        already: its ids are Claude Code's re-stamp, not news. Else as given."""
+        bare = _drop_stamped_ids(creds) if creds else creds
+        if bare != creds and oauth.credential_fingerprint(creds) in self._stripped_fingerprints():
+            return bare
+        return creds
+
+    def _stamp_credentials_file_to_item_mdat(self, after: str) -> None:
+        """Set a present ``.credentials.json``'s mtime to the Keychain item's mdat.
+
+        Claude Code drops its memoized login only on a file mtime change; the
+        file may hold another lineage, so its bytes are never written. "now"
+        would outrun the item and `_fresher_plaintext_login` would serve the
+        file, so the adopt sync's stamp is used. Non-raising.
+        """
+        mdat = self._active_oauth_keychain_mdat()
+        if mdat is None:
+            return
+        try:
+            os.utime(get_credentials_path(), (mdat, mdat))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self._host._logger.warning(
+                f"Could not stamp .credentials.json after {after} ({e}); "
+                "a running session may keep the old login until restart"
+            )
+
+    def _reseat_blank_keychain_login(
+        self, active: ActiveCredentials, account_num: str, email: str, creds: str,
+        barred: Callable[[str | None], bool],
+    ) -> str:
+        """The login the pass continues on, with a blanked Keychain item re-seated.
+
+        Claude Code's invalid_grant handler empties the item's tokens while the
+        file and the slot backup still hold the live generation; the active read
+        only answers for itself, and Claude Code reads the Keychain first. Writes
+        the file's ``claudeAiOauth`` (ids dropped, the item's sibling keys kept)
+        when the item's fresh locked read has both tokens empty and the file is
+        the backup's lineage with a complete unexpired pair and ``barred(fp)``
+        (the engine's quarantine, a host lookup the store may not reach) is
+        false. An item that is an older generation of the file's own login
+        (same lineage, smaller ``expiresAt``) is re-seated the same way: Claude
+        Code refreshed into the file only and would blank the item on the
+        spent token. No POST, no item created, the file only has its mtime stamped.
+
+        Once per slot and generation across processes: the fingerprint is
+        recorded in ``credentials_dir/.reseated-<slot>`` before the write (no
+        record, no write) and the record is emptied when the write fails, so
+        the next pass retries.
+        """
+        if (
+            active.degraded or active.keychain_unavailable
+            or not self._use_keychain()
+            or not _active_store_is_the_default_secure_store()
+        ):
+            return creds
+        cred_file = get_credentials_path()
+        marker = self._host.credentials_dir / f".reseated-{account_num}"
+        item = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        try:
+            text = cred_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return creds
+        login = _seatable_login(text)
+        fp = oauth.credential_fingerprint(text)
+        try:
+            if login is None or marker.read_text(encoding="utf-8") == fp:
+                return creds
+        except (OSError, UnicodeDecodeError):
+            pass
+        def _seatable_item(stored):
+            blank = _blank_item(stored)
+            if blank is not None:
+                return blank, "blank"
+            if stored and self._fresher_plaintext_login(stored, same_lineage_only=True):
+                return _credential_object(stored), "stale"
+            return None, ""
+
+        try:
+            if (
+                _seatable_item(macos_keychain.get_password(*item))[0] is None
+                or oauth.credential_fingerprint(
+                    self._read_backup_uncached(account_num, email)
+                ) != fp
+                or barred(fp)
+            ):
+                return creds
+            with (
+                claude_credentials_lock(timeout=_STRIP_LOCK_TIMEOUT_S),
+                claude_storage_write_lock(timeout=_STRIP_LOCK_TIMEOUT_S),
+            ):
+                with macos_keychain.fresh_reads():
+                    blank, kind = _seatable_item(macos_keychain.get_password(*item))
+                if blank is None or cred_file.read_text(encoding="utf-8") != text:
+                    return creds
+                seated = json.dumps({**blank, "claudeAiOauth": login})
+                atomic_write_text(marker, fp)
+                try:
+                    macos_keychain.set_password(*item, seated)
+                except macos_keychain.KEYCHAIN_ERRORS:
+                    with suppress(OSError):  # never replaces the Keychain error
+                        atomic_write_text(marker, "")
+                    raise
+                self._stamp_credentials_file_to_item_mdat("the re-seat")
+        except (ClaudeSwitchError, UnicodeDecodeError, *macos_keychain.KEYCHAIN_ERRORS) as e:
+            self._log_detected_login(
+                text, slot=account_num, email=email,
+                outcome=f"blank Keychain login left: {type(e).__name__}",
+            )
+            return creds
+        self._log_detected_login(
+            seated, slot=account_num, email=email,
+            outcome=f"re-seated the {kind} Keychain login from the plaintext file",
+        )
+        return seated
+
+    # Cap on `_log_detected_login`'s dedup set. Generous for a single
+    # long-lived TUI/daemon process (a handful of accounts, a handful of
+    # outcomes each) -- never expected to fill under ordinary use.
+    _LOGIN_LINE_DEDUP_MAX = 512
+
+    def _log_detected_login(
+        self,
+        creds: "str | None",
+        *,
+        slot: "str | None",
+        outcome: str,
+        email: "str | None" = None,
+        uuid: "str | None" = None,
+        dedupe: bool = True,
+    ) -> None:
+        """One INFO line per (fingerprint, outcome) for every login the
+        collect/resync/adopt path sees, whatever the outcome (the owner's
+        order: the chain reasoned about a login correctly at every
+        step and never once wrote it down, so nothing outside a debugger could
+        see why it was masked).
+
+        Lives on the store (not the switcher) so this stash path -- a leaf
+        collaborator that must never call a switcher method -- can log
+        through the SAME helper the switcher's own adopt/resync callers use,
+        rather than a second, drifting implementation.
+
+        Never called for the NO-DRIFT return (the live credential already
+        matches the matched slot's own backup): that is the steady state,
+        not a login, and logging it every collect pass would drown the
+        outcomes that matter under noise.
+
+        Deduplicates on (fingerprint, outcome) so the TUI's 3s tick does not
+        repeat an unchanged verdict; the set is capped by a full clear, not
+        an LRU eviction -- this is a debug trail, not a correctness record,
+        so losing it early only costs one repeated line.
+        """
+        # `credential_fingerprint` returns "sha256:<hex>" or
+        # "sha256-full:<hex>" -- deduping (or displaying)
+        # on the first 8 characters of THAT string slices off the prefix,
+        # not the digest, so two unrelated logins both starting "sha256:"
+        # would collide into one dedup key. Dedupe on the full value; display
+        # only the digest's own first 8 hex chars (split(":", 1) is prefix-
+        # agnostic: both prefix shapes end in exactly one colon before the
+        # digest).
+        full_fp = (creds and oauth.credential_fingerprint(creds)) or "unknown"
+        key = (full_fp, outcome)
+        if dedupe:
+            if key in self._login_line_seen:
+                return
+            if len(self._login_line_seen) >= self._LOGIN_LINE_DEDUP_MAX:
+                self._login_line_seen.clear()
+            self._login_line_seen.add(key)
+        self._host._logger.info(
+            "login: utc=%s host=%s email=%s uuid=%s fp=%s slot=%s outcome=%s",
+            get_timestamp(),
+            socket.gethostname().split(".")[0],
+            email or "unknown",
+            uuid or "unknown",
+            full_fp.split(":", 1)[-1][:8],
+            slot or "none",
+            outcome,
+        )
+
+    def _sync_active_credentials_file_to_adopted_login(
+        self, credentials: str, slot: str, email: str = "",
+    ) -> None:
+        """After an ``add_account`` adopt, bring an existing plaintext file to
+        the adopted generation.
+
+        ``email`` (added for the stash-dedup check below) is best-effort:
+        every real caller has it in hand from the same write this syncs
+        after, but an old call site cannot be made to raise over a debug
+        line -- an empty string just skips that one check, same as an
+        unreadable backup/.prev would.
+
+        macOS only: ``add_account`` reads the credential from the Keychain
+        and stores it into a slot backup — never into ``.credentials.json``.
+        A file left behind by a PREVIOUS login then keeps naming that
+        superseded account until an unrelated switch happens to write both
+        stores, and a reader that falls back to the file (no GUI Keychain
+        access) serves it.
+
+        Skipped when ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` names a profile
+        other than ``get_claude_config_home()``'s: ``credentials`` was
+        captured from THAT profile (``_read_capture_credentials``), and this
+        file belongs to a different one — the cross-profile write
+        ``_read_capture_credentials`` itself refuses to make.
+
+        Skipped when the file already holds a NEWER GENERATION of this same
+        login (:meth:`_fresher_plaintext_login`, ``same_lineage_only``):
+        ``_read_capture_credentials`` routes through
+        ``session.read_config_dir_credentials`` when either env var is
+        defined, which is Keychain-first with no freshness arbitration —
+        unlike :meth:`_read_active_credentials`, which does call
+        ``_fresher_plaintext_login``. Without this, an older Keychain
+        generation (one failed Keychain write, later reads still serving the
+        stale item) would overwrite a newer file generation's live refresh
+        token with a spent one, and the write has no backup. Restricted to
+        the same-lineage arm: a file left on a DIFFERENT login by a failed
+        switch-time refresh is not a reason to keep it — that login is
+        superseded by the one just adopted, and belongs to nobody's
+        "fresher".
+
+        Skipped when the file already carries these bytes, so a routine
+        adopt of an unchanged login causes no rewrite. An unreadable file
+        answers "cannot compare" the same way; an unparseable one (valid
+        JSON that is not the expected shape) falls through to the write
+        rather than raising out of ``add_account``. The write itself is
+        :meth:`_refresh_stale_credentials_file`: rewrite-when-present /
+        never-create, same writer, same warning on failure.
+
+        The write can still be about to discard a DIFFERENT login's only
+        copy — e.g. the split above, read the other way: the file names a
+        newer login than the Keychain that is about to be captured, and no
+        slot backup holds it either. The file's current bytes are stashed as
+        unclaimed before that write; a successful stash is the license to
+        overwrite (the same rule :meth:`_stash_live_credential` uses), so on
+        failure the write is skipped and the file is left as is. Every
+        caller reaches this arm — including a fingerprint-pinned resync,
+        which compares the Keychain generation to ``credentials``, never to
+        the file — so ``slot`` is required, not optional.
+        """
+        if self._host.platform != Platform.MACOS:
+            return
+        secure_env = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        if secure_env is not None:
+            secure_dir = Path(secure_env) if secure_env else get_default_claude_config_home()
+            if secure_dir.resolve() != get_claude_config_home().resolve():
+                return
+        # Compared and stamped below in the form the file is written in.
+        credentials = _drop_stamped_ids(credentials)
+        current = None
+        try:
+            if self._fresher_plaintext_login(
+                credentials, same_lineage_only=True
+            ) is not None:
+                return
+            current = get_credentials_path().read_text(encoding="utf-8")
+            if oauth.extract_oauth_data(current) == oauth.extract_oauth_data(credentials):
+                return
+        except OSError:
+            return  # absent or unreadable: never-create posture, nothing to sync
+        except Exception:
+            pass  # unparseable content: cannot compare, write through below
+        if current is not None:
+            try:
+                # The fingerprint is a generation, the stamp is the lineage:
+                # a refresh rotates the refresh token same as a new login
+                # does, so credential_fingerprint alone can't tell a rotation
+                # predecessor from a different login. Where both sides carry
+                # refreshTokenExpiresAt, the jitter rule decides; fingerprint
+                # only when a stamp is missing (unknown lineage, preserve).
+                current_at = _credential_stamp(current, "refreshTokenExpiresAt")
+                new_at = _credential_stamp(credentials, "refreshTokenExpiresAt")
+                if current_at is not None and new_at is not None:
+                    different_lineage = (
+                        abs(current_at - new_at) > LINEAGE_STAMP_JITTER_MS
+                    )
+                else:
+                    different_lineage = (
+                        oauth.credential_fingerprint(current)
+                        != oauth.credential_fingerprint(credentials)
+                    )
+            except Exception:
+                different_lineage = False  # unparseable: no lineage to preserve
+            if different_lineage and email:
+                current_fp = oauth.credential_fingerprint(current)
+                already_held = current_fp is not None and current_fp in (
+                    oauth.credential_fingerprint(credentials),
+                    oauth.credential_fingerprint(
+                        self._read_previous_backup(slot, email)
+                    ),
+                )
+                if already_held:
+                    # A copy of these exact bytes already exists (the slot's
+                    # own current backup, or its retained .prev generation) --
+                    # stashing them again would only duplicate that copy.
+                    self._log_detected_login(
+                        current, slot=slot,
+                        outcome=f"ignored: displaced copy already held by slot {slot}",
+                        email=email,
+                    )
+                    different_lineage = False
+            if different_lineage:
+                try:
+                    self._write_unclaimed_credential(
+                        current,
+                        {
+                            "reason": "displaced-live-login",
+                            "configSlot": slot,
+                            "fingerprint": oauth.credential_fingerprint(current),
+                        },
+                    )
+                    # `slot`/`email` name the login that DISPLACED
+                    # `current`, never `current`'s own owner -- its identity
+                    # was never established, only its lineage compared, so
+                    # attributing it to `slot` would misattribute a login
+                    # this path never resolved.
+                    self._log_detected_login(
+                        current, slot=None,
+                        outcome=f"stashed: displaced by slot {slot}'s adopted login",
+                    )
+                except (ClaudeSwitchError, OSError, TypeError, AttributeError) as e:
+                    self._host._logger.warning(
+                        f"Could not stash the plaintext file's login before syncing it "
+                        f"to the adopted one ({e}); the file was left as is"
+                    )
+                    self._log_detected_login(
+                        current, slot=None,
+                        outcome="refused: could not stash displaced login",
+                    )
+                    return  # failed stash is not a license to overwrite: leave the file
+        self._refresh_stale_credentials_file(credentials)
+        # The mirror's own mtime must not outrun the Keychain item it just
+        # copied: left at "now", a /login landing mid-sync writes a Keychain
+        # item whose mdat can still be EARLIER than this write finishes,
+        # which would make the mirror look like the fresher login to
+        # `_fresher_plaintext_login`'s cross-lineage arm and mask the new one
+        # forever. Stamped to the Keychain's own current mdat instead,
+        # read fresh (not the pre-sync value): best-effort, an unreadable
+        # mdat or a failed utime just leaves "now" standing, same as before
+        # this existed.
+        #
+        # Only for OUR write: the refresh above is best-effort and swallows
+        # its own failure, so re-read and compare before stamping -- a
+        # failed write, or another writer landing between the write and
+        # here, must not have ITS bytes stamped with OUR mdat.
+        try:
+            written = get_credentials_path().read_text(encoding="utf-8")
+        except OSError:
+            return
+        if written != credentials:
+            return
+        mdat = self._active_oauth_keychain_mdat()
+        if mdat is not None:
+            try:
+                os.utime(get_credentials_path(), (mdat, mdat))
+            except OSError:
+                pass
 
     def _uses_file_backup_backend(self) -> bool:
         """Whether per-account backup *writes* go to files vs. the Keychain.
@@ -1484,6 +2348,291 @@ class CredentialStore:
         email: str,
         failed: list | None = None,
         *,
+        probe_reassigned_slots: bool = True,
+        cached: bool = False,
+    ) -> str:
+        """Read account credentials from backup, following a bare renumber.
+
+        A renumber that only rewrites ``sequence.json`` (no ``move_account``)
+        leaves the backup keyed under the OLD slot number: same email, wrong
+        number. When the roster confirms ``account_num`` *is* this email's
+        current slot and the direct read comes back genuinely absent (not
+        merely unreadable — see ``_read_account_credentials_ex``), retry the
+        same email under every OTHER slot number up to a bound — exact
+        lookups only, never a wildcard scan (neither backend supports one).
+        A number with no config record is skipped: removal unlinks it, a bare
+        renumber keeps it; the mirror copies the source's record too.
+        Never-delete means several hits can legitimately exist; the NEWEST
+        generation (by ``expiresAt`` — see ``_credential_generation``) is the
+        one mirrored under ``account_num`` — the source slot is never
+        touched — so the next read is direct.
+
+        Guarding on "is account_num this email's current slot" matters: a
+        slot number the roster has since FREED (``move_account`` relocates
+        the backup file itself, so the old number should read empty, not
+        borrow its new home's copy) must not trigger this fallback. A
+        candidate the roster still lists under the SAME email is a sibling
+        with its own backup (two slots can legitimately share one email —
+        same login, different org) and is never borrowed from either.
+
+        ``probe_reassigned_slots`` (default ``True``) governs a candidate the
+        roster lists under a DIFFERENT email: the dotfiles roster is edited
+        and synced as one wholesale write, so a slot a renumber freed can be
+        reused for an unrelated new account in the SAME edit, and items are
+        keyed (num, email) — that reuse doesn't erase this email's own claim
+        on the number. But the two are indistinguishable from a file leaked
+        by an earlier crash at a slot some OTHER account has always owned, so
+        a pre-mutation snapshot read (``_read_backup_or_abort``, which cannot
+        tell "orphaned by a renumber" from "foreign leftover" either, and
+        would otherwise adopt it as this account's own committed
+        material) passes ``False`` to keep that class of
+        candidate out of reach.
+
+        ``cached`` (display reads only, see ``_kc_read_backup``) applies to
+        the direct read of ``account_num`` alone: the sweep's candidate reads
+        and the pre-write re-read feed a write, so they always read fresh.
+        """
+        value = self._read_account_credentials_direct(
+            account_num, email, failed, cached=cached
+        )
+        if value or failed:
+            return value
+        try:
+            sequence_data = self._host._get_sequence_data()
+        except ConfigError:
+            # A torn/unreadable roster (`_get_sequence_data` is
+            # `_read_json(strict=True)`) means no fallback is available —
+            # never an exception out of a read. `session.py`'s `_bootstrap`
+            # and the collect pass call through here with no handler for
+            # one; this fallback must not be able to raise where the plain
+            # direct read above never could.
+            return ""
+        try:
+            accounts = {
+                num: account.get("email", "")
+                for num, account in (sequence_data or {}).get("accounts", {}).items()
+            }
+        except AttributeError:
+            # `_read_json` only validates the TOP-LEVEL payload is a dict, so
+            # a malformed "accounts" shape (a list, or an entry that isn't
+            # itself a dict) raises AttributeError from `.items()`/`.get()`
+            # here, not ConfigError — same fail-open rule as above. This is
+            # scoped to the SHAPE, not the lookup above: a renamed or removed
+            # `_get_sequence_data`, or a host double lacking it, must raise
+            # loudly rather than being mistaken for a malformed roster.
+            return ""
+        if accounts.get(account_num) != email:
+            return ""
+        if not account_num.isdigit():
+            # `accounts.get(account_num) == email` above only proves
+            # `account_num` is a roster KEY, not that it's numeric — a read
+            # must not raise here any more than the comprehension below,
+            # which guards the same `int()` with the same check.
+            return ""
+        if any(
+            num != account_num and other_email == email
+            for num, other_email in accounts.items()
+        ):
+            # A live sibling under this same email (two slots can
+            # legitimately share one login, different org) means an
+            # unbacked candidate found below could be a leaked orphan from
+            # THAT sibling's own renumber history, not this slot's — the
+            # two are indistinguishable once read back, and mirroring the
+            # wrong one in duplicates the sibling's refresh-token lineage
+            # across two slots (the consume gate then POSTs the same
+            # refresh token from either). Fail closed rather than guess;
+            # the single-account renumber recovery (no other slot claims
+            # this email) is untouched by this check.
+            return ""
+        cache_key = (account_num, email, probe_reassigned_slots)
+        if self._sweep_negative_cache.get(cache_key) == accounts:
+            # ponytail: the sweep already ran once against this exact roster
+            # and found nothing; the roster and the config records (off-roster
+            # ones are only ever unlinked) fix the candidate set, so every
+            # candidate read would come back the same. Skips
+            # the per-slot backend reads (a `security` spawn each, on
+            # macOS) that would otherwise repeat on every read of a slot
+            # that is simply unbacked. Ceiling: a backup written to another
+            # slot WITHOUT a roster edit (bypassing sequence.json) between
+            # reads stays invisible until the roster changes; upgrade to a
+            # real generation counter if that ever needs closing.
+            return ""
+        # The stale number itself is gone from `accounts` (that IS the
+        # renumber), so the candidates are a bounded integer sweep, not
+        # `accounts`' own keys.
+        #
+        # The current-roster HEURISTIC alone is not a guarantee: the
+        # dotfiles roster is edited and synced as one wholesale file write,
+        # so N removals can land as a single renumber, and `+ len(accounts)`
+        # covers that only while N does not exceed the number of accounts
+        # that SURVIVE the edit. A wholesale write dropping MORE accounts
+        # than remain — e.g. 6 of 8 — can still leave a leftover past this
+        # ceiling. `highestAccountNumber` (stamped on every `sequence.json`
+        # write, see `switcher._with_sequence_high_water`) is the real
+        # defense: a number persisted from BEFORE the edit, not a shape
+        # read off the roster the edit already changed, and it needs no
+        # enumeration — sound on the Keychain backend the same as the file
+        # one. The heuristic below is only the floor for a roster that has
+        # never carried the field (a fresh install, or one written before
+        # this defense existed).
+        bound = self._sweep_bound(account_num, accounts, sequence_data)
+        candidates: list[tuple[str, str]] = []
+        for n in range(1, bound + 1):
+            other_num = str(n)
+            if other_num == account_num:
+                continue
+            other_email = accounts.get(other_num)
+            if other_email == email:
+                continue  # sibling with its own backup, not ours to borrow
+            if other_email is not None and not probe_reassigned_slots:
+                continue  # occupied by a different identity; see docstring
+            # `os.path`, not `Path.exists`: the latter raises EACCES/EIO before
+            # 3.14, and an unreadable record is read as absent (fail closed).
+            if not os.path.exists(self._config_record(other_num, email)):
+                continue  # removal unlinks the config record, a bare renumber keeps it
+            sub_failed: list = []
+            candidate = self._read_account_credentials_direct(other_num, email, sub_failed)
+            if sub_failed:
+                # The sibling slot is unreadable too (e.g. a locked Keychain
+                # would refuse every slot alike) — stop rather than probing
+                # the rest, and surface it exactly as an unreadable primary
+                # read would.
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            if candidate:
+                candidates.append((other_num, candidate))
+        if not candidates:
+            self._sweep_negative_cache[cache_key] = accounts
+            return ""
+        # Never-delete means every one of these candidates can be a
+        # legitimate, still-live copy — the newest GENERATION wins, not the
+        # first one found by ascending slot number (see `_credential_
+        # generation`).
+        other_num, value = max(candidates, key=lambda c: _credential_generation(c[1]))
+        # Re-read the slot being mirrored into, right before writing it: the
+        # sweep above can run up to `bound` unrelated reads (a locked
+        # Keychain costs 10-50ms each) with no lock held, so a concurrent
+        # writer (e.g. `cswap add`) may have filled `account_num` while it
+        # ran. Never replace another lineage, which `expiresAt` cannot rank
+        # (a setup token and an API key have none), or an equally-or-more
+        # current generation.
+        #
+        # A `failed` list is required here: without one, a transient
+        # read denial (a locked Keychain) comes back indistinguishable from
+        # "nothing there" and this write proceeds anyway, clobbering the
+        # fresh material this re-read exists to protect.
+        current_failed: list = []
+        current = self._read_account_credentials_direct(account_num, email, current_failed)
+        if current_failed:
+            return value
+        if current and (
+            oauth.credential_fingerprint(current) != oauth.credential_fingerprint(value)
+            or _credential_generation(current) >= _credential_generation(value)
+        ):
+            return current
+        # A read-only command leaves here too, and so does a thread that may
+        # write no login (a dry run that renews nothing). A pass that only
+        # renews does save: it renews the login it finds here, so the login
+        # and its config record have to follow to the slot's own number.
+        writes = getattr(self._host, "_login_writes", None)
+        if (
+            getattr(self._host, "read_only", False)
+            or getattr(writes, "value", None) == "none"
+        ):
+            return value
+        try:
+            # Routed through `_write_account_credentials` (not the raw
+            # backend calls) so this write retains the generation it
+            # displaces, same as every other writer in this file.
+            self._write_account_credentials(account_num, email, value)
+        except Exception as e:
+            self._host._logger.warning(
+                f"Found account {account_num}'s backup relocated under "
+                f"{other_num}, but could not mirror it back: {e}"
+            )
+            return value
+        try:
+            # The sweep skips a key with no config record, so the slot it
+            # filled gets the source's, or a second bare renumber would skip it.
+            self._copy_config_record_if_absent(other_num, account_num, email)
+        except Exception as e:
+            self._host._logger.warning(
+                f"Mirrored account {account_num}'s backup from {other_num}, "
+                f"but could not copy its config record: {e}"
+            )
+        return value
+
+    def _copy_config_record_if_absent(
+        self, src_num: str, dest_num: str, email: str
+    ) -> None:
+        """Copy ``src_num``'s config record to ``dest_num`` unless one exists.
+
+        Create-exclusive: the temp is hard-linked to the target, so a record a
+        concurrent writer landed there is never replaced by the older source's.
+        """
+        dest = self._config_record(dest_num, email)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            atomic_write_text(
+                tmp, self._config_record(src_num, email).read_text(encoding="utf-8")
+            )
+            os.link(tmp, dest)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def _config_record(self, account_num: str, email: str) -> Path:
+        return self._host.configs_dir / f".claude-config-{account_num}-{email}.json"
+
+    @staticmethod
+    def _sweep_bound(account_num: str, accounts: dict, sequence_data: dict | None) -> int:
+        """The highest slot number the renumber sweep probes (see its comment)."""
+        heuristic_bound = (
+            max([int(account_num)] + [int(n) for n in accounts if n.isdigit()])
+            + len(accounts)
+        )
+        try:
+            ever_used = int((sequence_data or {}).get("highestAccountNumber", 0))
+        except (TypeError, ValueError):
+            ever_used = 0
+        return max(heuristic_bound, ever_used)
+
+    def retire_off_roster_config_records(
+        self, email: str, removed_num: str, sequence_data: dict
+    ) -> None:
+        """After removing ``removed_num``, unlink every off-roster config record of its email.
+
+        ``sequence_data`` is the roster WITHOUT the removed slot. The sweep
+        borrows only from a key that has a record, and removal unlinks just its
+        own slot's, so a bare renumber's source would lend the removed
+        credential to a later same-email slot. Every number up to the sweep's
+        bound goes except a key still on the roster; a same-email sibling's own
+        unconverged source goes too (a re-login, failing closed like the sibling
+        guard). Credentials stay; best effort.
+        """
+        accounts = {
+            num: account.get("email", "")
+            for num, account in sequence_data.get("accounts", {}).items()
+        }
+        for n in range(1, self._sweep_bound(removed_num, accounts, sequence_data) + 1):
+            if accounts.get(str(n)) == email:
+                continue
+            try:
+                self._config_record(str(n), email).unlink(missing_ok=True)
+            except OSError as e:
+                self._host._logger.warning(
+                    f"Removed account {removed_num}, but could not retire its "
+                    f"config record under slot {n}: {e}"
+                )
+
+    def _read_account_credentials_direct(
+        self,
+        account_num: str,
+        email: str,
+        failed: list | None = None,
+        *,
         cached: bool = False,
     ) -> str:
         """Read account credentials from backup. ``""`` when missing.
@@ -1574,8 +2723,47 @@ class CredentialStore:
                 self._host._logger.warning(f"Failed to read credentials from Keychain: {e}")
         return ""
 
+    def _read_backup_uncached(self, account_num: str, email: str) -> str:
+        """Best-effort backup read that never touches the Keychain capability
+        cache. ``""`` on any absence, corruption or Keychain failure.
+
+        Same backends and ``.enc``-wins order as
+        :meth:`_read_account_credentials`, but the Keychain fallback calls
+        ``macos_keychain.get_password`` directly rather than through
+        ``_kc_call`` -- for a caller that only wants to compare the live
+        credential against this slot's backup to decide whether to LOG,
+        never to serve or write anything, so a Keychain failure here must
+        not flip ``_keychain_usable_cache``/``_keychain_op_failed`` on
+        behalf of a check nothing else needed.
+        """
+        enc_file = self._backup_enc_path(account_num, email)
+        try:
+            encoded = enc_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            encoded = ""
+        if encoded:
+            try:
+                decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            except Exception:
+                decoded = ""
+            if decoded:
+                return decoded
+        if self._host.platform == Platform.MACOS:
+            try:
+                return macos_keychain.get_password(
+                    SECURITY_SERVICE, self._backup_username(account_num, email),
+                ) or ""
+            except macos_keychain.KEYCHAIN_ERRORS:
+                return ""
+        return ""
+
     def _read_account_credentials_ex(
-        self, account_num: str, email: str, *, cached: bool = False
+        self,
+        account_num: str,
+        email: str,
+        *,
+        probe_reassigned_slots: bool = True,
+        cached: bool = False,
     ) -> tuple[str, bool]:
         """Backup read with an unreadable-vs-absent verdict.
 
@@ -1590,10 +2778,16 @@ class CredentialStore:
         into an unnecessary re-add/re-login. The ``.enc`` is the ONLY backend
         on Linux/WSL/Windows, so its own read failure must reach this verdict
         there too, not only on macOS.
+
+        ``probe_reassigned_slots`` — see ``_read_account_credentials``.
         """
         failed: list = []
         value = self._read_account_credentials(
-            account_num, email, failed, cached=cached
+            account_num,
+            email,
+            failed,
+            probe_reassigned_slots=probe_reassigned_slots,
+            cached=cached,
         )
         if value:
             return value, False
@@ -1643,8 +2837,14 @@ class CredentialStore:
 
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
-    ) -> None:
+    ) -> bool:
         """Write account credentials to backup (pure I/O — no session invalidation).
+
+        Returns whether the write RETAINED a previous generation, i.e. whether
+        it displaced a value that differed from the one going in. The rollback
+        purge keys on that answer, so the type is load-bearing: the switcher
+        wrapper passes it through unchanged, and a falsy answer for a write
+        that did retain would leave the contaminated ``.prev`` in place.
 
         macOS writes the Keychain when usable, then reconciles the ``.enc`` away
         (see ``_reconcile_enc_after_keychain_write``). When the Keychain is unusable,
@@ -1661,7 +2861,7 @@ class CredentialStore:
         giving a misclassified overwrite a best-effort chance of recovery without
         a /login.
         """
-        self._retain_previous_backup(account_num, email, credentials)
+        retained = self._retain_previous_backup(account_num, email, credentials)
         if self._backup_fits_keychain(
             self._backup_username(account_num, email), credentials
         ):
@@ -1675,7 +2875,7 @@ class CredentialStore:
                 )
             else:
                 self._reconcile_enc_after_keychain_write(account_num, email, credentials)
-                return
+                return retained
 
         # File mode, or a value too long for the Keychain: write the .enc
         # atomically, then (macOS) best-effort drop the stale Keychain copy so
@@ -1687,6 +2887,7 @@ class CredentialStore:
             raise
         if self._host.platform == Platform.MACOS:
             self._delete_backup_keychain_quiet(account_num, email)
+        return retained
 
     def _delete_account_credentials(self, account_num: str, email: str) -> None:
         """Delete account credentials from backup (both backends on macOS).
@@ -1752,10 +2953,15 @@ class CredentialStore:
         # docstring says "conflates absent with unreadable" — so an
         # unreadable-but-present view (a locked Keychain, a permission
         # glitch on the .enc) would pass verification and resurface later.
-        # `_ex` distinguishes the two; either a served value OR an
-        # unreadable verdict aborts the commit.
-        value, unreadable = self._read_account_credentials_ex(account_num, email)
-        if value or unreadable:
+        # DIRECT, never the renumber-fallback wrapper: this asks "is THIS
+        # slot's own item gone", and the fallback answers a different
+        # question ("can this account's login be found somewhere") — on a
+        # same-email swap it would find a stale sibling item, MIRROR IT BACK
+        # under the slot just cleared, and then this verify would see that
+        # write and raise "Could not clear" against the clear it just undid.
+        failed: list = []
+        value = self._read_account_credentials_direct(account_num, email, failed)
+        if value or failed:
             raise CredentialError(
                 f"Could not clear stored credentials for slot {account_num} "
                 f"({email}) — aborting before commit"
@@ -1805,8 +3011,14 @@ class CredentialStore:
 
     def _retain_previous_backup(
         self, account_num: str, email: str, new_credentials: str
-    ) -> None:
+    ) -> bool:
         """Retain the slot's current backup as ``.prev`` before it is replaced.
+
+        Returns whether a ``.prev`` was actually written. That is the ONE
+        authoritative answer to "did this write displace anything", and the
+        rollback purge needs it: inferring it from a second read of the same
+        value lets the two reads disagree, and a disagreement there strands a
+        recovery generation holding another account's credential.
 
         C1: when the current generation can't be read (a locked Keychain, an
         unreadable ``.enc``), the caller's overwrite proceeds regardless — the
@@ -1814,15 +3026,28 @@ class CredentialStore:
         succeeding. No ``.prev`` is written in that case (see the WITHDRAWN
         comment below for why a checkpoint of the incoming bytes was tried
         and reverted).
+
+        Reads with ``_read_account_credentials_direct``, never the renumber-
+        fallback wrapper (``_read_account_credentials`` / ``_ex``): this asks
+        "what is in THIS slot's own key right now", the same DIRECT question
+        ``delete_account_credentials_strict``'s final belt asks. The fallback
+        answers a different question ("can this account's login be found
+        somewhere") and, on a converge write into a genuinely empty slot,
+        would re-enter the very sweep that is calling this write —
+        `_write_account_credentials` -> here -> the fallback reader -> the
+        sweep -> `_write_account_credentials` again — an unbounded mutual
+        recursion that only stops at Python's recursion limit.
         """
+        failed: list = []
         try:
-            current, unreadable = self._read_account_credentials_ex(account_num, email)
+            current = self._read_account_credentials_direct(account_num, email, failed)
         except Exception as e:  # pragma: no cover - _read swallows its own errors
             self._host._logger.warning(f"Could not read backup for retention: {e}")
-            return
+            return False
+        unreadable = bool(failed)
         if unreadable:
-            # WITHDRAWN (round 10): rounds 8 and 9 tried to salvage this path by
-            # checkpointing the INCOMING bytes as `.prev`. Both attempts shipped
+            # WITHDRAWN, nothing is salvaged here: both attempts listed below
+            # checkpointed the INCOMING bytes as `.prev`. Both attempts shipped
             # a regression, each found by the next review:
             #
             #   r8  overwrote a real `.prev` holding a genuine previous
@@ -1854,9 +3079,11 @@ class CredentialStore:
                 "could not be read (not absent) — no .prev recovery copy "
                 "will exist for this write"
             )
-            return
-        if not current or current == new_credentials:
-            return
+            return False
+        # A tier-only rewrite is not a new generation. The same refresh token is
+        # not enough: a new access token is, and it needs the `.prev`.
+        if not current or oauth.equal_but_tier(current, new_credentials):
+            return False
         username = self._prev_backup_username(account_num, email)
         prev_file = self._prev_backup_path(account_num, email)
         try:
@@ -1872,7 +3099,7 @@ class CredentialStore:
                 f"Failed to retain previous credential generation for "
                 f"account {account_num}: {e}"
             )
-            return
+            return False
         # The generation just retained is the only one: drop what the other
         # backend still holds from an earlier write. The read is file-first, so
         # a leftover ``.enc.prev`` would be served in place of this one.
@@ -1885,6 +3112,7 @@ class CredentialStore:
             self._host._logger.warning(
                 f"Failed to drop the older .prev copy for account {account_num}: {e}"
             )
+        return True
 
     def _read_previous_backup(self, account_num: str, email: str) -> str:
         """Read the retained previous generation. ``""`` when absent/corrupt.
@@ -2153,9 +3381,20 @@ class CredentialStore:
         self._mutate_stash_manifest(lambda entries: entries.update({entry_id: row}))
         return entry_id
 
-    def _list_unclaimed_credentials(self) -> dict[str, dict]:
-        """Manifest entries by id, including orphaned entry files (no metadata)."""
-        entries = dict(self._read_stash_manifest())
+    def _list_unclaimed_credentials(
+        self, rows: dict | None = None
+    ) -> dict[str, dict]:
+        """Manifest entries by id, including orphaned entry files (no metadata).
+
+        A row that is no object carries no metadata either. ``rows`` is a
+        manifest the caller has already read.
+        """
+        if rows is None:
+            rows = self._read_stash_manifest()
+        entries = {
+            entry_id: row if isinstance(row, dict) else {"createdAt": None}
+            for entry_id, row in rows.items()
+        }
         try:
             for path in self._host.credentials_dir.glob(".unclaimed-*.enc"):
                 entry_id = path.name[len(".unclaimed-"):-len(".enc")]
@@ -2182,12 +3421,14 @@ class CredentialStore:
         nothing a retry could ever adopt either way.
         """
         path = self._stash_entry_path(entry_id)
+        # BYTES, then decode -- same split as `_read_stash_manifest_ex`.
+        # `read_text` decodes inside the read, and `UnicodeDecodeError` is a
+        # `ValueError`, not an `OSError`: a stash entry holding non-UTF-8
+        # bytes would raise straight out of an OSError-only split, past
+        # every caller's containment. The bytes were readable; their content
+        # is garbage -- that reaches no verdict here, same as bad base64.
         try:
-            # BYTES for the same reason as the backup read above: undecodable
-            # bytes are a CORRUPT entry, the verdict the base64 arm below
-            # already gives, not an exception out of the reader the adopt path
-            # relies on to answer.
-            encoded = path.read_bytes().strip()
+            raw = path.read_bytes()
         except FileNotFoundError:
             return "", False
         except OSError as e:
@@ -2196,6 +3437,7 @@ class CredentialStore:
             )
             return "", True
         try:
+            encoded = raw.decode("utf-8").strip()
             return base64.b64decode(encoded, validate=True).decode("utf-8"), False
         except Exception as e:
             self._host._logger.warning(
@@ -2204,11 +3446,19 @@ class CredentialStore:
             return "", False
 
     def _remove_unclaimed_credential(self, entry_id: str) -> None:
-        """Delete a stash entry (bytes + manifest row) after it was adopted."""
-        try:
-            self._stash_entry_path(entry_id).unlink(missing_ok=True)
-        except OSError as e:
-            self._host._logger.warning(
-                f"Failed to remove unclaimed credential {entry_id}: {e}"
-            )
-        self._mutate_stash_manifest(lambda entries: entries.pop(entry_id, None))
+        """Delete a stash entry (bytes + manifest row).
+
+        The file goes only once the list is locked and read, so a failure there
+        deletes nothing.
+        """
+
+        def drop(entries: dict) -> None:
+            try:
+                self._stash_entry_path(entry_id).unlink(missing_ok=True)
+            except OSError as e:
+                self._host._logger.warning(
+                    f"Failed to remove unclaimed credential {entry_id}: {e}"
+                )
+            entries.pop(entry_id, None)
+
+        self._mutate_stash_manifest(drop)

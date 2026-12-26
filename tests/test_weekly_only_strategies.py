@@ -15,6 +15,7 @@ from tests.test_autoswitch import EngineHarness, _iso_at
 
 
 def _harness(temp_home, *, accounts=3, **settings):
+    settings.setdefault("strategy", "best")  # this fork's default is consume-first; the file asserts upstream's
     h = EngineHarness(temp_home, **settings)
     for number in range(1, accounts + 1):
         h.seed(number, f"account{number}@example.com")
@@ -62,7 +63,8 @@ def test_auto_skips_exhausted_weekly_and_unknown_candidates(temp_home, strategy)
 
 
 def test_weekly_only_holds_below_the_weekly_switch_line(temp_home):
-    h = _harness(temp_home, threshold=90, weekly_threshold=97)
+    # The "7d 95% < 97%" hold is the best-strategy wording; consume-first is the default here.
+    h = _harness(temp_home, strategy="best", threshold=90, weekly_threshold=97)
     outcome = h.tick_with_usage({
         "1": _weekly(h, 95),
         "2": _weekly(h, 20),

@@ -17,6 +17,7 @@ No global command palette: actions live where their context is.
 
 from __future__ import annotations
 
+import time
 from functools import partial
 from typing import TYPE_CHECKING, Callable
 
@@ -25,7 +26,10 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
-from claude_swap.models import AccountsSnapshot
+from claude_swap import pin
+from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.tui import data
 from claude_swap.tui.widgets import AccountItem, AccountsPanel, MenuItem
 
 if TYPE_CHECKING:
@@ -33,7 +37,8 @@ if TYPE_CHECKING:
 
 FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 
-MenuEntries = list[tuple[str, str]]  # (label, action_id)
+# (label, action_id), plus the account a remove line was drawn from
+MenuEntries = list[tuple[str, str] | tuple[str, str, AccountSnapshot]]
 
 _BACK = ("← back", "back")
 
@@ -67,22 +72,104 @@ class DashboardScreen(Screen):
     async def on_mount(self) -> None:
         self.query_one("#menu", ListView).focus()
         await self._push_menu("menu", self._root_entries())
+        # Rebuild on the poll the app already runs, rather than adding a timer
+        # of our own: the pin row has to appear when the extra is installed
+        # mid-session, and the label names the pinned account, which changes
+        # from the CLI too.
+        self.watch(self.app, "snapshot", lambda _s: self.refresh_root_menu())
 
     # -- menu plumbing --------------------------------------------------------
+
+    async def refresh_root_menu(self) -> None:
+        """Rebuild the root menu in place, if that is where the user is.
+
+        The pin row appears only when the extra is installed, and installing
+        it is something a user does WHILE the TUI is open. Building the menu
+        once at mount meant the row could not appear until a restart — and a
+        feature that needs a restart to become visible reads as broken.
+
+        Only when the root is on top: rebuilding under an open submenu would
+        yank the rows out from under the cursor.
+
+        THE ROOT MENU NEEDS THE SAME PROTECTION, and for a subtler reason.
+        `_render_menu` ends with `menu.index = 0`, which is correct for what
+        upstream calls it for — opening a menu, or popping back to one. This
+        is the only caller that re-renders a menu the user is already reading,
+        so the reset became a side effect of the poll: the cursor jumped home
+        every POLL_INTERVAL_S (3s) and nobody slower than one cycle could
+        finish choosing.
+
+        Fixed here rather than in `_render_menu`, whose `index = 0` the
+        open/pop paths want.
+
+        Two parts, because the entries changing and not changing need
+        different handling:
+
+          - Unchanged (the overwhelmingly common case — whether the extra is
+            installed changes ~never during a session): skip the rebuild
+            entirely. No rebuild, no reset, and no work.
+          - Changed: restore by ACTION ID, not by index. Installing the extra
+            inserts a row above `remove-menu`, so a remembered integer points
+            at a different action than the one the user had selected.
+        """
+        if len(self._menu_stack) != 1:
+            return
+        entries = self._root_entries()
+        if entries == self._menu_stack[0][1]:
+            return
+        menu = self.query_one("#menu", ListView)
+        items = list(menu.query(MenuItem))
+        selected = (
+            items[menu.index].action_id
+            if menu.index is not None and 0 <= menu.index < len(items)
+            else None
+        )
+        self._menu_stack[0] = ("menu", entries)
+        await self._render_menu()
+        if selected is not None:
+            for i, (_label, action_id) in enumerate(entries):
+                if action_id == selected:
+                    menu.index = i
+                    break
 
     def _root_entries(self) -> MenuEntries:
         # No "Refresh" entry: every view auto-refreshes, so a menu item would
         # wrongly imply the user has to. `f` stays as a hidden escape hatch.
+        cloud = pin._ask("menu_root", self.app.switcher)
         return [
             ("Switch account…", "switch"),
             ("Watch accounts", "watch"),
             ("Auto-switch view", "auto"),
             ("Add account…", "add-menu"),
             ("Disable / enable account…", "disable-menu"),
+            ("Weekly cap…", "cap-menu"),
+            # The package's row. Without it, only what a pin left behind.
+            *([(cloud[0], "pin-menu")] if cloud else self._leftover_entries()),
             ("Remove account…", "remove-menu"),
             ("Theme…", "theme-menu"),
             ("Quit", "quit"),
         ]
+
+    def _leftover_entries(self) -> MenuEntries:
+        """The row that clears what a pin left behind, which needs no package."""
+        # Either half: every unwire but a clear keeps the record, and a partial
+        # clear can keep the wiring.
+        if (
+            pin._wiring_present(self.app.switcher)
+            or pin._pinned_email_now(self.app.switcher) is not None
+        ):
+            return [("Remove the leftover pin wiring", "pin:clear")]
+        return []
+
+    def _pin_menu(self) -> tuple[str, MenuEntries]:
+        """The Cloud submenu's title and rows, both the package's."""
+        snap = self.app.snapshot
+        rows = pin._ask(
+            "menu_rows", self.app.switcher, snap.accounts if snap else ())
+        if rows is None:
+            rows = self._leftover_entries()
+        cloud = pin._ask("menu_root", self.app.switcher)
+        return cloud[1] if cloud else "cloud account", [*rows, _BACK]
 
     def _add_entries(self) -> MenuEntries:
         return [
@@ -99,6 +186,7 @@ class DashboardScreen(Screen):
                 f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
                 + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
                 f"remove:{acc.number}",
+                acc,
             )
             for acc in (snap.accounts if snap else ())
         ]
@@ -120,6 +208,28 @@ class DashboardScreen(Screen):
         entries.append(_BACK)
         return entries
 
+    def _cap_entries(self) -> MenuEntries:
+        """One row per account with the weekly cap auto-switch holds it to."""
+        snap = self.app.snapshot
+        entries: MenuEntries = []
+        for acc in (snap.accounts if snap else ()):
+            name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+            own = acc.policy.weekly_cap
+            state = "none" if own is None else f"{own:g}%"
+            entries.append((f"{acc.number}  {name}   {state}", f"cap:{acc.number}"))
+        entries.append(_BACK)
+        return entries
+
+    @staticmethod
+    def _cap_value_entries(number: str) -> MenuEntries:
+        """100 is "use to exhaustion": never capped."""
+        entries: MenuEntries = [("no cap (strategy's threshold)", f"set-cap:{number}:default")]
+        entries += [
+            (f"{pct}%", f"set-cap:{number}:{pct}") for pct in (80, 85, 90, 95, 98, 100)
+        ]
+        entries.append(_BACK)
+        return entries
+
     def _theme_entries(self) -> MenuEntries:
         """dark / light / auto, with the active setting marked."""
         current = self.app._theme_name
@@ -129,6 +239,27 @@ class DashboardScreen(Screen):
         ]
         entries.append(_BACK)
         return entries
+
+    def _run_pin_op(self, op) -> None:
+        """Adapt a ``(ok, message)`` operation to what _start_action expects.
+
+        `run_action` captures stdout and `_action_done` toasts its first line
+        or, on a failed ActionResult, opens the modal. So a failure PRINTS and
+        raises — the raise is what routes it to the modal rather than to a
+        toast the user may miss — and a success just prints.
+
+        ClaudeSwitchError specifically: run_action catches only that and
+        EOFError. A RuntimeError escaped to on_worker_state_changed and became
+        a `notify(severity="error")` — MODALS [] — so the modal this
+        raise exists to open never opened and the message wore a doubled
+        prefix.
+        """
+        ok, msg = op()
+        if not ok:
+            # RAISE ONLY. run_action prints "Error: {e}" for a ClaudeSwitchError,
+            # so printing first put the same sentence in the modal twice.
+            raise ClaudeSwitchError(msg)
+        print(msg)
 
     async def _push_menu(self, title: str, entries: MenuEntries) -> None:
         self._menu_stack.append((title, entries))
@@ -146,17 +277,19 @@ class DashboardScreen(Screen):
         menu = self.query_one("#menu", ListView)
         await menu.clear()
         await menu.extend(
-            MenuItem(label, action_id, muted=(action_id == "back"))
-            for label, action_id in entries
+            MenuItem(label, action_id, *row, muted=(action_id == "back"))
+            for label, action_id, *row in entries
         )
         menu.index = 0
 
     async def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
         if isinstance(item, MenuItem):
-            await self._dispatch(item.action_id)
+            await self._dispatch(item.action_id, item.account)
 
-    async def _dispatch(self, action_id: str) -> None:
+    async def _dispatch(
+        self, action_id: str, account: AccountSnapshot | None = None
+    ) -> None:
         app = self.app
         actions: dict[str, Callable[[], None]] = {
             "switch": self.action_open_switch,
@@ -172,15 +305,11 @@ class DashboardScreen(Screen):
         elif action_id == "add-menu":
             await self._push_menu("add account", self._add_entries())
         elif action_id == "remove-menu":
-            await self._push_menu("remove account", self._remove_entries())
-        elif action_id.startswith("remove:"):
-            number = action_id.split(":", 1)[1]
-            snap = app.snapshot
-            email = next(
-                (a.email for a in (snap.accounts if snap else ()) if a.number == number),
-                "?",
+            await self._push_menu(
+                "remove account (slot order: numbers stay put)", self._remove_entries()
             )
-            app.confirm_remove(number, email)
+        elif action_id.startswith("remove:"):
+            app.confirm_remove(account)
         elif action_id == "theme-menu":
             await self._push_menu("theme", self._theme_entries())
         elif action_id.startswith("theme:"):
@@ -189,11 +318,80 @@ class DashboardScreen(Screen):
             app.notify(f"Theme: {name}")
             await self._pop_menu()
         elif action_id == "disable-menu":
-            await self._push_menu("disable / enable", self._disable_entries())
+            await self._push_menu(
+                "disable / enable (slot order: numbers stay put)", self._disable_entries()
+            )
         elif action_id.startswith("disable:"):
             number = action_id.split(":", 1)[1]
             app.do_toggle_disabled(number)
             await self._pop_menu()
+        elif action_id == "cap-menu":
+            await self._push_menu("weekly cap", self._cap_entries())
+        elif action_id.startswith("cap:"):
+            number = action_id.split(":", 1)[1]
+            await self._push_menu(f"account {number}", self._cap_value_entries(number))
+        elif action_id.startswith("set-cap:"):
+            _, number, value = action_id.split(":")
+            app.do_set_account_weekly_cap(number, None if value == "default" else float(value))
+            await self._pop_menu()
+            await self._pop_menu()
+        elif action_id == "pin-menu":
+            await self._push_menu(*self._pin_menu())
+        elif action_id.startswith("pin:"):
+            # CLEAR does not need the package, and must not: uninstalling the
+            # extra is precisely when a leftover wiring has to come out, and
+            # clear_pin is written to work without it (see pin.clear_wiring).
+            # Every other id is the package's to act on.
+            #
+            # THROUGH _start_action, like every sibling action in this file.
+            # clear_wiring takes a 9s lock; run inline it freezes the dashboard
+            # for that long with no toast and no keystrokes while Claude Code
+            # holds .claude.json.lock — routine during a credential refresh.
+            if action_id == "pin:clear":
+                app._start_action(
+                    "clear cloud pin",
+                    partial(self._run_pin_op, partial(pin.clear_pin, app.switcher)),
+                )
+            else:
+                snap = app.snapshot
+                try:
+                    action = pin._impl().menu_action(
+                        app.switcher, action_id, snap.accounts if snap else ())
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:  # noqa: BLE001 (a panic is not an Exception)
+                    # Scrubbed: the text comes from an optional package.
+                    app.notify(pin._safe(exc))
+                else:
+                    if isinstance(action, str):
+                        app.notify(action)
+                    else:
+                        title, op = action
+
+                        def pinning(op=op):
+                            with pin.around_a_pin(app.switcher):
+                                return op()
+
+                        app._start_action(
+                            title, partial(self._run_pin_op, pinning))
+            # From the root menu (the leftover row) there is nothing to pop.
+            await self._pop_menu()
+        elif not action_id:
+            # AN INFORMATIONAL ROW, and it says so by carrying no id at all
+            # (the package's note on an account it cannot pin).
+            # `actions[action_id]()` raised KeyError out of
+            # on_list_view_selected and killed the dashboard — the same class
+            # of failure as a raising apply_pin, one menu level up. Selecting
+            # a row that says nothing should do nothing.
+            #
+            # NOT `elif action_id in actions`: that
+            # silences every unknown id rather than the
+            # one meant to be inert. Rename a key in
+            # `_root_entries` and the row goes dead with
+            # no exception, no notify and nothing in any
+            # log. The KeyError below is what surfaces the
+            # typo.
+            pass
         else:
             actions[action_id]()
 
@@ -214,7 +412,8 @@ class DashboardScreen(Screen):
 
 
 class AccountListScreen(Screen):
-    """Shared machinery: a live ListView of full account cards.
+    """Shared machinery: a live ListView of full account cards, in the
+    shared ranked order (``data.ordered_accounts``), active first.
 
     Subclasses decide what the cursor does — :class:`SwitchScreen` is
     selection-first, :class:`WatchScreen` is a monitor that can arm
@@ -240,40 +439,62 @@ class AccountListScreen(Screen):
         if snap is None:
             return
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts]
+        by_number = {acc.number: acc for acc in snap.accounts}
+        # ONCE PER SNAPSHOT, not once per card per repaint. `AccountCard.render`
+        # does not ask the pin itself, because `render()` is per-widget and off the
+        # poll — see that class for the measurement. This is the only place that
+        # knows a new snapshot has arrived, so it is where the question belongs.
+        pinned_identity = pin.pinned_identity(self.app.switcher)
+
+        def _pinned(acc) -> bool:
+            return pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
+
+        # Read before the clock: a tick that lands after it reads as no burn.
+        state = data.read_engine_state(self.app.switcher.backup_dir)
+        numbers = data.ordered_accounts(
+            snap, self.app.auto_settings, time.time(), state=state
+        )
+        ordered_accounts_ = [by_number[n] for n in numbers]
         if numbers != self._numbers:
             first_build = not self._numbers
-            previous = listview.index
+            previous_number = (  # the ACCOUNT under the cursor, not its row
+                self._numbers[listview.index]
+                if listview.index is not None and listview.index < len(self._numbers)
+                else None
+            )
             await listview.clear()
-            await listview.extend(AccountItem(acc) for acc in snap.accounts)
+            await listview.extend(
+                AccountItem(acc, cloud_pinned=_pinned(acc)) for acc in ordered_accounts_
+            )
             self._numbers = numbers
             listview.index = (
-                self._index_after_build(snap, first_build, previous)
+                self._index_after_build(snap, first_build, previous_number)
                 if numbers
                 else None
             )
         else:
-            for item, acc in zip(listview.query(AccountItem), snap.accounts):
-                item.set_account(acc)
+            for item, acc in zip(listview.query(AccountItem), ordered_accounts_):
+                item.set_account(acc, cloud_pinned=_pinned(acc))
         self._flash_updated(snap, listview)
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous_number: str | None
     ) -> int | None:
         """Where the cursor lands after the list is (re)built."""
         if first_build:
             return self._active_index(snap)
-        return min(previous or 0, len(snap.accounts) - 1)
+        if previous_number is not None:
+            idx = self._number_index(previous_number)
+            if idx is not None:
+                return idx
+        return 0  # the account under the cursor is gone (e.g. removed)
+
+    def _number_index(self, number: str | None) -> int | None:
+        return next((i for i, n in enumerate(self._numbers) if n == number), None)
 
     def _active_index(self, snap: AccountsSnapshot) -> int:
-        return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
-            0,
-        )
+        idx = self._number_index(snap.active_number)
+        return idx if idx is not None else 0
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -376,11 +597,11 @@ class WatchScreen(AccountListScreen):
         return True
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous_number: str | None
     ) -> int | None:
         if not self._selecting:
             return None  # monitor mode: no cursor at all
-        return super()._index_after_build(snap, first_build, previous)
+        return super()._index_after_build(snap, first_build, previous_number)
 
     def _set_selecting(self, on: bool) -> None:
         self._selecting = on

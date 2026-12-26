@@ -49,6 +49,17 @@ async def _workers_done(pilot) -> None:
         await app.workers.wait_for_complete(pending)
 
 
+async def _laid_out(pilot, query):
+    """The first widget matching ``query`` once it has a width. One pause is not
+    a layout: a slow runner (Windows CI) reads the widget at 0x0."""
+    for _ in range(100):
+        await pilot.pause(0.05)
+        widget = next(iter(pilot.app.screen.query(query)), None)
+        if widget is not None and widget.size.width:
+            return widget
+    pytest.fail(f"{query!r} was never laid out")
+
+
 # ---------------------------------------------------------------------------
 # The rule: oauth.login_time_left / format_login_expiry
 # ---------------------------------------------------------------------------
@@ -191,7 +202,7 @@ class TestCliList:
     def test_quarantined_block_says_it_once(self):
         now = time.time()
         lines = _usage_entry_lines(UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), now - 60)
-        assert lines[0].startswith("re-login needed")
+        assert lines[0].startswith("re-login may be needed")
         assert len(lines) == 1
 
     def test_age_note_stays_on_the_last_usage_row(self):
@@ -222,6 +233,15 @@ class TestCliList:
 
 PLAN = {"plan": {"tier": "default_claude_max_20x"}, "fetchedAt": time.time()}
 
+# No reset times: a chip with a reset carries a countdown
+# (`5h(⟳1h59m):25%`), so the dashboard cases that fit a width or pin a
+# row use this entry, whose chips read `5h:25%`.
+_CHIPS = UsageEntry(
+    last_good={"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}},
+    fetched_at=time.time() - 5.0,
+    age_s=5.0,
+)
+
 
 class TestCardAndMiniRow:
     def test_nothing_while_the_login_is_not_due(self):
@@ -233,13 +253,17 @@ class TestCardAndMiniRow:
     def test_note_ends_the_header_and_the_mini_row(self):
         now = time.time()
         acc = _replace_login(
-            dataclasses.replace(make_account(2, email="a@example.com", alias="dev"), subscription_plan=PLAN),
+            dataclasses.replace(
+                make_account(2, email="a@example.com", alias="dev", entry=_CHIPS), subscription_plan=PLAN
+            ),
             now + 5 * 3600 + 7 * 60,
         )
         header = widgets.account_card_text(acc, 100, now=now).plain.splitlines()[0]
         assert header.endswith("· Max 20x   re-login in 5h 7m")
         mini = widgets.mini_account_text(acc, now).plain
-        assert mini == " 2  dev (a@example.com)  [personal]  · Max 20x   5h 25% · 7d 10% · re-login in 5h 7m"
+        # The mini row's chips carry their reset countdown (`5h(⟳1h59m): 25%`); the plan ends the marker field and the note follows it.
+        assert mini.startswith(" 2  dev (a@example.com)  [personal]  5h(")
+        assert mini.endswith("10%  · Max 20x · re-login in 5h 7m")
 
     def test_quarantined_card_says_it_once(self):
         now = time.time()
@@ -248,7 +272,7 @@ class TestCardAndMiniRow:
         )
         lines = widgets.account_card_text(acc, 100, now=now).plain.splitlines()
         assert "re-login" not in lines[0]
-        assert lines[1].lstrip().startswith("⚠ re-login needed")
+        assert lines[1].lstrip().startswith("⚠ re-login may be needed")
         mini = widgets.mini_account_text(acc, now).plain
         assert mini.count("re-login") == 1
 
@@ -262,12 +286,38 @@ class TestCardAndMiniRow:
         acc = _replace_login(make_account(2), now - 60)
         assert widgets.mini_account_text(acc, now).plain.endswith(" · re-login needed")
 
+    def test_note_ends_a_sentinel_row_too(self):
+        now = time.time()
+        acc = _replace_login(make_account(2, entry=make_entry(sentinel=USAGE_NO_CREDENTIALS)), now + 5 * 3600 + 7 * 60)
+        assert widgets.mini_account_text(acc, now).plain.endswith(" · re-login in 5h 7m")
+
+    def test_notes_share_a_column_and_a_cut_row_keeps_its_note(self):
+        now = time.time()
+        due = now + 5 * 3600 + 7 * 60
+        plain = _replace_login(make_account(2, email="a@example.com"), due)
+        marked = _replace_login(make_account(3, email="b@example.com", disabled=True), due)
+        widths = widgets.mini_widths([plain, marked], now)
+        rows = [widgets.mini_account_text(acc, now, widths=widths).plain for acc in (plain, marked)]
+        assert rows[0].index("re-login") == rows[1].index("re-login")
+        assert rows[1].endswith("(disabled) · re-login in 5h 7m")
+        cut = widgets.mini_account_text(plain, now, widths=widths, width=cell_len(rows[0]) - 6).plain
+        assert cell_len(cut) == cell_len(rows[0]) - 6
+        assert "…" in cut and cut.endswith(" " * 12 + " · re-login in 5h 7m")  # the blank marker field, then the note
+
 
 def _seven(expires_at: float | None) -> list[AccountSnapshot]:
-    """Seven `developerN@example.com` slots, the active one on a plan."""
+    """Seven `developerN@x.io` slots, the active one aliased and on a plan.
+
+    The minis' usage chips carry their reset countdowns, so the addresses are
+    short enough that the short note fits an 88-column mini and the full one
+    does not, while a bare mini still fits at 80.
+    """
     accounts = [
         _replace_login(
-            make_account(n, active=n == 1, email=f"developer{n}@example.com", alias="work" if n in (1, 2) else ""),
+            make_account(
+                n, active=n == 1, email=f"developer{n}@example.com",
+                alias="work" if n in (1, 2) else "", entry=_CHIPS,
+            ),
             expires_at,
         )
         for n in range(1, 8)
@@ -277,12 +327,16 @@ def _seven(expires_at: float | None) -> list[AccountSnapshot]:
 
 
 def _mixed(expires_at: float | None) -> list[AccountSnapshot]:
-    """One long address and five short ones under a long organisation tag."""
+    """One long address and five short ones under a long organisation tag,
+    every bare mini still within an 80-column dashboard (the chips carry
+    their reset countdowns)."""
     accounts = [
-        make_account(1, active=True, email="developer1@example.com"),
-        make_account(2, email="developer-with-long-name2@example.com"),
+        make_account(1, active=True, email="developer1@example.com", entry=_CHIPS),
+        make_account(2, email="developer-with-long-name2@example.com", entry=_CHIPS),
     ] + [
-        dataclasses.replace(make_account(n, email=f"a{n}@example.com"), org_name="Example Engineering Team")
+        dataclasses.replace(
+            make_account(n, email=f"a{n}@example.com", entry=_CHIPS), org_name="Example Engineering Team"
+        )
         for n in range(3, 8)
     ]
     return [_replace_login(acc, expires_at) for acc in accounts]
@@ -299,8 +353,7 @@ async def _dashboard(tmp_path, accounts, size):
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=size) as pilot:
         await _workers_done(pilot)
-        await pilot.pause()
-        panel = app.screen.query_one(AccountsPanel)
+        panel = await _laid_out(pilot, AccountsPanel)
         menu = app.screen.query_one("#menu", ListView)
         shown = sum(1 for item in menu.query(MenuItem) if menu.region.contains_region(item.region))
         return panel.render().plain.splitlines(), panel.size, shown
@@ -310,33 +363,42 @@ class TestDashboardFit:
     @pytest.mark.asyncio
     async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path):
         # The mixed case that once wrapped: the rows must be the ones a
-        # snapshot without any expiry renders, column for column.
+        # snapshot without any expiry renders, column for column. The minis'
+        # chips carry their reset countdown, so the screen is wide enough for
+        # the long address's row (87 columns) without the note.
         accounts = _mixed(None)
-        fresh, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + FAR), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
+        fresh, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + FAR), (100, 24))
+        bare, bare_size, bare_shown = await _dashboard(tmp_path, accounts, (100, 24))
         assert fresh == bare
-        assert size.height == len(fresh)  # nothing wrapped
+        assert size.height == bare_size.height  # the field wraps nothing the bare rows do not
         assert shown == bare_shown > 0
 
     @pytest.mark.asyncio
     async def test_due_note_steps_down_to_fit_the_row(self, tmp_path):
-        # 88 columns: the full note overflows the minis, the short one fits.
-        lines, size, _shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (88, 24))
+        # 96 columns (the minis' chips have no reset time here and read `(⟳?)`, narrower than a countdown): the full
+        # note overflows the minis, the short one fits.
+        lines, size, _shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (96, 24))
         assert all(cell_len(line) <= size.width for line in lines)
         assert size.height == len(lines)
         minis = [line for line in lines if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
         assert len(minis) == 6
-        assert all(line.endswith("5h 25% · 7d 10% · re-login in 5d") for line in minis)
+        assert all(line.endswith("10% · re-login in 5d") for line in minis)
 
     @pytest.mark.asyncio
     async def test_due_note_goes_before_usage_does(self, tmp_path):
-        # 80 columns: not even the short note fits, so the rows read as
-        # before and keep their usage figures and the menu its rows.
+        # 88 columns: the rows fit without a note (79 wide) but not with even the short one, so the name column
+        # gives up columns first (cut with `…`, one width for every row) and the usage figures stay
+        # exactly as the bare rows draw them, with the menu its rows.
         accounts = _seven(None)
-        lines, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + DUE), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
-        assert lines == bare
-        assert size.height == len(lines)
+        lines, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + DUE), (88, 24))
+        bare, bare_size, bare_shown = await _dashboard(tmp_path, accounts, (88, 24))
+        row = [line for line in lines if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
+        bare_row = [line for line in bare if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
+        assert len(row) == len(bare_row) == 6 and all(cell_len(line) <= size.width for line in lines)
+        assert all(line.endswith(" · re-login in 5d") for line in row) and any("…" in line for line in row)
+        for with_note, without in zip(row, bare_row):
+            assert with_note.partition("5h(")[2].removesuffix(" · re-login in 5d") == without.partition("5h(")[2]
+        assert size.height == bare_size.height
         assert shown == bare_shown > 0
 
     @pytest.mark.asyncio
@@ -354,16 +416,13 @@ class TestDashboardFit:
 
 
 async def _candidates(tmp_path, accounts, size):
-    from textual.widgets import Static
-
     from claude_swap.tui.autoview import AutoScreen
 
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=size) as pilot:
         await _workers_done(pilot)
         await app.push_screen(AutoScreen())
-        await pilot.pause()
-        box = app.screen.query_one("#candidates", Static)
+        box = await _laid_out(pilot, "#candidates")
         return box.render().plain, box.size.width
 
 
@@ -378,21 +437,29 @@ class TestNextBest:
         ]
         plain, _width = await _candidates(tmp_path, accounts, (100, 40))
         assert "re-login" not in plain
-        assert "   2  a@example.com  5h " in plain  # the name is not padded
+        bare, _width = await _candidates(tmp_path, [_replace_login(acc, None) for acc in accounts], (100, 40))
+        assert plain == bare  # the rows a snapshot without any expiry renders
+        # The name is padded to the widest one so the chips share a column.
+        assert "   2  a@example.com" + " " * 20 + "5h(" in plain
 
     @pytest.mark.asyncio
     async def test_due_note_ends_the_row_and_steps_down_when_narrow(self, tmp_path, fake_engine):
-        # 40-column addresses at 80 columns: the full note overflows the
-        # 76-column row, the short one fits, and the usage figure stays.
+        # 20-column addresses at 80 columns: the chips carry their reset
+        # countdown, so the full note overflows the 76-column row, the short
+        # one fits, and the usage figure stays.
         expires = time.time() + DUE
-        accounts = [make_account(1, active=True, email="active@example.com")] + [
-            _replace_login(make_account(n, email=f"{'x' * 27}{n}@example.com"), expires) for n in (2, 3)
+        # The active's weekly window resets after the peers', so the engine lists
+        # them as candidates and the rows carry only the usage figures.
+        active = make_entry()
+        active.last_good["seven_day"]["resets_at"] = _iso_in(5 * DAY)
+        accounts = [make_account(1, active=True, email="active@example.com", entry=active)] + [
+            _replace_login(make_account(n, email=f"{'x' * 7}{n}@example.com"), expires) for n in (2, 3)
         ]
         plain, width = await _candidates(tmp_path, accounts, (80, 24))
         rows = [line for line in plain.splitlines() if "re-login" in line]
         assert len(rows) == 2
         assert all(cell_len(row) <= width for row in rows)
-        assert all(row.endswith("% used  re-login in 5d") for row in rows)
+        assert all(row.endswith("%  re-login in 5d") for row in rows)
 
 
 # ---------------------------------------------------------------------------
@@ -415,8 +482,7 @@ async def test_switch_screen_card_header_keeps_the_note_within_the_width(tmp_pat
         async with app.run_test(size=size) as pilot:
             await _workers_done(pilot)
             await app.push_screen(SwitchScreen())
-            await pilot.pause()
-            card = app.screen.query(AccountCard).first()
+            card = await _laid_out(pilot, AccountCard)
             header = card.render().plain.splitlines()[0]
             assert cell_len(header) <= card.size.width
             assert header.endswith(expect)

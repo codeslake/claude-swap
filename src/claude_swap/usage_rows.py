@@ -78,6 +78,7 @@ def _passed_row(label: str, window: dict) -> UsageRow:
 
 def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[UsageRow]:
     """The rows of one measurement, in display order (module docstring)."""
+    usage = oauth.display_usage(usage)  # no idle 5h row beside another
     now = time.time()
     rows: list[UsageRow] = []
     spend = usage.get("spend")
@@ -107,6 +108,8 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
             )
         )
     for w in usage.get("scoped") or []:
+        if not isinstance(w.get("name"), str):
+            continue  # a stored reading may hold one; nothing can label it
         if oauth.window_reset_passed(w):
             rows.append(_passed_row(w["name"], w))
             continue

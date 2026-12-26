@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_swap import autoswitch
 from claude_swap.models import (
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
@@ -179,8 +180,9 @@ class TestAccountPolicy:
 
     def test_field_types_are_declared_as_specified(self):
         fields = {f.name: f for f in dataclasses.fields(AccountPolicy)}
-        assert set(fields) == {"threshold", "priority"}
+        assert set(fields) == {"threshold", "priority", "weekly_cap"}
         assert fields["threshold"].default is None
+        assert fields["weekly_cap"].default is None
         assert fields["priority"].default == 0
 
 
@@ -202,10 +204,10 @@ class TestAccountSnapshotPolicyField:
         positional construction in the repo.
         """
         names = [f.name for f in dataclasses.fields(AccountSnapshot)]
-        # Immediately after `disabled`: appended, not inserted. Fields added
-        # since are appended after it in turn, so "last" is no longer the
-        # right proxy for that — only "nothing slipped in before it".
-        assert names[names.index("policy") - 1] == "disabled"
+        # Other fields (the token fingerprint, the plan) sit between or
+        # after, so "last" is not the proxy: `policy` must come after
+        # `disabled`, so it is not inserted ahead of a positional argument.
+        assert names.index("policy") > names.index("disabled")
 
     def test_snapshot_is_still_frozen_and_still_has_display_tag(self):
         snapshot = _snapshot(policy=AccountPolicy())
@@ -256,3 +258,13 @@ class TestModelsRemainsALeaf:
         assert not hasattr(models_module, "settings")
         assert not hasattr(models_module, "SETTING_SPECS")
         assert not hasattr(models_module, "AutoSwitchSettings")
+
+
+def test_the_pin_finds_the_fork_only_names_it_reads():
+    """cswap-pin calls `autoswitch.proactive_switch_bar_pct` and
+    `autoswitch.last_engine_switch` and reads `AccountPolicy.weekly_cap` at run
+    time. None is on upstream main, so the pin's own contract test cannot see
+    them; keep the names in step with the pin's reads."""
+    assert callable(autoswitch.proactive_switch_bar_pct)
+    assert callable(autoswitch.last_engine_switch)
+    assert "weekly_cap" in {f.name for f in dataclasses.fields(AccountPolicy)}

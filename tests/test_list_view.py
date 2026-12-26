@@ -26,6 +26,7 @@ from claude_swap.usage_bars import (
     BAR_TICK,
     SEV_OK_LIGHT,
     Palette,
+    bar_cells,
 )
 from claude_swap.usage_rows import UsageRow
 from claude_swap.usage_store import UsageEntry
@@ -148,6 +149,18 @@ class TestRows:
         )
         assert BAR_FILLED not in line
         assert "   ?   reset " in line
+
+    @pytest.mark.parametrize("rolling", [False, True], ids=["idle", "rolling"])
+    def test_not_running_5h_window_draws_no_row(self, rolling):
+        printer._colors_enabled = False
+        usage = {
+            "five_hour": {"pct": 0.0, "resets_at": _iso_in(3600) if rolling else None},
+            "seven_day": {"pct": 62.0, "resets_at": _iso_in(4 * DAY)},
+        }
+        entry = UsageEntry(last_good=usage, fetched_at=time.time())
+        (line,) = _usage_entry_lines(entry, None, 1, _layout())
+        assert line.lstrip("└├ ").startswith("7d:")
+        assert _bar_row_widths(entry, None)[0] == ["7d"]
 
     def test_stale_reading_is_headed_in_the_warn_colour(self):
         printer._colors_enabled = True
@@ -382,7 +395,31 @@ def seeded(temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     return switcher
 
 
+def _bars(out: str, label: str) -> list[str]:
+    """The bar of each ``label`` row, in print order."""
+    return [
+        line.split()[2]
+        for line in out.splitlines()
+        if line.split()[1:2] == [f"{label}:"]
+    ]
+
+
 class TestListAccounts:
+    def test_each_account_is_marked_at_its_own_threshold(
+        self, seeded, capsys, monkeypatch
+    ):
+        printer._colors_enabled = False
+        seeded.set_account_threshold("2", 50.0)
+        entries = {
+            n: UsageEntry(last_good=_measured(), fetched_at=time.time(), age_s=0)
+            for n in ("1", "2")
+        }
+        out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
+        first, second = _bars(out, "5h")
+        assert len(first) == len(second)
+        assert first == bar_cells(34.0, len(first), threshold=90.0).plain
+        assert second == bar_cells(34.0, len(second), threshold=50.0).plain
+
     def test_piped_output_has_no_bars(self, seeded, capsys):
         _run_list(seeded)
         out = capsys.readouterr().out
@@ -422,6 +459,18 @@ class TestListAccounts:
 
 
 class TestStatus:
+    def test_status_marks_the_accounts_own_threshold(
+        self, seeded, capsys, monkeypatch
+    ):
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+        printer._colors_enabled = False
+        seeded.set_account_threshold("1", 50.0)
+        entry = UsageEntry(last_good=_measured(), fetched_at=time.time())
+        with patch.object(seeded, "_active_account_usage", return_value=(entry, None)):
+            seeded.status()
+        (five,) = _bars(capsys.readouterr().out, "5h")
+        assert five == bar_cells(34.0, len(five), threshold=50.0).plain
+
     def test_status_on_a_terminal_draws_bars(self, seeded, capsys, monkeypatch):
         monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
         printer._colors_enabled = False

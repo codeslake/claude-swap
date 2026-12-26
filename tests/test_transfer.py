@@ -7,17 +7,28 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from claude_swap.exceptions import TransferError
+from claude_swap import macos_keychain, oauth, transfer
+from claude_swap.exceptions import CredentialReadError, TransferError
+from claude_swap.locking import FileLock
+from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform
+from claude_swap.paths import get_credentials_path
 from claude_swap.oauth import credential_fingerprint
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import export_accounts, import_accounts
 from claude_swap.usage_store import FetchRecord
+
+
+def _raise_locked(*args, **kwargs):
+    """Stand-in for a locked/unavailable Keychain operation."""
+    raise KeychainError("locked")
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +286,86 @@ class TestAliasTransfer:
 # ---------------------------------------------------------------------------
 # Selective export
 # ---------------------------------------------------------------------------
+
+
+class TestImportUnderTheLock:
+    """import reads, decides and writes each account in one locked step."""
+
+    def test_an_account_added_while_an_entry_is_written_is_kept(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com")
+        _seed_account(s, 2, "bob@example.com")
+        out = temp_home / "both.cswap"
+        export_accounts(s, str(out))
+        for num in ("1", "2"):
+            s.remove_account(num, assume_yes=True)
+
+        write_creds, write_json = s._write_account_credentials, s._write_json
+        held = []
+        other = threading.Thread(
+            target=lambda: _linux_switcher(temp_home).add_account_from_token(
+                "tok-c", "carol@example.com"
+            )
+        )
+
+        def is_held() -> bool:
+            lock = FileLock(s.lock_file)
+            free = lock.acquire(timeout=0)
+            if free:
+                lock.release()
+            return not free
+
+        def creds(*args, **kwargs):
+            held.append(is_held())
+            if other.ident is None:
+                other.start()
+                other.join(1)  # done by then, unless it waits for the lock
+            write_creds(*args, **kwargs)
+
+        def roster(path, data):
+            if path == s.sequence_file:
+                held.append(is_held())
+            write_json(path, data)
+
+        with patch.object(s, "_write_account_credentials", creds), \
+             patch.object(s, "_write_json", roster):
+            import_accounts(s, str(out))
+        other.join()
+
+        emails = [a["email"] for a in s._get_sequence_data()["accounts"].values()]
+        assert sorted(emails) == [
+            "alice@example.com", "bob@example.com", "carol@example.com",
+        ]
+        assert held and all(held)
+
+    def test_an_alias_taken_after_the_file_was_checked_is_dropped(
+        self, temp_home: Path, capsys
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", alias="work")
+        out = temp_home / "alice.cswap"
+        export_accounts(s, str(out))
+        s.remove_account("1", assume_yes=True)
+        _seed_account(s, 2, "bob@example.com")
+        setup = s._setup_directories
+
+        def take_the_alias():
+            setup()
+            _linux_switcher(temp_home).set_alias("2", "work")
+
+        with patch.object(s, "_setup_directories", take_the_alias):
+            import_accounts(s, str(out))
+
+        aliases = [
+            (a["email"], a.get("alias"))
+            for a in s._get_sequence_data()["accounts"].values()
+        ]
+        assert sorted(aliases) == [
+            ("alice@example.com", None), ("bob@example.com", "work"),
+        ]
+        assert "dropping the imported alias" in capsys.readouterr().err
 
 
 class TestSelectiveExport:
@@ -1367,7 +1458,8 @@ class TestExportUnderARelabelledConfig:
             _seed_account(s, num, email, creds={"claudeAiOauth": {
                 "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
             }})
-        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+        # Raw, as Claude Code writes it: cswap's writer drops the ids.
+        get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "at-2-live", "refreshToken": "rt-2-live",
             "accountUuid": "acct-2",
         }}))
@@ -1397,7 +1489,8 @@ class TestExportUnderARelabelledConfig:
             _seed_account(s, num, email, creds={"claudeAiOauth": {
                 "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
             }})
-        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+        # Raw, as Claude Code writes it: cswap's writer drops the ids (#199).
+        get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "at-2-live", "refreshToken": "rt-2-live",
             "accountUuid": "acct-2",
         }}))
@@ -1431,6 +1524,42 @@ class TestExportUnderARelabelledConfig:
         assert accounts[2]["config"]["oauthAccount"]["emailAddress"] == "b@example.com"
         assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
         assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
+
+
+class TestExportUnderAPinWithNoAnswer:
+    """Under a pin the config names the pinned account whoever is logged in,
+    and only the list says the live login is the recorded slot's."""
+
+    @pytest.mark.parametrize("answers", [False, True], ids=["silent", "says"])
+    def test_a_live_login_nothing_shows_to_be_the_slots_is_not_exported(
+        self, temp_home, tmp_path, capsys, answers,
+    ):
+        s = _linux_switcher(temp_home)
+        stored = {"claudeAiOauth": SAMPLE_CREDS}
+        _seed_account(s, 1, "a@example.com", creds=stored)
+        _seed_account(s, 2, "pin@example.com", creds=stored)
+        (s.backup_dir / "settings.json").write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "pin@example.com"}}))
+        s._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "pin@example.com"}}))
+        s._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "tok-new", "refreshToken": "rtok-new"}}))
+        profile = {"uuid": "acct-1", "email": "a@example.com",
+                   "organizationUuid": ""}
+        out = tmp_path / "out.json"
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile if answers else None):
+            export_accounts(s, str(out))
+
+        first = json.loads(out.read_text())["accounts"][0]["credentials"]
+        said = "Account-1 is exported from its stored backup"
+        if answers:
+            assert first["claudeAiOauth"]["refreshToken"] == "rtok-new"
+            assert said not in capsys.readouterr().err
+        else:
+            assert first["claudeAiOauth"]["refreshToken"] == "rtok-1"
+            assert said in capsys.readouterr().err
 
 
 class TestExportSkipsBrokenSlots:
@@ -1637,6 +1766,188 @@ class TestImportSessionInvalidation:
         assert json.loads(alice)["_marker"] == "NEW"
 
 
+class TestImportSparesADoubtedSlotsNewerLogin:
+    """While a strike is only doubted, a plain import must not cost the slot a
+    login newer than the bundle's, stored or held by its session profile."""
+
+    EMAIL = "bob@example.com"
+    IDENT = {"2": ("bob@example.com", "")}
+
+    @staticmethod
+    def _login(name: str, *, hours: int = 1, days: int | None = 10) -> str:
+        now = int(time.time() * 1000)
+        oauth_data = {
+            "accessToken": f"at-{name}",
+            "refreshToken": f"rt-{name}",
+            "expiresAt": now + hours * 3_600_000,
+        }
+        if days is not None:
+            oauth_data["refreshTokenExpiresAt"] = now + days * 86_400_000
+        return json.dumps({"claudeAiOauth": oauth_data})
+
+    def _refused(
+        self, home: Path, bundle: str, stored: str, *, refusals: int = 1
+    ) -> tuple[ClaudeAccountSwitcher, Path]:
+        """An export of ``bundle``, then ``stored`` in the slot with a read
+        row whose refresh was refused ``refusals`` times."""
+        s = _linux_switcher(home)
+        _seed_account(s, 2, self.EMAIL, creds=json.loads(bundle))
+        out = home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._write_account_credentials("2", self.EMAIL, stored)
+        s._usage_store.record(
+            {"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, self.IDENT
+        )
+        for _ in range(refusals):
+            s._usage_store.record(
+                {"2": FetchRecord(
+                    error="invalid_grant",
+                    struck_fp=credential_fingerprint(stored),
+                )},
+                self.IDENT,
+            )
+        entry = s._usage_store.entries(self.IDENT)["2"]
+        assert entry.auth_dead_strikes == refusals  # premise
+        assert entry.token_dead() is (refusals > 1)  # premise
+        return s, out
+
+    def _profile(self, s: ClaudeAccountSwitcher, creds: str) -> Path:
+        session_dir = s._session_dir("2", self.EMAIL)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(creds)
+        (session_dir / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": self.EMAIL, "organizationUuid": ""}
+        }))
+        return session_dir
+
+    def _assert_skipped(
+        self, s: ClaudeAccountSwitcher, stored: str, err: str
+    ) -> None:
+        assert s._read_account_credentials("2", self.EMAIL) == stored
+        assert f"Skipped {self.EMAIL} (already exists, use --force)" in err
+        assert s._usage_store.entries(self.IDENT)["2"].auth_dead_strikes == 1
+
+    def test_an_older_bundle_does_not_replace_a_newer_stored_login(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("new", days=20)
+        s, out = self._refused(temp_home, self._login("old"), stored)
+
+        import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    @pytest.mark.parametrize("live", [False, True])
+    def test_a_session_profiles_successor_is_not_replaced(
+        self, temp_home: Path, capsys, live: bool
+    ):
+        """The session renewed the grant first, so the refusal struck the
+        backup and the profile holds the only valid successor."""
+        from claude_swap.session import is_session_stale
+
+        stored = self._login("refused")
+        successor = self._login("successor", hours=8)
+        s, out = self._refused(temp_home, self._login("older", hours=0), stored)
+        session_dir = self._profile(s, successor)
+        if live:
+            (session_dir / "sessions").mkdir()
+            (session_dir / "sessions" / f"{os.getpid()}.json").write_text(
+                json.dumps({"pid": os.getpid()})
+            )
+
+        import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+        assert (session_dir / ".credentials.json").read_text() == successor
+        assert not is_session_stale(session_dir)
+
+    def test_an_unreadable_session_profile_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        s, out = self._refused(temp_home, self._login("other"), stored)
+
+        with patch.object(
+            s, "_read_slot_profile", side_effect=CredentialReadError("locked")
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    def test_a_backup_read_failing_in_the_profile_check_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        successor = self._login("successor", hours=8)
+        s, out = self._refused(temp_home, self._login("older", hours=0), stored)
+        session_dir = self._profile(s, successor)
+        ahead = s._session_profile_ahead
+
+        def backup_fails_inside(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return ahead(*args, **kwargs)
+
+        with patch.object(
+            s, "_session_profile_ahead", side_effect=backup_fails_inside
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+        assert (session_dir / ".credentials.json").read_text() == successor
+
+    def test_an_unreadable_stored_login_is_not_replaced(
+        self, temp_home: Path, capsys
+    ):
+        stored = self._login("refused")
+        s, out = self._refused(temp_home, self._login("other"), stored)
+        keeps = transfer._keeps_doubted_login
+
+        def backup_unreadable(*args, **kwargs):
+            with patch.object(
+                s, "_read_account_credentials_ex", return_value=("", True)
+            ):
+                return keeps(*args, **kwargs)
+
+        with patch.object(
+            transfer, "_keeps_doubted_login", side_effect=backup_unreadable
+        ):
+            import_accounts(s, str(out), force=False)
+
+        self._assert_skipped(s, stored, capsys.readouterr().err)
+
+    @pytest.mark.parametrize(
+        "bundle_days, stored_days", [(20, 10), (None, None), (10, None)]
+    )
+    def test_one_refusal_replaces_a_login_not_newer_than_the_bundle(
+        self, temp_home: Path, capsys, bundle_days, stored_days
+    ):
+        bundle = self._login("bundle", days=bundle_days)
+        s, out = self._refused(
+            temp_home, bundle, self._login("stored", days=stored_days)
+        )
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
+        assert s._read_account_credentials("2", self.EMAIL) == bundle
+
+    def test_a_confirmed_death_is_replaced_by_an_older_bundle(
+        self, temp_home: Path, capsys
+    ):
+        bundle = self._login("old")
+        s, out = self._refused(
+            temp_home, bundle, self._login("new", days=20), refusals=2
+        )
+        self._profile(s, self._login("successor", hours=8, days=20))
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
+        assert s._read_account_credentials("2", self.EMAIL) == bundle
+
+
 class TestImportClearsDeadTokenQuarantine:
     """import must lift the persisted dead-token quarantine so an imported
     credential can be re-tested — issues #136 / #138. Assertions are on the
@@ -1644,6 +1955,22 @@ class TestImportClearsDeadTokenQuarantine:
     fetch-eligibility: clear_dead_token keeps lastAttemptAt, so a row can sit
     inside its claim window right after import and an eligibility check would
     be flaky."""
+
+    def test_one_refused_refresh_of_a_read_slot_is_enough_to_replace_it(
+        self, temp_home: Path, capsys
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._usage_store.record({"2": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident)
+        s._usage_store.record({"2": FetchRecord(error="invalid_grant")}, ident)
+        assert not s._usage_store.entries(ident)["2"].token_dead()  # premise
+
+        import_accounts(s, str(out), force=False)
+
+        assert "1 replaced (dead token)" in capsys.readouterr().err
 
     def test_import_force_lifts_quarantine(self, temp_home: Path):
         """--force over an existing quarantined slot rewrites the creds and
@@ -1738,6 +2065,21 @@ class TestImportClearsDeadTokenQuarantine:
         assert not entry.token_dead()
         assert entry.auth_dead_strikes == 0
 
+    def test_importing_a_removed_account_drops_its_removal_record(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com")
+        _seed_account(s, 2, "bob@example.com")
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s.remove_account("2", assume_yes=True)
+        assert s._get_sequence_data()["removedAccounts"]
+
+        import_accounts(s, str(out), force=False)
+
+        assert s._get_sequence_data()["removedAccounts"] == []
+
     def test_plain_import_replaces_quarantined_slot(
         self, temp_home: Path, capsys
     ):
@@ -1761,13 +2103,82 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "Replaced bob@example.com (slot 2 was quarantined: refresh token dead)" in err
+        assert (
+            "Replaced bob@example.com (slot 2: a refresh of its stored "
+            "login failed)"
+        ) in err
         assert "1 replaced (dead token)" in err
         entry = s._usage_store.entries(ident)["2"]
         assert not entry.token_dead()
         assert entry.auth_dead_strikes == 0
         creds = s._read_account_credentials("2", "bob@example.com")
         assert json.loads(creds)["_marker"] == "BOB_HEALED"
+
+    def _spent_env(self, out: Path, refresh_expiry_ms: int) -> None:
+        """Rewrite the exported credential to a WRAPPED payload dated
+        ``refresh_expiry_ms``. `SAMPLE_CREDS` is unwrapped, which
+        `extract_oauth_data` reads as None — no expiry, so never spent."""
+        env = json.loads(out.read_text())
+        env["accounts"][0]["credentials"] = {
+            "claudeAiOauth": {
+                "accessToken": "tok-x", "refreshToken": "rtok-x",
+                "expiresAt": int(time.time() * 1000) + 86_400_000,
+                "refreshTokenExpiresAt": refresh_expiry_ms,
+            },
+            "_marker": "FROM_BUNDLE",
+        }
+        out.write_text(json.dumps(env))
+
+    def _quarantined_export(self, s, temp_home: Path) -> Path:
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+        s._usage_store.record({"2": FetchRecord(error="invalid_grant")}, ident)
+        assert s._usage_store.entries(ident)["2"].token_dead(), "premise"
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        return out
+
+    def test_a_plain_import_does_not_heal_with_a_spent_refresh_token(
+        self, temp_home: Path, capsys
+    ):
+        """A bundle whose own refresh token expired before the import mints
+        nothing, so writing it replaces spent bytes with spent bytes and
+        clears an accurate quarantine. The slot re-strikes next pass, and the
+        user was told the import fixed it."""
+        s = _linux_switcher(temp_home)
+        out = self._quarantined_export(s, temp_home)
+        self._spent_env(out, int(time.time() * 1000) - 86_400_000)
+
+        import_accounts(s, str(out), force=False)
+
+        err = capsys.readouterr().err
+        assert "already exists, use --force" in err, err
+        assert "refresh token has expired" in err, (
+            "the skip named the wrong objection and pointed at --force, "
+            f"which stores the spent bytes and reproduces the defect: {err}")
+        ident = {"2": ("bob@example.com", "")}
+        assert s._usage_store.entries(ident)["2"].token_dead() is True, (
+            "a credential that mints nothing lifted an accurate quarantine")
+        creds = s._read_account_credentials("2", "bob@example.com")
+        assert json.loads(creds).get("_marker") != "FROM_BUNDLE", (
+            "spent bundle bytes were written into the slot")
+
+    def test_CONTROL_a_plain_import_heals_with_a_live_dated_token(
+        self, temp_home: Path, capsys
+    ):
+        """Without this the refusal above passes for a build that never heals.
+        Issue #136's auto-heal must still fire for a bundle that can mint."""
+        s = _linux_switcher(temp_home)
+        out = self._quarantined_export(s, temp_home)
+        self._spent_env(out, int(time.time() * 1000) + 30 * 86_400_000)
+
+        import_accounts(s, str(out), force=False)
+
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
+        ident = {"2": ("bob@example.com", "")}
+        assert s._usage_store.entries(ident)["2"].token_dead() is False
+        creds = s._read_account_credentials("2", "bob@example.com")
+        assert json.loads(creds)["_marker"] == "FROM_BUNDLE"
 
     def test_a_healed_strike_does_not_license_a_plain_import_to_replace(
         self, temp_home: Path, capsys
@@ -1825,6 +2236,93 @@ class TestImportClearsDeadTokenQuarantine:
         assert json.loads(creds).get("_marker") != "BOB_OVERWRITTEN", (
             "a healthy slot's credential was overwritten by a plain import"
         )
+
+    def test_a_slot_with_no_stored_source_at_all_answers_the_strike(
+        self, temp_home: Path, capsys
+    ):
+        """Empty live bytes stop CONFIRMING; they must not start REFUSING.
+
+        The guard that keeps an empty live credential from binding a strike no
+        source matches also runs when the backup is empty, and there nothing
+        else can answer -- so falling through reads as a CONFIRMED not-dead
+        and a plain import demands --force on the one slot that holds nothing
+        to protect. An IDLE slot with the same emptiness already answers the
+        raw strike count; this is that parity.
+
+        Activeness and the empty live read are both the REAL ones -- the
+        identity in the live config, and a store nothing ever wrote -- because
+        a mock for either would stand in for the absent-vs-unreadable
+        distinction this verdict turns on.
+        """
+        s = _linux_switcher(temp_home)
+        ORG = "org-uuid-1234"
+        _seed_account(s, 1, "alice@example.com", org_uuid=ORG)
+        _seed_account(s, 2, "bob@example.com", org_uuid=ORG)
+        ident = {"2": ("bob@example.com", ORG)}
+        # Struck on a generation the slot does NOT store, so the strike binds
+        # only while some stored source still matches it.
+        s._usage_store.record(
+            {"2": FetchRecord(error="invalid_grant",
+                              struck_fp="sha256:someothergeneration")},
+            ident,
+        )
+        # PREMISE: the row is struck on its raw count.
+        assert s._usage_store.entries(ident)["2"].token_dead()
+
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        env = json.loads(out.read_text())
+        env["accounts"][0]["credentials"]["_marker"] = "BOB_HEALED"
+        out.write_text(json.dumps(env))
+
+        # current_account_number() resolves the active slot from the LIVE
+        # login's identity, so activeness is set the way the product sets it.
+        def activate(email: str) -> None:
+            # Splice, as the switch itself does: replacing the file would drop
+            # every other key and fail this test for an unrelated reason.
+            cfg = s._get_claude_config_path()
+            data = (s._read_json(cfg) if cfg.exists() else None) or {}
+            data["oauthAccount"] = {
+                "emailAddress": email, "accountUuid": "acct",
+                "organizationUuid": ORG, "organizationName": "",
+            }
+            s._write_json(cfg, data)
+
+        activate("bob@example.com")
+        assert s.current_account_number() == "2"
+        live = s._store._read_active_credentials()
+        assert (live.value, live.degraded, live.keychain_unavailable) == (
+            "", False, False
+        ), "premise: the live read is cleanly ABSENT, never a failed read"
+
+        # CONTROL: the BACKUP is non-empty and does not match the strike, so
+        # the slot still answers not-dead. Without this nothing pins the
+        # SECOND half of the condition, and a guard keyed on the empty live
+        # bytes alone -- the very mistake being fixed -- would pass.
+        assert not s._slot_token_dead("2", "bob@example.com"), (
+            "a stored source that disproves the strike was ignored"
+        )
+
+        s._delete_account_credentials("2", "bob@example.com")
+        assert s._read_account_credentials("2", "bob@example.com") == ""
+        assert s._slot_token_dead("2", "bob@example.com"), (
+            "an ACTIVE slot with nothing stored refused the strike, so the "
+            "import that exists to release this quarantine demands --force"
+        )
+        # The IDLE slot with the same emptiness already answered True, so this
+        # is a parity restored rather than a new verdict invented.
+        activate("alice@example.com")
+        assert s.current_account_number() == "1"
+        assert s._slot_token_dead("2", "bob@example.com")
+
+        # ...and the verdict reaches the outcome it exists for. This is the
+        # only production behaviour the fix changes, so nothing else pins it.
+        activate("bob@example.com")
+        import_accounts(s, str(out), force=False)
+        assert "a refresh of its stored login failed" in capsys.readouterr().err
+        assert json.loads(
+            s._read_account_credentials("2", "bob@example.com")
+        )["_marker"] == "BOB_HEALED"
 
     def test_the_heal_finds_the_row_of_an_org_scoped_account(
         self, temp_home: Path, capsys
@@ -1922,7 +2420,7 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "was quarantined: refresh token dead" in err, (
+        assert "a refresh of its stored login failed" in err, (
             "the import compared the strike only against the backup, so an "
             "active slot struck on its live generation is never healed"
         )
@@ -2044,6 +2542,164 @@ class TestImportClearsDeadTokenQuarantine:
                 assert not entry.token_dead()
                 assert entry.auth_dead_strikes == 0
 
+    def test_plain_import_does_not_overwrite_healed_active_slot_on_locked_keychain(
+        self, temp_home: Path, mock_claude_config: Path, capsys,
+        block_real_keychain,
+    ):
+        """The collapse the BACKUP read already guards against
+        (`_entry_token_dead`'s unreadable branch answers `None`, not the
+        raw strike count) can recur in the ACTIVE read one branch
+        earlier, if `_slot_token_dead` builds `stored` via
+        `self._store._read_active_credentials().value or ""` -- `.value`
+        discards `keychain_unavailable`/`degraded` entirely, so a locked
+        Keychain and a genuinely empty slot produce byte-identical input
+        (`""`). `oauth.credential_fingerprint("")` is `None`, and
+        `entry.token_dead(stored_fp=None)` at switcher.py:4292 skips the
+        fingerprint compare and answers on the raw strike count alone --
+        before any `None` machinery downstream can run.
+
+        Driven end-to-end through the real `transfer.import_accounts` with
+        `force=False` (not just the predicate, which is what let this hide):
+        slot 2 is ACTIVE, already healed (the live credential was rewritten
+        to a new generation after the strike was recorded, so the struck
+        fingerprint matches nothing that exists anywhere), and the Keychain
+        is locked. The only thing separating this from
+        `test_plain_import_skips_healthy_slot` is that one fact -- whether
+        the Keychain answers -- yet a locked read must not license
+        `cswap import` to replace the slot's credentials without --force.
+
+        The active credential is written while the Keychain is USABLE, via
+        the normal `_write_credentials` path -- Keychain-only, no plaintext
+        `.credentials.json` fallback ever created. That fallback is exactly
+        what masks it: a readable fallback under a locked Keychain hides
+        this bug (the read degrades but still returns bytes), so this test
+        deliberately avoids it to exercise the true macOS Keychain-only
+        shape (Shape A)."""
+        from claude_swap.usage_store import FetchRecord as FR
+
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._init_sequence_file()
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+
+        old_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": 1000}})
+        new_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 9999999999000}})
+
+        # Strike bound to the OLD generation.
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(old_gen))},
+            ident,
+        )
+        # HEALED: a re-login rewrote the LIVE credential to the NEW
+        # generation (Keychain-only write -- no plaintext fallback file),
+        # bypassing clear_dead_token (mirrors a re-login through Claude
+        # Code itself). The struck fingerprint now matches nothing --
+        # neither the live bytes nor the backup.
+        cfg = s._get_claude_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        s._write_json(cfg, {"oauthAccount": {
+            "emailAddress": "bob@example.com", "accountUuid": "acct-2",
+            "organizationUuid": "", "organizationName": "",
+        }})
+        s._write_credentials(new_gen)
+        assert not get_credentials_path().exists(), (
+            "setup error: a plaintext fallback file would mask the collapse"
+        )
+        assert s.current_account_number() == "2"
+
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        env = json.loads(out.read_text())
+        env["accounts"][0]["credentials"]["_marker"] = "SHOULD_NOT_LAND"
+        out.write_text(json.dumps(env))
+
+        # CONTROL: readable Keychain, same healed slot -> skipped, untouched.
+        import_accounts(s, str(out), force=False)
+        err = capsys.readouterr().err
+        assert "Skipped bob@example.com (already exists, use --force)" in err, (
+            f"control: a readable, healed active slot must be skipped, got: {err!r}"
+        )
+        creds = s._read_credentials()
+        assert json.loads(creds)["claudeAiOauth"]["accessToken"] == "sk-new", (
+            "control: creds must be untouched by the skipped import"
+        )
+
+        # PROBE: identical state, only the Keychain read now fails -- and
+        # there is no plaintext fallback to cover it (asserted above).
+        with patch.object(macos_keychain, "get_password", side_effect=_raise_locked):
+            import_accounts(s, str(out), force=False)
+            err = capsys.readouterr().err
+            assert "Skipped bob@example.com (already exists, use --force)" in err, (
+                "Regression: a locked Keychain read let `cswap import` "
+                f"overwrite an already-healed active slot without --force, got: {err!r}"
+            )
+            assert "Replaced" not in err
+        # Read the creds back with a FRESH switcher (this process's
+        # capability cache stays pinned to file mode after a real failure,
+        # per _use_keychain's own contract -- a fresh instance re-probes
+        # cleanly against the same in-memory Keychain store): the SKIPPED
+        # import must have never written the imported payload underneath
+        # the ambiguity.
+        fresh = ClaudeAccountSwitcher()
+        fresh.platform = Platform.MACOS
+        creds = fresh._read_credentials()
+        assert json.loads(creds)["claudeAiOauth"]["accessToken"] == "sk-new", (
+            "Regression: the imported payload landed on disk without --force"
+        )
+
+    def test_plain_import_does_not_overwrite_healed_active_slot_degraded_fallback(
+        self, temp_home: Path, mock_claude_config: Path, capsys,
+        block_real_keychain,
+    ):
+        """Shape B: a lagging plaintext fallback covers a
+        locked Keychain so the read RETURNS bytes (`keychain_unavailable`
+        stays False) but flags `degraded=True` -- those bytes may be a
+        stale generation Claude Code rotated past keychain-only. This shape
+        needs the `or active.degraded` half of the guard specifically:
+        Shape A (no fallback at all) sets `keychain_unavailable` and
+        `degraded` together and can't tell `or` from `and` apart."""
+        from claude_swap.usage_store import FetchRecord as FR
+
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._init_sequence_file()
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+
+        old_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": 1000}})
+        new_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 9999999999000}})
+
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(old_gen))},
+            ident,
+        )
+        cfg = s._get_claude_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        s._write_json(cfg, {"oauthAccount": {
+            "emailAddress": "bob@example.com", "accountUuid": "acct-2",
+            "organizationUuid": "", "organizationName": "",
+        }})
+        # Healed via the Keychain (primary) while it's still usable.
+        s._write_credentials(new_gen)
+        # Now plant a STALE plaintext fallback file directly (simulates
+        # Claude Code's own keychain-only rotation lagging on disk) so a
+        # locked-Keychain read still returns bytes, just degraded ones.
+        get_credentials_path().write_text(old_gen, encoding="utf-8")
+
+        assert s.current_account_number() == "2"
 
 class TestForceOverwriteNarratesTheStrikeClear:
     """A forced overwrite of a slot whose row holds a dead-token strike must
@@ -2096,6 +2752,74 @@ class TestForceOverwriteNarratesTheStrikeClear:
         out = temp_home / "bob.cswap"
         export_accounts(s, str(out), account="2")
         env = json.loads(out.read_text())
+        env["accounts"][0]["credentials"]["refreshToken"] = "rtok-2-rotated"
+        out.write_text(json.dumps(env))
+        import_accounts(s, str(out), force=True)
+
+        err = capsys.readouterr().err
+        assert "cleared this slot's stored dead-token strike" in err
+        assert "same credential generation" not in err
+
+    def test_plain_import_does_not_overwrite_healed_idle_slot_on_locked_keychain(
+        self, temp_home: Path, capsys, block_real_keychain,
+    ):
+        """Shape C: the IDLE slot has only one stored source --
+        the Keychain-only backup -- and `_read_account_credentials` collapses
+        both ABSENT and UNREADABLE to `""`. `_slot_token_dead` must ask
+        `_read_account_credentials_ex` for the idle branch too (mirroring
+        the active branch's guard), or a locked Keychain on an idle,
+        already-healed slot authorizes the same unforced overwrite."""
+        from claude_swap.usage_store import FetchRecord as FR
+
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._init_sequence_file()
+        # Slot 2 is IDLE: no live login recorded for it (current_account_number
+        # resolves via .claude.json, which we never point at slot 2).
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+
+        old_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": 1000}})
+        new_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 9999999999000}})
+
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(old_gen))},
+            ident,
+        )
+        # HEALED: the backup was rewritten to the new generation (Keychain
+        # write, since the Keychain is currently usable) -- the struck
+        # fingerprint now matches nothing.
+        s._write_account_credentials("2", "bob@example.com", new_gen)
+        assert s.current_account_number() != "2"  # genuinely idle
+
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        env = json.loads(out.read_text())
+        env["accounts"][0]["credentials"]["_marker"] = "SHOULD_NOT_LAND"
+        out.write_text(json.dumps(env))
+
+        # CONTROL: readable Keychain, same healed slot -> skipped, untouched.
+        import_accounts(s, str(out), force=False)
+        err = capsys.readouterr().err
+        assert "Skipped bob@example.com (already exists, use --force)" in err, (
+            f"control: a readable, healed idle slot must be skipped, got: {err!r}"
+        )
+
+        # PROBE: identical state, only the Keychain read now fails.
+        with patch.object(macos_keychain, "get_password", side_effect=_raise_locked):
+            import_accounts(s, str(out), force=False)
+            err = capsys.readouterr().err
+            assert "Skipped bob@example.com (already exists, use --force)" in err, (
+                "Shape C regression: a locked Keychain read let import "
+                f"overwrite an already-healed idle slot without --force, got: {err!r}"
+            )
+            assert "Replaced" not in err
         env["accounts"][0]["credentials"]["refreshToken"] = "rtok-2-rotated"
         out.write_text(json.dumps(env))
         import_accounts(s, str(out), force=True)
@@ -2321,6 +3045,102 @@ class TestImportUsage:
         assert row["active"] is True
         assert row["usageStatus"] == "ok"
         assert row["usage"]["fiveHour"]["pct"] == 42.0
+
+    def test_a_held_active_account_shows_its_reading_not_token_expired_read_only(
+        self, temp_home: Path
+    ):
+        """The read-only twin: ``list --read-only`` skips the write-capable
+        collect loop entirely, so a separate expired-check there
+        with no held exemption would read a held active slot with an
+        expired live token as ``token_expired`` while plain ``list``
+        shows its reading. Both must agree."""
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com")
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "alice@example.com", "accountUuid": "acct-1"}}
+        ))
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {"accessToken": "tok", "refreshToken": "rtok", "expiresAt": 1000}}
+        ))
+        self._import(
+            s, temp_home, _usage_document(_usage_row("alice@example.com", pct=42.0)),
+            hold_s=600.0,
+        )
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch:
+            payload = s.list_accounts(json_output=True, read_only=True)
+
+        fetch.assert_not_called()
+        (row,) = payload["accounts"]
+        assert row["active"] is True
+        assert row["usageStatus"] == "ok"
+        assert row["usage"]["fiveHour"]["pct"] == 42.0
+
+    def test_a_walled_row_with_no_reading_exports_unavailable_not_ok(
+        self, temp_home: Path, tmp_path: Path
+    ):
+        """``_walled_decision_value``'s synthetic full reading is for the
+        switch decision only (``UsageEntry.walled``'s own docstring: display
+        reads ``last_good``/``age_s`` as measured). A slot marked at-limit
+        before it was ever fetched has no measured reading to export -- the
+        JSON export must say so with a non-"ok" status instead of handing
+        ``import-usage`` an "ok" row with no ``usageAgeSeconds``, which
+        raises ``TransferError`` and refuses the whole document."""
+        from claude_swap.usage_store import UsageStore
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", creds=_live_creds("alice"))
+        identity = {"1": ("alice@example.com", "")}
+        s._usage_store.mark_at_limit("1", identity)
+        premise = s._usage_store.entries(identity)["1"]
+        assert premise.walled and premise.last_good is None  # premise
+
+        payload = s.list_accounts(json_output=True, read_only=True)
+        (row,) = payload["accounts"]
+        assert row["usageStatus"] != "ok", row
+        assert row["usage"] is None
+
+        s._usage_store = UsageStore(tmp_path / "second-store")
+        self._import(s, temp_home, json.dumps(payload))  # must not raise
+
+        entries = s._usage_store.entries(identity)
+        assert entries["1"].last_good is None
+
+    def test_a_walled_row_with_a_reading_exports_the_reading_not_the_synthetic_full(
+        self, temp_home: Path, tmp_path: Path
+    ):
+        """The counterpart: a walled slot that DOES hold a measured reading
+        exports that reading (and its real age), not the wall's synthetic
+        100% -- so a receiver's ``adopt()`` persists the measurement, not a
+        fabricated one."""
+        from claude_swap.usage_store import FetchRecord, UsageStore
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", creds=_live_creds("alice"))
+        identity = {"1": ("alice@example.com", "")}
+        s._usage_store.record(
+            {"1": FetchRecord(
+                usage={"five_hour": {"pct": 37.0}, "seven_day": {"pct": 10.0}}
+            )},
+            identity,
+        )
+        s._usage_store.mark_at_limit("1", identity)
+        premise = s._usage_store.entries(identity)["1"]
+        assert premise.walled and premise.last_good is not None  # premise
+        # The switch decision still sees the wall.
+        assert premise.decision_value()["five_hour"]["pct"] == 100.0
+
+        payload = s.list_accounts(json_output=True, read_only=True)
+        (row,) = payload["accounts"]
+        assert row["usageStatus"] == "ok", row
+        assert row["usage"]["fiveHour"]["pct"] == 37.0, row
+        assert "usageAgeSeconds" in row
+
+        s._usage_store = UsageStore(tmp_path / "second-store")
+        self._import(s, temp_home, json.dumps(payload))
+
+        entries = s._usage_store.entries(identity)
+        assert entries["1"].last_good["five_hour"]["pct"] == 37.0
 
     def test_reads_stdin(self, temp_home: Path, monkeypatch):
         from claude_swap.transfer import import_usage

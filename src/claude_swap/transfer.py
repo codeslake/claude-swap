@@ -23,8 +23,9 @@ from claude_swap.exceptions import (
 from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
+from claude_swap.locking import FileLock
 from claude_swap.models import Platform, get_timestamp, normalize_alias
-from claude_swap.oauth import credential_fingerprint
+from claude_swap.oauth import credential_fingerprint, refresh_token_spent
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -221,13 +222,29 @@ def export_accounts(
     # live login and the live config are each read once, here, so a switch
     # landing while the slots are read cannot put another account's login or
     # config into this slot's entry.
-    live_config_text, current_identity = _read_live_config(switcher)
+    # THE LOGIN, NOT THE IDENTITY FILE: under a pin the file names the
+    # pinned account, and the label must be the un-spliced one.
+    live_config_text = _read_live_config(switcher)[0]
+    current_identity = switcher._live_login_identity()
     active_num: str | None = None
     live_login = None
     if current_identity is not None:
         active_num, live_login = switcher._active_slot(
             sequence_data, current_identity, cached=False
         )
+    # Under a pin's name, or one a clear left, the slot picked can be anyone's
+    # login, which is not to be exported under that slot's name.
+    if active_num in target_nums and not switcher._live_login_is_shown(
+        sequence_data, active_num,
+        (live_login.value if live_login is not None
+         else switcher._read_credentials()) or "",
+        ask_server=True,
+    ):
+        _eprint(
+            f"Notice: nothing shows that the live login is Account-{active_num}'s, "
+            f"so Account-{active_num} is exported from its stored backup."
+        )
+        active_num = None
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -239,7 +256,10 @@ def export_accounts(
         # The live config goes with the live login only while it names the
         # same account. Relabelled by another host, it describes that host's
         # account, and this slot's own config is the one in its backup.
-        live_config = is_active and current_identity == (email, org_uuid)
+        live_config = (
+            is_active and live_config_text is not None
+            and current_identity == (email, org_uuid)
+        )
 
         if is_active:
             creds_text = (
@@ -253,7 +273,9 @@ def export_accounts(
         else:
             creds_text = switcher._read_account_credentials(num, email)
         if live_config:
-            config_text = live_config_text
+            # UN-SPLICE IT. `_slim_config` keeps `oauthAccount`, so under a pin
+            # the export would record the PIN as this slot's identity.
+            config_text = switcher._config_naming_slot(live_config_text, num, email)
         else:
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:
@@ -265,10 +287,10 @@ def export_accounts(
                     raise ConfigError(
                         f"no backup config found for account {num} ({email})"
                     )
+                verb, command = switcher._empty_slot_remedy(num, email)
                 _eprint(
                     f"Skipping Account-{num} ({email}): no stored "
-                    f"credentials/config — re-add with: "
-                    f"cswap --add-account --slot {num}"
+                    f"credentials/config, {verb} {command}"
                 )
                 continue
 
@@ -305,7 +327,7 @@ def export_accounts(
     if not accounts_payload:
         raise TransferError(
             "no exportable accounts — all managed slots are missing stored "
-            "credentials/config. Re-add with: cswap --add-account --slot <number>"
+            "credentials/config. Sign in to a slot again with: cswap login <number>"
         )
 
     # Only carry activeAccountNumber if that slot is actually present in the
@@ -340,6 +362,33 @@ def export_accounts(
     _eprint(f"Exported {len(accounts_payload)} account(s) to {out_path}")
 
 
+def _keeps_doubted_login(
+    switcher: ClaudeAccountSwitcher,
+    num: str,
+    email: str,
+    org_uuid: str,
+    bundle: str,
+    *,
+    is_active: bool,
+) -> bool:
+    """Whether a strike still only doubted leaves this slot a login that
+    importing ``bundle`` would lose: a stored one newer than it, or the one its
+    session profile rotated to. A failed backup or Keychain read answers True."""
+    if switcher._slot_token_dead(num, email, is_active=is_active, doubt=True):
+        return False
+    stored, unreadable = switcher._read_account_credentials_ex(num, email)
+    if unreadable or switcher._live_is_a_newer_login(stored, bundle):
+        return True
+    try:
+        return bool(
+            switcher._session_profile_ahead(
+                num, email, org_uuid, strict=True, backup=stored
+            )
+        )
+    except CredentialReadError:
+        return True
+
+
 def import_accounts(
     switcher: ClaudeAccountSwitcher,
     source: str,
@@ -353,7 +402,8 @@ def import_accounts(
         force: When True, overwrites the existing matching slot in place.
             Without it, existing accounts are skipped — unless the slot is
             quarantined as refresh-token-dead, which a plain import replaces
-            (auto-heal, issue #136).
+            (auto-heal, issue #136) if the export's refresh token has not
+            expired.
 
     Raises:
         TransferError: unreadable source, malformed file, version mismatch,
@@ -418,14 +468,6 @@ def import_accounts(
 
     # Pass 1: validate every account before any writes. A malformed account
     # later in the list must not leave earlier accounts half-imported.
-    local_data = switcher._get_sequence_data_migrated() or {}
-    local_aliases: dict[str, tuple[str, str]] = {
-        (acc.get("alias") or "").lower(): (
-            acc.get("email", ""), acc.get("organizationUuid", "") or "",
-        )
-        for acc in local_data.get("accounts", {}).values()
-        if acc.get("alias")
-    }
     normalized: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     seen_aliases: set[str] = set()
@@ -461,19 +503,10 @@ def import_accounts(
 
         alias = raw.get("alias") or None
         if alias:
-            alias_key = normalize_alias(alias)  # already validated in pass-1 above
-            if alias_key in seen_aliases:
-                raise TransferError(f"duplicate alias in export: {alias_key}")
-            seen_aliases.add(alias_key)
-            owner = local_aliases.get(alias_key)
-            if owner is not None and owner != (email, org_uuid):
-                _eprint(
-                    f"Warning: alias '{alias_key}' for {email} already used by an "
-                    "existing account, dropping the imported alias"
-                )
-                alias = None
-            else:
-                alias = alias_key
+            alias = normalize_alias(alias)  # already validated in pass-1 above
+            if alias in seen_aliases:
+                raise TransferError(f"duplicate alias in export: {alias}")
+            seen_aliases.add(alias)
 
         normalized.append(
             {
@@ -509,15 +542,16 @@ def import_accounts(
     envelope_active_str = (
         str(envelope_active) if isinstance(envelope_active, int) else None
     )
-    resolved_active_slot: str | None = None
+    active_entry = next(
+        (e for e in normalized if e["exported_num"] == envelope_active_str), None
+    )
 
-    for entry in normalized:
-        is_envelope_active = (
-            envelope_active_str is not None
-            and entry["exported_num"] == envelope_active_str
-        )
+    def import_entry(entry: dict) -> None:
+        """One account's read, decision and write; the caller holds
+        ``switcher.lock_file``."""
+        nonlocal imported, skipped, overwritten, replaced
 
-        # Re-read sequence each iteration so per-account writes see prior updates
+        # Read sequence per account so its writes see every update before it
         data = switcher._get_sequence_data_migrated() or {
             "activeAccountNumber": None,
             "lastUpdated": get_timestamp(),
@@ -546,7 +580,18 @@ def import_accounts(
                     and credential_fingerprint(entry["creds_text"])
                     == row.struck_fingerprint
                 )
-            elif switcher._slot_token_dead(existing_slot, entry["email"]):
+            elif (
+                switcher._slot_token_dead(
+                    existing_slot, entry["email"],
+                    is_active=existing_slot == active_now,
+                )
+                and not refresh_token_spent(entry["creds_text"])
+                and not _keeps_doubted_login(
+                    switcher, existing_slot, entry["email"], entry["org_uuid"],
+                    entry["creds_text"],
+                    is_active=existing_slot == active_now,
+                )
+            ):
                 # Narrow auto-heal (issue #136): a plain import replaces a
                 # slot iff its identity-matched usage row is quarantined as
                 # refresh-token-dead. The verdict normally postdates the
@@ -554,20 +599,31 @@ def import_accounts(
                 # failed after being stored (known exception and full
                 # trade-off: INVESTIGATION-import-dead-token.md). Identity-
                 # guarded — a stale row for a different account returns an
-                # empty entry — so healthy slots still require --force. Never
-                # triggered by the live store's "no credentials" state, which
-                # isn't attributable to the backup.
+                # empty entry — so healthy slots still require --force. An
+                # empty live store alone does not trigger it either, not being
+                # attributable to the backup; on a slot with NO stored source
+                # at all a STRUCK row does, and nothing is there to overwrite.
+                # A spent bundle is refused: the clear below would lift an
+                # accurate quarantine. So is one that would cost a doubted
+                # slot a newer login. Both fall to the skip; --force overrides.
                 outcome = "replaced"
             else:
+                # `--force` is the documented escape, but for a SPENT bundle
+                # it stores bytes that mint nothing and lifts an accurate
+                # quarantine. Say which half is stale, or the skip sends the
+                # user straight back into the defect the guard above refused.
+                expired_note = (
+                    " — its own refresh token has expired, so --force would "
+                    "store a credential that mints nothing; re-export where "
+                    "that account is still logged in"
+                    if refresh_token_spent(entry["creds_text"]) else ""
+                )
                 _eprint(
-                    f"Skipped {entry['email']} (already exists, use --force)"
+                    f"Skipped {entry['email']} (already exists, use "
+                    f"--force){expired_note}"
                 )
                 skipped += 1
-                # Even when skipped, the envelope's active account exists
-                # locally — record where so we can seed activeAccountNumber.
-                if is_envelope_active:
-                    resolved_active_slot = existing_slot
-                continue
+                return
             target_num = existing_slot
             # The credential write below invalidates the slot's non-live
             # session profile (chokepoint in _write_account_credentials), so
@@ -591,7 +647,7 @@ def import_accounts(
             outcome = "imported"
 
         switcher._write_account_credentials(
-            target_num, entry["email"], entry["creds_text"]
+            target_num, entry["email"], entry["creds_text"], keep_tier=False
         )
         switcher._write_account_config(
             target_num, entry["email"], entry["config_text"]
@@ -600,8 +656,9 @@ def import_accounts(
         # previous auth verdict is no longer authoritative, so lift any
         # dead-token quarantine on this slot (mirrors add_account / the
         # add-token paths). This clears for both "imported" and "overwrote":
-        # account removal doesn't prune usage.json, so re-importing a removed
-        # identity into the same slot would otherwise stay quarantined and
+        # a removed slot's usage.json row is pruned after the roster write, not
+        # with it (a crash between, an older cswap), so re-importing a removed
+        # identity into the same slot could otherwise stay quarantined and
         # never re-fetch to prove the imported token — issue #138.
         switcher._usage_store.clear_dead_token(
             [target_num], {target_num: (entry["email"], entry["org_uuid"])}
@@ -618,8 +675,14 @@ def import_accounts(
         }
         if entry["kind"] == "api_key":
             new_record["kind"] = "api_key"
-        if entry.get("alias"):
-            new_record["alias"] = entry["alias"]
+        alias = entry.get("alias")
+        if alias and switcher._alias_in_use(alias, exclude_num=target_num) is not None:
+            _eprint(
+                f"Warning: alias '{alias}' for {entry['email']} already used by an "
+                "existing account, dropping the imported alias"
+            )
+        elif alias:
+            new_record["alias"] = alias
         data["accounts"][target_num] = new_record
         if int(target_num) not in data["sequence"]:
             data["sequence"].append(int(target_num))
@@ -627,8 +690,6 @@ def import_accounts(
         data["lastUpdated"] = get_timestamp()
         switcher._write_json(switcher.sequence_file, data)
 
-        if is_envelope_active:
-            resolved_active_slot = target_num
         written_slots.add(target_num)
 
         if outcome == "overwrote":
@@ -645,37 +706,48 @@ def import_accounts(
                     # blob has no refresh token and fingerprints by content.
                     _eprint(
                         "  └ this import holds the same credential "
-                        "generation the strike condemned; another permanent "
-                        "auth failure will quarantine it again — recover "
-                        "with a newer export or a re-login"
+                        "generation the strike condemned; permanent auth "
+                        "failures can quarantine it again. Recover with a "
+                        "newer export or a re-login"
                     )
             overwritten += 1
         elif outcome == "replaced":
-            # Describe the observed trigger (the quarantine verdict), not the
-            # token itself — a stale verdict can sit over newer working creds.
+            # Describe the observed trigger (the failed refresh), not the
+            # token itself: a stale verdict can sit over newer working creds.
             _eprint(
-                f"Replaced {entry['email']} (slot {target_num} was "
-                "quarantined: refresh token dead)"
+                f"Replaced {entry['email']} (slot {target_num}: a refresh of "
+                "its stored login failed)"
             )
             replaced += 1
         else:
             _eprint(f"Imported {entry['email']} → slot {target_num}")
             imported += 1
 
+    # Asked before the lock: under a pin it can ask the server.
+    active_now = switcher.current_account_number()
+    for entry in normalized:
+        with FileLock(switcher.lock_file):
+            import_entry(entry)
+
     # Migration UX: if the destination has no recorded active account
     # (clean home, no prior preference), seed activeAccountNumber from the
-    # *resolved* slot of the envelope's active account — not the envelope's
+    # *local* slot of the envelope's active account, not the envelope's
     # raw slot number, which may already be occupied locally by an unrelated
     # account. If the user already has an active selection locally, leave it.
-    final = switcher._get_sequence_data()
-    if (
-        final is not None
-        and final.get("activeAccountNumber") in (None, 0)
-        and resolved_active_slot is not None
-    ):
-        final["activeAccountNumber"] = int(resolved_active_slot)
-        final["lastUpdated"] = get_timestamp()
-        switcher._write_json(switcher.sequence_file, final)
+    with FileLock(switcher.lock_file):
+        final = switcher._get_sequence_data()
+        if (
+            final is not None
+            and final.get("activeAccountNumber") in (None, 0)
+            and active_entry is not None
+        ):
+            slot = switcher._find_account_slot(
+                final, active_entry["email"], active_entry["org_uuid"]
+            )
+            if slot is not None:
+                final["activeAccountNumber"] = int(slot)
+                final["lastUpdated"] = get_timestamp()
+                switcher._write_json(switcher.sequence_file, final)
 
     # "replaced" gets its own count — the user must be able to distinguish
     # "I forced this" from "cswap healed this". Appended only when it
@@ -691,7 +763,9 @@ def import_accounts(
     # live login, a plain switch would back the (possibly stale) live
     # credentials up over it (issue #79) — point at the explicit activation
     # path instead.
-    identity = switcher._get_current_account()
+    # THE LIVE LOGIN: seeds activeAccountNumber, so the pin's
+    # identity here would record the wrong slot as active.
+    identity = switcher._live_login_identity()
     if identity is not None and final is not None:
         live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:

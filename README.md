@@ -87,7 +87,7 @@ Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy bes
 
 ### Automatic switching
 
-Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
+Let claude-swap watch your usage and switch for you. It keeps you on the account whose weekly window resets soonest among those with room to spare, and when the active account's 5-hour or 7-day window reaches the threshold (default 90%), it moves on before you hit the limit. `--strategy best` switches only at the threshold, to the account with the most quota left. It is safe to run while Claude Code is working:
 
 ```bash
 cswap auto                           # foreground loop, polls every 60s
@@ -108,24 +108,26 @@ Claude Code may pause an open session after an account switch. If you want it to
 
 | Strategy | Switches | Lands on |
 |---|---|---|
-| `best` (default) | when the active account reaches its threshold | the account with the most quota left |
+| `best` | when the active account reaches its threshold | the account with the most quota left |
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
-| `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
+| `consume-first` (default) | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
+| `dynamic` | at a fixed ~97% used on the window in force, whatever `--threshold` says (99% on the account it is spending before its weekly reset). A healthy account moves to a sooner weekly reset only when that quota could lapse; with no weekly reset to go by, it rotates after 20 points of use | leaving at its bar, a recently used account first; then a weekly reset within a day, else the most quota left; never an account with no room on that window |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
 
 The weekly ones exist because weekly quota left unused at its reset is lost.
 
 **Per-account controls**
 
-- `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
-- `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
+- `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target, with the caveat that a RUNNING auto-switch leaves a disabled account on its next tick when another account can take over, so an explicit switch onto one is only sure to hold while auto is stopped.
+- `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one. `--weekly-cap` sets a hard weekly ceiling instead (50–100).
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
 
 **Good to know**
 
-- **Thresholds are switch-away lines, not hard caps.** With nothing under its line, or the active account at its limit, auto-switch still lands somewhere rather than stall. `priority-consume-first` is the exception: it never lands on an account at or over its line, so it holds and keeps polling.
+- **Thresholds are switch-away lines, not hard caps.** With nothing under its line, or the active account at its limit, auto-switch still lands somewhere rather than stall, but never on an account at or over its own per-account threshold: that line is also a landing veto, so when every other account is walled or past its own line, the active stays put (and keeps polling) until a reset frees a slot. A failover, when the active account's usage cannot be read, never lands at or over a line either, its own or the strategy's (97% under `dynamic`, on every window), so a blind active holds rather than move onto a peer at its limit. `priority-consume-first` is the exception: it never lands on an account at or over its line, so it holds and keeps polling. `dynamic` holds too, unless the active account is at its limit, or within 3 points of it and a peer not at or over its own line still has room. The one hard stop is a per-account weekly cap: auto-switch never lands on an account at or past it, and moves off it when another account can take over.
 - A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping between accounts near the threshold.
-- `--weekly-threshold 97` gives the 7-day and per-model windows their own line, so the weekly budget can run higher than the 5-hour window. `--threshold`, and any per-account threshold, then governs the 5-hour window only.
+- An API outage (a burst of 529 overloaded responses on the active account's requests: 5 or more model calls, at least half of them 529) moves it off immediately, ignoring the cooldown and margin, and holds the account it left out of rotation for 15 minutes. A second overload within 15 minutes of such a move stays, because then the provider is down; each further burst starts those 15 minutes again. Needs the `cswap-pin` extra, which reports the 529s; without it nothing happens.
+- `--weekly-threshold 97` gives the 7-day and per-model windows their own line, so the weekly budget can run higher than the 5-hour window. `--threshold`, and any per-account threshold, then governs the 5-hour window only (`dynamic` keeps its own switch point and ignores the weekly line).
 - `--model Fable` folds that model's weekly limit into the decision, for when you hit a per-model limit before the account-wide ones. Names are the per-model rows in `cswap list` (e.g. `Fable: 100%`), matched case-insensitively.
 - Accounts with no 5-hour window (Ultra) are judged on their 7-day and `--model` windows alone.
 - If a usage check fails it keeps using the last-known numbers for a limited time while it retries, and an expired token on an idle machine makes it hold rather than fail over.
@@ -199,6 +201,8 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
+`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Only the flag does this: without it a restarted TUI is on the dashboard with no engine running, and reaching the auto view from the menu watches without switching, so opening a view never starts moving accounts on its own. Leaving the view stops the engine. One live engine runs per machine, since two engines decide independently and undo each other's switches: a second TUI still shows its dashboard, stays in dry-run and says so, and goes live by itself when the first one exits.
+
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
 ### Refresh expired tokens
@@ -209,14 +213,14 @@ If an account's login expires or its refresh token dies (auto-switch quarantines
 cswap login 2
 ```
 
-This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
+This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own, unless the export's refresh token has expired too (a stale export can carry an already-superseded token).
 
 ### Other commands
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
-cswap auto                      # Auto-switch when nearing rate limits (see above)
+cswap auto                      # Auto-switch between accounts by their usage (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
@@ -230,7 +234,9 @@ cswap disable 2                 # Hold an account out of auto-rotation (keeps it
 cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
 cswap threshold 2 --unset       # Return account 2 to the global default
-cswap threshold                 # Show the global default and every per-account override
+cswap threshold                 # Show the global default and every per-account override and cap
+cswap threshold 2 90 --weekly-cap   # Never use account 2 past 90% on a weekly window
+cswap threshold 2 --weekly-cap --unset   # Remove account 2's weekly cap
 cswap priority 2 100            # Use account 2 before lower tiers (priority-consume-first strategy)
 cswap priority 2 --unset        # Return account 2 to tier 0
 cswap priority                  # Show every account's tier
@@ -244,6 +250,7 @@ cswap unclaimed                 # List stashed credential entries (slot + why th
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
+cswap tui --auto                # Dashboard, opened on the auto-switch view, LIVE
 cswap upgrade                   # Upgrade claude-swap to the latest version
 cswap purge                     # Remove all claude-swap data
 ```
@@ -252,7 +259,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 
 ## Tips
 
-- **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
+- **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message, no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly, or if a running session still says "Not logged in · Please run /login" after your next message.
 - **Continuing sessions after switching:** You can keep the same conversation after a `cswap switch` from any terminal. Claude Code may ask before continuing on the new account. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
 - **"This session belongs to another account":** After a switch, Claude Code can stop an open session with this until you answer the dialog, and end background agents running in it. To let open sessions carry on, run `cswap config set claude.disableAccountDialog true`; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
@@ -276,7 +283,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root, alongside `claude-swap.log` (1 MB, 3 rotations) — where to look for a warning the terminal scrolled away, such as one printed just before `cswap run` launched Claude.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
@@ -303,7 +310,7 @@ cswap menubar
 
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
-Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, off, or stopped (click to restart) and when usage was last refreshed.
+Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, in dry run (usually because another engine is live), off, or stopped (click to restart) and when usage was last refreshed.
 
 ```bash
 cswap menubar --service-status      # running? pid? starts at login? auto-switch on?
@@ -313,6 +320,69 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 ```
 
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
+
+</details>
+
+## Cloud pin (Remote Control / Artifacts)
+
+<details>
+<summary>Keep Remote Control and Artifacts on one account while inference follows the swap</summary>
+
+Install the pin with the command in the [cswap-pin README's Install section](https://github.com/codeslake/cswap-pin#install), which pins the claude-swap commit and the cswap-pin version together. A plain `uv tool install --force 'claude-swap[pin]'` resolves from the index, and a release that predates the extra only warns and installs a cswap without `cswap pin`. Then point the pin at an account:
+
+```bash
+cswap list                           # the numbers come from here
+cswap pin 2
+```
+
+Add this line to `~/.bashrc` or `~/.zshrc` so every `claude` launch first repairs a dead pin daemon:
+
+```bash
+claude() { (cswap pin --ensure >/dev/null 2>&1 &); command claude "$@"; }
+```
+
+Swapping accounts moves *everything*, including two things that are not inference:
+
+- **Remote Control** — a session's owner is fixed at creation by whichever bearer created it, so after a swap the phone/web loses the session and ghosts pile up on the old account.
+- **Artifacts** — owned by the publishing bearer, so a republish 403s and the artifact "disappears" from the account you are logged into.
+
+The pin keeps those on one account of your choosing while `cswap switch` / [`cswap auto`](#automatic-switching) keep steering inference. `/v1/messages` is never touched, so usage still bills the account you swapped onto.
+
+```bash
+cswap pin 2          # Remote Control / artifacts → account 2
+cswap pin            # show the current pin
+cswap pin --clear    # remove it (this host only, if settings.json is shared; see below)
+cswap pin --clear --everywhere  # ...and drop the shared pin record too
+cswap pin --heal     # restart a pin proxy that died, or unwire it
+cswap pin --get_port # the serving port, bare digits (exit 1 if none)
+cswap pin --get_certdir # the cert directory, a bare path
+cswap pin --set_port N   # serve on N from the next start (0 = dynamic)
+cswap pin --desktop on|off  # let the Claude Desktop app's inference follow the swap
+cswap pin --connectors on|off  # let claude.ai MCP connectors follow the pinned account
+cswap pin --ensure   # repair a stale wiring before a launch, for rc hooks
+```
+
+`--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` also work without
+the cswap-pin package; the rest need it.
+
+`--get_port` exists so scripts stop reading our files: a pinned session's
+`HTTPS_PROXY` names the pin's own dynamic port, and without a way to ask for it
+the on-disk layout becomes a compatibility surface. It prints bare digits and
+probes the port first, so a stale record cannot report a dead daemon as live.
+
+`pin.desktopFollows` (default off) lets the Claude Desktop app's inference follow the account swap. Set it with `cswap pin --desktop on|off`, or `d` in the TUI's Auto view; both need the cswap-pin package, and `cswap config` does not set it. It is read live, so nothing restarts; bare `cswap pin` prints `Desktop follows: on|off`. The `CSWAP_PIN_INFERENCE_FOLLOWS` environment variable, which the pin still honors, overrides the setting for that process.
+
+`pin.connectorsFollowPin` (default off) lets claude.ai MCP connectors follow the pinned account. It is set the same way, with `cswap pin --connectors on|off` or `o` in the TUI's Auto view; bare `cswap pin` prints `Connectors follow pin: on|off`. The `CSWAP_PIN_CONNECTORS_FOLLOW_PIN` environment variable, which the pin honors, overrides the setting for that process.
+
+`settings.json` may be a symlink into a repository shared across machines, so the pin record is one file for every host that links it. `cswap pin --clear` then unpins **this host only**: it unwires the host and writes a `pin-cleared` marker beside `settings.json`, leaving the shared record untouched for the other hosts (and for a commit of that repository). `cswap pin --clear --everywhere` drops the shared record and removes the marker; `cswap pin N` on a cleared host pins it again. The marker is per host: another host's `--clear --everywhere` followed by a re-pin leaves it standing here, and this host keeps reading as unpinned until `cswap pin N` runs on it. A `settings.json` that is not a symlink has no other hosts, so `--clear` drops its record as before.
+
+A clear removes the wiring and the record whatever it cannot read. A config that names the pinned account gets its own login's name back only when that login shows whose it is (its account ids, a stored backup of it, its sign-in stamp, or the server's answer). Otherwise the pinned name stays and the message says so: a switch, or `/login` in Claude Code, corrects it, as does a later `cswap pin --clear`. While a config carries such a name, `cswap add` stores the live login only under the account the server or the login itself shows it to be, and otherwise changes nothing. `cswap export` then writes the named account from its stored backup unless the live login is shown to be its own, and `cswap run` asks the server before it takes the live login for that account. A `cswap login` as that account replaces the live login only where the login or the server shows it to be the same account's, or where the live store holds no token. The command exits 1 when a config could not be rewritten or still points at the pin, and names the file and the `env` entries.
+
+The pinned account is re-read per request, so re-pinning takes effect without restarting anything. The one thing a re-pin cannot move is a Remote Control session that is **already open** — the server fixed its owner when the session was created, so reconnecting inside it (`/rc` → Disconnect → `/rc`) is what moves it.
+
+If the pin's daemon dies, `.claude.json` keeps naming its dead port and every new session inherits it at boot — reach for `--heal` to restart the daemon, or, if it can't come back, remove the wiring so sessions fall back to what they had before the pin.
+
+Implemented in [cswap-pin](https://github.com/codeslake/cswap-pin), which the extra pulls in.
 
 </details>
 
@@ -341,7 +411,7 @@ cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
 ```
 
-`cswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `cswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say). `list` and `get` take `--json` for scripting.
+`cswap config --help` lists every key with its valid range and default. Hand-editing the file still works; `cswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say; the pin's own keys are not judged). `list` and `get` take `--json` for scripting.
 
 </details>
 
@@ -407,6 +477,8 @@ cswap switch 2 --json
 Every payload carries a `schemaVersion` (currently `1`); on a handled error stdout is `{"schemaVersion":1,"error":{...}}` with a non-zero exit code. `--switch`/`--switch-to` report `{"switched": true|false, "from": …, "to": …, "reason": …}`.
 
 </details>
+
+Add `--read-only` to `list` or `status` to refresh nothing, save nothing and ask nothing. The one exception: a legacy state folder still moves to its new place.
 
 `cswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 

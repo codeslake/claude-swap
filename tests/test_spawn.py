@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -124,6 +125,31 @@ class TestDecision:
         monkeypatch.setattr(sys, "platform", platform)
         spawn.run(ARGV, capture_output=True)
         assert recorder == [(ARGV, {"capture_output": True})]
+
+
+@pytest.mark.parametrize(
+    "first, runs",
+    [
+        (-signal.SIGINT, 2),
+        (-signal.SIGTERM, 2),
+        (-signal.SIGABRT, 1),
+    ],
+    ids=["sigint", "sigterm", "crash"],
+)
+def test_a_helper_killed_by_sigint_or_sigterm_is_run_once_more(
+    monkeypatch, first, runs
+):
+    calls = []
+    codes = iter([first, 0])
+
+    def fake(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, next(codes), "", "")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake)
+    result = spawn.run(ARGV, capture_output=True)
+    assert len(calls) == runs and calls[0] == calls[-1]
+    assert result.returncode == (0 if runs == 2 else first)
 
 
 # ---------------------------------------------------------------------------

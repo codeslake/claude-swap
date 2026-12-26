@@ -7,6 +7,7 @@
 - Every payload carries a `schemaVersion` (currently `1`).
 - On a handled error stdout is `{"schemaVersion":1,"error":{...}}` with a non-zero exit code.
 - `--switch`/`--switch-to` report `{"switched": true|false, "from": …, "to": …, "reason": …}`.
+- `--switch` passes over an account whose login the API rejects, naming it in `warnings`. If that leaves no switch to make, the result is an error saying what each rejection said.
 
 ## Usage windows
 
@@ -26,11 +27,12 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 | Field | Present when | Meaning |
 |---|---|---|
 | `usageFetchedAt`, `usageAgeSeconds` | the row has decision-trusted usage | How old the measurement is. |
-| `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage` is null but a last-known measurement exists: data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` | Preserves the human display without making the account actionable. |
+| `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage` is null but a last-known measurement exists: data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` | Preserves the human display without making the account actionable. The two date fields are absent when the reading's time is unknown (it was written by a clock since set back). |
 | `usageError` | `usage` is null and nothing else explains it (`usageStatus` is `unavailable`) | The last fetch failure by kind (e.g. `http-429`, `timeout`). |
-| `usageRetryAt` | the cache is backing off from that failure | The time of the next attempt. |
+| `usageRetryAt` | the cache is backing off from that failure, or the once-a-day wait for an organization with no plan is running | The time of the next attempt. |
 | `disabled` | the account is held out of rotation with `cswap disable` | `true`; absent otherwise. |
 | `threshold` | a per-account threshold is set with `cswap threshold` | e.g. `85.0`; absent otherwise, so a fleet that never sets a policy emits rows identical to before. |
+| `weeklyCap` | a per-account weekly cap is set with `cswap threshold --weekly-cap` | e.g. `90.0`; absent otherwise. |
 | `alias` | an alias is set with `cswap alias` | e.g. `"dev"`; accounts without one omit the key. |
 | `loginExpiresAt` | the stored login records when its refresh token expires | ISO-8601 UTC: the moment the slot will need `cswap login N`, so a script can warn a few days ahead instead of discovering `relogin_required`. Absent when Claude Code recorded no such date for that login. |
 | `usableAt` | the account is at a limit, judged on `usage` (`list` rows only) | ISO-8601: when it can serve requests again, the `resetsAt` of the last full window to reset. The windows that count are the ones auto-switch weighs: `fiveHour`, `sevenDay` and the per-model windows named in `autoswitch.model`. Absent when the account is usable, its usage is unknown, or a full window carries no reset time. |
@@ -40,12 +42,12 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 
 ## Pace fields on weekly windows
 
-Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) additively carry pace fields once the week is about a day old.
+Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) additively carry pace fields once the week is about a day old. They are absent when the reading's time is unknown.
 
 | Field | Meaning |
 |---|---|
 | `expectedPct` | Where usage would sit if spread evenly across the week. |
-| `aheadOfPace` | `true` when meaningfully above that: the same signal the human views show as an `(ahead)`/`(ahead of pace)` marker. |
+| `aheadOfPace` | `true` when meaningfully above that: the same signal the human views show as an `(ahead)`/`(ahead of pace)` marker (a compact row leaves it out at 100%). |
 | `projectedExhaustionAt` | The current rate extrapolated into an ETA to 100%. |
 | `willLastToReset` | Whether the quota will last to the reset at the current rate. |
 

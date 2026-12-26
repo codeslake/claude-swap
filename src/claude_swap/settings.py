@@ -2,8 +2,8 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
-be added additively.
+``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other
+sections can be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 One key reaches outside the backup root: ``claude.disableAccountDialog`` is
 also carried into Claude Code's own settings file when the user sets it (see
@@ -36,14 +36,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
-from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
 CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+# "dynamic": a fixed ~97% switch bar, a 20-point rotation, and its own ranking
+# (leaving at its bar, a recently used account first; then a weekly reset
+# within a day, else the most headroom).
 AUTOSWITCH_STRATEGIES = (
-    "best", "weekly-first", "consume-first", "priority-consume-first",
+    "best", "weekly-first", "consume-first", "dynamic", "priority-consume-first",
 )
 
 _logger = logging.getLogger("claude-swap")
@@ -67,9 +70,12 @@ class AutoSwitchSettings:
     re-triggers next tick) and beat the active account by at least
     ``hysteresis_pct`` points of headroom measured against those lines, so two
     accounts hovering at the line never ping-pong while a strictly better
-    account is always taken. Under the ``consume-first`` strategy
-    ``hysteresis_pct`` is instead the room a landing needs: that many points
-    left under each of the target's own lines (``lines.line_room``).
+    account is always taken. This is ``best``'s rule; ``consume-first`` and
+    ``dynamic`` read the threshold differently (see
+    ``SETTING_SPECS["autoswitch.threshold"].help`` and the README).
+    Under the ``consume-first`` strategy ``hysteresis_pct`` is instead the
+    room a landing needs: that many points left under each of the target's
+    own lines (``lines.line_room``).
     """
 
     threshold: float = 90.0
@@ -79,8 +85,9 @@ class AutoSwitchSettings:
     interval_seconds: float = 60.0
     cooldown_seconds: float = 300.0
     hysteresis_pct: float = 10.0
-    strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
+    strategy: str = "consume-first"  # Default; opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
+    decision_log: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
@@ -89,6 +96,34 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+    # `dynamic` only: how long a departed account's cached org
+    # context stays "warm" — a candidate never touched inside this window
+    # is "cold" and pays the re-write cost on landing.
+    cache_ttl_seconds: float = 3600.0
+    # `dynamic` only: the least headroom a COLD candidate needs to be worth
+    # the re-write cost (measured: one cold landing cost ~19 5h-points on a
+    # 19-session fleet). The Ultra (Max 20x) figure; a Max 5x account pays 4x it.
+    cold_switch_cost_pct: float = 20.0
+    # `dynamic` only: the 7d room (Ultra points) a candidate needs to be the primary over
+    # staying put. The cost of one REAL switch (a change of primary), measured on one host
+    # as cache-rewrite excess: ~7.5 M ieq a switch (6.1 M when the target
+    # was touched in the hour before, 9.4 M cold), against ~7.7 M ieq per 7d Ultra point,
+    # so about 1 point. 7.5 M is the switch, 7.7 M the point. 0 prices nothing.
+    switch_cost_pct: float = 1.0
+    # `dynamic` only, where no account qualifies as primary: how long a healthy
+    # active is held before rotating to a warm partner, so both accounts' caches
+    # stay inside `cache_ttl_seconds`. With `alternation_chunk_pct` > 0 it applies
+    # only when the percent step cannot be measured (traffic ran and the reading
+    # did not move).
+    alternation_chunk_seconds: float = 600.0
+    # `dynamic` only: the percent step. Where no account qualifies as primary, a
+    # healthy active is rotated to the best admissible account (warm or cold) once
+    # its binding window has risen this many points since the landing;
+    # `alternation_chunk_seconds` then applies only when that rise cannot be
+    # measured. 0 turns the step off (time-only
+    # alternation). 20 is the replay's winner (alternation-replay.md); the
+    # proposed 3 never passed its acceptance rule.
+    alternation_chunk_pct: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -207,7 +242,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     for spec in (
         SettingSpec(
             "autoswitch", "threshold", "threshold", "float", 40.0, 99.9,
-            help="Switch when the 5h window (or any window, if no weekly line) reaches this pct",
+            help="Switch line for a running 5h window, and for every window while no weekly line is set "
+            "(dynamic: fixed near 97% instead; still gates blackout/cadence)",
         ),
         SettingSpec(
             "autoswitch", "weeklyThreshold", "weekly_threshold", "float", 50.0, 99.9,
@@ -223,7 +259,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,
-            help="A target must beat the active account by this many pct of headroom",
+            help="Pct a target needs: a lead over the active account (best, weekly-first), or room under its own lines (consume-first)",
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",
@@ -235,12 +271,37 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Allow rotating onto managed API-key accounts (bill per token)",
         ),
         SettingSpec(
+            "autoswitch", "decisionLog", "decision_log", "bool",
+            help="Record why each tick switched or did not, to its own log file",
+        ),
+        SettingSpec(
             "autoswitch", "unhealthyTicks", "unhealthy_ticks", "int", 1, 100,
             help="Consecutive failed polls before an account is unhealthy",
         ),
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "autoswitch", "cacheTtlSeconds", "cache_ttl_seconds", "float", 60.0, 86400.0,
+            help="dynamic: how long a departed account's cache stays warm",
+        ),
+        SettingSpec(
+            "autoswitch", "coldSwitchCostPct", "cold_switch_cost_pct", "float", 0.0, 100.0,
+            help="dynamic: headroom a cold candidate needs to be admitted (Ultra figure, x4 on Max 5x)",
+        ),
+        SettingSpec(
+            "autoswitch", "switchCostPct", "switch_cost_pct", "float", 0.0, 100.0,
+            help="dynamic: 7d room (Ultra points) a candidate needs to be worth a real switch",
+        ),
+        SettingSpec(
+            "autoswitch", "alternationChunkSeconds", "alternation_chunk_seconds",
+            "float", 60.0, 3600.0,
+            help="dynamic, no primary account: how long to sit before rotating to a warm partner",
+        ),
+        SettingSpec(
+            "autoswitch", "alternationChunkPct", "alternation_chunk_pct", "float", 0.0, 100.0,
+            help="dynamic, no primary account: points the active rises before rotating (0 = time only)",
         ),
         SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
@@ -291,6 +352,9 @@ _SECTION_KEYS: dict[str, tuple[str, ...]] = {
     )
     for section in _SECTION_DEFAULT_SOURCES
 }
+
+# The cloud pin reads these from this file; no loader here does.
+_PIN_NAMES = ("remoteControl", "pin", "autoswitch.cacheAware")
 
 # How alike two names must be (difflib ratio, compared without case) before
 # one is offered as the spelling the other meant. 0.9 admits one wrong,
@@ -444,6 +508,7 @@ def _read_raw(path: Path) -> dict:
 
 
 def _read_file(path: Path) -> dict:
+    """Lenient parse: bad/missing file -> {}, with a logged warning."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
     except FileNotFoundError:
@@ -474,7 +539,7 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        if name == "schemaVersion":
+        if name == "schemaVersion" or (name in _PIN_NAMES and "." not in name):
             continue
         known = _SECTION_KEYS.get(name)
         if known is None:
@@ -485,14 +550,15 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
                 UnrecognizedKey(name, flat or _nearest(name, tuple(_SECTION_KEYS)))
             )
         elif isinstance(value, dict):
+            theirs = tuple(
+                n.partition(".")[2] for n in _PIN_NAMES if n.startswith(f"{name}.")
+            )
+            names = known + theirs
             for key in value:
-                if key not in known:
-                    near = _nearest(key, known)
-                    found.append(
-                        UnrecognizedKey(
-                            f"{name}.{key}", f"{name}.{near}" if near else None
-                        )
-                    )
+                if key not in names:
+                    near = _nearest(key, names)
+                    hint = f"{name}.{near}" if near and near not in theirs else None
+                    found.append(UnrecognizedKey(f"{name}.{key}", hint))
     return found
 
 
@@ -770,8 +836,8 @@ def setting_spec(dotted_key: str) -> SettingSpec:
 
 
 _BOOL_WORDS = {
-    "true": True, "1": True, "yes": True,
-    "false": False, "0": False, "no": False,
+    "true": True, "1": True, "yes": True, "on": True,
+    "false": False, "0": False, "no": False, "off": False,
 }
 
 
@@ -787,7 +853,7 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
         parsed = _BOOL_WORDS.get(raw_value.strip().lower())
         if parsed is None:
             raise ConfigError(
-                f"{spec.dotted} expects true or false (or 1/0, yes/no), "
+                f"{spec.dotted} expects true or false (or 1/0, yes/no, on/off), "
                 f"got '{raw_value}'"
             )
         return parsed
@@ -946,6 +1012,35 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
     return _clamped(dataclasses.replace(settings, **overrides))
 
 
+def _backup_prev(path: Path, data: dict) -> None:
+    """Best-effort ``.prev`` copy of ``path``'s pre-write bytes.
+
+    Only ``atomic_write_json`` calls this, and only for settings.json and the
+    settings.local.json overlay a write lands in.
+    Skipped when the file doesn't exist yet, or the incoming write is a
+    no-op (a repeated identical save must not replace the one real previous
+    generation with a duplicate of itself — mirrors credentials.py's
+    ``_retain_previous_backup``). Beside the LINK (``path``), never the
+    resolved target: where settings.json is a symlink into a dotfiles
+    repo, the backup must sit where the link is, not where it points.
+    Never blocks the write: a failure here is logged and dropped.
+    """
+    try:
+        current = path.read_bytes()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        _logger.warning("Could not read %s for backup (%s)", path, e)
+        return
+    if current == json.dumps(data, indent=2).encode("utf-8"):
+        return
+    prev_path = path.with_name(path.name + ".prev")
+    try:
+        atomic_write_bytes(prev_path, current, follow_symlinks=False)
+    except OSError as e:
+        _logger.warning("Could not back up %s (%s)", path, e)
+
+
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically write JSON with the backup dir's 0600/0700 modes.
 
@@ -973,6 +1068,8 @@ def atomic_write_json(path: Path, data: dict) -> None:
     """
     target = publish_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if path.name in (SETTINGS_FILENAME, LOCAL_SETTINGS_FILENAME):
+        _backup_prev(path, data)
     if sys.platform != "win32":
         # `path.parent`, NOT the target's: see the docstring.
         os.chmod(path.parent, 0o700)

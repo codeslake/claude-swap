@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import atexit
+import functools
 import gc
 import ipaddress
 import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -443,6 +447,113 @@ def _real_store_audit_hook(event: str, args: tuple) -> None:
 
 sys.addaudithook(_real_store_audit_hook)
 
+def _reattach_orphaned_modules() -> list[str]:
+    """Put back any ``claude_swap`` module a ``patch.dict`` restore deleted.
+
+    `unittest.mock`'s `patch.dict(sys.modules, ...)` — how a test fakes a
+    module — restores by CLEARING the dict and repopulating from
+    an ENTRY-TIME snapshot. A module FIRST IMPORTED INSIDE the block is
+    therefore DELETED from `sys.modules` on exit, while surviving as an
+    attribute of its parent package.
+
+    That pair (attribute of parent, absent from `sys.modules`) silently defeats
+    patching. `monkeypatch.setattr("claude_swap.X.f", stub)` resolves by
+    importing the ROOT and walking with `getattr`, so it finds the orphan,
+    patches it, and REPORTS SUCCESS — while `from claude_swap.X import f` finds
+    no `sys.modules` entry, RE-IMPORTS a fresh module, and calls the REAL `f`.
+    Two module objects, nothing raised. Measured: `test_cli_accepts_heal`
+    failed 4 in 32 full-suite runs that way, its stub never called and its own
+    tripwire never fired.
+
+    WHY THIS AND NOT A LIST OF IMPORTS. The first fix imported the three known
+    victims at module scope so they would be in every snapshot. It worked and
+    it was the wrong shape: three names are today's, a fourth joins them the
+    moment some other module is first imported inside such a block, and the
+    list goes stale WHILE STILL PASSING — the same failure as the verify-merge
+    greps deleted this morning. Worse, WHICH modules get orphaned depends on
+    the machine: `pin` alone where the `cswap-pin` extra is installed, and
+    `pin` + `update_check` + `cache` where it is not, because `_impl()` only
+    raises (and `_install_hint()` only runs its lazy import chain) when the
+    extra is absent. A list would have had to enumerate a set that differs per
+    environment, which is not a set anyone can keep correct.
+
+    This asks the question instead, so it holds for any module, on any machine,
+    with or without the extra.
+    """
+    import sys as _sys
+    from types import ModuleType as _ModuleType
+
+    restored: list[str] = []
+    parents = [n for n in list(_sys.modules) if n.startswith("claude_swap")]
+    for parent_name in parents:  # grows below: a restored subpackage's children
+        parent = _sys.modules.get(parent_name)
+        if parent is None:
+            continue
+        for attr in dir(parent):
+            child = getattr(parent, attr, None)
+            if not isinstance(child, _ModuleType):
+                continue
+            name = getattr(child, "__name__", "")
+            if name.startswith("claude_swap") and name not in _sys.modules:
+                _sys.modules[name] = child
+                restored.append(name)
+                parents.append(name)
+    return restored
+
+
+@functools.lru_cache(maxsize=None)
+def source_text(path: Path) -> str:
+    """One read per source file per worker, for every scan that walks a tree."""
+    return path.read_text(encoding="utf-8")
+
+
+@functools.lru_cache(maxsize=None)
+def source_tree(path: Path) -> ast.Module:
+    """One parse per source file per worker. A scan only READS what it gets:
+    one that mutates the tree poisons every later scan in the process."""
+    return ast.parse(source_text(path), filename=str(path))
+
+
+_orphan_walk = {"modules": 0, "cs": [], "stamp": None}
+
+
+def _orphan_stamp() -> tuple[int, int]:
+    """What the orphan walk reads, as two integers: `len(sys.modules)` and the
+    attribute count of the claude_swap modules.
+
+    An orphan is born as a NEW attribute on its parent (the import binds the
+    child there), so a birth moves the second number even when `patch.dict`
+    has already put `sys.modules` back to its old size. The list of claude_swap
+    modules is rebuilt only when `len(sys.modules)` changes, which is what
+    keeps this near zero.
+
+    ponytail: a test that adds one such attribute and removes another between
+    two teardowns is not seen; hashing `sorted(vars(m))` per module is the
+    upgrade if that ever shows.
+    """
+    walk = _orphan_walk
+    if walk["modules"] != len(sys.modules):
+        walk["modules"] = len(sys.modules)
+        walk["cs"] = [m for k, m in list(sys.modules.items())
+                      if k.startswith("claude_swap")]
+    return walk["modules"], sum(len(getattr(m, "__dict__", ())) for m in walk["cs"])
+
+
+@pytest.fixture(autouse=True)
+def _no_orphaned_claude_swap_modules():
+    """Re-attach after every test, so the NEXT test patches what it calls.
+
+    Teardown, not setup: the orphan is created inside the test that runs the
+    `patch.dict` block, and the damage is done to whichever test patches that
+    module afterwards. Repairing at the end of each test closes the window
+    before anything can fall into it. The walk itself repeats only when
+    `_orphan_stamp` has moved since the last one.
+    """
+    yield
+    if _orphan_stamp() != _orphan_walk["stamp"]:
+        _reattach_orphaned_modules()
+        _orphan_walk["stamp"] = _orphan_stamp()
+
 
 class _KeychainStore:
     """In-memory ``(service, account) -> secret`` map standing in for the real
@@ -450,6 +561,7 @@ class _KeychainStore:
 
     def __init__(self) -> None:
         self.data: dict[tuple[str, str], str] = {}
+        self.mtimes: dict[tuple[str, str], float] = {}
 
     # Mirrors the ``macos_keychain`` (security CLI) contract.
     def get_password(
@@ -462,9 +574,18 @@ class _KeychainStore:
 
     def set_password(self, service: str, account: str, password: str) -> None:
         self.data[(service, account)] = password
+        self.mtimes[(service, account)] = time.time()
 
     def delete_password(self, service: str, account: str) -> None:
         self.data.pop((service, account), None)  # absent = no-op (rc 44)
+        self.mtimes.pop((service, account), None)
+
+    def item_modified_at(self, service: str, account: str) -> float | None:
+        """Fake ``macos_keychain.item_modified_at``: the fake store's own
+        write time, or ``None`` for an item never set here (mirrors the
+        real ``security`` wrapper's "absent/unparseable is no evidence").
+        """
+        return self.mtimes.get((service, account))
 
 
 def _iso_dir(factory, name):
@@ -472,6 +593,26 @@ def _iso_dir(factory, name):
     root = factory.getbasetemp() / "iso"
     root.mkdir(exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=name, dir=root))
+
+
+# Every variable that can hand a child an outbound hop. The suite forwards
+# `os.environ` into its doubles and pytest prints whatever a failing assertion
+# touched, so an operator behind an authenticated proxy publishes that
+# credential on the first unrelated red case. cswap reads none of these names,
+# so the removal costs nothing.
+def outbound_hop_names(env):
+    """Every name in ``env`` that urllib would read as an outbound hop.
+
+    BY SHAPE, NOT BY A LIST. ``urllib.request.getproxies()`` treats any
+    ``<scheme>_proxy`` as a hop and the default opener builds its
+    ``ProxyHandler`` from that, so the set is open-ended. A hand-written tuple
+    of the eight common names goes stale the first time an operator's network
+    needs SOCKS or FTP -- and what it misses is not a flag, it is a URL that can
+    carry ``user:secret@host``.
+
+    The suffix is exact rather than a substring: ``PROXY_MODE`` is not a hop.
+    """
+    return sorted(k for k in env if k.lower().endswith("_proxy"))
 
 
 @pytest.fixture(autouse=True)
@@ -501,6 +642,8 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    for _hop in outbound_hop_names(os.environ):
+        monkeypatch.delenv(_hop, raising=False)
     # The menu bar's wrapper .app lives in /Applications, outside $HOME, and
     # launch_agent.uninstall() deletes it: on a developer's Mac the real one
     # may be the very app drawing the menu bar while the suite runs.
@@ -529,7 +672,9 @@ def block_real_keychain(request, monkeypatch):
     """Safety net: no test may touch the real macOS Keychain.
 
     Replaces the ``security``-CLI wrapper (``claude_swap.macos_keychain``) with an
-    in-memory fake. Tests marked
+    in-memory fake -- including ``item_modified_at``, or a test exercising the
+    mtime-vs-``mdat`` freshness arbitration would shell out to the real
+    ``security`` for it. Tests marked
     ``@pytest.mark.no_keychain_fake`` opt out — either because they mock
     ``subprocess`` themselves (the wrapper's own unit tests) or because they run
     against a temporary keychain on GitHub Actions.
@@ -544,6 +689,7 @@ def block_real_keychain(request, monkeypatch):
     monkeypatch.setattr(_macos_keychain, "item_exists", store.item_exists)
     monkeypatch.setattr(_macos_keychain, "set_password", store.set_password)
     monkeypatch.setattr(_macos_keychain, "delete_password", store.delete_password)
+    monkeypatch.setattr(_macos_keychain, "item_modified_at", store.item_modified_at)
     yield store
 
 
@@ -595,6 +741,61 @@ def block_real_desktop_start(monkeypatch):
 
     monkeypatch.setattr(desktop, "_spawn_detached", refuse)
     yield real
+
+
+@pytest.fixture(autouse=True)
+def block_real_switch_target_probe(request, monkeypatch):
+    """Safety net: no test may make a live switch-target liveness probe.
+
+    ``_probe_target_credential`` (the switch-time guard against activating a
+    credential the API has already revoked) calls
+    ``oauth.probe_oauth_profile_live`` on every switch target that will be
+    written live — which is most seeded test accounts, in dozens of
+    unrelated switch tests that don't mock it. Stub it to ``None`` (its
+    documented "transport failure — no verdict" answer, which the guard
+    already treats as "proceed as before") so the suite stays hermetic; a
+    test exercising the guard itself patches this explicitly.
+    ``@pytest.mark.no_probe_oauth_profile_live_fake`` opts out for
+    ``TestProbeOauthProfileLive``, which mocks ``urlopen`` beneath it — the
+    same escape hatch ``no_oauth_profile_fake`` gives its sibling stub above.
+    """
+    if request.node.get_closest_marker("no_probe_oauth_profile_live_fake"):
+        yield
+        return
+    monkeypatch.setattr(
+        "claude_swap.oauth.probe_oauth_profile_live",
+        lambda token, timeout_s=5.0: None,
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
+def no_keychain_retry_wait(monkeypatch):
+    """A locked-Keychain read retries after a real 0.3 s sleep; no test waits it out."""
+    monkeypatch.setattr("claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0)
+
+
+@pytest.fixture(autouse=True)
+def block_real_policy_limits_fetch(request, monkeypatch):
+    """Safety net: no test may make a live ``policy_limits`` request.
+
+    Every switch calls ``switcher.fetch_policy_limits`` unconditionally, and
+    dozens of unrelated switch tests exercise that path without mocking it —
+    each one silently opens a real HTTPS connection with a fixture token.
+    Stub the seam it calls, ``oauth.fetch_policy_limits``, to ``None`` (its
+    documented "unaskable" answer, which is also what a fixture token gets
+    from the server today, so no switch-path test changes meaning) so the
+    whole suite stays hermetic and fast by default. Tests that need to
+    exercise the fetch itself patch ``claude_swap.switcher.fetch_policy_limits``
+    explicitly (tests/test_switcher.py does); ``@pytest.mark.no_policy_limits_fake``
+    opts out for the classes in tests/test_oauth.py that exercise the fetch
+    itself, against a mocked ``urlopen`` or loopback servers.
+    """
+    if request.node.get_closest_marker("no_policy_limits_fake"):
+        yield
+        return
+    monkeypatch.setattr("claude_swap.oauth.fetch_policy_limits", lambda *a, **k: None)
+    yield
 
 
 @pytest.fixture
@@ -792,12 +993,13 @@ urllib.request.urlopen = _unreachable_urlopen
 _real_open_no_redirect = _oauth.open_no_redirect
 
 
-def _open_no_redirect_through_urlopen(req, timeout):
+def _open_no_redirect_through_urlopen(req, timeout, context=None):
     """``oauth.open_no_redirect`` sends through an opener of its own, which
     neither the guard above nor a test's stand-in for
     ``urllib.request.urlopen`` would catch. Under test it goes through
     ``urllib.request.urlopen``, whatever that is when the call is made."""
-    return urllib.request.urlopen(req, timeout=timeout)
+    extra = {} if context is None else {"context": context}
+    return urllib.request.urlopen(req, timeout=timeout, **extra)
 
 
 _oauth.open_no_redirect = _open_no_redirect_through_urlopen
@@ -817,6 +1019,12 @@ def real_open_no_redirect(monkeypatch):
     monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
     yield
     _oauth._no_redirect_opener.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_fetch_stagger(monkeypatch):
+    """A real 0.25 s per-account sleep in the fetch pool that no test needs."""
+    monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
 
 
 @pytest.fixture(autouse=True)
@@ -989,6 +1197,37 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.xdist_group("real-keychain"))
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    # trylast: pytest's own tmpdir sessionfinish has already run cleanup_numbered_dir and released this process's lock on pytest-N (unregistering its atexit) by the time this runs, so nothing here touches that freed path.
+    # "Green" is per process: a worker whose own tests passed drops its share even inside a red -n run; a failing worker and the controller of a red run keep theirs.
+    # Measured: a green run leaves ~45k entries in the shared /tmp/pytest-of-<user>, a ~3.8s serial rmtree landing on whichever later session evicts it, which made the -n 10 wall bimodal ~19s/~23s.
+    # Not tmp_path_retention_policy="failed": its per-test rmtree runs while monkeypatch is still active, so a worker crashes with RealStoreWriteBlocked.
+    # A user-given --basetemp is left alone in the controller; a worker always cleans its own share on green.
+    # The removal is a detached child, so the run never waits on it: in-process it held the -n 10 wall.
+    # The workers' children and the controller's child then remove nested paths (pytest-N/popen-gwX under pytest-N) at the same time; ignore_errors makes them converge.
+    # A spawn that fails (EAGAIN/ENOMEM under a process cap) must not turn a green run into an INTERNALERROR: remove in-process then.
+    if exitstatus != 0:
+        return
+    factory = session.config._tmp_path_factory
+    basetemp = factory._basetemp
+    if basetemp is None:
+        return
+    is_worker = hasattr(session.config, "workerinput")
+    if factory._given_basetemp is not None and not is_worker:
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, "-S", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)", str(basetemp)],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError:
+        shutil.rmtree(basetemp, ignore_errors=True)
+
+
 @pytest.hookimpl(wrapper=True, optionalhook=True)
 def pytest_xdist_auto_num_workers(config):
     """A run that names only files or tests gets 1 worker per `::` name and 8
@@ -1011,6 +1250,12 @@ def pytest_configure():
     # unraisable-exception sweep included; the controller and -n 0 never freeze.
     if os.environ.get("PYTEST_XDIST_WORKER"):
         atexit.register(gc.freeze)
+
+
+def _write_slot_backup(switcher, num, email, creds):
+    """A real slot's backup: the credential plus the config record every slot writer writes."""
+    switcher._write_account_credentials(str(num), email, creds)
+    switcher._write_account_config(str(num), email, "{}")
 
 
 def _advancing_clock(clock, budget):

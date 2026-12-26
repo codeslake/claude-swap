@@ -12,6 +12,7 @@ import math
 from datetime import datetime, timezone
 
 from claude_swap import oauth, pace, subscription
+from claude_swap.exceptions import SwitchError, TargetSlotError
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import parse_reset_ts
 
@@ -312,7 +313,7 @@ def usage_freshness_fields(
     data on fetch failure). Emitted under these names only alongside a
     non-null ``usage``; ``last_good_usage_fields`` reuses them renamed to
     ``lastGoodFetchedAt``/``lastGoodAgeSeconds`` for null-``usage`` rows."""
-    if fetched_at is None:
+    if not fetched_at:  # 0: written by a clock since set back, no time to show
         return {}
     fields: dict = {"usageFetchedAt": _timestamp(fetched_at)}
     if age_s is not None:
@@ -334,7 +335,7 @@ def usage_failure_fields(
     """Additive ``usageError``/``usageRetryAt`` fields for a row that is
     ``unavailable`` with nothing else to say for itself: the last fetch
     failure by kind (``http-429``, ``timeout``, ...) and, while the store is
-    backing off from it, when the next attempt is due. Every other status
+    waiting after it, when the next attempt is due. Every other status
     already explains the null ``usage``, so nothing is added to it."""
     if status != "unavailable" or not last_error:
         return {}
@@ -351,10 +352,9 @@ def last_good_usage_fields(
     if not isinstance(usage, dict) or fetched_at is None:
         return {}
     freshness = usage_freshness_fields(fetched_at, age_s)
-    out = {
-        "lastGoodUsage": usage_to_json(usage, fetched_at),
-        "lastGoodFetchedAt": freshness["usageFetchedAt"],
-    }
+    out = {"lastGoodUsage": usage_to_json(usage, fetched_at)}
+    if "usageFetchedAt" in freshness:
+        out["lastGoodFetchedAt"] = freshness["usageFetchedAt"]
     if "usageAgeSeconds" in freshness:
         out["lastGoodAgeSeconds"] = freshness["usageAgeSeconds"]
     return out
@@ -403,8 +403,8 @@ def account_row(
     subscription_plan: dict | None = None,
     usable_at: str | None = None,
 ) -> dict:
-    """A full account row for ``--list``. ``backoff_until`` is the live
-    backoff only; a lapsed one is the caller's to withhold. ``usable_at`` is
+    """A full account row for ``--list``. ``backoff_until`` is a wait still
+    ahead; a lapsed one is the caller's to withhold. ``usable_at`` is
     ``oauth.Availability.resets_at`` for an account at its limit."""
     status, usage = usage_fields(usage_entry, usage_fetched_at)
     row = {
@@ -428,6 +428,8 @@ def account_row(
     # byte-identical to those from before this feature existed.
     if policy.threshold is not None:
         row["threshold"] = policy.threshold
+    if policy.weekly_cap is not None:
+        row["weeklyCap"] = policy.weekly_cap
     # Additive field: when the stored login records the expiry of its refresh
     # token (see ``oauth.login_expires_at_iso``), scripts can warn ahead of the
     # ``relogin_required`` that follows; absent when the login carries none.
@@ -455,7 +457,9 @@ def account_row(
 
 def error_envelope(exc: Exception) -> dict:
     """The structured error payload emitted on a handled ClaudeSwitchError."""
+    # ``error.type`` is a contract: a TargetSlotError stays the SwitchError it is.
+    kind = SwitchError if isinstance(exc, TargetSlotError) else type(exc)
     return {
         "schemaVersion": SCHEMA_VERSION,
-        "error": {"type": type(exc).__name__, "message": str(exc)},
+        "error": {"type": kind.__name__, "message": str(exc)},
     }

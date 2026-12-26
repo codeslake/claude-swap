@@ -80,11 +80,11 @@ def compute_pace(
     is correct however many cycles old ``resets_at`` is, including a
     not-yet-rolled-forward stale value.
 
-    Returns None when: the window is missing/unparseable, ``pct``/``resets_at``
-    aren't usable, or elapsed time since the window's start is inside
-    ``suppress_after_reset_s``.
+    Returns None when: the window is missing/unparseable, ``fetched_at`` is
+    unknown, ``pct``/``resets_at`` aren't usable, or elapsed time since the
+    window's start is inside ``suppress_after_reset_s``.
     """
-    if not isinstance(window, dict) or fetched_at is None:
+    if not isinstance(window, dict) or not fetched_at:  # 0: an unknown time
         return None
     pct = window.get("pct")
     if not isinstance(pct, (int, float)):

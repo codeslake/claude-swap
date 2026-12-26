@@ -18,9 +18,16 @@ from textual.reactive import reactive
 from textual.worker import WorkerState
 
 from claude_swap import printer
+from claude_swap.autoswitch import proactive_switch_bar_pct
+from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
-from claude_swap.settings import load_settings, load_ui_settings, set_setting
+from claude_swap.settings import (
+    AutoSwitchSettings,
+    load_settings,
+    load_ui_settings,
+    set_setting,
+)
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui.autoview import AutoScreen
 from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
@@ -71,14 +78,20 @@ class CswapApp(App):
         self._applied_generation = 0
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
-        # everywhere: the threshold on the 5h row, the weekly line (when
-        # set) on the 7d and per-model rows. Missing/invalid settings fall
-        # back to the default.
+        # everywhere (the threshold on the 5h row, the weekly line (when
+        # set) on the 7d and per-model rows), AND the settings object every
+        # account-listing screen ranks by (`ordered_accounts`). Missing/
+        # invalid settings fall back to the default.
         try:
-            loaded = load_settings(switcher.backup_dir)
-            self.threshold_pct: float | None = loaded.threshold
-            self.weekly_threshold_pct: float | None = loaded.weekly_threshold
+            self.auto_settings = load_settings(switcher.backup_dir)
+            self.threshold_pct: float | None = proactive_switch_bar_pct(
+                self.auto_settings.strategy, self.auto_settings.threshold
+            )
+            self.weekly_threshold_pct: float | None = (
+                self.auto_settings.weekly_threshold
+            )
         except Exception:
+            self.auto_settings = AutoSwitchSettings()
             self.threshold_pct = None
             self.weekly_threshold_pct = None
         try:
@@ -98,6 +111,8 @@ class CswapApp(App):
         if self._start == "watch":
             # Stacked over the dashboard so Esc lands there, not on exit.
             self.push_screen(WatchScreen())
+        elif self._start == "auto":
+            self.push_screen(AutoScreen(start_live=True))
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
         self._tick()
@@ -212,6 +227,7 @@ class CswapApp(App):
     def request_refresh(self, *, full: bool = False) -> None:
         if full:
             self._full_next = True
+        self.source.invalidate()  # a refresh the TUI asks for always reads the store
         self._tick()
 
     def set_store_only(self, value: bool) -> None:
@@ -277,7 +293,18 @@ class CswapApp(App):
             if payload.get("switched"):
                 to = payload.get("to") or {}
                 target = to.get("email") or f"account {to.get('number')}"
-                self.notify(f"Switched to {target}", title="Switch")
+                if payload.get("needsLogin"):
+                    # Landing on a credential-less slot leaves the machine
+                    # LOGGED OUT. "Switched to <email>" describes that exactly
+                    # like a working account, and the recovery step (`/login`)
+                    # is only in the payload's own message.
+                    self.notify(
+                        str(payload.get("message") or f"Switched to {target}"),
+                        title="Switch",
+                        severity="warning",
+                    )
+                else:
+                    self.notify(f"Switched to {target}", title="Switch")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")
@@ -292,13 +319,20 @@ class CswapApp(App):
     def do_switch(self, number: str) -> None:
         self._start_action(
             f"Switch to account {number}",
-            partial(self.switcher.switch_to, number, json_output=True),
+            partial(
+                self.switcher.switch_to, number, json_output=True, manual_source="tui"
+            ),
         )
 
     def action_switch_best(self) -> None:
         self._start_action(
             "Switch (best)",
-            partial(self.switcher.switch, strategy="best", json_output=True),
+            partial(
+                self.switcher.switch,
+                strategy="best",
+                json_output=True,
+                manual_source="tui",
+            ),
         )
 
     def do_toggle_disabled(self, number: str) -> None:
@@ -317,24 +351,48 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, number: str, email: str) -> None:
+    def do_set_account_weekly_cap(self, number: str, pct: float | None) -> None:
+        """Cap the account's weekly windows at ``pct`` (``None``: no cap) and
+        clear its own switch line, so its 5h window follows the global one."""
+
+        def set_cap() -> None:
+            # The setter rejects an out-of-range value with ValueError;
+            # `run_action` reports only `ClaudeSwitchError`.
+            try:
+                self.switcher.set_account_weekly_cap(number, pct)
+                self.switcher.set_account_threshold(number, None)
+            except ValueError as e:
+                raise ClaudeSwitchError(str(e)) from e
+
+        self._start_action(f"Set weekly cap of account {number}", set_cap)
+
+    def confirm_remove(self, acc: AccountSnapshot) -> None:
+        """``acc`` is the account as the picked line showed it."""
+        number = acc.number
         desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
             ConfirmModal(
-                f"Remove account {number} ({email})?\n\n"
+                f"Remove account {number} ({acc.email} [{acc.display_tag}])?\n\n"
                 "Its stored credentials and config backup are deleted."
                 + (f"\n\n{desktop_note}" if desktop_note else ""),
                 title="Remove account",
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            partial(self._on_remove_confirm, number, acc.row),
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
+    def _on_remove_confirm(
+        self, number: str, shown: dict, confirmed: bool | None
+    ) -> None:
         if confirmed:
             self._start_action(
                 f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
+                partial(
+                    self.switcher.remove_account,
+                    number,
+                    assume_yes=True,
+                    shown=shown,
+                ),
             )
 
     def action_add_current(self) -> None:
@@ -412,6 +470,14 @@ class CswapApp(App):
     def _on_token_form(self, form: TokenForm | None) -> None:
         if form is None:
             return
+        if form.slot is not None and self.snapshot is None:
+            # Nothing has shown yet what the slot holds.
+            self.notify(
+                "The account list is still loading. Try again in a moment.",
+                severity="warning",
+            )
+            return
+        occupant = self._shown_row(str(form.slot))
         run = partial(
             self._start_action,
             "Add account from token",
@@ -421,14 +487,15 @@ class CswapApp(App):
                 email=form.email,
                 slot=form.slot,
                 assume_yes=True,
+                # A slot with no occupant was taken as free: checked as free.
+                shown=None if form.slot is None else occupant or {},
             ),
             show_output=True,
         )
-        occupant = self._slot_occupant(form.slot)
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
-                    f"Slot {form.slot} is occupied by {occupant}. Overwrite?",
+                    f"Slot {form.slot} is occupied by {occupant['email']}. Overwrite?",
                     title="Overwrite slot",
                     yes_label="Overwrite",
                 ),
@@ -437,13 +504,10 @@ class CswapApp(App):
         else:
             run()
 
-    def _slot_occupant(self, slot: int | None) -> str | None:
-        if slot is None or self.snapshot is None:
-            return None
-        for acc in self.snapshot.accounts:
-            if acc.number == str(slot):
-                return acc.email
-        return None
+    def _shown_row(self, number: str) -> dict | None:
+        """The row the screen shows for slot ``number``, None without one."""
+        accounts = self.snapshot.accounts if self.snapshot else ()
+        return next((a.row for a in accounts if a.number == number), None)
 
     # -- navigation -------------------------------------------------------------
 
