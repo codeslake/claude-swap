@@ -621,6 +621,23 @@ def test_an_add_over_a_kept_name_asks_the_server_or_writes_nothing(
     assert_nothing_lost(switcher, login)
 
 
+def test_a_clear_lists_a_pinned_account_whose_row_has_no_uuid(
+        switcher, monkeypatch, capsys):
+    """The config gives the uuid while the record stands. Unlisted, the name
+    the clear leaves would pass for the live login's in a later add."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    before = stored(switcher)
+    with pytest.raises(ConfigError, match="once the server can be reached"):
+        switcher.add_account()
+    assert stored(switcher) == before
+    server(monkeypatch, {"sk-3x": says("3")})
+    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
+    assert name_in(switcher._get_claude_config_path()) == "user3"
+
+
 def test_an_add_over_a_kept_name_needs_no_server_for_that_accounts_own_login(
         switcher, monkeypatch, capsys):
     path = switcher._get_claude_config_path()

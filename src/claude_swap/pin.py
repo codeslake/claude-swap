@@ -1193,7 +1193,9 @@ def splice_live_tier(switcher, credentials: str) -> str:
     return credentials
 
 
-def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
+def _pinned_accounts(
+    switcher, *, clearing: bool = False,
+) -> "list[tuple[str, str]]":
     """``(accountUuid, organizationUuid)`` of every account pinned on this host,
     the present one added. Never raises.
 
@@ -1221,16 +1223,18 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
             key = _slot_for(switcher, *pinned)
             uuid = ((switcher._get_sequence_data() or {}).get("accounts", {})
                     .get(key, {}).get("uuid"))
+            save = bool(uuid)
+            if not uuid:
+                # The config still says it while it names that account. Not
+                # certain enough to be listed, except by a clear: the record
+                # goes there, and the name can stay.
+                named = switcher._get_current_identity_triple()
+                uuid = named[2] if named and named[:2] == pinned else ""
+                save = clearing
             if uuid and (uuid, pinned[1]) not in listed:
                 listed.append((uuid, pinned[1]))
-                if not unread:
+                if save and not unread:
                     _s.atomic_write_json(path, listed)
-            elif not uuid:
-                # The config still says it while it names that account. Not
-                # certain enough to be listed.
-                named = switcher._get_current_identity_triple()
-                if named and named[:2] == pinned and named[2]:
-                    listed.append((named[2], pinned[1]))
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("The accounts pinned here could not be listed: %r", e)
     return listed
@@ -1589,7 +1593,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # were wired, and no record says whom a config may name.
     pinned = record(switcher)
     before = wired_env_keys(switcher)
-    _pinned_accounts(switcher)  # while the record still says which
+    # While the record still says which.
+    _pinned_accounts(switcher, clearing=True)
     names_pin = _names_pin(switcher, pinned)
     says_pin = _says_pin(switcher, pinned)
     # Imported before anything is removed: an exit raised while the package
