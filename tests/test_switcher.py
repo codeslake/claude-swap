@@ -40891,6 +40891,22 @@ class TestLoginOnlyInTheCredentialsFile:
                         backup=self._new)
         assert s._read_active_credentials().value == blank
 
+    @pytest.mark.parametrize("damage, cause", [
+        (b'{"claudeAiOauth": {', "JSONDecodeError"),
+        (b"\xc3", "UnicodeDecodeError"),
+    ], ids=["torn", "undecodable"])
+    def test_a_file_that_cannot_be_read_says_so_in_the_log(
+        self, temp_home, block_real_keychain, caplog, damage, cause
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._new,
+                        file=self._new, backup=self._new)
+        (temp_home / ".claude" / ".credentials.json").write_bytes(damage)
+
+        with caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            assert s._read_active_credentials().value == self._new
+
+        assert f"stays: {cause}" in caplog.text
+
     def test_a_later_backup_is_not_replaced_by_the_file(
         self, temp_home, block_real_keychain
     ):

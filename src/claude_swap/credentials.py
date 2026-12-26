@@ -1007,7 +1007,13 @@ class CredentialStore:
                 return None
             text = cred_file.read_text(encoding="utf-8")
             file_mtime = cred_file.stat().st_mtime
-        except Exception:      # noqa: BLE001 — the Keychain value still stands
+            if text.strip():
+                json.loads(text)  # a torn file belongs in the log line
+        except Exception as e:  # noqa: BLE001, the Keychain value still stands
+            self._host._logger.debug(
+                "Unreadable .credentials.json, the Keychain item stays: %s",
+                type(e).__name__,
+            )
             return None
         if not text.strip():
             return None
