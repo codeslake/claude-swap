@@ -17901,7 +17901,8 @@ class ClaudeAccountSwitcher:
         than ``live``: a token pair of a later sign-in
         (``refreshTokenExpiresAt``, which a refresh does not move), or one
         with a later access expiry, ``live`` not being a later sign-in
-        (``_live_is_a_newer_login``). Never for a backup its ids or a verdict
+        (``_live_is_a_newer_login``), or any complete pair where ``live``
+        lacks a refresh token and is no setup token. Never for a backup its ids or a verdict
         give to another account (a date does not order two accounts' logins),
         nor for one the server refused: a new sign-in may end sooner and must
         still be saved. Under a pin, a backup of ``live``'s own sign-in (both
@@ -17912,7 +17913,8 @@ class ClaudeAccountSwitcher:
         A stored login that cannot be read is not ahead. With
         ``unreadable_stops``, for a caller that would otherwise write over it,
         it raises :class:`CredentialReadError`: it may be the later copy."""
-        if not oauth.extract_oauth_data(live):
+        login = oauth.extract_oauth_data(live)
+        if not login:
             return False  # an API key has no date to order
         backup, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable and unreadable_stops:
@@ -17942,7 +17944,10 @@ class ClaudeAccountSwitcher:
             return False
         if self._stored_login_refused(account_num, email, backup):
             return False
-        if newer_login(at, own):
+        # An access token alone is half a login, whatever it dates. A setup
+        # token is complete without a refresh token.
+        half = not login.get("refreshToken") and not oauth.is_setup_token(login)
+        if half or newer_login(at, own):
             return True
         stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
         held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")

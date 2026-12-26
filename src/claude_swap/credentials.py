@@ -1023,7 +1023,11 @@ class CredentialStore:
             kc_exp = _credential_stamp(keychain_value, "expiresAt")
             file_exp = _credential_stamp(text, "expiresAt")
             if kc_exp is not None and file_exp is not None and file_exp > kc_exp:
-                return text
+                # An access token alone is half a login: a switch would store
+                # it over the slot's complete one.
+                login = oauth.extract_oauth_data(text) or {}
+                if login.get("accessToken") and login.get("refreshToken"):
+                    return text
             return None
 
         stamps_confidently_apart = (

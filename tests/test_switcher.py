@@ -17452,6 +17452,41 @@ class TestSwitchTargetLivenessGuard:
         assert result["warnings"] == [
             "Skipped Account-1 (credential rejected by the API)"]
 
+    @pytest.mark.parametrize("scopes", [
+        None, ["user:inference"],
+    ], ids=["half-login", "setup-token"])
+    def test_a_half_login_is_not_stored_over_a_complete_one(
+        self, temp_home: Path, scopes
+    ):
+        """A setup token has no refresh token by nature and is stored."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        live = {"accessToken": "sk-new", "refreshToken": ""}
+        if scopes:
+            live["scopes"] = scopes
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": live}))
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value={
+            "uuid": "uuid-1", "email": "a@example.com",
+            "organizationUuid": "",
+        }), patch("claude_swap.oauth.probe_oauth_profile_live",
+                  return_value=True):
+            s.switch_to("2", json_output=True)
+
+        stored = s._read_account_credentials("1", "a@example.com")
+        kept = [
+            s._store._read_unclaimed_credential(entry)[0]
+            for entry in s._store._list_unclaimed_credentials()
+        ]
+        if scopes:
+            assert "sk-new" in stored
+        else:
+            assert "rt-1" in stored
+            assert ["sk-new" in login for login in kept] == [True]
+
     def test_reconcile_self_switch_runs_no_probe_and_no_consume(
         self, temp_home: Path
     ):
@@ -40844,6 +40879,17 @@ class TestLoginOnlyInTheCredentialsFile:
                         file=self._login(*file), backup=self._old)
         assert s._read_active_credentials() == ActiveCredentials(
             self._blank, False)
+
+    def test_a_half_login_in_the_file_does_not_stand_in_for_a_dated_blank(
+        self, temp_home, block_real_keychain
+    ):
+        """An access token alone, though it ends later than the blank item:
+        served, a switch would store it over the slot's complete login."""
+        blank = self._login("", "", 0)
+        s = self._world(temp_home, block_real_keychain, item=blank,
+                        file=self._login("", "sk-half", self._FUTURE + 5),
+                        backup=self._new)
+        assert s._read_active_credentials().value == blank
 
     def test_a_later_backup_is_not_replaced_by_the_file(
         self, temp_home, block_real_keychain
