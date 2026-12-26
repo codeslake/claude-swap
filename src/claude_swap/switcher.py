@@ -8030,12 +8030,13 @@ class ClaudeAccountSwitcher:
             return False
 
     def _login_identity_from_the_oracle(
-        self, *, ask_server: bool = True
+        self, *, ask_server: bool = True, creds: str | None = None
     ) -> "tuple[str, str, str] | None":
         """``(email, org_uuid, account_uuid)`` of the account that owns the
         live credential, from the server, or ``None`` when it cannot be read
         or resolved. Asked when the config names the pin, which is the one
-        state where the config cannot answer for a /login.
+        state where the config cannot answer for a /login. A caller that
+        stores what it asks about hands the bytes in as ``creds``.
 
         ``ask_server=False`` answers from the memo and never from the network:
         `fetch_oauth_profile` may not be called while a credential or config
@@ -8044,7 +8045,7 @@ class ClaudeAccountSwitcher:
         slot, which is what those callers read before this fetch existed.
         """
         try:
-            creds = self._read_capture_credentials()
+            creds = creds or self._read_capture_credentials()
             token = oauth.extract_access_token(creds) if creds else None
         except Exception:  # noqa: BLE001 -- unreadable resolves nothing
             return None
@@ -8144,6 +8145,7 @@ class ClaudeAccountSwitcher:
         # the pin overwrote. The server is asked for it first, below; a row
         # nobody can find is worse than a command that stops and says why.
         spliced = False
+        looked_up = None  # the login the server was asked about
         # THE CONFIG CANNOT NAME A /login WHILE IT NAMES THE PIN. The splice
         # writes the pinned account there and the daemon's carry keeps it
         # there, so after a bare /login the file still says the pin and the
@@ -8157,7 +8159,8 @@ class ClaudeAccountSwitcher:
         # <pin>", and the login reaches its slot only through a failover.
         if self._config_names_the_pin(current_email, current_org_uuid):
             self._refuse_degraded_capture()
-            resolved = self._login_identity_from_the_oracle()
+            looked_up = self._read_capture_credentials()
+            resolved = self._login_identity_from_the_oracle(creds=looked_up)
             if resolved is None:
                 raise ConfigError(
                     "The cloud pin is rewriting this machine's account "
@@ -8276,6 +8279,14 @@ class ClaudeAccountSwitcher:
             raise CredentialReadError("Failed to read credentials for current account")
         if not current_creds:
             raise CredentialReadError("No credentials found for current account")
+        # The names are the server's answer about `looked_up`. A renewal differs
+        # too, and leaves `looked_up` spent, so neither is stored.
+        if looked_up and (oauth.credential_fingerprint(current_creds)
+                          != oauth.credential_fingerprint(looked_up)):
+            raise ConfigError(
+                "The live login changed while it was being verified. "
+                "Nothing was changed. Run the command again."
+            )
         self._reject_live_api_key_capture(current_creds)
         current_creds = self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid

@@ -10588,6 +10588,47 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
             "2", "b@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live"
         assert sw._get_sequence_data()["activeAccountNumber"] == 2
 
+    def test_a_login_that_changed_after_the_server_named_it_is_not_stored(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """A /login, or a renewal, lands after the lookup, and the server does
+        not answer again: only the login it was asked about has a name."""
+        from claude_swap import settings as _s
+        from claude_swap.exceptions import ConfigError
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs["2"].update(email="b@example.com", uuid="u-2", organizationUuid="o-2")
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        _s.settings_path(sw.backup_dir).write_text(json.dumps({"remoteControl": {
+            "pinnedEmail": "test@example.com", "pinnedOrganizationUuid": ""}}))
+
+        def login(tag):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{tag}", "refreshToken": f"rt-{tag}",
+                "expiresAt": 99_999_999_999_999}})
+
+        sw._write_account_credentials("2", "b@example.com", login("old"))
+        sw._write_credentials(login("b"))
+        answered = []
+
+        def name_once(_token):
+            if answered:
+                return None
+            answered.append(True)
+            sw._write_credentials(login("c"))
+            return {"uuid": "u-2", "email": "b@example.com",
+                    "organizationUuid": "o-2"}
+
+        with _patch("claude_swap.oauth.fetch_oauth_profile", name_once), \
+                pytest.raises(ConfigError, match="login changed"):
+            sw.add_account()
+
+        assert "rt-old" in sw._read_account_credentials("2", "b@example.com")
+
     def test_a_new_login_under_the_pin_stores_a_config_naming_itself(
         self, temp_home, mock_claude_config, sample_sequence_data
     ):
