@@ -5811,9 +5811,9 @@ class ClaudeAccountSwitcher:
 
         Write-only storage: entries are created when a switch replaces live
         credential bytes without storing them in the slot it leaves, or a
-        stored login dated later than the live one is replaced, and are
-        never consumed automatically — recovery from any such state is the
-        documented ``cswap login N``.
+        switch or a resync replaces a stored login dated or ending later than
+        the live one, and are never consumed automatically. Recovery from any
+        such state is the documented ``cswap login N``.
         """
         return self._store._list_unclaimed_credentials()
 
@@ -11666,9 +11666,10 @@ class ClaudeAccountSwitcher:
                 ).get("expiresAt") or 0
                 live_exp = live_oauth.get("expiresAt") or 0
                 # The access expiry orders the two, unless the live login's
-                # sign-in date is the later one. A later date on the backup
-                # proves nothing: a refresh can lower it within one sign-in.
-                # It may still be a later sign-in, so it is kept aside below.
+                # sign-in date is the later one. Neither is proof: a refresh
+                # can lower the date within one sign-in. So a backup dated
+                # later (a later sign-in) or ending later (the successor of a
+                # spent live login) that is written over is kept aside below.
                 if (
                     backup_exp > live_exp
                     and not self._live_is_a_newer_login(live, backup_now)
@@ -11691,7 +11692,7 @@ class ClaudeAccountSwitcher:
                 is_login = not backup_now or self._live_is_a_newer_login(
                     live, backup_now
                 )
-                self._set_aside_later_sign_in(
+                self._set_aside_later_dated_or_ending_login(
                     account_num, email, backup_now, live
                 )
                 self._write_account_credentials(
@@ -18064,7 +18065,9 @@ class ClaudeAccountSwitcher:
                     )
                 else:  # own-family / own-rotated
                     if kind == "own-rotated":
-                        self._set_aside_later_sign_in(
+                        # The stored login may be the newer one: a later
+                        # sign-in, or the successor of a spent live login.
+                        self._set_aside_later_dated_or_ending_login(
                             current_account, current_email,
                             "".join(outgoing_stored), original_creds,
                         )
@@ -18278,26 +18281,40 @@ class ClaudeAccountSwitcher:
             return False
         return not self._stored_login_refused(account_num, email, backup)
 
-    def _set_aside_later_sign_in(
+    def _set_aside_later_dated_or_ending_login(
         self, account_num: str, email: str, stored: str, live: str
     ) -> None:
         """Keep a safety copy of the slot's stored login, ``stored``, where it
-        is dated later than ``live``, which is about to be written over it.
+        is dated later or its access token ends later than ``live``'s, which is
+        about to be written over it.
 
-        A refresh can lower the date within one sign-in, so the write goes
-        ahead: the date cannot tell the two cases apart. Raises
-        :class:`CredentialWriteError` when the copy cannot be made or read
-        back, and the caller then must not write."""
+        A later date may be a later sign-in. A later end may be the only
+        successor of a spent ``live``, whose date the refresh lowered. Neither
+        case can be told from a new sign-in in ``live``, so the write goes
+        ahead.
+        Raises :class:`CredentialWriteError` when the copy cannot be made or
+        read back, and the caller then must not write."""
+        if not self._has_oauth_token_pair(stored):
+            return
+        ends = [
+            (oauth.extract_oauth_data(blob) or {}).get("expiresAt")
+            for blob in (stored, live)
+        ]
+        ends_later = (
+            all(isinstance(at, (int, float)) for at in ends) and ends[0] > ends[1]
+        )
         if not (
-            self._has_oauth_token_pair(stored)
-            and newer_login(_refresh_expiry(stored), _refresh_expiry(live))
-            and not self._stored_login_refused(account_num, email, stored)
-        ):
+            ends_later
+            or newer_login(_refresh_expiry(stored), _refresh_expiry(live))
+        ) or self._stored_login_refused(account_num, email, stored):
             return
         try:
             entry_id = self._write_safety_copy(stored, {
                 "reason": "replaced-stored-login",
                 "configSlot": account_num,
+                "email": email,
+                "organizationUuid":
+                    self.account_identity(account_num)["organizationUuid"],
                 "fingerprint": oauth.credential_fingerprint(stored),
             })
         except Exception as e:
@@ -18306,8 +18323,8 @@ class ClaudeAccountSwitcher:
                 f"stored login could be made ({e}), so it was not replaced."
             ) from e
         self._logger.info(
-            "Account-%s's stored login is dated later than the one replacing "
-            "it: stashed as %s.", account_num, entry_id,
+            "Account-%s's stored login is dated or ends later than the one "
+            "replacing it: stashed as %s.", account_num, entry_id,
         )
 
     def _stored_login_refused(
