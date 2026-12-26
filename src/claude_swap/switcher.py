@@ -4278,6 +4278,36 @@ class ClaudeAccountSwitcher:
         """Whether ``~/.claude.json`` carries any live account identity."""
         return self._get_current_account() is not None
 
+    def _unnamed_live_login(self) -> str:
+        """What the live store shows of a login nobody could name: ``"none"``,
+        ``"unread"``, ``"unmanaged"`` (its ids fit no saved account) or
+        ``"unknown"``. Under a pin the config shows none of this.
+        """
+        active = self._read_active_credentials()
+        live = active.value
+        if live is None or active.keychain_unavailable or active.degraded:
+            return "unread"
+        if live and not looks_like_api_key(live):
+            parsed = _credential_object(live)
+            if parsed is None:
+                return "unread"
+            login = parsed.get("claudeAiOauth")
+            if not (isinstance(login, dict) and (
+                    login.get("accessToken") or login.get("refreshToken"))):
+                return "none"
+        if not live:
+            return "none"
+        ids = self._login_ids_without_pin_stamp(
+            self._store._without_stripped_ids(live)
+        )
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        if ids and all(
+            self._login_ids_fit_slot(account, *ids) is False
+            for account in accounts.values()
+        ):
+            return "unmanaged"
+        return "unknown"
+
     def live_session_pids_for(self, account_num: str, email: str) -> list[int]:
         """Public wrapper: PIDs of live ``cswap run`` sessions for a slot."""
         return self._live_session_pids(account_num, email)
@@ -9310,15 +9340,20 @@ class ClaudeAccountSwitcher:
             )
             print(f"{accent('Added')} Account {account_num}: {who}")
             live = self._live_login_identity()
-            state = (
-                f"Claude Code is still signed in as {live[0]}."
-                if live
-                # Under a pin, signed in and nobody can say as whom.
-                else "Claude Code is still signed in, to an account that is "
-                     "not managed."
-                if self.has_live_login()
-                else "Claude Code is not signed in."
-            )
+            if live:
+                state = f"Claude Code is still signed in as {live[0]}."
+            else:
+                # Under a pin the config names an account whether or not
+                # anyone is signed in.
+                state = {
+                    "none": "Claude Code is not signed in.",
+                    "unread": "Claude Code's live login could not be read.",
+                    "unmanaged": "Claude Code is still signed in, to an "
+                                 "account that is not managed.",
+                    "unknown": "Claude Code is still signed in; whose account "
+                               "that is could not be told.",
+                }[self._unnamed_live_login() if self.has_live_login()
+                  else "none"]
             print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
             return
 
@@ -14359,13 +14394,23 @@ class ClaudeAccountSwitcher:
         if named is None:
             print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
             return None
+        in_file = muted(f"(.claude.json names {named[0]})")
         unmanaged = (
             f"{bolded('Status:')} "
-            f"{dimmed('the live login is not a managed account')} "
-            f"{muted(f'(.claude.json names {named[0]})')}"
+            f"{dimmed('the live login is not a managed account')} {in_file}"
         )
         if identity is None:
-            print(unmanaged)
+            found = self._unnamed_live_login()
+            if found == "none":
+                print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
+            elif found == "unmanaged":
+                print(unmanaged)
+            else:
+                said = (
+                    "the live login could not be read" if found == "unread"
+                    else "whose the live login is could not be told"
+                )
+                print(f"{bolded('Status:')} {dimmed(said)} {in_file}")
             return None
         current_email, current_org_uuid = identity
 

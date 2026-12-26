@@ -36184,6 +36184,36 @@ class TestTheRecordFollowsItsAccount:
         assert result["reason"] == "already-active"
         assert s._get_sequence_data()["activeAccountNumber"] == record
 
+    @pytest.mark.parametrize("live, said", [
+        (None, "No active Claude account"),
+        ('{"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}',
+         "No active Claude account"),
+        ('{"mcpOAuth": {}}', "No active Claude account"),
+        ('{"claudeAiOauth": {"accessToken": "sk-x", "refreshToken": "rt-x"}}',
+         "whose the live login is could not be told "
+         "(.claude.json names a@example.com)"),
+        ('{"claudeAiOauth": {',
+         "the live login could not be read (.claude.json names a@example.com)"),
+    ], ids=["empty", "blank", "no-login", "unnamed", "unreadable"])
+    def test_status_under_a_pin_says_only_what_the_live_store_shows(
+        self, temp_home: Path, capsys, live, said
+    ):
+        """No record and no answer from the server: nobody is named."""
+        s = self._two(temp_home, pinned=True)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = None
+        s._write_json(s.sequence_file, data)
+        s._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "a@example.com"}}))
+        if live is not None:
+            (temp_home / ".claude" / ".credentials.json").write_text(live)
+        capsys.readouterr()
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            s.status()
+
+        assert capsys.readouterr().out.splitlines()[0].endswith(said)
+
     def test_a_token_that_moves_the_recorded_account(self, temp_home: Path):
         s = self._two(temp_home, pinned=False)
 
