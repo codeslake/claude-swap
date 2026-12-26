@@ -7634,6 +7634,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # defined inside `run`; listing both is the cost of a walk that
             # does not track scope, and the inner name is the one that matters.
             "menubar.py:run",
+            # Before a first pin, over no pin and no wiring: the label is the
+            # fallback for a login that nothing else places.
+            "pin.py:_record_login_slot",
             # THE TRIPLE'S OWN THREE, one reason each.
             #
             # It IS the file reader the un-splicer is built on.

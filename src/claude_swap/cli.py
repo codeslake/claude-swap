@@ -320,7 +320,12 @@ def _pin_command(argv: list[str]) -> None:
             error(f"Error: {exc}")
             sys.exit(1)
         raise
-    with _pin_errors():
+    from claude_swap import pin
+
+    pins = getattr(args, "account", None) is not None
+    with _pin_errors(), (
+        pin.around_a_pin(switcher) if pins else contextlib.nullcontext()
+    ):
         sys.exit(command(switcher, args))
 
 

@@ -983,6 +983,32 @@ class TestCswapDrawsWhatThePackageNames:
             assert any("frobbed" in n for n in notes), notes
             assert menu_title(app) == "menu", "the submenu was not left"
 
+    async def test_a_pin_op_runs_inside_the_pins_frame_and_a_clear_does_not(
+        self, tmp_path, monkeypatch
+    ):
+        from claude_swap import pin
+
+        inside: list = []
+
+        @contextlib.contextmanager
+        def around(_switcher):
+            inside.append("in")
+            yield
+            inside.append("out")
+
+        monkeypatch.setattr(pin, "around_a_pin", around)
+        monkeypatch.setattr(pin, "clear_pin", lambda _sw: (True, "cleared"))
+        self._package(monkeypatch, lambda *_a: (
+            "frob it", lambda: (inside.append("op"), (True, "frobbed"))[1]))
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            for action in ("pin:clear", "pin:frob-1"):
+                await app.screen._dispatch("pin-menu")
+                await app.screen._dispatch(action)
+                await workers_done(pilot)
+        assert inside == ["in", "op", "out"]
+
     async def test_a_failing_op_opens_the_modal(self, tmp_path, monkeypatch):
         from claude_swap.tui.modals import OutputModal
 

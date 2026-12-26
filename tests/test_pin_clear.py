@@ -1,5 +1,6 @@
 """What ``cswap pin --clear`` leaves: each config's own login's name, or the old
-one with words that say so, and no pin."""
+one with words that say so, and no pin. Then what follows such a clear, and
+what a first pin records and puts back."""
 
 from __future__ import annotations
 
@@ -9,9 +10,10 @@ import types
 
 import pytest
 
-from claude_swap import claude_locks, oauth, pin
+from claude_swap import claude_locks, cli, oauth, pin
 from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.exceptions import ConfigError
+from claude_swap.paths import get_credentials_path
 from claude_swap.settings import load_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from tests.test_tui_pin import use_package
@@ -599,3 +601,128 @@ def test_purge_says_nothing_of_a_pin_where_there_never_was_one(
         "oauthAccount": who("2"), "env": {"HTTPS_PROXY": "http://127.0.0.1:8888"}})
     out = purge(switcher, monkeypatch, capsys)
     assert "pinned" not in out and "pin wiring" not in out
+
+
+# -- a first pin --------------------------------------------------------------
+
+
+def first_pin(switcher, monkeypatch, *, proxy_start, account="3") -> int:
+    """``cswap pin <account>`` with the real package and no daemon."""
+    proxy = real_package(monkeypatch)
+    monkeypatch.setattr(proxy, "ensure_proxy", proxy_start)
+    with pytest.raises(SystemExit) as done:
+        cli._pin_command([account])
+    return done.value.code
+
+
+def starts(*_a, **_k):
+    return object()
+
+
+def fails(*_a, **_k):
+    return None
+
+
+def raises(*_a, **_k):
+    raise RuntimeError("no port")
+
+
+def active(switcher) -> int:
+    return read(switcher.sequence_file)["activeAccountNumber"]
+
+
+def signed_in_by_hand(switcher, login: str, label: str, recorded=2) -> None:
+    """Nothing pinned: the live login is ``login``, the config names ``label``
+    and the list's record is slot ``recorded``'s."""
+    record(switcher).unlink()
+    sign_in(switcher, login)
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who(label)})
+    switcher._write_json(switcher.sequence_file, read(switcher.sequence_file)
+                         | {"activeAccountNumber": recorded})
+
+
+@pytest.mark.parametrize("proxy_start", [starts, fails, raises])
+def test_a_first_pin_records_the_login_and_a_failed_one_puts_the_name_back(
+        switcher, monkeypatch, capsys, proxy_start):
+    signed_in_by_hand(switcher, "1", "1")
+    asked = server(monkeypatch, {})
+    rc = first_pin(switcher, monkeypatch, proxy_start=proxy_start)
+    path = switcher._get_claude_config_path()
+    assert active(switcher) == 1
+    assert rc == (0 if proxy_start is starts else 1)
+    assert name_in(path) == ("user3" if proxy_start is starts else "user1")
+    assert bool(pin._raw_pin_record(switcher)) is (proxy_start is starts)
+    assert asked == []
+
+
+def test_a_failed_pin_puts_back_a_name_that_no_login_proves(
+        switcher, monkeypatch, capsys):
+    """The package asks what to write, and gets what stood there."""
+    signed_in_by_hand(switcher, "3x", "1")
+    server(monkeypatch, {})
+    assert first_pin(switcher, monkeypatch, proxy_start=fails, account="2") == 1
+    assert name_in(switcher._get_claude_config_path()) == "user1"
+    assert active(switcher) == 1
+
+
+def test_a_pin_over_a_standing_pin_records_nothing(
+        switcher, monkeypatch, capsys):
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    sign_in(switcher, "1")
+    switcher._write_json(switcher.sequence_file, read(switcher.sequence_file)
+                         | {"activeAccountNumber": 3})
+    server(monkeypatch, {})
+    assert first_pin(switcher, monkeypatch, proxy_start=fails) == 1
+    assert active(switcher) == 3
+    assert name_in(switcher._get_claude_config_path()) == "user2"
+
+
+@pytest.mark.parametrize("case, recorded", [
+    ("label", 1),
+    ("label once pinned", 3),
+    ("ids rule the label out", 3),
+    ("another account's ids", 3),
+    ("flagged read", 3),
+    ("leftover wiring", 3),
+])
+def test_without_proof_the_label_counts_only_where_nothing_speaks_against_it(
+        switcher, monkeypatch, case, recorded):
+    signed_in_by_hand(switcher, "3x", "1", recorded=3)
+    if case == "label once pinned":
+        (switcher.backup_dir / "pin-accounts.json").write_text(
+            json.dumps([["uuid-1", "org-1"]]))
+    elif case == "ids rule the label out":
+        # As Claude Code writes it: cswap's own write strips the ids.
+        get_credentials_path().write_text(
+            creds("4x", accountUuid="uuid-9", organizationUuid="org-9"))
+    elif case == "another account's ids":
+        get_credentials_path().write_text(
+            creds("3x", accountUuid="uuid-3", organizationUuid="org-3"))
+        data = read(switcher.sequence_file)
+        data["accounts"]["3"]["uuid"] = ""
+        switcher._write_json(switcher.sequence_file, data)
+    elif case == "flagged read":
+        from claude_swap.credentials import ActiveCredentials
+
+        monkeypatch.setattr(
+            switcher, "_read_active_credentials",
+            lambda: ActiveCredentials(creds("3x"), False, degraded=True))
+    elif case == "leftover wiring":
+        record(switcher).write_text("{}")
+        wire(switcher, switcher._get_claude_config_path())
+    asked = server(monkeypatch, {})
+    with pin.around_a_pin(switcher):
+        pass
+    assert active(switcher) == recorded
+    assert asked == []
+
+
+def test_only_a_pin_keeps_the_name_and_records(switcher, monkeypatch, capsys):
+    signed_in_by_hand(switcher, "1", "1")
+    real_package(monkeypatch)
+    monkeypatch.setattr(pin, "around_a_pin", lambda _s: pytest.fail("a view"))
+    with pytest.raises(SystemExit):
+        cli._pin_command([])
+    assert active(switcher) == 2

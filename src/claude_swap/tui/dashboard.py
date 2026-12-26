@@ -367,7 +367,13 @@ class DashboardScreen(Screen):
                         app.notify(action)
                     else:
                         title, op = action
-                        app._start_action(title, partial(self._run_pin_op, op))
+
+                        def pinning(op=op):
+                            with pin.around_a_pin(app.switcher):
+                                return op()
+
+                        app._start_action(
+                            title, partial(self._run_pin_op, pinning))
             # From the root menu (the leftover row) there is nothing to pop.
             await self._pop_menu()
         elif not action_id:

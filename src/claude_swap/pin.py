@@ -278,7 +278,7 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
     ``(names_pin, logins, asked)`` for `_config_logins`: a config whose name
     passes ``names_pin`` gets its own login's name in the same write, since
     identity and env block share one file and one lock. A name the server gave
-    is written only while that profile still holds the token asked about.
+    is written only while that profile still holds the login asked about.
     ``timeout`` is the TOTAL lock wait.
     """
     import time
@@ -697,11 +697,10 @@ def _store_elsewhere(path) -> bool:
 
 
 def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]":
-    """``(slot, access token)`` of the login held by the profile of the global
-    config ``path``. The slot is the one its account ids, a stored backup or
-    its sign-in stamp name. A flagged or failed read of the store gives
+    """``(slot, login)`` of the profile of the global config ``path``: the
+    credential it holds, and the slot that one's account ids, a stored backup
+    or its sign-in stamp name. A flagged or failed read of the store gives
     neither."""
-    from claude_swap import oauth
     from claude_swap.paths import get_global_config_path
 
     if _store_elsewhere(path):
@@ -718,7 +717,7 @@ def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]
             os.environ["CLAUDE_CONFIG_DIR"] = preset
     if active.keychain_unavailable or active.degraded or not active.value:
         return None, None
-    return slot, oauth.extract_access_token(active.value)
+    return slot, active.value
 
 
 def _server_name(switcher, token: str) -> "dict | None":
@@ -743,6 +742,10 @@ def _server_name(switcher, token: str) -> "dict | None":
 # package's call of `_live_login_for_config` included.
 _server_names: "ContextVar[dict | None]" = ContextVar("server_names", default=None)
 
+# While a first pin runs, the ``oauthAccount`` that stood in the config.
+_name_before_pin: "ContextVar[dict | None]" = ContextVar(
+    "name_before_pin", default=None)
+
 
 def _config_logins(switcher, names_pin, asked: dict, paths=None) -> dict:
     """``{config path: the oauthAccount of the login its profile holds}``, None
@@ -750,8 +753,10 @@ def _config_logins(switcher, names_pin, asked: dict, paths=None) -> dict:
 
     A config whose name passes ``names_pin`` and has no proof here has its
     token put to the server, so call this under no lock. ``asked`` gets the
-    token of each such answer.
+    login each such answer was for.
     """
+    from claude_swap import oauth
+
     answers = _server_names.get()
     answers = {} if answers is None else answers
     logins: dict = {}
@@ -759,15 +764,16 @@ def _config_logins(switcher, names_pin, asked: dict, paths=None) -> dict:
         logins[path] = None
         try:
             data = switcher._get_sequence_data() or {}
-            slot, token = _profile_login(switcher, data, path)
+            slot, login = _profile_login(switcher, data, path)
             if slot:
                 logins[path] = identity_for_config(
                     switcher, data["accounts"][slot]["email"], slot)
-            elif token and names_pin and names_pin(
+            elif login and names_pin and names_pin(
                     (_read_config(path) or {}).get("oauthAccount")):
-                if token not in answers:
-                    answers[token] = _server_name(switcher, token)
-                logins[path], asked[path] = answers[token], token
+                if token := oauth.extract_access_token(login):
+                    if token not in answers:
+                        answers[token] = _server_name(switcher, token)
+                    logins[path], asked[path] = answers[token], login
         except Exception as exc:  # noqa: BLE001 (a name must not block a clear)
             _logger.debug("no login named for %s: %s", path, _safe(exc))
     return logins
@@ -802,13 +808,76 @@ def _live_login_for_config(switcher) -> "dict | None":
     """The ``oauthAccount`` this terminal's config may be given, on the proof
     `_config_logins` asks for, else None, which the package reads as "leave the
     field alone". It calls this in its clear and in the rollback of a failed
-    pin.
+    pin. While a first pin runs (`around_a_pin`) the answer is what the config
+    named before it, which is what a rollback puts back.
     """
     from claude_swap.paths import get_global_config_path
 
+    if kept := _name_before_pin.get():
+        return kept
     here = get_global_config_path()
     names_pin = _names_pin(switcher, pinned_identity(switcher))
     return _config_logins(switcher, names_pin, {}, [here])[here]
+
+
+def _record_login_slot(switcher) -> None:
+    """Record as active the slot of the login this profile holds: once a pin's
+    name is in the config, the record stands in for that login.
+
+    The login's own proof names the slot, else the config's label, unless the
+    login's ids rule it out or it is an account once pinned here. With neither,
+    or with no clean read, nothing is recorded. No server is asked."""
+    from claude_swap import oauth
+    from claude_swap.locking import FileLock
+    from claude_swap.models import get_timestamp
+    from claude_swap.paths import get_global_config_path
+
+    with FileLock(switcher.lock_file):
+        data = switcher._get_sequence_data() or {}
+        slot, login = _profile_login(switcher, data, get_global_config_path())
+        if login and not slot:
+            identity = switcher._get_current_account()
+            label = identity and switcher._find_account_slot(data, *identity)
+            if label:
+                row = data["accounts"][label]
+                ids = oauth.login_account_ids(
+                    switcher._store._without_stripped_ids(login))
+                once = _names_pin(switcher, None)
+                if not (ids and switcher._login_ids_fit_slot(row, *ids) is False
+                        or once and once({
+                            "accountUuid": row.get("uuid"),
+                            "organizationUuid": row.get("organizationUuid")})):
+                    slot = label
+        if slot and data.get("activeAccountNumber") != int(slot):
+            switcher._write_json(switcher.sequence_file, data | {
+                "activeAccountNumber": int(slot),
+                "lastUpdated": get_timestamp()})
+
+
+@contextlib.contextmanager
+def around_a_pin(switcher):
+    """Around the package's pin. With no pin standing and no wiring left, the
+    config's name is still the login's: record the login's slot, and keep the
+    name for the package to put back should the pin fail. It refuses nothing."""
+    from claude_swap.paths import get_global_config_path
+
+    before = None
+    try:
+        # A session shell's login is not the one the list records.
+        if pinned_identity(switcher) is None and not _wiring_present(switcher):
+            before = (_read_config(get_global_config_path()) or {}).get(
+                "oauthAccount")
+            # Raises in a session shell, whose login is not the one the list
+            # records.
+            switcher._refuse_session_shell()
+            _record_login_slot(switcher)
+    except Exception as exc:  # noqa: BLE001 (the pin goes ahead)
+        _logger.warning("The login's slot was not recorded: %s", _safe(exc))
+    token = _name_before_pin.set(before)
+    try:
+        yield
+    finally:
+        _name_before_pin.reset(token)
 
 
 def names_once_pinned(switcher, account: dict) -> bool:
