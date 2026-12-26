@@ -9330,7 +9330,9 @@ class ClaudeAccountSwitcher:
         if (named and not self._config_names_the_pin(*named[:2])
                 and self._name_is_a_pins(named)):
             unproven = (self._login_identity_from_the_oracle() is None
-                        and named[:2] == identity)
+                        and named[:2] == identity
+                        # No slot's stored login shows whose it is either.
+                        and self.live_login_account(("", "")) is None)
         activation_error: Exception | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():

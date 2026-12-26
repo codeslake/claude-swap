@@ -1289,11 +1289,14 @@ def signs_in(switcher, monkeypatch, num: str, *args) -> None:
 
 
 @pytest.mark.parametrize("by_number", [False, True])
-@pytest.mark.parametrize("answers", [True, False])
+@pytest.mark.parametrize("proof", ["server", "stored", None])
 def test_a_sign_in_as_the_left_name_leaves_another_accounts_login_live(
-        switcher, monkeypatch, capsys, answers, by_number):
+        switcher, monkeypatch, capsys, proof, by_number):
     left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
-    server(monkeypatch, {"sk-3x": says("3")} if answers else {})
+    if proof == "stored":  # account 3's stored login is the live one
+        switcher._write_account_credentials(
+            "3", who("3")["emailAddress"], switcher._read_credentials())
+    server(monkeypatch, {"sk-3x": says("3")} if proof == "server" else {})
 
     signs_in(switcher, monkeypatch, "2", *["2"] * by_number)
 
@@ -1303,7 +1306,7 @@ def test_a_sign_in_as_the_left_name_leaves_another_accounts_login_live(
     assert "Updated credentials" in said
     assert "Claude Code now uses" not in said
     # Said only where nothing shows whose the login is.
-    assert ("cswap switch 2 --force" in said) is not answers
+    assert ("cswap switch 2 --force" in said) is (proof is None)
 
 
 @pytest.mark.parametrize("by_number", [False, True])
