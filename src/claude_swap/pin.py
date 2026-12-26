@@ -811,6 +811,20 @@ def _live_login_for_config(switcher) -> "dict | None":
     return _config_logins(switcher, names_pin, {}, [here])[here]
 
 
+def names_once_pinned(switcher, account: dict) -> bool:
+    """Whether ``account``, what this terminal's config names, is an account
+    once pinned here that nothing on this machine shows the live login to be.
+    A clear can leave such a name."""
+    from claude_swap.paths import get_global_config_path
+
+    names = _names_pin(switcher, None)
+    if not (names and names(account)):
+        return False
+    here = get_global_config_path()
+    login = _config_logins(switcher, None, {}, [here])[here]
+    return not (login and _same_account(login, account))
+
+
 def identity_move_is_not_a_login(switcher, before, now) -> bool:
     """Did `oauthAccount` move for a PIN reason rather than a `/login`?
 

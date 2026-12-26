@@ -10,6 +10,9 @@ import types
 import pytest
 
 from claude_swap import claude_locks, oauth, pin
+from claude_swap.autoswitch import AutoSwitchEngine
+from claude_swap.exceptions import ConfigError
+from claude_swap.settings import load_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from tests.test_tui_pin import use_package
 
@@ -435,3 +438,110 @@ def test_a_kill_after_the_undo_converges_on_a_second_clear(
     assert not memo.exists()
     assert not pin._pin_cleared_path(switcher.backup_dir).exists()
     assert name_in(path) == "user3"
+
+
+# -- the commands after a clear that kept the old name ------------------------
+
+OWNER = {"rot1": "1", "3x": "3", "2x": "2"}
+
+
+def grant(login: str) -> str:
+    return json.loads(login)["claudeAiOauth"]["refreshToken"]
+
+
+def stored(switcher) -> dict:
+    return {n: grant(switcher._read_account_credentials(n, f"user{n}@example.com"))
+            for n in "123"}
+
+
+def left_with_the_pins_name(switcher, monkeypatch, capsys, login, **extra):
+    """A clear over a login nobody can name: the config still says user2."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    sign_in(switcher, login, **extra)
+    server(monkeypatch, {})
+    assert clear(switcher, capsys)[0] == 0
+    assert name_in(path) == "user2"
+
+
+def assert_nothing_lost(switcher, login: str) -> None:
+    """No slot holds another account's grant, and the live one is still held."""
+    held = {n: rt.rstrip("+") for n, rt in stored(switcher).items()}
+    for n, rt in held.items():
+        assert rt == f"rt-{n}" or (n == OWNER[login] and rt == f"rt-{login}"), held
+    stash = [grant(switcher._store._read_unclaimed_credential(e)[0])
+             for e in switcher.list_unclaimed_credentials()]
+    every = [*held.values(), grant(switcher._read_credentials()), *stash]
+    assert f"rt-{login}" in [rt.rstrip("+") for rt in every]
+
+
+@pytest.mark.parametrize("answers", [False, True])
+@pytest.mark.parametrize("login", ["rot1", "3x", "2x"])
+def test_an_add_over_a_kept_name_asks_the_server_or_writes_nothing(
+        switcher, monkeypatch, capsys, login, answers):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, login)
+    owner = OWNER[login]
+    server(monkeypatch, {f"sk-{login}": says(owner)} if answers else {})
+    if answers:
+        switcher.add_account()
+        assert stored(switcher)[owner] == f"rt-{login}"
+    else:
+        before = stored(switcher), switcher.sequence_file.read_bytes()
+        with pytest.raises(ConfigError, match="once the server can be reached"):
+            switcher.add_account()
+        assert (stored(switcher), switcher.sequence_file.read_bytes()) == before
+    assert_nothing_lost(switcher, login)
+
+
+def test_an_add_over_a_kept_name_needs_no_server_for_that_accounts_own_login(
+        switcher, monkeypatch, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    assert clear(switcher, capsys)[0] == 0
+    sign_in(switcher, "2")
+    switcher._write_json(path, {"oauthAccount": who("2")})
+    server(monkeypatch, {})
+    switcher.add_account()
+    assert stored(switcher) == {n: f"rt-{n}" for n in "123"}
+
+
+def test_a_refused_add_under_a_pin_says_to_run_it_again(switcher, monkeypatch):
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    sign_in(switcher, "3x")
+    server(monkeypatch, {})
+    with pytest.raises(ConfigError) as refused:
+        switcher.add_account()
+    assert "once the server can be reached" in str(refused.value)
+    assert "pin --clear" not in str(refused.value)
+
+
+@pytest.mark.parametrize("then", ["switch 1", "switch 3", "usage pass", "tick"])
+@pytest.mark.parametrize("login", ["rot1", "3x"])
+def test_no_stored_login_is_lost_after_a_clear_that_kept_the_name(
+        switcher, monkeypatch, capsys, login, then):
+    expired = {"expiresAt": 1000}
+    for n in "123":
+        switcher._write_account_credentials(
+            n, who(n)["emailAddress"], creds(n, **expired))
+    left_with_the_pins_name(switcher, monkeypatch, capsys, login, **expired)
+    refreshed: list = []
+
+    def refresh(credentials, *a, **k):
+        spent = grant(credentials)
+        assert spent not in refreshed
+        refreshed.append(spent)
+        return oauth.RefreshOutcome(
+            creds(spent[3:] + "+", expiresAt=4_000_000_000_000), None)
+
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+    monkeypatch.setattr(oauth, "request_usage_data", lambda *a, **k: {})
+    if then == "usage pass":
+        switcher.list_accounts()
+    elif then == "tick":
+        AutoSwitchEngine(
+            switcher, load_settings(switcher.backup_dir), lambda _e: None).tick()
+    else:
+        switcher.switch_to(then.split()[1], json_output=True)
+    print("REFRESHED", then, login, refreshed)
+    assert_nothing_lost(switcher, login)

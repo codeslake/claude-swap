@@ -8125,7 +8125,9 @@ class ClaudeAccountSwitcher:
         # THE CONFIG MAY NAME THE PIN RATHER THAN THE LOGIN, and every name
         # below is taken from it. Under a splice the row would be written as the
         # pin's, `_find_account_slot` would then match nothing, and the live
-        # login would be left unmanaged.
+        # login would be left unmanaged. A CLEAR CAN LEAVE THAT NAME: there
+        # it is another account's login that would be stored over the pinned
+        # account's.
         #
         # ASKED BESIDE THE TRIPLE, NEVER INSTEAD OF IT. The triple is what
         # `_reject_identity_drift_since_verify` compares against, and its own
@@ -8155,16 +8157,23 @@ class ClaudeAccountSwitcher:
         # token against below. Without this, after a /login as another slot
         # under the pin, `cswap add` refuses as "does not belong to
         # <pin>", and the login reaches its slot only through a failover.
-        if self._config_names_the_pin(current_email, current_org_uuid):
+        from claude_swap import pin as _pin
+
+        if self._config_names_the_pin(current_email, current_org_uuid) or (
+            _pin.names_once_pinned(self, {
+                "emailAddress": current_email,
+                "organizationUuid": current_org_uuid,
+                "accountUuid": current_account_uuid,
+            })
+        ):
             self._refuse_degraded_capture()
             resolved = self._login_identity_from_the_oracle()
             if resolved is None:
                 raise ConfigError(
-                    "The cloud pin is rewriting this machine's account "
-                    "identity, and the server could not say whose the live "
-                    "credential is, so the account you are adding cannot be "
-                    "read correctly. Run `cswap pin --clear`, add the "
-                    "account, then re-pin."
+                    "This machine's config names an account the cloud pin "
+                    "wrote there, and the server could not say whose the live "
+                    "login is, so nothing was changed. Run the add again once "
+                    "the server can be reached."
                 )
             if resolved != identity:
                 identity = resolved
