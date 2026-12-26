@@ -1233,8 +1233,7 @@ class TestADeadlineCanPassMidIterationForEveryArm:
     then reads the clock again to size the sleep, and a `stat`/`rmdir` syscall
     can land between the two. When the budget expires in that gap,
     `deadline - time.monotonic()` goes negative and an unfloored `time.sleep`
-    raises ValueError -- undocumented by `proper_lockfile`, which documents
-    itself as raising only `ClaudeCodeLockTimeout`.
+    raises ValueError -- undocumented by `proper_lockfile`.
 
     Every clamp case above scripts `time.sleep` itself, so the real function
     -- and the ValueError it would raise on a negative duration -- never runs.
