@@ -1901,7 +1901,8 @@ class TestDashboard:
         # the one trailing marker field, in order, is whole and starts at one
         # column, cut or not, whatever kinds the rows carry
         marker = r"(?:\(ahead\)|○ cloud|\(not applying\)|\(disabled\))"
-        fields = {2: "(ahead)", 5: "(ahead) (disabled)", 6: "(disabled)", 7: "(disabled)",
+        # no pace marker beside a week that is full
+        fields = {2: "(ahead)", 5: "(disabled)", 6: "(disabled)", 7: "(disabled)",
                   8: "(disabled)", 9: "(ahead) (disabled)",
                   10: "(ahead) ○ cloud (not applying) (disabled)"}
         for lines in (rows, cut):

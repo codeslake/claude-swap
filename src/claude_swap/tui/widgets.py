@@ -560,7 +560,7 @@ def _mini_body(
         cell.append(f"{pct:3.0f}%", style=f"{color} dim" if stale else color)
         if key == "seven_day":
             result = pace.compute_pace(window, fetched_at=fetched_at)
-            ahead = bool(result and result.ahead)
+            ahead = pct < 100 and bool(result and result.ahead)
         cells[label] = cell
     for window in last_good.get("scoped") or []:
         if not isinstance(window["name"], str):
