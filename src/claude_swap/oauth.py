@@ -959,7 +959,9 @@ def probe_oauth_profile_live(access_token: str, timeout_s: float = 5.0) -> bool 
     }
     req = bearer_request(url, access_token, headers)
     try:
-        with open_no_redirect(req, timeout=timeout_s) as resp:
+        with open_no_redirect(
+            req, timeout=timeout_s, context=_pin_aware_ssl_context()
+        ) as resp:
             resp.read()
         return True
     except urllib.error.HTTPError as e:

@@ -4011,6 +4011,14 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         assert seen[0].get("context") is self.SENTINEL, (
             "fetch_plan did not pass the pin-aware context")
 
+    @pytest.mark.no_probe_oauth_profile_live_fake
+    def test_the_liveness_probe_carries_it(self, monkeypatch):
+        seen = self._capture(monkeypatch)
+        oauth.probe_oauth_profile_live("tok")
+        assert seen, "probe_oauth_profile_live made no request"
+        assert seen[0].get("context") is self.SENTINEL, (
+            "probe_oauth_profile_live did not pass the pin-aware context")
+
     @pytest.mark.no_policy_limits_fake
     def test_the_policy_limits_request_carries_it(self, monkeypatch):
         seen = self._capture(monkeypatch)
@@ -4020,7 +4028,8 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
             "fetch_policy_limits did not pass the pin-aware context")
 
     @pytest.mark.no_policy_limits_fake
-    def test_all_four_send_the_context_the_package_answers(self, monkeypatch):
+    @pytest.mark.no_probe_oauth_profile_live_fake
+    def test_all_five_send_the_context_the_package_answers(self, monkeypatch):
         from claude_swap import pin, subscription
 
         theirs, asked = ssl.create_default_context(), []
@@ -4034,9 +4043,10 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         oauth.fetch_oauth_profile("tok")
         subscription.fetch_plan("tok")
         oauth.fetch_policy_limits("tok")
+        oauth.probe_oauth_profile_live("tok")
 
-        assert [sent.get("context") for sent in seen] == [theirs] * 4
-        assert len(asked) == 4
+        assert [sent.get("context") for sent in seen] == [theirs] * 5
+        assert len(asked) == 5
 
     def test_the_token_refresh_needs_no_pin_ca(self):
         """THE ONE SITE THAT DOES NOT NEED IT: the token refresh, which
@@ -4062,7 +4072,7 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
 
         assert urlparse(oauth.OAUTH_TOKEN_URL).hostname != mitm, (
             f"the token endpoint is on {mitm}, which the pin re-signs — that "
-            "call now needs `_pin_aware_ssl_context()` like the other three, "
+            "call now needs `_pin_aware_ssl_context()` like the API calls, "
             "and without it every refresh dies CERTIFICATE_VERIFY_FAILED and "
             "is reported as a transient network blip")
         assert urlparse(oauth._POLICY_LIMITS_URL).hostname == mitm, (
