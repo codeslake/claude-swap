@@ -12503,6 +12503,32 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
         assert "uuid-1" not in pin.without_pinned_ids(s, login)
 
+    def test_a_removed_pinned_account_is_listed(self, temp_home, monkeypatch):
+        """No login was read or written under this pin, so nothing has listed
+        it yet, and its row is what names its uuid."""
+        from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+        from tests.test_tui_pin import use_package
+
+        use_package(monkeypatch, None)
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": None, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1],
+            "accounts": {"1": {"email": "1@example.com", "uuid": "uuid-1",
+                               "organizationUuid": "",
+                               "added": "2024-01-01T00:00:00Z"}},
+        })
+        (s.backup_dir / "settings.json").write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "1@example.com"}}))
+
+        s.remove_account("1", assume_yes=True)
+
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
+        assert "uuid-1" not in pin.without_pinned_ids(s, login)
+
     @pytest.mark.parametrize("unread", [False, True], ids=["damaged", "unread"])
     def test_a_list_that_gives_nothing_still_drops_the_present_pins_ids(
         self, temp_home, monkeypatch, unread,

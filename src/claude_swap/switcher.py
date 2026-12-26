@@ -9561,6 +9561,12 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} was not removed."
             ) from e
 
+        # A pinned account is listed by the uuid of its row, which goes here,
+        # and no login may have been read or written under the pin yet.
+        from claude_swap import pin as _pin
+
+        _pin._pinned_accounts(self)
+
         # Remove backup files
         self._delete_account_files(account_num, email)
 
