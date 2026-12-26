@@ -7386,7 +7386,8 @@ class ClaudeAccountSwitcher:
         )
 
     def _active_slot(
-        self, data: dict, identity: tuple[str, str], *, cached: bool = True
+        self, data: dict, identity: tuple[str, str], *, cached: bool = True,
+        read: ActiveCredentials | None = None,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -7426,19 +7427,24 @@ class ClaudeAccountSwitcher:
         a credential is written (``_live_login_is_slots``,
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
         separate from it.
+
+        ``read`` is another profile's login, read by the caller, and stands in
+        for the read of the live store.
         """
         label_slot = self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
-        try:
-            # The live item, never the memo: it decides the slot,
-            # and _build_accounts_info builds the active row from it.
-            with macos_keychain.fresh_reads():
-                active = self._read_active_credentials()
-        except Exception:
-            self._logger.debug("live credential read failed", exc_info=True)
-            return label_slot, None
+        active = read
+        if active is None:
+            try:
+                # The live item, never the memo: it decides the slot,
+                # and _build_accounts_info builds the active row from it.
+                with macos_keychain.fresh_reads():
+                    active = self._read_active_credentials()
+            except Exception:
+                self._logger.debug("live credential read failed", exc_info=True)
+                return label_slot, None
         live = active.value
         if not live or active.keychain_unavailable or active.degraded:
             return label_slot, active

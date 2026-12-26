@@ -696,25 +696,48 @@ def _store_elsewhere(path) -> bool:
         store != "" or path != get_default_global_config_path())
 
 
+def _default_profile_login(switcher) -> str:
+    """The default profile's OAuth login, "" for none. Read by path and service
+    name: every thread reads the Claude config variables of this process."""
+    from claude_swap import macos_keychain
+    from claude_swap.credentials import CLAUDE_CODE_KEYCHAIN_SERVICE, _blank_item
+    from claude_swap.paths import get_default_claude_config_home
+    from claude_swap.session import read_config_dir_credentials
+
+    home = get_default_claude_config_home()
+    with macos_keychain.fresh_reads():
+        login = read_config_dir_credentials(
+            str(home), strict_keychain=True,
+            keychain_service=CLAUDE_CODE_KEYCHAIN_SERVICE)
+    if not login:
+        return ""
+    # That read takes the Keychain item, and Claude Code may have written the
+    # file since: then the file's login is the profile's.
+    store = switcher._store
+    login = store._fresher_plaintext_login(
+        login, path=home / ".credentials.json",
+        kc_mdat=lambda: store._active_oauth_keychain_mdat(
+            CLAUDE_CODE_KEYCHAIN_SERVICE)) or login
+    return "" if _blank_item(login) is not None else login
+
+
 def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]":
     """``(slot, login)`` of the profile of the global config ``path``: the
     credential it holds, and the slot that one's account ids, a stored backup
     or its sign-in stamp name. A flagged or failed read of the store gives
     neither."""
+    from claude_swap.credentials import ActiveCredentials
     from claude_swap.paths import get_global_config_path
 
     if _store_elsewhere(path):
         return None, None
-    preset = None
+    read = None
     if path != get_global_config_path():  # the default profile's
-        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
-    try:
-        # ("", "") is no label, so only the login itself names a slot.
-        slot, active = switcher._active_slot(data, ("", ""), cached=False)
-        active = active or switcher._read_active_credentials()
-    finally:
-        if preset is not None:
-            os.environ["CLAUDE_CONFIG_DIR"] = preset
+        read = ActiveCredentials(_default_profile_login(switcher), False)
+    # ("", "") is no label, so only the login itself names a slot.
+    slot, active = switcher._active_slot(
+        data, ("", ""), cached=False, read=read)
+    active = active or read or switcher._read_active_credentials()
     if active.keychain_unavailable or active.degraded or not active.value:
         return None, None
     return slot, active.value

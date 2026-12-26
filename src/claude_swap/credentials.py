@@ -955,8 +955,10 @@ class CredentialStore:
         *,
         same_lineage_only: bool = False,
         kc_mdat: "Callable[[], float | None] | None" = None,
+        path: "Path | None" = None,
     ) -> "str | None":
         """The plaintext file's credential when it is a NEWER login, else None.
+        ``path`` is that file for another profile than the active one.
 
         The stamps decide which arm applies, so they are read FIRST: a pair
         within the jitter window is the SAME lineage whatever the mtimes
@@ -1002,7 +1004,7 @@ class CredentialStore:
         file holds someone else's later login" as that.
         """
         try:
-            cred_file = get_credentials_path()
+            cred_file = path or get_credentials_path()
             if not cred_file.exists():
                 return None
             text = cred_file.read_text(encoding="utf-8")

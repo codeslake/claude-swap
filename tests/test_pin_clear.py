@@ -5,14 +5,16 @@ what a first pin records and puts back."""
 from __future__ import annotations
 
 import json
+import os
 import socket
 import types
 
 import pytest
 
-from claude_swap import claude_locks, cli, oauth, pin
+from claude_swap import claude_locks, cli, macos_keychain, oauth, pin
 from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.exceptions import ConfigError
+from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
 from claude_swap.settings import load_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -383,6 +385,50 @@ def test_the_package_is_told_only_a_proven_login(switcher, monkeypatch, answers)
     sign_in(switcher, "3x")
     server(monkeypatch, {"sk-3x": says("3")} if answers else {})
     assert pin._live_login_for_config(switcher) == (who("3") if answers else None)
+
+
+def test_a_clear_on_a_second_profile_leaves_the_environment_alone(
+        switcher, temp_home, monkeypatch, capsys):
+    """Every other thread reads CLAUDE_CONFIG_DIR to find its own login."""
+    terminal, default = two_profiles(switcher, temp_home, monkeypatch)
+    sign_in(switcher, "1")
+    sign_in_default(switcher, monkeypatch, "3")
+    server(monkeypatch, {})
+    seen: list = []
+    read_backup = switcher._read_account_credentials
+
+    def reader(*args, **kwargs):
+        seen.append(os.environ.get("CLAUDE_CONFIG_DIR"))
+        return read_backup(*args, **kwargs)
+
+    monkeypatch.setattr(switcher, "_read_account_credentials", reader)
+    assert clear(switcher, capsys)[0] == 0
+    assert (name_in(terminal), name_in(default)) == ("user1", "user3")
+    assert set(seen) == {str(terminal.parent)}
+
+
+@pytest.mark.parametrize("item, slot", [
+    # Claude Code wrote the file after the item: the file's login.
+    (creds("1", refreshTokenExpiresAt=1_000_000), "3"),
+    # A blanked item is no login, whatever ids it carries.
+    (json.dumps({"claudeAiOauth": {
+        "accessToken": "", "refreshToken": "",
+        "accountUuid": "uuid-1", "organizationUuid": "org-1"}}), None),
+])
+def test_the_default_profiles_login_beside_a_keychain_item(
+        switcher, temp_home, monkeypatch, block_real_keychain, item, slot):
+    default = switcher._get_claude_config_path()
+    (temp_home / ".claude" / ".credentials.json").write_text(
+        creds("3", refreshTokenExpiresAt=4_000_000_000_000))
+    service = "Claude Code-credentials"
+    account = macos_keychain.keychain_account_name()
+    block_real_keychain.set_password(service, account, item)
+    block_real_keychain.mtimes[(service, account)] = 0
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "profile"))
+    data = switcher._get_sequence_data()
+    monkeypatch.setattr(Platform, "detect", classmethod(lambda _c: Platform.MACOS))
+    switcher.platform = Platform.MACOS
+    assert pin._profile_login(switcher, data, default)[0] == slot
 
 
 @pytest.mark.parametrize("edit", ["changed proxy", "stale receipt"])
