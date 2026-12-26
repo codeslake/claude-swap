@@ -765,6 +765,18 @@ def _server_name(switcher, token: str) -> "dict | None":
 # package's call of `_live_login_for_config` included.
 _server_names: "ContextVar[dict | None]" = ContextVar("server_names", default=None)
 
+
+@contextlib.contextmanager
+def _keeping_server_answers():
+    """One request for each token across what runs inside. Nested, the outer
+    one's answers are kept."""
+    held = _server_names.get()
+    token = _server_names.set({} if held is None else held)
+    try:
+        yield
+    finally:
+        _server_names.reset(token)
+
 # While a first pin runs, the ``oauthAccount`` a failed one puts back.
 _name_before_pin: "ContextVar[dict | None]" = ContextVar(
     "name_before_pin", default=None)
@@ -1540,8 +1552,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
         package = None
     asked: dict = {}
-    answers = _server_names.set({})
-    try:
+    with _keeping_server_answers():
         logins = _config_logins(switcher, names_pin, asked)
         named_before = _still_named(names_pin, logins)
         survivors = clear_wiring(
@@ -1553,8 +1564,6 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                 raise
             except BaseException as exc:  # noqa: BLE001 (finished below)
                 _logger.debug("the package's clear failed: %s", _safe(exc))
-    finally:
-        _server_names.reset(answers)
     _clear_pin_record(switcher, everywhere=everywhere)
     still_pinned = record(switcher) is not None
     if not still_pinned:

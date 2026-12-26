@@ -711,6 +711,17 @@ def test_purge_says_nothing_of_a_name_that_is_right(
     assert "still names" not in out
 
 
+def test_purge_keeps_the_answer_the_server_gave_its_clear(
+        switcher, monkeypatch, capsys):
+    """A fresh login as the pinned account, which no backup holds yet."""
+    wire(switcher, switcher._get_claude_config_path())
+    sign_in(switcher, "2x")
+    asked = server(monkeypatch, {"sk-2x": says("2")})
+    out = purge(switcher, monkeypatch, capsys)
+    assert "still names" not in out
+    assert asked == ["sk-2x"]
+
+
 def test_purge_says_nothing_of_a_pin_where_there_never_was_one(
         switcher, monkeypatch, capsys):
     record(switcher).unlink()

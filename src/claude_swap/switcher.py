@@ -18386,16 +18386,21 @@ class ClaudeAccountSwitcher:
             # a config whose receipt went and whose env did not reads as unwired.
             before = _pin.wired_env_keys(self)
             says_pin = _pin._says_pin(self, _pin.pinned_identity(self))
-            # GUARDED: `clear_pin` may raise, and a purge the user confirmed
-            # warns and continues.
-            try:
-                _pin.clear_pin(self)
-            except Exception as exc:  # noqa: BLE001 — purge continues, always
-                warning(
-                    f"Could not clear the cloud pin ({type(exc).__name__}: {exc}). "
-                    "Continuing the purge; the wiring check below still reports "
-                    "what survived."
-                )
+            with _pin._keeping_server_answers():
+                # GUARDED: `clear_pin` may raise, and a purge the user
+                # confirmed warns and continues.
+                try:
+                    _pin.clear_pin(self)
+                except Exception as exc:  # noqa: BLE001, purge continues, always
+                    warning(
+                        "Could not clear the cloud pin "
+                        f"({type(exc).__name__}: {exc}). Continuing the purge; "
+                        "the wiring check below still reports what survived."
+                    )
+                # While the backups, which prove a login, are still there. The
+                # server has answered the clear already: it is not asked again.
+                named = _pin._still_named(
+                    says_pin, _pin._config_logins(self, says_pin, {}))
             # RE-READ, not the clear's verdict, and name each config and its
             # keys: after the purge, editing by hand is the only cure.
             survivors = _pin._left_wiring(_pin.env_keys_survive(before))
@@ -18411,11 +18416,7 @@ class ClaudeAccountSwitcher:
                     f"and delete these entries from its \"env\" block: "
                     + ", ".join(names)
                 )
-            # While the backups, which prove a login, are still there. With
-            # no request: the clear has asked what there was to ask.
-            for path in _pin._still_named(
-                says_pin, _pin._config_logins(self, None, {})
-            ):
+            for path in named:
                 warning(
                     f"{path} still names the pinned account as logged in; "
                     "signing in again in Claude Code (`/login`) corrects it."
