@@ -10938,3 +10938,74 @@ async def test_dashboard_row_shows_a_refused_probes_reset_time(tmp_path, width):
         row = next(ln for ln in panel.render().plain.splitlines() if "user2@" in ln)
         assert re.search(r"rejected\(⟳2h01m\) \(!\)", row), row
         assert "re-login in 3d" in row and cell_len(row) <= panel.size.width, row
+
+
+async def _shown_at_width(tmp_path, accounts, width, **autoswitch) -> list[str]:
+    """The "Next best" block's lines as the auto view shows them at ``width``."""
+    from textual.widgets import Static
+
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"schemaVersion": 1, "autoswitch": autoswitch})
+    )
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(width, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        return app.screen.query_one("#candidates", Static).render().plain.splitlines()
+
+
+def _slot_line(lines: list[str], number: int) -> str:
+    return next(ln for ln in lines if ln.split()[:1] == [str(number)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 100])
+class TestNextBestSaysWhy:
+    """A row auto-switch leaves out says why, in words that are true of it."""
+
+    async def test_a_row_without_a_figure_says_disabled_or_quarantined(
+        self, tmp_path, fake_engine, width
+    ):
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "quarantine": {n: {"reason": "x"} for n in ("3", "5", "6")},
+        }))
+        expired = make_entry(sentinel=USAGE_TOKEN_EXPIRED)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+            make_account(2, disabled=True, entry=expired),
+            make_account(3, entry=expired),
+            make_account(4, kind="api_key", disabled=True,
+                         entry=make_entry(sentinel=USAGE_API_KEY)),
+            make_account(5, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
+            make_account(6, disabled=True, entry=expired),
+        ], width)
+
+        off = re.compile(r"(auto-swap off| off)$")
+        assert off.search(_slot_line(lines, 2)), lines
+        assert re.search(r"quarantined(, its login needs a repair)?$",
+                         _slot_line(lines, 3)), lines
+        assert off.search(_slot_line(lines, 4)), lines
+        # The command that repairs a dead login stays the end of its row.
+        assert _slot_line(lines, 5).endswith("cswap login 5"), lines
+        # Both: the user's own setting, which a repaired login does not lift.
+        both = _slot_line(lines, 6)
+        assert off.search(both) and "quarantined" not in both, lines
+
+    @pytest.mark.parametrize("included, said", [
+        (False, r"(API key, not included|not included)$"),
+        (True, r"(API key: last resort only|last resort)$"),
+    ], ids=["left-out", "last-resort"])
+    async def test_an_api_key_row_says_whether_it_is_used(
+        self, tmp_path, fake_engine, width, included, said
+    ):
+        api = make_entry(sentinel=USAGE_API_KEY)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+            make_account(2, entry=make_entry(10.0, 10.0)),
+            make_account(3, kind="api_key", entry=api),
+            make_account(4, kind="api_key", disabled=True, entry=api),
+        ], width, includeApiKeyAccounts=included)
+
+        assert re.search(said, _slot_line(lines, 3)), lines
+        assert re.search(r"(auto-swap off| off)$", _slot_line(lines, 4)), lines

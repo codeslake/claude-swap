@@ -727,6 +727,14 @@ def rank_switch_candidates(
     reasons.update(dict.fromkeys(vetoed, "at or over its own threshold"))
     reasons.update(dict.fromkeys(quarantined, "quarantined"))
     reasons.update(dict.fromkeys(dead, "its login is dead"))
+    # An API-key account nothing ranked says which way the setting has it.
+    api_cause = (
+        "API key: last resort only" if settings.include_api_key_accounts
+        else "API key, not included"
+    )
+    for acc in snap.accounts:
+        if acc.kind == "api_key" and acc.number not in (active_number, *ordered):
+            reasons.setdefault(acc.number, api_cause)
     for num in oauth_candidates:
         if num in ordered or num in dead:
             continue
