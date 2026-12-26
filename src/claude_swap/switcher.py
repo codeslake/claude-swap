@@ -4287,7 +4287,9 @@ class ClaudeAccountSwitcher:
         live = active.value
         if live is None or active.keychain_unavailable or active.degraded:
             return "unread"
-        if live and not looks_like_api_key(live):
+        if not live:
+            return "none"
+        if not looks_like_api_key(live):
             parsed = _credential_object(live)
             if parsed is None:
                 return "unread"
@@ -4295,8 +4297,6 @@ class ClaudeAccountSwitcher:
             if not (isinstance(login, dict) and (
                     login.get("accessToken") or login.get("refreshToken"))):
                 return "none"
-        if not live:
-            return "none"
         ids = self._login_ids_without_pin_stamp(
             self._store._without_stripped_ids(live)
         )
