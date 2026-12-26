@@ -1571,7 +1571,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     elif not (todo or before or pinned or named_before):
         return True, "No cloud account pinned"
     elif left:
-        said = "Removed the pin record"
+        said = "Removed the pin record" if pinned else "No cloud account pinned"
     else:
         said = "Unpinned the cloud account"
     if todo:

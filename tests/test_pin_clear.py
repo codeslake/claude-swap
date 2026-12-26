@@ -261,6 +261,10 @@ def test_the_port_line_deleted_by_hand_still_leads_to_the_pin(switcher, capsys):
     for key in [*PROXY_KEYS, "NODE_EXTRA_CA_CERTS"]:
         assert key in out
     assert "KEEP" not in out and "CSWAP_PIN_PORT" not in out
+    assert out.startswith("Removed the pin record, but")
+    # No record is left for a second clear to remove.
+    rc, out = clear(switcher, capsys)
+    assert rc == 1 and out.startswith("No cloud account pinned, but")
 
 
 def test_another_local_proxy_is_not_the_pins(switcher, capsys):
