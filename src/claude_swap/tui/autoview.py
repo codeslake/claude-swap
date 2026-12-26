@@ -1071,7 +1071,11 @@ class AutoScreen(Screen):
                 if acc.disabled:
                     status["disabled"] = Text("auto-swap off", style=palette.muted)
                     short["disabled"] = Text("off", style=palette.muted)
-                elif acc.number not in ordered_rank and not unmodeled and reasons.get(acc.number):
+                elif acc.number not in ordered_rank and not unmodeled and reasons.get(acc.number) and not (
+                    # The spend, or "usage unknown", already stands where a
+                    # reading would.
+                    reasons[acc.number] == "usage unreadable" and (spend is not None or not drawn)
+                ):
                     words, short_words = _refusal_words(reasons[acc.number])
                     status["not-candidate"] = Text(words, style=palette.muted)
                     short["not-candidate"] = Text(short_words, style=palette.muted)

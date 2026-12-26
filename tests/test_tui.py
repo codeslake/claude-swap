@@ -10906,7 +10906,7 @@ async def test_next_best_marks_a_spend_only_row_after_a_failed_poll(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("width", [70, 44])
+@pytest.mark.parametrize("width", [56, 44])
 @pytest.mark.parametrize("reset", ["", " · resets 3d"], ids=["no-reset", "reset"])
 async def test_next_best_narrows_a_spend_only_row(tmp_path, fake_engine, width, reset):
     """The amounts go and stay gone; the percentage and the reset stay."""
@@ -10991,6 +10991,20 @@ class TestNextBestSaysWhy:
         # Both: the user's own setting, which a repaired login does not lift.
         both = _slot_line(lines, 6)
         assert off.search(both) and "quarantined" not in both, lines
+
+    async def test_a_row_with_no_window_is_not_called_unreadable(
+        self, tmp_path, fake_engine, width
+    ):
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD"}
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(50.0, 20.0)),
+            make_account(2, entry=make_entry(None, None, spend=spend)),
+            make_account(3, entry=make_entry(None, None)),
+        ], width, strategy="dynamic")
+
+        assert "$$ 25%" in _slot_line(lines, 2), lines
+        assert "usage unknown" in _slot_line(lines, 3), lines
+        assert "unreadable" not in "\n".join(lines), lines
 
     @pytest.mark.parametrize("included, said", [
         (False, r"(API key, not included|not included)$"),
