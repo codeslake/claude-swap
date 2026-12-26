@@ -1357,8 +1357,14 @@ def leave_no_token(switcher, how: str) -> str:
     if NO_TOKEN[how]:
         switcher._write_credentials(NO_TOKEN[how])
     else:
-        get_credentials_path().unlink()
-    return switcher._read_credentials()
+        if switcher.platform is Platform.MACOS:  # the login is the item
+            macos_keychain.delete_password(
+                "Claude Code-credentials",
+                macos_keychain.keychain_account_name())
+        get_credentials_path().unlink(missing_ok=True)
+    left = switcher._read_credentials()
+    assert left == NO_TOKEN[how]
+    return left
 
 
 @pytest.mark.parametrize("by_number", [False, True])
@@ -1393,14 +1399,20 @@ def test_a_store_not_read_for_certain_is_not_taken_to_hold_no_token(
     assert stored(switcher)["2"] == "rt-2n"
 
 
-def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_name(
-        switcher, temp_home, monkeypatch, capsys):
-    """``cswap add`` files account 3's login into its slot, and the config keeps
-    the name of account 2."""
-    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
-    server(monkeypatch, {"sk-3x": says("3")})
-    switcher.add_account()
-    assert name_in(switcher._get_claude_config_path()) == "user2"
+def dated(num: str) -> dict:
+    """A sign-in date of slot ``num``'s own, far apart from the others'."""
+    return {"refreshTokenExpiresAt": 4_000_000_000_000 + int(num) * 86_400_000}
+
+
+def date_the_backups(switcher, *nums: str) -> None:
+    for num in nums:
+        switcher._write_account_credentials(
+            num, who(num)["emailAddress"], creds(num, **dated(num)))
+
+
+def posted_from_another_profile(switcher, temp_home, monkeypatch) -> list:
+    """The grants a usage pass posts, in a terminal that reads another
+    profile and finds every access token expired."""
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "second"))
     posted: list = []
 
@@ -1415,7 +1427,73 @@ def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_na
 
     monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
     monkeypatch.setattr(oauth, "try_fetch_usage_for_account", fetch)
-
     switcher.usage_entries_by_account()
+    return posted
 
-    assert "rt-3x" not in posted
+
+@pytest.mark.parametrize("dates", [True, False])
+def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_name(
+        switcher, temp_home, monkeypatch, capsys, dates):
+    """``cswap add`` files account 3's login into its slot, and the config keeps
+    the name of account 2. Undated, only the slot that stores the very login
+    says it is not another's."""
+    if dates:
+        date_the_backups(switcher, "1", "2")
+    left_with_the_pins_name(
+        switcher, monkeypatch, capsys, "3x", **(dated("3") if dates else {}))
+    server(monkeypatch, {"sk-3x": says("3")})
+    switcher.add_account()
+    assert name_in(switcher._get_claude_config_path()) == "user2"
+
+    posted = posted_from_another_profile(switcher, temp_home, monkeypatch)
+
+    assert "rt-1" in posted and "rt-3x" not in posted
+
+
+@pytest.fixture
+def mac(monkeypatch) -> None:
+    """macOS over the in-memory Keychain. Ahead of ``switcher``, which reads
+    the platform once."""
+    monkeypatch.setattr(
+        Platform, "detect", classmethod(lambda _c: Platform.MACOS))
+
+
+# What an item Claude Code has not rewritten can hold.
+STALE_ITEM = {
+    "older login": creds("old", refreshTokenExpiresAt=1_000_000),
+    "blanked": NO_TOKEN["emptied"],
+}
+
+
+@pytest.mark.parametrize("item", [*STALE_ITEM, "unreadable"])
+@pytest.mark.parametrize("name", ["left", "pinned"])
+def test_another_profile_reads_the_newer_file_behind_a_keychain_item(
+        mac, switcher, temp_home, monkeypatch, capsys, block_real_keychain,
+        name, item):
+    """The config rightly names account 2, once or still pinned, and the file
+    holds its login beside an item written before it."""
+    if name == "left":
+        left_with_the_pins_name(switcher, monkeypatch, capsys, "2x")
+    else:
+        switcher._write_json(
+            switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    date_the_backups(switcher, "1", "2", "3")
+    service = "Claude Code-credentials"
+    account = macos_keychain.keychain_account_name()
+    block_real_keychain.set_password(
+        service, account, STALE_ITEM.get(item, ""))
+    block_real_keychain.mtimes[(service, account)] = 0
+    (temp_home / ".claude" / ".credentials.json").write_text(
+        creds("2", **dated("2")))
+    if item == "unreadable":
+        def get_password(name, *args, **kwargs):
+            if name == service:
+                raise macos_keychain.KeychainError("locked")
+            return block_real_keychain.get_password(name, *args, **kwargs)
+
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+
+    posted = posted_from_another_profile(switcher, temp_home, monkeypatch)
+
+    # A login that cannot be read counts as every slot's.
+    assert sorted(posted) == ([] if item == "unreadable" else ["rt-1", "rt-3"])
