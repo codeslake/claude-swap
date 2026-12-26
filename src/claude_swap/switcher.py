@@ -6181,6 +6181,7 @@ class ClaudeAccountSwitcher:
 
         return SessionManager._sign_in_remedy(
             account_num, email,
+            self.account_identity(account_num)["organizationUuid"],
             self.read_account_credentials(account_num, email) or "",
         )
 

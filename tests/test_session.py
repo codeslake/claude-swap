@@ -1129,6 +1129,9 @@ class TestBootstrap:
                     "accessToken": "stored-access", "expiresAt": 1,
                 }}),
             )
+            data = seeded_switcher._get_sequence_data()
+            data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+            seeded_switcher._write_json(seeded_switcher.sequence_file, data)
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -2974,6 +2977,30 @@ class TestBootstrap:
         said = capsys.readouterr()
         assert ("continuing" in said.out + said.err) is not refused
         assert token_endpoint.posted == []
+
+    @pytest.mark.parametrize("org, email, stored, remedy", [
+        (ORG_UUID, ACCOUNT_EMAIL, {"accessToken": "a"}, "cswap login 2"),
+        ("", ACCOUNT_EMAIL, {"accessToken": "a"}, "cswap add-token --slot 2"),
+        ("", ACCOUNT_EMAIL, {}, "cswap login 2"),
+        ("", "account-2@token.local", {"accessToken": "a"},
+         "cswap add-token --slot 2"),
+    ], ids=["organization", "setup-token", "nothing-stored", "placeholder"])
+    def test_a_slot_with_an_organization_is_signed_in_to_not_given_a_token(
+        self, seeded_switcher, org, email, stored, remedy,
+    ):
+        """``add-token`` records no organization or account id, so it would
+        replace the row of an account that has them."""
+        data = seeded_switcher._get_sequence_data()
+        data["accounts"]["2"].update(organizationUuid=org, email=email)
+        seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        if stored:
+            seeded_switcher._write_account_credentials(
+                "2", email, json.dumps({"claudeAiOauth": stored})
+            )
+        else:
+            seeded_switcher._delete_account_credentials("2", email)
+
+        assert seeded_switcher._sign_in_command("2", email).startswith(remedy)
 
 
 class TestRelocationReadsTheProfile:

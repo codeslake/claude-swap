@@ -1891,7 +1891,7 @@ class SessionManager:
                 access and access == _oauth.access_token_fingerprint(backup)
             ):
                 return
-        remedy = self._sign_in_remedy(account_num, email, backup)
+        remedy = self._sign_in_remedy(account_num, email, org_uuid, backup)
         sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
             f"Account-{account_num}'s session profile may hold a newer login "
@@ -1904,16 +1904,25 @@ class SessionManager:
         )
 
     @staticmethod
-    def _sign_in_remedy(account_num: str, email: str, stored: str) -> str:
+    def _sign_in_remedy(
+        account_num: str, email: str, org_uuid: str, stored: str
+    ) -> str:
         """The command that stores a new login for a slot holding ``stored``,
         which retires its session profile. `login` cannot do that for a slot
-        added from a token."""
-        if SessionManager._has_refresh_token(stored):
-            return f"cswap login {account_num}"
-        return (
-            f"cswap add-token --slot {account_num} --email {email} "
-            "with a new token"
-        )
+        added from a token. `add-token` records no organization or account id,
+        so it is not named for a slot that has an organization."""
+        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
+
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or (
+            stored
+            and not org_uuid
+            and not SessionManager._has_refresh_token(stored)
+        ):
+            return (
+                f"cswap add-token --slot {account_num} --email {email} "
+                "with a new token"
+            )
+        return f"cswap login {account_num}"
 
     @staticmethod
     def _unreadable_backup_error(account_num: str) -> SessionError:
