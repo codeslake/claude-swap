@@ -539,25 +539,103 @@ class TestMigrateLegacyBackupDir:
         if interrupted:
             assert (target / "login").read_text() == "target"
 
-    @pytest.mark.parametrize("interrupted", [True, False])
-    def test_moves_a_linked_legacy_into_what_it_points_to(
-        self, isolated_home: Path, interrupted: bool
+    @pytest.mark.parametrize("relative", [True, False])
+    @pytest.mark.parametrize(
+        "data_home",
+        ["apart", "the folder", "the old link", "a link to it", "a link out of it"],
+    )
+    def test_moved_link_leaves_both_paths_on_the_logins(
+        self, isolated_home: Path, data_home: str, relative: bool
     ):
-        """A link is moved by a rename, which works even into its own folder."""
+        """Wherever the data home leads, the old link included: it stays only
+        where the data home holds a link. A relative text, as GNU stow writes
+        it, leads elsewhere from the new path."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "Dropbox" / "cswap"
+        real.mkdir(parents=True)
+        (real / "login").write_text("login")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to("Dropbox/cswap" if relative else real)
+        link = isolated_home / "data"
+        if data_home == "a link to it":
+            link.symlink_to(legacy)
+        if data_home == "a link out of it":
+            (isolated_home / "elsewhere").mkdir()
+            (real / "out").symlink_to(isolated_home / "elsewhere")
+        homes = {
+            "apart": isolated_home / ".local" / "share",
+            "the folder": real,
+            "the old link": legacy,
+            "a link to it": link,
+            "a link out of it": legacy / "out",
+        }
+        target = homes[data_home] / "claude-swap"
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "login").read_text() == "login"
+        assert os.path.lexists(legacy) is (data_home not in ("apart", "the folder"))
+        assert os.readlink(target) == str(real)
+        assert not migration_flag_for(target).exists()
+
+    def test_second_data_home_is_not_linked_to_the_first_ones_logins(
+        self, isolated_home: Path
+    ):
+        """An account removed or purged there would be the first one's."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "real"
         real.mkdir()
-        (real / "login").write_text("legacy")
+        (real / "login").write_text("login")
+        (isolated_home / LEGACY_BACKUP_DIRNAME).symlink_to(real)
+        first = isolated_home / "first" / "claude-swap"
+        second = isolated_home / "second" / "claude-swap"
+
+        assert migrate_legacy_backup_dir(first) is True
+        assert migrate_legacy_backup_dir(second) is False
+        assert not second.parent.exists()
+        assert (first / "login").read_text() == "login"
+
+    def test_stop_before_the_old_link_is_removed_keeps_the_logins(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("login")
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.symlink_to(real)
-        target = real / "claude-swap"
-        if interrupted:
-            migration_flag_for(target).touch()
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        with monkeypatch.context() as stopped:
+            _refuse_unlink(stopped, legacy, errno.EIO)
+            with pytest.raises(MigrationError):
+                migrate_legacy_backup_dir(target)
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "login").read_text() == "login"
+        assert not migration_flag_for(target).exists()
+
+    def test_replaces_the_dead_link_a_stopped_move_left(self, isolated_home: Path):
+        """A move across file systems that kept a relative text, stopped before
+        it removed the old link."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "Dropbox" / "cswap"
+        real.mkdir(parents=True)
+        (real / "login").write_text("login")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to("Dropbox/cswap")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.parent.mkdir(parents=True)
+        target.symlink_to("Dropbox/cswap")
+        migration_flag_for(target).touch()
 
         assert migrate_legacy_backup_dir(target) is True
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "login").read_text() == "login"
         assert not os.path.lexists(legacy)
-        assert (target / "login").read_text() == "legacy"
         assert not migration_flag_for(target).exists()
 
     def test_refuses_to_resume_a_linked_legacy_into_a_folder_inside_it(
@@ -584,7 +662,8 @@ class TestMigrateLegacyBackupDir:
     def test_linked_legacy_moved_by_another_start_is_not_refused(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """The other start finishes just as this one reads the link."""
+        """The other start finishes just as this one reads the link. The rename
+        stands for its new link and its removal of the old one."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "real"
@@ -607,8 +686,8 @@ class TestMigrateLegacyBackupDir:
     def test_both_paths_on_one_folder_under_the_lock_keeps_the_logins(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, interrupted: bool
     ):
-        """A move of a link across file systems makes the target link, then
-        removes the old one. Another start can stop between the two."""
+        """Another start moves a link while this one waits for the lock, and
+        may stop before it clears the flag."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "real"

@@ -167,7 +167,7 @@ def _target_has_meaningful_data(target: Path) -> bool:
 
 
 def _wipe_throwaway_artifacts(target: Path) -> None:
-    """Remove cache dir / log files so shutil.move can land on target."""
+    """Remove cache dir / log files so the move can land on target."""
     try:
         entries = list(target.iterdir())
     except (FileNotFoundError, NotADirectoryError):
@@ -193,16 +193,19 @@ def migration_flag_for(target: Path) -> Path:
 def migrate_legacy_backup_dir(target: Path) -> bool:
     """Move the legacy backup directory to ``target`` if needed.
 
-    Uses ``shutil.move`` (atomic ``rename`` on same FS; copy + unlink across
-    FS) guarded by a ``<target>.migrating`` flag file. Touching the flag
-    *before* the move and removing it *after* lets us tell an interrupted
-    migration apart from a foreign collision on the next run:
+    A real folder goes through ``shutil.move`` (atomic ``rename`` on same FS;
+    copy + unlink across FS). A linked one gets a second link at ``target`` to
+    what it points to. The old link is then removed, or stays where the
+    target's parent path holds a link, since that path may run through it.
+    Both are guarded by a ``<target>.migrating`` flag file:
+    touching the flag *before* the move and removing it *after* lets us tell an
+    interrupted migration apart from a foreign collision on the next run:
 
     * Flag present, legacy still there → resume (copy what legacy still has
       over the target, then delete legacy, or only the link if it is one).
     * Flag present, legacy gone or the same folder as the target → nothing is
       left to move; a previous run didn't get to clean the flag, so unlink it.
-    * No flag, both paths exist → genuine collision, refuse — *unless* the
+    * No flag, two different folders → genuine collision, refuse, *unless* the
       target only holds throwaway artifacts (cache/, log files, .lock) that any
       prior cswap run may have laid down before legacy reappeared (e.g.
       first run on a fresh box, then legacy synced in from another machine).
@@ -243,13 +246,14 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     try:
         # shutil.move can miss this through a link, then delete both folders.
         # Refused before the lock, whose file would lie inside the old folder.
-        # A linked old folder moves as a link, which is safe. The link is read
-        # first, since another start may move it at any moment.
+        # A linked old folder is not copied: a new link to what it points to is
+        # made, which is safe. The link is read first, since another start may
+        # remove it at any moment.
         if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
             raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
-            # Another start may have moved the folder since it was seen, or
-            # stopped in a move of a link with both paths on the same folder.
+            # Since it was seen, another start may have moved the folder, or
+            # linked both paths to it.
             if not legacy.exists() or (target.exists() and legacy.samefile(target)):
                 flag.unlink(missing_ok=True)
                 return False
@@ -281,7 +285,17 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
                 _wipe_throwaway_artifacts(target)
 
             flag.touch()
-            shutil.move(legacy, target)
+            if legacy.is_symlink():
+                # shutil.move keeps a link's text, and a relative one leads
+                # elsewhere from the target. So the target gets a second link.
+                if target.is_symlink() and not target.exists():
+                    target.unlink()  # a stopped move left a link to nowhere
+                os.symlink(legacy.parent / os.readlink(legacy), target)
+                if target.parent.resolve() == target.parent:
+                    # Left, it would tie a second data home to this store.
+                    legacy.unlink()
+            else:
+                shutil.move(legacy, target)
             flag.unlink(missing_ok=True)
     except OSError as exc:
         raise MigrationError(
