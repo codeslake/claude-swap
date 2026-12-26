@@ -922,6 +922,10 @@ class TestBootstrap:
             )
 
         monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
+        # Asking where a session runs shells out too.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
 
         with pytest.raises(SessionError) as raised:
             manager.setup_session("2", share=False)
@@ -930,6 +934,10 @@ class TestBootstrap:
             assert "could not be verified" in said
         else:
             assert "is live against it" in said
+            which = session_mod.session_details(
+                session_mod.scan_live_sessions(session_dir)[0]
+            )
+            assert which and which in said
             # What running again may do after a /login to another account, and
             # how to store that account first.
             assert f"the profile in as Account-{ACCOUNT_NUM} over" in said

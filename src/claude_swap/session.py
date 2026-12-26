@@ -1701,6 +1701,7 @@ class SessionManager:
                         f"over any login it holds for another account (a /login "
                         f"in the session): if there is one, sign in to that "
                         f"account with cswap login first."
+                        f"{session_details(_live)}"
                     )
             if verdict in ("unknown", "unreachable"):
                 raise SessionError(
