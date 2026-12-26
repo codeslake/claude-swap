@@ -1864,10 +1864,12 @@ class QuarantineEvent(AutoSwitchEvent):
         return {"number": self.number, "email": self.email, "reason": self.reason}
 
     def human(self) -> str:
+        from claude_swap.session import SessionManager
+
+        remedy = SessionManager._sign_in_remedy(self.number, self.email, "", "")
         return (
             f"Account-{self.number} ({self.email}) quarantined: {self.reason}. "
-            f"Log in with it and run 'cswap --add-account --slot {self.number}' "
-            "to recover."
+            f"To recover, sign in again: {remedy}"
         )
 
 

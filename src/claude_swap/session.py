@@ -1645,8 +1645,8 @@ class SessionManager:
                     f"neither be stored nor stashed, so the backup holds a "
                     f"spent grant and the successor is gone. Fix the storage "
                     f"failure first; retrying before that spends nothing but "
-                    f"earns a strike. If the slot strikes, log in again and "
-                    f"re-add it: cswap --add-account --slot {account_num}"
+                    f"earns a strike. If the slot strikes, sign in again: "
+                    f"{self.switcher._sign_in_command(account_num, email)}"
                 )
             if outcome.error == "invalid_grant":
                 # The stored login is refused or expired, and, when no session
@@ -1865,8 +1865,8 @@ class SessionManager:
                     self._cleanup_failed_session(session_dir)
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
-                    f"validation. Log in with that account and re-add it: "
-                    f"cswap --add-account --slot {account_num}"
+                    f"validation. Sign in to that account again: "
+                    f"{self.switcher._sign_in_command(account_num, email)}"
                 )
         # Lock released here, before any exec.
 
@@ -2115,7 +2115,8 @@ class SessionManager:
                 raise self._unreadable_backup_error(account_num)
             raise SessionError(
                 f"Account-{account_num} has no stored credentials. "
-                f"Re-add with: cswap --add-account --slot {account_num}"
+                f"Sign in again with: "
+                f"{self.switcher._sign_in_command(account_num, email)}"
             )
 
         # The pre-lock refresh (see run(): the consume gate must not run
@@ -2132,7 +2133,8 @@ class SessionManager:
         if not oauth_account:
             raise SessionError(
                 f"Account-{account_num} has no stored config backup. "
-                f"Re-add with: cswap --add-account --slot {account_num}"
+                f"Sign in again with: "
+                f"{self.switcher._sign_in_command(account_num, email)}"
             )
 
         session_dir.mkdir(parents=True, exist_ok=True)

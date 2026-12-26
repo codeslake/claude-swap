@@ -17524,8 +17524,8 @@ class ClaudeAccountSwitcher:
                             "grant and the successor is gone. Fix the storage "
                             "failure first; retrying before that spends "
                             "nothing but earns a strike. If the slot strikes, "
-                            f"log in again and re-add it: cswap --add-account "
-                            f"--slot {target_account}"
+                            f"sign in again: "
+                            f"{self._sign_in_command(target_account, pre_email)}"
                         )
                     if stash_state is True:
                         raise TargetCredentialUnconfirmed(

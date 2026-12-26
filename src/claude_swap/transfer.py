@@ -287,10 +287,10 @@ def export_accounts(
                     raise ConfigError(
                         f"no backup config found for account {num} ({email})"
                     )
+                verb, command = switcher._empty_slot_remedy(num, email)
                 _eprint(
                     f"Skipping Account-{num} ({email}): no stored "
-                    f"credentials/config — re-add with: "
-                    f"cswap --add-account --slot {num}"
+                    f"credentials/config, {verb} {command}"
                 )
                 continue
 
@@ -327,7 +327,7 @@ def export_accounts(
     if not accounts_payload:
         raise TransferError(
             "no exportable accounts — all managed slots are missing stored "
-            "credentials/config. Re-add with: cswap --add-account --slot <number>"
+            "credentials/config. Sign in to a slot again with: cswap login <number>"
         )
 
     # Only carry activeAccountNumber if that slot is actually present in the
