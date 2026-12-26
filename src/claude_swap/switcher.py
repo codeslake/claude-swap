@@ -2491,17 +2491,18 @@ class ClaudeAccountSwitcher:
             # write below overwrites the other account's material. Park
             # durable copies first: a failure mid-write can then never leave a
             # credential existing only in this process's memory. Kept outside
-            # the try because it can fail with nothing mutated, so there is
-            # nothing to roll back: no profile has moved and the swap has
-            # written no key.
+            # the try because it can fail with nothing to roll back: no profile
+            # has moved, and each key still holds its own slot's login.
             staging = self._stage_overlap_material(
                 {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
             )
 
-        # Move each session profile to its owner's new slot key.
         moved: list[Path] = []
         wrote_backups = False
         try:
+            # Move each session profile to its owner's new slot key. When both
+            # accounts share an email the two paths swap directly, so stage the
+            # first through a temporary name.
             self._swap_session_dirs(num_a, email_a, num_b, email_b, moved)
 
             # Set each destination key to its owner's exact state: write
@@ -8771,8 +8772,9 @@ class ClaudeAccountSwitcher:
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
-        # noise; the slot number gives every default account a unique key.
-        # Without a slot either, the locked part numbers and names it.
+        # noise. A swap or move leaves such an address on another slot, and
+        # that does not make the two tokens one account. Without a slot either,
+        # the locked part numbers and names it.
         made_up = not email and slot is not None
         if made_up:
             email = self._placeholder_email(slot, is_api_key)

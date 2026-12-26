@@ -1776,9 +1776,23 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # Seeding would overwrite another account's login a session is using.
+            if session_identity_drifted(session_dir, email, org_uuid) and (
+                live := scan_live_sessions(session_dir)[0]
+            ):
+                raise SessionError(
+                    f"Account-{account_num} ({email}): a Claude session signed "
+                    "in to another account runs in its session profile (PID "
+                    f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
+                    "profile was changed. Exit it and run this again to sign "
+                    f"the profile in as Account-{account_num}. cswap does not "
+                    "copy the other account's login out: to store that account, "
+                    f"sign in to it with cswap login.{session_details(live)}"
+                )
+
             # SAME RULE AS THE BRANCH ABOVE, and this arm is the one that
             # runs when the probe merely FAILED -- a binary mid-update, a
-            # loaded machine, an in-session /login -- none of which means
+            # loaded machine -- neither of which means
             # nothing is running in there. `_bootstrap` deletes the Keychain
             # entry and overwrites `.credentials.json`, so under a live
             # claude it costs that instance its session, and the raise below
@@ -1840,11 +1854,7 @@ class SessionManager:
                         f"Claude instance is live against it (PID "
                         f"{', '.join(str(s.pid) for s in _live)}), so it "
                         f"was left in place rather than re-seeded under a "
-                        f"running instance. Exit it, then run this again. "
-                        f"That signs the profile in as Account-{account_num} "
-                        f"over any login it holds for another account (a /login "
-                        f"in the session): if there is one, sign in to that "
-                        f"account with cswap login first."
+                        f"running instance. Exit it, then run this again."
                         f"{session_details(_live)}"
                     )
             if verdict in ("unknown", "unreachable"):

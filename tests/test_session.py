@@ -881,8 +881,8 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
 
     @pytest.mark.parametrize("login, claude", [
-        (True, "answers"), (True, "does-not-start"), (False, "answers"),
-    ], ids=["signed-in", "signed-in-no-claude", "signed-out"])
+        (True, "does-not-start"), (False, "answers"),
+    ], ids=["signed-in-no-claude", "signed-out"])
     def test_a_running_session_is_not_signed_in_over(
         self, manager, seeded_switcher, monkeypatch, token_endpoint, login,
         claude,
@@ -927,21 +927,12 @@ class TestBootstrap:
             session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
         )
 
-        with pytest.raises(SessionError) as raised:
+        with pytest.raises(SessionError, match="another account") as raised:
             manager.setup_session("2", share=False)
-        said = str(raised.value)
-        if claude == "does-not-start":
-            assert "could not be verified" in said
-        else:
-            assert "is live against it" in said
-            which = session_mod.session_details(
-                session_mod.scan_live_sessions(session_dir)[0]
-            )
-            assert which and which in said
-            # What running again may do after a /login to another account, and
-            # how to store that account first.
-            assert f"the profile in as Account-{ACCOUNT_NUM} over" in said
-            assert "cswap login" in said
+        which = session_mod.session_details(
+            session_mod.scan_live_sessions(session_dir)[0]
+        )
+        assert which and which in str(raised.value)
         if login:
             assert profile.read_text() == other
         else:
@@ -1900,13 +1891,8 @@ class TestBootstrap:
             "DEFECT: the launch names a remedy that routes through the same "
             "liveness chokepoint and refuses"
         )
-        # After a /login to another account, the next run replaces that login.
-        # This profile holds no other login, so the text must not claim one.
-        assert (
-            f"signs the profile in as Account-{ACCOUNT_NUM} over any login it "
-            f"holds for another account"
-        ) in message
-        assert "if there is one, sign in to that account with cswap login" in message
+        # This profile names no other account, so none is claimed.
+        assert "another account" not in message
 
     def test_a_marker_that_cannot_be_honoured_is_announced(
         self, manager, seeded_switcher, monkeypatch, refresh_rotates,
@@ -2602,6 +2588,49 @@ class TestBootstrap:
         assert token_endpoint.posted == []
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
+    def test_a_live_profile_is_not_reseeded_over_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates,
+        monkeypatch,
+    ):
+        """After a /login inside a running session the probe answers that
+        account: the login stays until the session exits."""
+        # The host lookup runs `ps`, which the probe fake would answer.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(
+            SessionError,
+            match=rf"signed in to another account .*\(PID {os.getpid()}\)",
+        ):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
