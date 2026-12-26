@@ -1884,12 +1884,15 @@ class SessionManager:
                 return
             # Without a refresh token the fingerprint covers the whole file,
             # so another key beside the same token would count as another
-            # login.
+            # login. A login that has one is compared whole: the seed would
+            # drop it.
             access = _oauth.access_token_fingerprint(login)
             if _oauth.credential_fingerprint(
                 login
             ) == _oauth.credential_fingerprint(backup) or (
-                access and access == _oauth.access_token_fingerprint(backup)
+                not self._has_refresh_token(login)
+                and access
+                and access == _oauth.access_token_fingerprint(backup)
             ):
                 return
         remedy = self._sign_in_remedy(account_num, email, org_uuid, backup)

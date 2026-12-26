@@ -2936,20 +2936,21 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
     @pytest.mark.parametrize("held, refused", [
-        ("setup-token", False), ("another-token", True),
-    ], ids=["the-stored-token", "another-token"])
+        ({"accessToken": "setup-token"}, False),
+        ({"accessToken": "another-token"}, True),
+        ({"accessToken": "setup-token", "refreshToken": "only-copy"}, True),
+    ], ids=["the-stored-token", "another-token", "with-a-refresh-token"])
     def test_a_token_login_beside_another_key_is_the_stored_one(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
         held, refused,
     ):
-        """With no refresh token the fingerprint covers the whole file."""
+        """With no refresh token the fingerprint covers the whole file. A
+        profile login that has one is more than the stored login."""
         stored = {"claudeAiOauth": {"accessToken": "setup-token"}}
         seeded_switcher._write_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
         )
-        profile = json.dumps(
-            {"claudeAiOauth": {"accessToken": held}, "mcpOAuth": {}}
-        )
+        profile = json.dumps({"claudeAiOauth": held, "mcpOAuth": {}})
         session_dir = self._profile_with_unreadable_identity(
             seeded_switcher, profile
         )
