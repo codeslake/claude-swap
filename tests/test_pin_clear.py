@@ -545,3 +545,57 @@ def test_no_stored_login_is_lost_after_a_clear_that_kept_the_name(
         switcher.switch_to(then.split()[1], json_output=True)
     print("REFRESHED", then, login, refreshed)
     assert_nothing_lost(switcher, login)
+
+
+# -- purge --------------------------------------------------------------------
+
+
+def purge(switcher, monkeypatch, capsys) -> str:
+    monkeypatch.setattr("builtins.input", lambda *_: "y")
+    switcher.purge()
+    out = capsys.readouterr()
+    return " ".join((out.out + out.err).split())
+
+
+def test_purge_names_the_keys_of_a_config_without_a_receipt(
+        switcher, monkeypatch, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    pin._ledger_path(path).unlink()
+    out = purge(switcher, monkeypatch, capsys)
+    assert str(path) in out and "CSWAP_PIN_PORT" in out and "HTTPS_PROXY" in out
+    assert "Cloud pin wiring in .claude.json" not in out
+
+
+@pytest.mark.parametrize("cleared_before", [False, True])
+def test_purge_says_how_to_correct_a_name_the_clear_kept(
+        switcher, temp_home, monkeypatch, capsys, cleared_before):
+    paths = two_profiles(switcher, temp_home, monkeypatch)
+    sign_in(switcher, "3x")
+    sign_in_default(switcher, monkeypatch, "4x")
+    server(monkeypatch, {})
+    if cleared_before:
+        clear(switcher, capsys)
+    out = purge(switcher, monkeypatch, capsys)
+    for path in paths:
+        assert (f"{path} still names the pinned account as logged in; signing "
+                "in again in Claude Code (`/login`) corrects it") in out
+
+
+@pytest.mark.parametrize("login", ["1", "2"])
+def test_purge_says_nothing_of_a_name_that_is_right(
+        switcher, monkeypatch, capsys, login):
+    wire(switcher, switcher._get_claude_config_path())
+    sign_in(switcher, login)
+    out = purge(switcher, monkeypatch, capsys)
+    assert "Cloud pin wiring in .claude.json" in out
+    assert "still names" not in out
+
+
+def test_purge_says_nothing_of_a_pin_where_there_never_was_one(
+        switcher, monkeypatch, capsys):
+    record(switcher).unlink()
+    switcher._write_json(switcher._get_claude_config_path(), {
+        "oauthAccount": who("2"), "env": {"HTTPS_PROXY": "http://127.0.0.1:8888"}})
+    out = purge(switcher, monkeypatch, capsys)
+    assert "pinned" not in out and "pin wiring" not in out

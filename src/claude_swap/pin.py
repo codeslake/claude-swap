@@ -1300,6 +1300,13 @@ def _still_named(says_pin, logins: dict) -> list:
     return left
 
 
+def _says_pin(switcher, pinned):
+    """The test a clear reports a name by: the recorded account's address,
+    with no record the ids of any account once pinned here. None when there is
+    neither. Taken before the clear, while the record still says which."""
+    return _at_address(pinned[0]) if pinned else _names_pin(switcher, None)
+
+
 def _left_wiring(survivors: dict) -> dict:
     """``{config path: env keys that still lead to the pin}``: ``survivors``,
     and receipt or none the port key, the proxies at its port and a CA file in
@@ -1415,6 +1422,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     before = wired_env_keys(switcher)
     _pinned_accounts(switcher)  # while the record still says which
     names_pin = _names_pin(switcher, pinned)
+    says_pin = _says_pin(switcher, pinned)
     # Imported before anything is removed: an exit raised while the package
     # imports must pass with nothing changed, so not `_ask`.
     try:
@@ -1454,8 +1462,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                     "reading as unpinned until it is removed by hand", exc)
 
     left = _left_wiring(survivors)
-    named = _still_named(
-        _at_address(pinned[0]) if pinned else names_pin, logins)
+    named = _still_named(says_pin, logins)
     todo = []
     for path, keys in left.items():
         said = f"{path} still leads to the pin (wiring: {', '.join(keys)})"

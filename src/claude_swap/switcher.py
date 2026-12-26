@@ -18379,6 +18379,7 @@ class ClaudeAccountSwitcher:
             # CAPTURED BEFORE THE CLEAR, which removes the receipt: afterwards
             # a config whose receipt went and whose env did not reads as unwired.
             before = _pin.wired_env_keys(self)
+            says_pin = _pin._says_pin(self, _pin.pinned_identity(self))
             # GUARDED: `clear_pin` may raise, and a purge the user confirmed
             # warns and continues.
             try:
@@ -18391,7 +18392,7 @@ class ClaudeAccountSwitcher:
                 )
             # RE-READ, not the clear's verdict, and name each config and its
             # keys: after the purge, editing by hand is the only cure.
-            survivors = _pin.env_keys_survive(before)
+            survivors = _pin._left_wiring(_pin.env_keys_survive(before))
             if before and not survivors:
                 removed_items.append("Cloud pin wiring in .claude.json")
             for path, names in survivors.items():
@@ -18403,6 +18404,15 @@ class ClaudeAccountSwitcher:
                     f"Could not remove the cloud pin wiring; edit {path} by hand "
                     f"and delete these entries from its \"env\" block: "
                     + ", ".join(names)
+                )
+            # While the backups, which prove a login, are still there. With
+            # no request: the clear has asked what there was to ask.
+            for path in _pin._still_named(
+                says_pin, _pin._config_logins(self, None, {})
+            ):
+                warning(
+                    f"{path} still names the pinned account as logged in; "
+                    "signing in again in Claude Code (`/login`) corrects it."
                 )
 
             # Remove credentials. On macOS backups may be in the Keychain and/or .enc
