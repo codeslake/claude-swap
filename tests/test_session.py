@@ -2935,18 +2935,20 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
-    @pytest.mark.parametrize("held, refused", [
-        ({"accessToken": "setup-token"}, False),
-        ({"accessToken": "another-token"}, True),
-        ({"accessToken": "setup-token", "refreshToken": "only-copy"}, True),
-    ], ids=["the-stored-token", "another-token", "with-a-refresh-token"])
+    @pytest.mark.parametrize("kept, held, refused", [
+        ({}, {"accessToken": "setup-token"}, False),
+        ({}, {"accessToken": "another-token"}, True),
+        ({}, {"accessToken": "setup-token", "refreshToken": "only-copy"}, True),
+        ({"refreshToken": "stored"}, {"accessToken": "setup-token"}, False),
+    ], ids=["the-stored-token", "another-token", "with-a-refresh-token",
+            "the-stored-one-has-it"])
     def test_a_token_login_beside_another_key_is_the_stored_one(
-        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
-        held, refused,
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, kept, held, refused,
     ):
         """With no refresh token the fingerprint covers the whole file. A
         profile login that has one is more than the stored login."""
-        stored = {"claudeAiOauth": {"accessToken": "setup-token"}}
+        stored = {"claudeAiOauth": {"accessToken": "setup-token", **kept}}
         seeded_switcher._write_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
         )
@@ -2966,6 +2968,7 @@ class TestBootstrap:
         assert json.loads(
             (session_dir / ".credentials.json").read_text()
         ) == stored
+        assert token_endpoint.posted == []
 
     @pytest.mark.parametrize("held, refused", [
         (ROTATED_CREDS, True), (CREDS, False),
