@@ -677,9 +677,9 @@ def _refresh_expiry(blob: str) -> "float | None":
     A refresh does NOT extend this field, only a fresh login mints a later one,
     so it orders logins. It can LOWER it within one sign-in, so an earlier date
     does not alone prove an older sign-in. Its readers, the two adopts among
-    them (reader-side and switch-time), refuse an older login on
-    that. Were the field to slide on refresh, every one of them would admit an
-    older credential, because an older chain could then outrank a newer login.
+    them (reader-side and switch-time), refuse an older login on that. Were the
+    field to slide on refresh, every one of them would admit an older
+    credential, because an older chain could then outrank a newer login.
     The compare also assumes the minted lifetime does not SHRINK between logins:
     were it shortened server-side, a login made before the change could
     outrank today's. Neither assumption is ours to enforce, and the blob
