@@ -208,6 +208,8 @@ def proper_lockfile(
     Raises:
         ClaudeCodeLockTimeout: The lock stayed held past ``timeout``, or its
             name is not a directory, which raises at once.
+        OSError: A parent is missing, or a ``mkdir`` or a waiter's ``stat`` is
+            refused.
     """
     if timeout is None:
         timeout = DEFAULT_TIMEOUT_S
@@ -224,9 +226,10 @@ def proper_lockfile(
                 break
             except FileNotFoundError:
                 pass  # removed under us, so nothing is held: try again
-            except OSError:
-                ours = None  # matches nothing, so the directory goes stale
-                break
+            except OSError as exc:
+                if not _delete_pending(exc):  # delete-pending: removed, too
+                    ours = None  # matches nothing, so the directory goes stale
+                    break
         except FileExistsError:
             pass
         except OSError as exc:

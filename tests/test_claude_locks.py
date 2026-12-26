@@ -242,6 +242,49 @@ class TestProperLockfile:
             assert _wait_until(lambda: touches["n"] > 2)
         assert not lock_dir.exists()
 
+    def test_release_removes_a_slowly_touched_lock(self, lock_dir, monkeypatch):
+        """A release can begin after a tick has written its stamp and before it
+        has recorded it: it waits for the tick before comparing."""
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        _made_old(monkeypatch, lock_dir)  # so the tick's stamp is a new one
+        real_utime = os.utime
+        stalled, release_tick = threading.Event(), threading.Event()
+
+        def slow_utime(path, *args, **kwargs):
+            real_utime(path, *args, **kwargs)
+            if path == lock_dir:
+                stalled.set()
+                release_tick.wait(5.0)
+
+        monkeypatch.setattr(claude_locks.os, "utime", slow_utime)
+        with proper_lockfile(lock_dir):
+            assert stalled.wait(5.0), "premise: no tick ever reached the stall"
+            threading.Timer(0.1, release_tick.set).start()  # once releasing
+        assert not lock_dir.exists()
+
+    def test_the_release_does_not_wait_out_a_stalled_tick(
+        self, lock_dir, monkeypatch
+    ):
+        """A tick stuck in a filesystem call must not set how long the release
+        takes."""
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        real_utime = os.utime
+        stalled, release_tick = threading.Event(), threading.Event()
+
+        def stalling(path, *args, **kwargs):
+            if path == lock_dir:
+                stalled.set()
+                release_tick.wait(5.0)  # bounded: an endless join fails, not hangs
+            return real_utime(path, *args, **kwargs)
+
+        monkeypatch.setattr(claude_locks.os, "utime", stalling)
+        with proper_lockfile(lock_dir):
+            assert stalled.wait(5.0), "premise: no tick ever reached the stall"
+            start = time.monotonic()
+        elapsed = time.monotonic() - start
+        release_tick.set()
+        assert elapsed < 3.0, f"the release waited {elapsed:.2f}s on a stalled tick"
+
     def test_a_failed_stat_after_the_mkdir_raises_nothing(
         self, lock_dir, monkeypatch
     ):
@@ -251,6 +294,27 @@ class TestProperLockfile:
             pass
         assert fake.refused == 1
         assert lock_dir.is_dir()  # not known to be ours: left to go stale
+
+    def test_a_delete_pending_stat_after_the_mkdir_is_retried(
+        self, lock_dir, monkeypatch
+    ):
+        """On Windows a new directory swept while a handle is open on it answers
+        EACCES, not ENOENT. Nothing is held then, so the body must not run."""
+
+        class Swept(_RefusingOs):
+            def stat(self, path, *args, **kwargs):
+                try:
+                    return super().stat(path, *args, **kwargs)
+                except PermissionError:
+                    os.rmdir(path)
+                    raise
+
+        fake = Swept(lock_dir, "nt", "stat", 1)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        _scripted_time(monkeypatch, 1.0)
+        with proper_lockfile(lock_dir, timeout=1.0):
+            assert lock_dir.is_dir(), "the body ran with no lock on disk"
+        assert fake.refused == 1
 
     def test_toucher_keeps_mtime_fresh(self, lock_dir, monkeypatch):
         monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
