@@ -1386,7 +1386,9 @@ class ClaudeAccountSwitcher:
             )
             return False
 
-    def _refuse_degraded_capture(self) -> str | None:
+    def _refuse_degraded_capture(
+        self, read: Callable[[], ActiveCredentials] | None = None
+    ) -> str | None:
         """Refuse to CAPTURE bytes a degraded read produced.
 
         Both env-var branches of :meth:`_read_capture_credentials` pass
@@ -1407,7 +1409,7 @@ class ClaudeAccountSwitcher:
         first and fails the second passes the guard and then captures the
         possibly-stale plaintext fallback anyway.
         """
-        active = self._read_active_credentials()
+        active = (read or self._read_active_credentials)()
         # A MANAGED API KEY IS NOT OURS TO REFUSE. It has no generation to
         # supersede, and its real door is `--add-token`, which
         # `_reject_live_api_key_capture` names when `add_account` runs it right
@@ -1431,7 +1433,9 @@ class ClaudeAccountSwitcher:
             )
         return active.value
 
-    def _read_capture_credentials(self) -> str | None:
+    def _read_capture_credentials(
+        self, read: Callable[[], ActiveCredentials] | None = None
+    ) -> str | None:
         """Read the credential of the profile the environment points at.
 
         ``add_account`` fills one slot from two reads: the identity out of
@@ -1495,7 +1499,7 @@ class ClaudeAccountSwitcher:
             # ``primaryApiKey``. A miss here is what claude sees: logged out.
             return ""
         elif not config_dir:
-            return self._refuse_degraded_capture()
+            return self._refuse_degraded_capture(read)
         else:
             creds = read_config_dir_credentials(config_dir, strict_keychain=True)
             if creds:
@@ -1503,7 +1507,7 @@ class ClaudeAccountSwitcher:
             if _same_directory(Path(config_dir), get_default_claude_config_home()):
                 # Safe only on this legacy path: the active store's env-following
                 # file backend and the default profile coincide here.
-                return self._refuse_degraded_capture()
+                return self._refuse_degraded_capture(read)
         # Only this profile's own ``primaryApiKey`` — never the unsuffixed
         # "Claude Code" Keychain item, which belongs to the default profile
         # and would answer for a login that is not the one being added.
@@ -4237,11 +4241,16 @@ class ClaudeAccountSwitcher:
         the no-backup direct-activation path). Use :meth:`has_live_login` to
         tell the two ``None`` cases apart.
         """
-        identity = self._live_login_identity()
+        def fresh() -> ActiveCredentials:
+            with macos_keychain.fresh_reads():  # `_active_slot` decides by it
+                return self._read_active_credentials()
+
+        read = functools.cache(fresh)  # one read for this answer
+        identity = self._live_login_identity(read=read)
         if identity is None:
             return None
         data = self._get_sequence_data() or {}
-        return self._active_slot(data, identity)[0]
+        return self._active_slot(data, identity, read=read)[0]
 
     def live_login_account(
         self, identity: tuple[str, str] | None
@@ -6341,7 +6350,8 @@ class ClaudeAccountSwitcher:
             warned.discard((reason, "", "live-login-unattributed"))
 
     def _live_login_identity(
-        self, *, ask_server: bool = True
+        self, *, ask_server: bool = True,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> "tuple[str, str] | None":
         """(email, org) of the LIVE LOGIN, which is not always what the file says.
 
@@ -6369,6 +6379,10 @@ class ClaudeAccountSwitcher:
 
         `ask_server=False` for a caller inside the locks: the memo when it is
         warm, the recorded slot when it is not. See the resolver it forwards to.
+
+        ``read`` is a view pass's shared live read, held by the pass and never
+        by the switcher, which threads share. With it the recorded slot's
+        backup is read from the display cache.
         """
         identity = self._get_current_account()
         if identity is None:
@@ -6425,7 +6439,10 @@ class ClaudeAccountSwitcher:
         # naming the ACTIVE slot, stores the pin's fresh credential there, and
         # leaves the pin's own slot holding the dead one.
         self._forget_live_login_warnings()
-        if self._live_credential_is(str(recorded), slot["email"]) is False:
+        shared = {} if read is None else {"read": read}
+        if self._live_credential_is(
+            str(recorded), slot["email"], **shared
+        ) is False:
             # Not the recorded slot's credential, and not thereby the pin's:
             # a newer generation of the same account and a login as any other
             # account look identical from here. The server says whose it is.
@@ -6433,13 +6450,16 @@ class ClaudeAccountSwitcher:
             # sends the usage path to restore the pin's grant over a login it
             # never attributed, which is a switch nobody asked for.
             resolved = self._login_identity_from_the_oracle(
-                ask_server=ask_server
+                ask_server=ask_server, **shared
             )
             if resolved is not None:
                 return (resolved[0], resolved[1])
         return (slot["email"], slot.get("organizationUuid", "") or "")
 
-    def _live_credential_is(self, num: str, email: str) -> "bool | None":
+    def _live_credential_is(
+        self, num: str, email: str, *,
+        read: Callable[[], ActiveCredentials] | None = None,
+    ) -> "bool | None":
         """Whether the credential in the live store is this slot's stored one.
 
         THREE ANSWERS, and the third is the point. ``False`` means both stores
@@ -6481,7 +6501,7 @@ class ClaudeAccountSwitcher:
         # instance that has a config reader and no credential store.
         raw = None
         try:
-            active = self._read_active_credentials()
+            active = (read or self._read_active_credentials)()
             if active.degraded:
                 return None
             raw = active.value or None
@@ -6494,7 +6514,10 @@ class ClaudeAccountSwitcher:
         except Exception:  # noqa: BLE001 — unreadable is not a mismatch
             return None
         try:
-            mine = _oauth(self.read_account_credentials(num, email))
+            mine = _oauth(
+                self.read_account_credentials(num, email) if read is None
+                else self._read_account_credentials(num, email, cached=True)
+            )
         except Exception:  # noqa: BLE001 — unreadable is not a mismatch
             return None
         if not live or not mine:
@@ -7386,7 +7409,8 @@ class ClaudeAccountSwitcher:
         )
 
     def _active_slot(
-        self, data: dict, identity: tuple[str, str], *, cached: bool = True
+        self, data: dict, identity: tuple[str, str], *, cached: bool = True,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -7435,7 +7459,8 @@ class ClaudeAccountSwitcher:
             # The live item, never the memo: it decides the slot,
             # and _build_accounts_info builds the active row from it.
             with macos_keychain.fresh_reads():
-                active = self._read_active_credentials()
+                # A caller's ``read`` must be one made fresh.
+                active = (read or self._read_active_credentials)()
         except Exception:
             self._logger.debug("live credential read failed", exc_info=True)
             return label_slot, None
@@ -7476,7 +7501,8 @@ class ClaudeAccountSwitcher:
         return (None if label_slot in ruled_out else label_slot), active
 
     def _live_login_is_shown(
-        self, data: dict, num: str, live: str, *, ask_server: bool = False
+        self, data: dict, num: str, live: str, *, ask_server: bool = False,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> bool:
         """Whether something besides the list's record says the live login is
         slot ``num``'s: a config that names no pin, the login's own ids, the
@@ -7495,9 +7521,11 @@ class ClaudeAccountSwitcher:
         if ids and self._slot_for_login_ids(data, *ids) == num:
             return True
         email = ((data.get("accounts") or {}).get(num) or {}).get("email", "")
-        if self._live_credential_is(num, email) is True:
+        shared = {} if read is None else {"read": read}
+        if self._live_credential_is(num, email, **shared) is True:
             return True
-        answer = self._login_identity_from_the_oracle(ask_server=ask_server)
+        answer = self._login_identity_from_the_oracle(
+            ask_server=ask_server, **shared)
         return answer is not None and (
             self._find_account_slot(data, answer[0], answer[1]) == num
         )
@@ -8033,7 +8061,8 @@ class ClaudeAccountSwitcher:
             return False
 
     def _login_identity_from_the_oracle(
-        self, *, ask_server: bool = True, creds: str | None = None
+        self, *, ask_server: bool = True, creds: str | None = None,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> "tuple[str, str, str] | None":
         """``(email, org_uuid, account_uuid)`` of the account that owns the
         live credential, from the server, or ``None`` when it cannot be read
@@ -8048,7 +8077,8 @@ class ClaudeAccountSwitcher:
         slot, which is what those callers read before this fetch existed.
         """
         try:
-            creds = creds or self._read_capture_credentials()
+            creds = creds or self._read_capture_credentials(
+                **({} if read is None else {"read": read}))
             token = oauth.extract_access_token(creds) if creds else None
         except Exception:  # noqa: BLE001 -- unreadable resolves nothing
             return None
@@ -9746,7 +9776,11 @@ class ClaudeAccountSwitcher:
         # the `active` flag in `list --json`. Reading the config alone
         # tells the user the PIN is their active account while another
         # slot serves every request.
-        current_identity = self._live_login_identity(ask_server=not read_only)
+        # Naming the login shares one live read. `_active_slot` reads again:
+        # the pass writes from its bytes, which must be no older for this.
+        current_identity = self._live_login_identity(
+            ask_server=not read_only,
+            read=functools.cache(self._read_active_credentials))
 
         active_num = None
         active: ActiveCredentials | None = None
@@ -9803,7 +9837,8 @@ class ClaudeAccountSwitcher:
             key = _account_key(data, active_num)
             # Asked until it is recorded: asking reads the stores.
             if _SEEN_LIVE.get(str(self.backup_dir)) != key and (
-                self._live_login_is_shown(data, active_num, active.value)
+                self._live_login_is_shown(
+                    data, active_num, active.value, read=lambda: active)
             ):
                 _SEEN_LIVE[str(self.backup_dir)] = key
 
