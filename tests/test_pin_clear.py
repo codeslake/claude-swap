@@ -638,6 +638,34 @@ def test_a_clear_lists_a_pinned_account_whose_row_has_no_uuid(
     assert name_in(switcher._get_claude_config_path()) == "user3"
 
 
+@pytest.mark.parametrize("address, organization, listed", [
+    ("USER2@example.com", "org-2", True),
+    ("user2@example.com", "org-3", False),
+    ("user3@example.com", "org-2", False),
+])
+def test_a_clear_takes_a_missing_uuid_from_the_pins_remembered_copy_only(
+        switcher, monkeypatch, capsys, address, organization, listed):
+    """This terminal's config names another account. A copy left by another
+    pin does not count."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("1")})
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir(exist_ok=True)
+    memo.write_text(json.dumps(who("2") | {
+        "emailAddress": address, "organizationUuid": organization}))
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+
+    assert clear(switcher, capsys)[0] == 0
+
+    saved = record(switcher, "pin-accounts.json")
+    assert (read(saved) if saved.exists() else []) == (
+        [["uuid-2", "org-2"]] if listed else [])
+
+
 def test_an_add_over_a_kept_name_needs_no_server_for_that_accounts_own_login(
         switcher, monkeypatch, capsys):
     path = switcher._get_claude_config_path()
@@ -862,6 +890,30 @@ def test_removing_the_pinned_sibling_takes_its_name_off_the_config(
     assert "Unpinned" in said and "still names" not in said
     assert read(path)["oauthAccount"] == mine
     assert pin.names_once_pinned(switcher, pinned)
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_removing_a_pinned_row_without_a_uuid_keeps_the_siblings_name(
+        switcher, monkeypatch, stopped):
+    """The config already names slot 1, so only the package's remembered copy
+    still names the removed account. The removal saves it itself, in case the
+    run is ``stopped`` before the clear."""
+    mine, _pinned = one_person(switcher, blank="1")
+    if stopped:
+        monkeypatch.setattr(switcher, "_clear_pin_if_removed", lambda *_: None)
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_json(path, read(path) | {"oauthAccount": mine})
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+
+    switcher.remove_account("2", assume_yes=True)
+
+    assert read(path)["oauthAccount"] == mine
+    assert read(record(switcher, "pin-accounts.json")) == [["uuid-1", "org-2"]]
 
 
 def test_the_servers_name_is_written_over_a_pinned_row_without_an_organization(

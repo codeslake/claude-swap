@@ -1224,11 +1224,19 @@ def _pinned_accounts(
                     .get(key, {}).get("uuid"))
             save = bool(uuid)
             if not uuid:
-                # The config still says it while it names that account. Not
-                # certain enough to be listed, except by a clear: the record
-                # goes there, and the name can stay.
+                # The config still says it while it names that account, else
+                # the package's remembered copy if it is of that account. Not
+                # certain enough to be saved, except by a clear or a removal:
+                # the record goes there, and the name can stay.
                 named = switcher._get_current_identity_triple()
                 uuid = named[2] if named and named[:2] == pinned else ""
+                if not uuid:
+                    kept = _ask("remembered_pin_identity",
+                                _certdir(switcher)) or {}
+                    if (str(kept.get("emailAddress")).casefold(),
+                            kept.get("organizationUuid") or "") == \
+                            (pinned[0].casefold(), pinned[1]):
+                        uuid = kept.get("accountUuid")
                 save = clearing
             if uuid and (uuid, pinned[1]) not in listed:
                 listed.append((uuid, pinned[1]))
