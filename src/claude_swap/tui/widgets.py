@@ -688,10 +688,10 @@ def mini_account_text(
 
     ``2  work@acme.dev  [personal]  5h(⟳2h28m): 92%  7d(⟳3d04h): 63%  Fable(⟳?):100% (!)  (ahead) ○ cloud (disabled)``
     — slot, name, tag, one cell per window, then one marker field:
-    ``(ahead)`` (the weekly window is ahead of pace), ``○ cloud`` and
-    ``(not applying)`` (the pinned account, #210), ``(disabled)``,
-    ``th 75%`` (a per-account threshold) and ``· Max 20x`` (the subscription
-    plan), any of them together.
+    ``(ahead)`` (the weekly window is ahead of pace and not yet full),
+    ``○ cloud`` and ``(not applying)`` (the pinned account, #210),
+    ``(disabled)``, ``th 75%`` (a per-account threshold) and ``· Max 20x``
+    (the subscription plan), any of them together.
     Pcts only, severity colored; a window reads as the chip the auto view
     draws, padded so every pct of a window starts at one column, a maxed
     per-model window carries ``(!)``, the spend is a cell of its own after the
