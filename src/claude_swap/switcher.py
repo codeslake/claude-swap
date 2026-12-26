@@ -11845,14 +11845,23 @@ class ClaudeAccountSwitcher:
                         )
                         if self._login_writes is not LoginWrites.ALL:
                             return _left("write suppressed")
+                        activating = self._prepare_credentials_for_activation(
+                            backup, live_now
+                        )
+                        # The locks hold off a renewal, not a /login: read once
+                        # more and set aside a login that landed since.
+                        latest = self._read_credentials()
+                        if latest is None:
+                            return _left("live store unreadable")
+                        if latest and (
+                            oauth.credential_fingerprint(latest) != live_fp
+                        ):
+                            self._stash_live_credential(
+                                latest, "displaced-live-login", a_num, None
+                            )
                         creds_written = False
                         try:
-                            self._write_credentials(
-                                self._prepare_credentials_for_activation(
-                                    backup, live_now
-                                ),
-                                kept=live_now,
-                            )
+                            self._write_credentials(activating, kept=live_now)
                             creds_written = True
                             self._write_oauth_account_to_live_config(
                                 config_path, pin_oauth or target_oauth,

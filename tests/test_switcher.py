@@ -36175,6 +36175,41 @@ class TestLoginRestore:
         assert s._settle_login_restore() is LoginRestoreOutcome.NONE
         assert s._read_credentials() == login
 
+    @pytest.mark.parametrize("copy_fails", [False, True], ids=["copy", "no-copy"])
+    def test_a_login_landing_during_the_restore_is_set_aside(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        copy_fails,
+    ):
+        s, login, active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        later = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later"}})
+        prepare = s._prepare_credentials_for_activation
+
+        def sign_in_again(*args):
+            s._write_credentials(later)
+            return prepare(*args)
+
+        monkeypatch.setattr(
+            s, "_prepare_credentials_for_activation", sign_in_again)
+        if copy_fails:
+            monkeypatch.setattr(
+                s._store, "_write_unclaimed_credential",
+                MagicMock(side_effect=OSError("disk full")))
+
+        outcome = s._settle_login_restore()
+
+        kept = [
+            s._store._read_unclaimed_credential(entry)[0]
+            for entry in s._store._list_unclaimed_credentials()
+        ]
+        if copy_fails:
+            assert outcome is LoginRestoreOutcome.NONE
+            assert s._read_credentials() == later
+        else:
+            assert outcome is LoginRestoreOutcome.RESTORED
+            assert kept == [later]
+
     def test_nothing_is_restored_from_inside_a_run_shell(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
     ):
