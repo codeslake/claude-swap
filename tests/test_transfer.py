@@ -1102,24 +1102,6 @@ class TestCleanHomeActivation:
                 seq = dst._get_sequence_data()
                 assert seq["activeAccountNumber"] == 2
 
-    def test_no_active_account_is_seeded_under_a_pin(self, temp_home: Path):
-        """There the record says who is logged in: empty after the recorded
-        account was removed, and the envelope cannot say who that is here."""
-        src_home = temp_home.parent / "src"
-        src_home.mkdir()
-        export_path = self._seed_and_export(src_home)
-        dst = _linux_switcher(temp_home)
-        _seed_account(dst, 1, "pin@example.com")
-        data = dst._get_sequence_data()
-        data["activeAccountNumber"] = None
-        dst._write_json(dst.sequence_file, data)
-        (dst.backup_dir / "settings.json").write_text(json.dumps(
-            {"remoteControl": {"pinnedEmail": "pin@example.com"}}))
-
-        import_accounts(dst, str(export_path))
-
-        assert dst._get_sequence_data()["activeAccountNumber"] is None
-
     def test_import_preserves_existing_active_account(self, temp_home: Path):
         """If destination already has an active selection, import must NOT
         overwrite it with the envelope's value."""

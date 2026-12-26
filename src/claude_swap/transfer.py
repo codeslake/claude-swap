@@ -734,16 +734,12 @@ def import_accounts(
     # *local* slot of the envelope's active account, not the envelope's
     # raw slot number, which may already be occupied locally by an unrelated
     # account. If the user already has an active selection locally, leave it.
-    # Under a pin the record says who is logged in, which no envelope knows.
-    from claude_swap import pin as _pin
-
     with FileLock(switcher.lock_file):
         final = switcher._get_sequence_data()
         if (
             final is not None
             and final.get("activeAccountNumber") in (None, 0)
             and active_entry is not None
-            and not _pin.pinned_identity(switcher)
         ):
             slot = switcher._find_account_slot(
                 final, active_entry["email"], active_entry["org_uuid"]
