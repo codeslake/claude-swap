@@ -25,6 +25,7 @@ entry points, exactly as :mod:`claude_swap.menubar` does with ``rumps``.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sys
@@ -1148,40 +1149,45 @@ def _config_still_names(email: str, instead_of: "dict | None") -> bool:
 
 
 def _clear_pin_record(switcher, everywhere: bool = False) -> None:
-    """Drop the pin record from settings.json. Never raises.
+    """Drop the pin record from settings.json and the settings.local.json read
+    over it. Never raises.
 
     Only for `clear_pin`'s undo: normally the package owns this file's pin
     section, and going around it would race the daemon's own writes.
 
     A settings.json that is a symlink is ONE record for every host linking it,
     and the write goes through the link, so dropping the pair there unpins them
-    all once it is committed. Unless ``everywhere``, a recorded pair is left
-    alone and this host's marker is written in the drop's own slot; anything
-    else there is nobody's pin, so nothing is written through the link.
-    Otherwise only the two pin keys go, never ``remoteControl``'s other keys,
-    and in place, so a committed file keeps its key order.
+    all once it is committed. Unless ``everywhere``, it is left alone, and a
+    pair it records gets this host's marker in the drop's own slot; anything
+    else there is nobody's pin. The local file is this host's own.
+    Only the two pin keys go, never ``remoteControl``'s other keys, and in
+    place, so a committed file keeps its key order.
     """
     from claude_swap import settings as _s
 
     try:
         path = _s.settings_path(switcher.backup_dir)
-        if path.is_symlink() and not everywhere:
-            if _raw_pin_record(switcher) is not None:
-                _pin_cleared_path(switcher.backup_dir).touch()
-            return
-        raw = _s._read_raw_for_write(path)
-        section = raw.get("remoteControl")
-        if isinstance(section, dict):
-            n = len(section)
-            section.pop("pinnedEmail", None)
-            section.pop("pinnedOrganizationUuid", None)
-            changed = len(section) != n
-            if not section:
-                del raw["remoteControl"]
-        else:
-            changed = raw.pop("remoteControl", None) is not None
-        if changed:
-            _s.atomic_write_json(path, raw)
+        local = path.with_name(_s.LOCAL_SETTINGS_FILENAME)
+        shared = path.is_symlink() and not everywhere
+        for file in (local,) if shared else (path, local):
+            # A file that cannot be rewritten does not keep the other's pair.
+            with contextlib.suppress(Exception):
+                raw = _s._read_raw_for_write(file)
+                section = raw.get("remoteControl")
+                if isinstance(section, dict):
+                    n = len(section)
+                    section.pop("pinnedEmail", None)
+                    section.pop("pinnedOrganizationUuid", None)
+                    changed = len(section) != n
+                    if not section:
+                        del raw["remoteControl"]
+                else:
+                    changed = raw.pop("remoteControl", None) is not None
+                if changed:
+                    _s.atomic_write_json(file, raw)
+        # With the local pair gone, a record still read is the shared one.
+        if shared and _raw_pin_record(switcher) is not None:
+            _pin_cleared_path(switcher.backup_dir).touch()
     except Exception:  # noqa: BLE001 — the caller re-reads and reports
         pass
 

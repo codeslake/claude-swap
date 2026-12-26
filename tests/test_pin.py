@@ -10370,6 +10370,33 @@ class TestAClearOnASharedSettingsFileIsLocal:
             assert shared.read_bytes() == before, f"rewrote the shared file over {record}"
             assert not marker.exists(), f"a marker over no pair: {record}"
 
+    @pytest.mark.parametrize("shared_record", [True, False], ids=["both", "local-only"])
+    @pytest.mark.parametrize("linked", [True, False], ids=["linked", "own-file"])
+    def test_a_clear_takes_the_record_in_the_local_file(
+            self, tmp_path, monkeypatch, linked, shared_record):
+        """``settings.local.json`` is this host's own file and is read over
+        ``settings.json``, so a pair left there keeps the host pinned."""
+        from claude_swap import pin
+
+        pair = {"pinnedEmail": "a@b.c", "pinnedOrganizationUuid": ""}
+        sw, shared, marker = self._shared_host(
+            tmp_path, monkeypatch,
+            {"remoteControl": pair} if shared_record else {"theme": "dark"})
+        if not linked:
+            (sw.backup_dir / "settings.json").unlink()
+            (sw.backup_dir / "settings.json").write_text(shared.read_text())
+        local = sw.backup_dir / "settings.local.json"
+        local.write_text(json.dumps({"remoteControl": {**pair, "debugSlowMs": 5}}))
+        before = shared.read_bytes()
+
+        ok, msg = pin.clear_pin(sw)
+
+        assert ok, msg
+        assert pin._pinned_email_now(sw) is None
+        assert json.loads(local.read_text())["remoteControl"] == {"debugSlowMs": 5}
+        assert not linked or shared.read_bytes() == before
+        assert marker.exists() is (linked and shared_record)
+
     def test_the_everywhere_fallback_keeps_the_files_key_order(self, tmp_path, monkeypatch):
         """The shared file is committed, so a rewrite that moves
         `remoteControl` to the end shows up as a diff that says nothing."""
