@@ -11056,3 +11056,20 @@ class TestNextBestSaysWhy:
 
         assert re.search(said, _slot_line(lines, 3)), lines
         assert re.search(r"(auto-swap off| off)$", _slot_line(lines, 4)), lines
+
+    async def test_priority_rows_say_why(self, tmp_path, fake_engine, width):
+        old = make_entry(10.0, 10.0, age_s=STALE_OK_S + 60)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(20.0, 20.0)),
+            make_account(2, entry=make_entry(95.0, 20.0)),
+            make_account(3, entry=make_entry(100.0, 20.0)),
+            make_account(4, entry=old),
+            make_account(5, entry=make_entry(20.0, 20.0)),
+        ], width, strategy="priority-consume-first", threshold=90)
+
+        assert re.search(r"(limit )?90% reached$", _slot_line(lines, 2)), lines
+        assert re.search(r"5h (limit reached|full)$", _slot_line(lines, 3)), lines
+        assert re.search(r"(usage )?unreadable$", _slot_line(lines, 4)), lines
+        assert re.search(r"(ranks after the active account|after active)$",
+                         _slot_line(lines, 5)), lines
+        assert "not picked" not in "\n".join(lines), lines

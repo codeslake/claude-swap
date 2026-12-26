@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable
 
 from claude_swap import oauth, printer, usage_store
 from claude_swap.autoswitch import (
+    AutoSwitchEngine,
     CONSUME_FIRST_STRATEGIES,
     STATE_FILENAME,
     _ESCAPE_TRIGGERS,
@@ -571,6 +572,20 @@ def rank_switch_candidates(
                 models=axis,
                 overload_backoff=bars_up,
             )
+            for num in oauth_candidates:
+                if num in ordered:
+                    continue
+                room = headroom.get(num)
+                if room is None:
+                    reasons[num] = "usage unreadable"
+                elif room <= 0:
+                    reasons[num] = "at its limit"
+                elif not AutoSwitchEngine._priority_ready(
+                    usage.get(num), room, settings, bars[num], axis
+                ):
+                    reasons[num] = "over the switch threshold"
+                else:
+                    reasons[num] = "ranks after the active account"
             # The legend names `_rank_priority_candidates`'s own sort key.
             return ordered, ("highest tier, then soonest reset" if ordered else None)
         ordered, any_known, reset_ts, waiting, rank_axis = rank_candidates_pass(

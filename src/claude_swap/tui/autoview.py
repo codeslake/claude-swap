@@ -115,6 +115,8 @@ _REFUSAL_WORDS = {
     "headroom margin too small": ("too little headroom", "low headroom"),
     "at its limit": ("at its limit", "at limit"),
     "just left": ("just switched away", "just left"),
+    "ranks after the active account": (
+        "ranks after the active account", "after active"),
     "no headroom left": ("no headroom left", "no headroom"),
     "quarantined": ("quarantined, its login needs a repair", "quarantined"),
     "barred after an API refusal": ("barred after an API refusal", "barred"),
