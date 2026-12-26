@@ -186,7 +186,7 @@ def migration_flag_for(target: Path) -> Path:
     backup root, not a child.
 
     Spell it here only -- this flag is what turns the collision refusal
-    below into an rmtree of the destination, and a second copy drifts.
+    below into a copy over the destination, and a second copy drifts.
     """
     return target.parent / f".{target.name}.migrating"
 
@@ -199,8 +199,8 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     *before* the move and removing it *after* lets us tell an interrupted
     migration apart from a foreign collision on the next run:
 
-    * Flag present, legacy still there → resume (discard any partial target
-      and retry).
+    * Flag present, legacy still there → resume (copy what legacy still has
+      over the target, then delete legacy).
     * Flag present, legacy gone → previous run completed but didn't get to
       clean the flag; just unlink it.
     * No flag, both paths exist → genuine collision, refuse — *unless* the
@@ -216,7 +216,8 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         True if the move ran in this call, False if it was a no-op.
 
     Raises:
-        MigrationError: on a genuine collision, or when ``shutil.move`` fails.
+        MigrationError: on a genuine collision, when ``target`` is inside the
+            old folder, or when the move or its resume fails.
         LockError: when another process keeps the lock for too long, or the
             file system cannot lock.
     """
@@ -240,16 +241,33 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         return False
 
     try:
+        # shutil.move can miss this through a link, then delete both folders.
+        # Refused before the lock, whose file would lie inside the old folder.
+        if legacy.resolve() in target.resolve().parents and (
+            flag.exists() or not legacy.is_symlink()
+        ):
+            raise MigrationError(
+                f"The new backup path ({target}) is inside the old one ({legacy}), "
+                f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
+                f"folder outside {legacy} and re-run."
+            )
         with FileLock(flag.with_suffix(".lock")):
             # Another start may have moved the folder since it was seen.
             if not legacy.exists():
                 flag.unlink(missing_ok=True)
                 return False
             if flag.exists():
-                # Prior run was interrupted before completion. Discard any
-                # (potentially partial) target and retry the move from legacy.
+                # Prior run was interrupted, in the copy or in the delete: a file
+                # may be whole only in the target, so never delete the target.
                 if target.exists():
-                    shutil.rmtree(target)
+                    # copytree replaces neither a symlink nor a read-only file.
+                    for path in legacy.rglob("*"):
+                        if path.is_symlink() or not path.is_dir():
+                            (target / path.relative_to(legacy)).unlink(missing_ok=True)
+                    shutil.copytree(legacy, target, symlinks=True, dirs_exist_ok=True)
+                    shutil.rmtree(legacy)
+                    flag.unlink(missing_ok=True)
+                    return True
             elif target.exists():
                 if _target_has_meaningful_data(target):
                     raise MigrationError(

@@ -29,6 +29,7 @@ from claude_swap.paths import (
     get_global_config_path,
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
+    migration_flag_for,
 )
 
 
@@ -274,25 +275,41 @@ class TestMigrateLegacyBackupDir:
         assert (target / "sequence.json").read_text() == "{}"
         assert not (target.parent / f".{target.name}.migrating").exists()
 
+    @pytest.mark.parametrize("resumed", [False, True])
     def test_second_start_waits_for_a_slow_move(
-        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
     ):
-        """A move across file systems copies before it deletes the old folder."""
+        """A move across file systems copies before it deletes the old folder,
+        and so does the resume of an interrupted one. The second start finds
+        the flag of a move that still runs.
+        """
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
-        legacy.mkdir()
-        (legacy / "sequence.json").write_text("{}")
+        (legacy / "credentials").mkdir(parents=True)
+        logins = ["a.enc", "b.enc"]
+        for name in logins:
+            (legacy / "credentials" / name).write_text(name)
         target = isolated_home / ".local" / "share" / "claude-swap"
+        if resumed:
+            target.mkdir(parents=True)
+            migration_flag_for(target).touch()
         copied, finish = threading.Event(), threading.Event()
-        moves = []
+        real_copytree = shutil.copytree
+        copies = []
 
-        def slow_move(src: Path, dst: Path) -> None:
-            moves.append(src)
-            shutil.copytree(src, dst)
-            copied.set()
-            finish.wait(5)
-            shutil.rmtree(src)
+        def no_rename(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cross-device link")
 
-        monkeypatch.setattr("claude_swap.paths.shutil.move", slow_move)
+        def slow_copytree(src, dst, *args, **kwargs):
+            top = Path(src) == legacy
+            if top:
+                copies.append(src)
+            real_copytree(src, dst, *args, **kwargs)
+            if top:
+                copied.set()
+                finish.wait(5)
+
+        monkeypatch.setattr(os, "rename", no_rename)
+        monkeypatch.setattr(shutil, "copytree", slow_copytree)
         results = {}
 
         def start(name: str) -> None:
@@ -305,13 +322,15 @@ class TestMigrateLegacyBackupDir:
         second.start()
         second.join(0.5)
         assert second.is_alive()
-        assert len(moves) == 1
+        assert len(copies) == 1
         finish.set()
         first.join(5)
         second.join(5)
 
         assert results == {"first": True, "second": False}
-        assert (target / "sequence.json").read_text() == "{}"
+        for name in logins:
+            assert (target / "credentials" / name).read_text() == name
+        assert not legacy.exists()
 
     def test_flag_removed_by_a_third_start_during_the_move(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
@@ -417,23 +436,112 @@ class TestMigrateLegacyBackupDir:
     def test_resumes_after_interrupted_move(self, isolated_home: Path):
         """Flag present + legacy still there = previous run was interrupted.
 
-        Discard any partial target and retry the move.
+        What legacy still has is copied over the target, which is never deleted.
         """
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        (legacy / "read-only").write_text("legacy")
+        (legacy / "read-only").chmod(0o444)
+        (legacy / "link").symlink_to("sequence.json")
+        (legacy / "sub").mkdir()
+        (legacy / "dir-link").symlink_to("sub")
 
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
-        (target / "stale-partial.json").write_text("garbage")
+        (target / "sequence.json").write_text('{"sr')
+        (target / "read-only").write_text("cut")
+        (target / "read-only").chmod(0o444)
+        (target / "link").symlink_to("sequence.json.old")
+        (target / "dir-link").symlink_to("sub.old")
+        (target / "only-in-target").write_text("kept")
         flag = target.parent / f".{target.name}.migrating"
         flag.touch()
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
         assert not flag.exists()
-        assert not (target / "stale-partial.json").exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert (target / "read-only").read_text() == "legacy"
+        assert os.readlink(target / "link") == "sequence.json"
+        assert os.readlink(target / "dir-link") == "sub"
+        assert (target / "only-in-target").read_text() == "kept"
+
+    @pytest.mark.parametrize("interrupted", [True, False])
+    def test_refuses_a_target_inside_legacy(
+        self, isolated_home: Path, interrupted: bool
+    ):
+        """A data home that is a link to the old folder: deleting that folder
+        takes the target too. Nothing is written first, no lock file either.
+        """
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "login").write_text("legacy")
+        (isolated_home / "data").symlink_to(legacy)
+        target = isolated_home / "data" / "claude-swap"
+        if interrupted:
+            target.mkdir()
+            (target / "login").write_text("target")
+            migration_flag_for(target).touch()
+        before = sorted(legacy.rglob("*"))
+
+        with pytest.raises(MigrationError, match="is inside the old one"):
+            migrate_legacy_backup_dir(target)
+
+        assert sorted(legacy.rglob("*")) == before
+        assert (legacy / "login").read_text() == "legacy"
+        if interrupted:
+            assert (target / "login").read_text() == "target"
+
+    def test_moves_a_linked_legacy_into_what_it_points_to(self, isolated_home: Path):
+        """A link is moved by a rename, which works even into its own folder."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("legacy")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        target = real / "claude-swap"
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not os.path.lexists(legacy)
+        assert (target / "login").read_text() == "legacy"
+
+    def test_interrupted_delete_of_legacy_loses_no_login(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A move across file systems copies, then deletes. A stop during the
+        delete leaves a whole target and only part of legacy."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        (legacy / "credentials").mkdir(parents=True)
+        logins = ["a.enc", "b.enc"]
+        for name in logins:
+            (legacy / "credentials" / name).write_text(name)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+
+        def no_rename(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        def half_delete(path, *args, **kwargs):
+            (Path(path) / "credentials" / "a.enc").unlink()
+            raise OSError("delete stopped")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "rename", no_rename)
+            patched.setattr(shutil, "rmtree", half_delete)
+            with pytest.raises(MigrationError, match="delete stopped"):
+                migrate_legacy_backup_dir(target)
+
+        assert migrate_legacy_backup_dir(target) is True
+        for name in logins:
+            assert (target / "credentials" / name).read_text() == name
+        assert not legacy.exists()
+        assert not migration_flag_for(target).exists()
 
     def test_cleans_stale_flag_after_completed_move(self, isolated_home: Path):
         """Flag present + legacy gone = move completed but flag wasn't unlinked.
