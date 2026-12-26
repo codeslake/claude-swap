@@ -2665,7 +2665,8 @@ class TestTheUnspliceDecidesOnTheAccount:
         assert json.loads(cfg.read_text())["oauthAccount"]["organizationUuid"] == "org-B"
 
         with patch.object(pin_mod, "_impl", lambda: self._Dead()), \
-             patch.object(pin_mod, "_live_login_for_config", return_value=replacement):
+             patch.object(pin_mod, "_config_logins",
+                          _given_names(pin_mod, replacement)):
             pin_mod.clear_pin(s)
 
         now = json.loads(cfg.read_text())["oauthAccount"]
@@ -2674,6 +2675,11 @@ class TestTheUnspliceDecidesOnTheAccount:
             "DEFECT: the un-splice rewrote a config naming the same ADDRESS at a "
             f"different org; it now says {now.get('accountUuid')!r} with {len(now)} keys"
         )
+
+
+def _given_names(pin_mod, name):
+    """`_config_logins` answering ``name`` for every config."""
+    return lambda *_a, **_k: dict.fromkeys(pin_mod._each_config(), name)
 
 
 class TestTheUnspliceTouchesOnlyWhatThePinSpliced:
@@ -2766,8 +2772,8 @@ class TestTheUnspliceTouchesOnlyWhatThePinSpliced:
         # and this config names neither of them.
         assert (pin_mod._pinned_email_now(s) or (None,))[0] == self.PINNED
         with patch.object(pin_mod, "_impl", lambda: self._Dead()), \
-             patch.object(pin_mod, "_live_login_for_config",
-                          return_value=replacement) as spy:
+             patch.object(pin_mod, "_config_logins",
+                          side_effect=_given_names(pin_mod, replacement)) as spy:
             pin_mod.clear_pin(s)
         assert spy.called, "premise: the clear must have an identity to write"
 
@@ -2810,6 +2816,8 @@ class TestAClearWithoutThePackageUnsplicesTheConfig:
             {"claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}}))
         s._write_account_config("1", live, json.dumps(
             {"oauthAccount": {"emailAddress": live, "accountUuid": "uuid-1"}}))
+        s._write_credentials(json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}}))
         # A pin record, and the config SPLICED to name the pinned account.
         _s.atomic_write_json(_s.settings_path(s.backup_dir),
                              {"remoteControl": {"pinnedEmail": pinned}})
@@ -2898,7 +2906,7 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
             "wiring-live, a state nothing re-converges"
         )
 
-    def test_a_surviving_wiring_keeps_the_record_and_names_both(self, temp_home):
+    def test_a_surviving_wiring_does_not_keep_the_record(self, temp_home):
         from unittest.mock import patch
 
         from claude_swap import pin as pin_mod
@@ -2910,16 +2918,13 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
                 raise ImportError("cryptography")
 
         with patch.object(pin_mod, "_impl", lambda: _Dead()), \
-                patch.object(pin_mod, "clear_wiring",
-                             return_value={"cfg": ["HTTPS_PROXY"]}):
+                patch.object(pin_mod, "clear_wiring", return_value={
+                    temp_home / ".claude.json": ["HTTPS_PROXY"]}):
             ok, msg = pin_mod.clear_pin(s)
 
-        assert pin_mod._pinned_email_now(s) is not None, (
-            "DEFECT: clear_wiring left the wiring, having removed nothing, but "
-            "the record was dropped anyway"
-        )
+        assert pin_mod._pinned_email_now(s) is None, msg
         assert not ok
-        assert "the pin" in msg and "the wiring" in msg, msg
+        assert ".claude.json still leads to the pin (wiring: HTTPS_PROXY)" in msg
 
 
 def _wired_over_a_user_proxy(cfg, displaced=None) -> dict:
@@ -3013,7 +3018,9 @@ class TestAClearThatGaveTheUsersProxyBackIsAClear:
         ok, msg = pin_mod.clear_pin(s)
 
         assert not ok, msg
-        assert pin_mod._pinned_email_now(s) is not None, msg
+        assert pin_mod._pinned_email_now(s) is None, msg
+        assert f"{_cfg_path} still leads to the pin" in msg, msg
+        assert "`cswap pin --clear` again" in msg, msg
 
     def test_a_displaced_pin_wiring_is_not_the_users_proxy(
         self, temp_home, monkeypatch
@@ -3032,7 +3039,7 @@ class TestAClearThatGaveTheUsersProxyBackIsAClear:
         ok, msg = pin_mod.clear_pin(s)
 
         assert not ok, msg
-        assert pin_mod._pinned_email_now(s) is not None, msg
+        assert "delete those entries" in msg and "CSWAP_PIN_PORT" in msg, msg
 
 
 class TestAClearThatCouldNotUnspliceSaysSo:
@@ -3207,6 +3214,8 @@ class TestAClearThatCouldNotUnspliceSaysSo:
             {"claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}}))
         s._write_account_config("1", me, json.dumps(
             {"oauthAccount": {"emailAddress": me, "accountUuid": "uuid-1"}}))
+        s._write_credentials(json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}}))
         _s.atomic_write_json(_s.settings_path(s.backup_dir),
                              {"remoteControl": {"pinnedEmail": me}})
         cfg = temp_home / ".claude.json"
@@ -3310,7 +3319,7 @@ class TestAClearOnAMachineWithNoConfig:
         try:
             if os.access(cfg, os.R_OK):        # root reads anything
                 pytest.skip("cannot make an unreadable file here (root, or Windows)")
-            named = pin._config_still_names("cloud@example.com", None)
+            named = _stranded(pin, "cloud@example.com", None)
         finally:
             cfg.chmod(0o600)
         assert named, (
@@ -3336,13 +3345,20 @@ class TestAClearOnAMachineWithNoConfig:
         from claude_swap.paths import get_global_config_path
         assert not get_global_config_path().exists(), (
             "premise: the FIRST config yielded is the absent one")
-        assert pin._config_still_names("cloud@example.com", None), (
+        assert _stranded(pin, "cloud@example.com", None), (
             "DEFECT: the scan stopped at an absent config and never reached "
             "the one that still names the ex-pin")
 
 
+def _stranded(pin, email, login) -> bool:
+    """Whether a clear that put ``login`` into each config still finds one that
+    names ``email``."""
+    return bool(pin._still_named(
+        pin._at_address(email), dict.fromkeys(pin._each_config(), login)))
+
+
 class TestTheStrandedConfigCheck:
-    """`_config_still_names` decides the sentence a purged user gets."""
+    """`_still_named` decides the sentence a user gets about a stranded name."""
 
     def _cfg(self, temp_home, oauth):
         cfg = temp_home / ".claude.json"
@@ -3355,7 +3371,7 @@ class TestTheStrandedConfigCheck:
 
         self._cfg(temp_home, {"emailAddress": "CLOUD@Example.com",
                               "accountUuid": "uuid-2"})
-        assert pin._config_still_names("cloud@example.com", None), (
+        assert _stranded(pin, "cloud@example.com", None), (
             "DEFECT: letter case hid a stranded config")
 
     def test_a_non_dict_oauthaccount_is_skipped_not_raised(self, temp_home):
@@ -3364,7 +3380,7 @@ class TestTheStrandedConfigCheck:
 
         (temp_home / ".claude.json").write_text(
             json.dumps({"oauthAccount": "not-a-dict"}))
-        assert pin._config_still_names("cloud@example.com", None) is False
+        assert _stranded(pin, "cloud@example.com", None) is False
 
     def test_an_unreadable_config_counts_as_still_naming(self, temp_home):
         """"I cannot check it" must not print as "it is clean".
@@ -3376,7 +3392,7 @@ class TestTheStrandedConfigCheck:
         from claude_swap import pin
 
         (temp_home / ".claude.json").write_text("{ this is not json")
-        assert pin._config_still_names("cloud@example.com", None), (
+        assert _stranded(pin, "cloud@example.com", None), (
             "DEFECT: an unreadable config read as clean")
 
     def test_the_session_config_is_read_too(self, temp_home, monkeypatch,
@@ -3396,7 +3412,7 @@ class TestTheStrandedConfigCheck:
         from claude_swap.paths import get_global_config_path
         assert get_global_config_path() == sess / ".claude.json", (
             "premise: the session config is the one read first")
-        assert pin._config_still_names("cloud@example.com", None), (
+        assert _stranded(pin, "cloud@example.com", None), (
             "DEFECT: only the first config was read")
 
     def _two_configs(self, temp_home, tmp_path, monkeypatch, first):
@@ -3426,7 +3442,7 @@ class TestTheStrandedConfigCheck:
         for first in ({"env": {}}, {"oauthAccount": None},
                       {"oauthAccount": "not-a-dict"}):
             self._two_configs(temp_home, tmp_path, monkeypatch, first)
-            assert pin._config_still_names("cloud@example.com", None), (
+            assert _stranded(pin, "cloud@example.com", None), (
                 f"DEFECT: first config {first!r} ended the scan, so the "
                 "stranded second config went unseen")
 
@@ -3442,7 +3458,7 @@ class TestTheStrandedConfigCheck:
 
         self._two_configs(temp_home, tmp_path, monkeypatch, {"oauthAccount": {
             "emailAddress": "cloud@example.com", "accountUuid": "UUID-BACK"}})
-        assert pin._config_still_names(
+        assert _stranded(pin, 
             "cloud@example.com", {"accountUuid": "UUID-BACK"}), (
             "DEFECT: an exempt first config ended the scan and the stranded "
             "second one was never reached")
@@ -3460,7 +3476,7 @@ class TestTheStrandedConfigCheck:
 
         (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "emailAddress": "cloud@example.com"}}))
-        assert pin._config_still_names("CLOUD@Example.com", None), (
+        assert _stranded(pin, "CLOUD@Example.com", None), (
             "DEFECT: a mixed-case RECORD hid a stranded config")
 
     def test_no_intended_uuid_means_the_address_decides(self, temp_home):
@@ -3474,7 +3490,7 @@ class TestTheStrandedConfigCheck:
 
         self._cfg(temp_home, {"emailAddress": "cloud@example.com",
                               "displayName": "Slot 2"})
-        assert pin._config_still_names(
+        assert _stranded(pin, 
             "cloud@example.com", {"emailAddress": "cloud@example.com"})
 
 
@@ -3552,8 +3568,7 @@ class TestAConfigWhoseEmailIsNotAString:
 
         SCOPE, stated honestly: this is the reader's own contract, tested at
         the reader. A route to it through `clear_pin` is NOT established --
-        the un-splice is gated on `_live_login_for_config`, which reads the
-        same broken field -- so this pins the guard, not a reproduced
+        the un-splice is gated on a proven login for that config -- so this pins the guard, not a reproduced
         end-to-end failure.
         """
         from claude_swap import pin
@@ -4056,10 +4071,11 @@ class TestAnActionReportedDoneMustReReadWhatItChanged:
             "def _impl_factory(): return _I()\n"
         )
         # Make clear_wiring a no-op so the wiring survives, as a held lock does.
-        impl += "pin.clear_wiring = lambda *a, **k: {'cfg': ['HTTPS_PROXY']}\n"
+        impl += ("pin.clear_wiring = lambda *a, **k: "
+                 "{paths.get_global_config_path(): ['HTTPS_PROXY']}\n")
         r, cfg, _ = self._cli(tmp_path, impl)
         assert "Unpinned" not in r.stdout, r.stdout
-        assert "Could not remove" in r.stdout, r.stdout + r.stderr[-300:]
+        assert "still leads to the pin" in r.stdout, r.stdout + r.stderr[-300:]
         assert r.returncode == 1
         assert "_cswapPinWiredKeys" in cfg.read_text(), "fixture no longer valid"
 
@@ -8158,68 +8174,55 @@ class TestClearingHandsBackTheLiveAccount:
     Code keeps minting bridges owned by an account nothing is pinned to.
     """
 
-    def _wire(self, monkeypatch, calls, live_email):
+    SERVING = {"emailAddress": "serving@example.com", "accountUuid": "uuid-1"}
+
+    def _clear(self, monkeypatch, *, live: bool, read=None):
         from claude_swap import pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
         from tests.test_tui_pin import use_package
 
         use_package(monkeypatch, None)
-        monkeypatch.setattr("claude_swap.pin._pinned_email_now",
-                            lambda s: ("expin@example.com", "org-EX"))
-        monkeypatch.setattr("claude_swap.pin.wired_env_keys", lambda s: {})
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        login = json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}})
+        sw._write_json(sw.sequence_file, {
+            "activeAccountNumber": 1, "sequence": [1],
+            "accounts": {"1": {"email": "serving@example.com", "uuid": "uuid-1"}}})
+        sw._write_account_credentials("1", "serving@example.com", login)
+        sw._write_account_config(
+            "1", "serving@example.com",
+            json.dumps({"oauthAccount": self.SERVING}))
+        if live:
+            sw._write_credentials(login)
+        if read:
+            monkeypatch.setattr(sw, "_read_active_credentials", read)
+        handed: list = []
         monkeypatch.setattr(
-            "claude_swap.pin.clear_wiring",
-            lambda *a, unsplice=None, **k: calls.append(unsplice) or True)
+            pin, "_pinned_email_now", lambda s: ("expin@example.com", "org-EX"))
         monkeypatch.setattr(
-            "claude_swap.pin.identity_for_config",
-            lambda s, email=None, **_k: ({"emailAddress": email}
-                                        if email == live_email else None))
-        return pin
-
-    def _sw(self, live_email):
-        from claude_swap import switcher as _sw
-        sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
-        sw.backup_dir = "/nowhere"
-        sw._live_login_identity = lambda: (live_email, "org-LIVE")
-        # THE SLOT, because `clear_pin` hands it over rather than making
-        # `identity_for_config` re-derive it from an address that may name two
-        # slots. A stub narrower than the real switcher reads as a production
-        # bug; this method exists on it.
-        sw.current_account_number = lambda: "1"
-        return sw
+            pin, "clear_wiring",
+            lambda *a, unsplice=None, **k: handed.append(unsplice[1]) or {})
+        pin.clear_pin(sw)
+        assert len(handed) == 1, "the clear did not run"
+        return set(map(str, handed[0].values()))
 
     def test_the_live_account_is_handed_to_the_clear(self, monkeypatch):
-        calls = []
-        pin = self._wire(monkeypatch, calls, "serving@example.com")
-        pin.clear_pin(self._sw("serving@example.com"))
-        assert calls == [(("expin@example.com", "org-EX"),
-                          {"emailAddress": "serving@example.com"})], (
-            "the clear did not say who owns the config now, so it keeps "
-            "naming the account that was just unpinned")
+        assert self._clear(monkeypatch, live=True) == {str(self.SERVING)}
 
     def test_no_live_login_is_not_a_failure(self, monkeypatch):
-        """None means "could not look one up", and the field is then left
-        alone. A clear must work when nothing is logged in."""
-        calls = []
-        pin = self._wire(monkeypatch, calls, "serving@example.com")
-        sw = self._sw("serving@example.com")
-        sw._live_login_identity = lambda: None
-        pin.clear_pin(sw)
-        assert calls == [None]
+        """None means "no proof", and the field is then left alone."""
+        assert self._clear(monkeypatch, live=False) == {"None"}
 
     def test_a_switcher_that_raises_does_not_block_the_clear(self,
                                                              monkeypatch):
         """`--clear` is the command a user reaches for when the pin is broken.
         Nothing optional may stop it."""
-        calls = []
-        pin = self._wire(monkeypatch, calls, "serving@example.com")
-        sw = self._sw("serving@example.com")
 
         def _boom():
-            raise RuntimeError("the config is unreadable")
+            raise RuntimeError("the store is unreadable")
 
-        sw._live_login_identity = _boom
-        pin.clear_pin(sw)
-        assert calls == [None], "the clear did not run, or invented an identity"
+        assert self._clear(monkeypatch, live=True, read=_boom) == {"None"}
 
 
 class TestNoNameIsDefinedTwiceInThisModule:
@@ -9262,25 +9265,23 @@ class TestTheUndo:
         assert json.loads(second.read_text()) == {}
         assert first.read_bytes() == written[first]
 
-    def test_a_receipt_the_package_emptied_still_reports_the_env(
+    def test_the_package_is_asked_over_an_unwired_config(
             self, temp_home, monkeypatch):
-        """The keys were read before the package was asked, so a True over an
-        emptied receipt and a wired env is not taken."""
+        """The undo runs first, so the package's own, which takes a proxy the
+        user set since, finds nothing to take."""
         from claude_swap import pin
         from tests.test_tui_pin import use_package
 
         cfg, side = self._config(temp_home)
         sw = self._switcher()
+        seen: list = []
         use_package(monkeypatch, _clearing(
-            (True, "x"),
-            drops=lambda: side.write_text(json.dumps({self.MARK: []}))))
-        before = cfg.read_bytes()
+            (True, "x"), drops=lambda: seen.append(cfg.read_text())))
 
-        ok, msg = pin.clear_pin(sw)
+        assert pin.clear_pin(sw)[0]
 
-        assert (ok, msg) == (
-            False, "Could not remove the wiring; re-run once it frees up")
-        assert cfg.read_bytes() == before
+        assert len(seen) == 1 and self.MARK not in seen[0], seen
+        assert "CSWAP_PIN_PORT" not in seen[0], seen
 
 
 class TestHealAsksThePackageOnce:
@@ -9398,8 +9399,8 @@ def _clearing(answer, drops=None):
 
 
 class TestClearAsksThePackageOnce:
-    """`clear_pin` is the package's `clear_pin`; with no answer from it, or a
-    True over a record that is still there, the undo."""
+    """`clear_pin` undoes the wiring, asks the package's `clear_pin` once for
+    the record and its own files, and finishes what that left."""
 
     LIVE = {"emailAddress": "live@example.com", "accountUuid": "uuid-1"}
 
@@ -9425,6 +9426,11 @@ class TestClearAsksThePackageOnce:
         for num, (email, uuid) in rows.items():
             sw._write_account_config(num, email, json.dumps(
                 {"oauthAccount": {"emailAddress": email, "accountUuid": uuid}}))
+            sw._write_account_credentials(num, email, json.dumps({
+                "claudeAiOauth": {"accessToken": f"sk-{num}",
+                                  "refreshToken": f"rt-{num}"}}))
+        sw._write_credentials(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-1", "refreshToken": "rt-1"}}))
         record = sw.backup_dir / "settings.json"
         record.write_text(json.dumps(
             {"remoteControl": {"pinnedEmail": "cloud@example.com"}}))
@@ -9436,45 +9442,24 @@ class TestClearAsksThePackageOnce:
             "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
             "oauthAccount": {"emailAddress": "cloud@example.com",
                              "accountUuid": "uuid-2"}}))
-        monkeypatch.setattr(pin, "_live_login_for_config",
-                            lambda _sw: dict(self.LIVE))
         return sw, cfg, record
 
     @pytest.mark.parametrize("everywhere", [False, True])
-    def test_its_failure_is_returned_and_nothing_else_is_tried(
+    def test_its_words_are_not_passed_on(
             self, temp_home, monkeypatch, everywhere):
         from claude_swap import pin
         from tests.test_tui_pin import use_package
 
         sw, cfg, record = self._pinned(monkeypatch)
-        before = cfg.read_bytes(), record.read_bytes()
         package = _clearing((False, "the package's own words"))
         use_package(monkeypatch, package)
 
         answer = pin.clear_pin(sw, everywhere=everywhere)
 
-        assert answer == (False, "the package's own words")
+        assert answer == (True, "Unpinned the cloud account")
         assert package.calls == [(sw, {"everywhere": everywhere})]
-        assert (cfg.read_bytes(), record.read_bytes()) == before
-
-    def test_its_success_over_a_dropped_record_is_taken(
-            self, temp_home, monkeypatch):
-        from claude_swap import pin
-        from tests.test_tui_pin import use_package
-
-        sw, cfg, record = self._pinned(monkeypatch)
-        unwired = json.dumps({"oauthAccount": self.LIVE})
-
-        def drops():
-            record.write_text("{}")
-            cfg.write_text(unwired)
-
-        package = _clearing((True, "the package's own words"), drops=drops)
-        use_package(monkeypatch, package)
-
-        assert pin.clear_pin(sw) == (True, "the package's own words")
-        assert len(package.calls) == 1
-        assert cfg.read_text() == unwired
+        assert json.loads(cfg.read_text()) == {"oauthAccount": self.LIVE}
+        assert "pinnedEmail" not in record.read_text()
 
     @pytest.mark.parametrize("answer", [
         pytest.param((True, "x"), id="true"),
@@ -9527,12 +9512,14 @@ class TestClearAsksThePackageOnce:
         from tests.test_tui_pin import use_package
 
         sw, cfg, record = self._pinned(monkeypatch)
-        before = cfg.read_bytes(), record.read_bytes()
+        before = record.read_bytes()
         use_package(monkeypatch, _clearing(interrupt()))
 
         with pytest.raises(interrupt):
             pin.clear_pin(sw)
-        assert (cfg.read_bytes(), record.read_bytes()) == before
+        # The record stays for a second clear; the wiring is undone already.
+        assert record.read_bytes() == before
+        assert json.loads(cfg.read_text()) == {"oauthAccount": self.LIVE}
 
 
 class TestTheSwitchSplicePicksTheSlotNotTheAddress:
@@ -12157,11 +12144,14 @@ class TestTheVerbsCswapKeeps:
         from claude_swap.switcher import ClaudeAccountSwitcher
 
         stored = {"accountUuid": "LIVE", "emailAddress": "live@example.com"}
-        monkeypatch.setattr(
-            ClaudeAccountSwitcher, "_live_login_identity",
-            lambda self, **k: ("live@example.com", ""))
-        monkeypatch.setattr(
-            ClaudeAccountSwitcher, "current_account_number", lambda self: "2")
+        login = json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-2", "refreshToken": "rt-2"}})
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, {"sequence": [2], "accounts": {
+            "2": {"email": "live@example.com", "uuid": "LIVE"}}})
+        sw._write_account_credentials("2", "live@example.com", login)
+        sw._write_credentials(login)
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "_read_account_config",
             lambda self, num, email: json.dumps({"oauthAccount": stored}))

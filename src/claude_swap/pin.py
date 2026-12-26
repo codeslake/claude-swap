@@ -28,7 +28,10 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
+import re
 import sys
+from contextvars import ContextVar
 from types import ModuleType
 
 from claude_swap.exceptions import ClaudeSwitchError
@@ -151,16 +154,25 @@ def _read_ledger(config_path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _leads_to(value, port: str) -> bool:
+    """Whether an env value is a proxy at ``port`` (a pattern) on this machine."""
+    return bool(re.search(
+        rf"(?:^|//|@)(?:127\.0\.0\.1|localhost|\[::1\]):(?:{port})(?!\d)",
+        str(value), re.I))
+
+
+def _pins_ca(env: dict) -> bool:
+    """Whether the env block's CA file is one in the pin's folder."""
+    from pathlib import Path
+
+    return _CERTDIR_NAME in Path(str(env.get("NODE_EXTRA_CA_CERTS", ""))).parts
+
+
 def _theirs(env: dict, port: int) -> set:
     """The names whose value is the user's by now: a proxy that does not lead
     to ``port`` on this machine, and a CA file outside the pin's folder."""
-    import re
-    from pathlib import Path
-
-    leads = re.compile(
-        rf"(?:^|//|@)(?:127\.0\.0\.1|localhost|\[::1\]):{port}(?!\d)", re.I)
-    theirs = {k for k in _PROXY_KEYS if not leads.search(str(env.get(k, "")))}
-    if _CERTDIR_NAME not in Path(str(env.get("NODE_EXTRA_CA_CERTS", ""))).parts:
+    theirs = {k for k in _PROXY_KEYS if not _leads_to(env.get(k, ""), str(port))}
+    if not _pins_ca(env):
         theirs.add("NODE_EXTRA_CA_CERTS")
     return theirs
 
@@ -262,10 +274,12 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
     ``only`` narrows it to ``{config path: the port found dead on it}``: one
     that names another port under the lock is left, and dropped from ``only``
     and from the answer. ``before`` is a `wired_env_keys` read
-    taken earlier, whose keys are checked too; ``unsplice`` is
-    ``(pinned, identity)`` and puts ``identity`` back into a config that still
-    names the pinned account, in the same write, since identity and env block
-    share one file and one lock. ``timeout`` is the TOTAL lock wait.
+    taken earlier, whose keys are checked too. ``unsplice`` is
+    ``(names_pin, logins, asked)`` for `_config_logins`: a config whose name
+    passes ``names_pin`` gets its own login's name in the same write, since
+    identity and env block share one file and one lock. A name the server gave
+    is written only while that profile still holds the token asked about.
+    ``timeout`` is the TOTAL lock wait.
     """
     import time
 
@@ -297,11 +311,15 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                 # config is read literally and the next switch backs the live
                 # credential up under the pinned account's slot.
                 current = raw.get("oauthAccount")
+                names_pin, logins, asked = unsplice or (None, {}, {})
+                login = logins.get(path)
                 unspliced = bool(
-                    unsplice and unsplice[1] and isinstance(current, dict)
-                    and _config_names_the_pin(switcher, current, unsplice[0]))
+                    login and names_pin and names_pin(current)
+                    and not _same_account(current, login)
+                    and (path not in asked or asked[path] == _profile_login(
+                        switcher, switcher._get_sequence_data() or {}, path)[1]))
                 if unspliced:
-                    raw["oauthAccount"] = unsplice[1]
+                    raw["oauthAccount"] = login
                 if found:
                     keys, saved, _port = found
                     env = raw.get("env")
@@ -449,9 +467,7 @@ def _config_names_the_pin(switcher, current: dict, pinned) -> bool:
         except Exception:  # noqa: BLE001 — unreadable is not ambiguous
             same = 0
         if same > 1:
-            # THE ONLY RECORD THAT THIS HAPPENED. `clear_pin` decides on the
-            # record and the env keys, neither of which sees the splice, so
-            # it reports success over a config that still names the ex-pin.
+            # A clear leaves this name, and its message says so by address.
             _logger.warning(
                 "the pin record names an address held by %d accounts and "
                 "cannot say which; leaving oauthAccount alone", same)
@@ -669,22 +685,130 @@ def pinned_identity(switcher) -> "tuple[str, str] | None":
         return None
 
 
-def _live_login_for_config(switcher) -> "dict | None":
-    """The identity the config should carry when NO pin is being named.
+def _store_elsewhere(path) -> bool:
+    """Whether the login read for the config at ``path`` can be another
+    profile's: CLAUDE_SECURESTORAGE_CONFIG_DIR moves the store, and empty it
+    is the default profile's."""
+    from claude_swap.paths import get_default_global_config_path
 
-    Both callers reach this by the same route -- a clear, and a rollback with
-    nothing to restore -- and both mean "hand the machine back to whoever is
-    actually logged in". `_live_login_identity` un-splices, which is the
-    point: under a pin the config names the pin, and the account that has been
-    SERVING is the one the config should name once the pin is gone.
+    store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    return store is not None and (
+        store != "" or path != get_default_global_config_path())
 
-    None on any doubt, which the package reads as "leave the field alone".
-    """
-    live = switcher._live_login_identity()
-    if not live:
+
+def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]":
+    """``(slot, access token)`` of the login held by the profile of the global
+    config ``path``. The slot is the one its account ids, a stored backup or
+    its sign-in stamp name. A flagged or failed read of the store gives
+    neither."""
+    from claude_swap import oauth
+    from claude_swap.paths import get_global_config_path
+
+    if _store_elsewhere(path):
+        return None, None
+    preset = None
+    if path != get_global_config_path():  # the default profile's
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        # ("", "") is no label, so only the login itself names a slot.
+        slot, active = switcher._active_slot(data, ("", ""), cached=False)
+        active = active or switcher._read_active_credentials()
+    finally:
+        if preset is not None:
+            os.environ["CLAUDE_CONFIG_DIR"] = preset
+    if active.keychain_unavailable or active.degraded or not active.value:
+        return None, None
+    return slot, oauth.extract_access_token(active.value)
+
+
+def _server_name(switcher, token: str) -> "dict | None":
+    """The ``oauthAccount`` of the account the server says ``token`` is for,
+    None without an answer naming an address and an organization. A request,
+    so never under a lock."""
+    from claude_swap import oauth
+
+    said = oauth.fetch_oauth_profile(token)
+    if not said or not said["email"] or said["organizationUuid"] is None:
         return None
-    return identity_for_config(switcher, email=live[0],
-                               num=switcher.current_account_number())
+    email, org = said["email"], said["organizationUuid"]
+    slot = _slot_for(switcher, email, org)
+    stored = identity_for_config(switcher, email, slot) if slot else None
+    if stored and stored.get("accountUuid") == said["uuid"]:
+        return stored
+    return {"emailAddress": email, "accountUuid": said["uuid"],
+            "organizationUuid": org}
+
+
+# Inside a clear, the server's answers by token: one request for each, the
+# package's call of `_live_login_for_config` included.
+_server_names: "ContextVar[dict | None]" = ContextVar("server_names", default=None)
+
+
+def _config_logins(switcher, names_pin, asked: dict, paths=None) -> dict:
+    """``{config path: the oauthAccount of the login its profile holds}``, None
+    without proof. Never the recorded active slot or the config's own label.
+
+    A config whose name passes ``names_pin`` and has no proof here has its
+    token put to the server, so call this under no lock. ``asked`` gets the
+    token of each such answer.
+    """
+    answers = _server_names.get()
+    answers = {} if answers is None else answers
+    logins: dict = {}
+    for path in paths or _each_config():
+        logins[path] = None
+        try:
+            data = switcher._get_sequence_data() or {}
+            slot, token = _profile_login(switcher, data, path)
+            if slot:
+                logins[path] = identity_for_config(
+                    switcher, data["accounts"][slot]["email"], slot)
+            elif token and names_pin and names_pin(
+                    (_read_config(path) or {}).get("oauthAccount")):
+                if token not in answers:
+                    answers[token] = _server_name(switcher, token)
+                logins[path], asked[path] = answers[token], token
+        except Exception as exc:  # noqa: BLE001 (a name must not block a clear)
+            _logger.debug("no login named for %s: %s", path, _safe(exc))
+    return logins
+
+
+def _names_pin(switcher, pinned):
+    """A test of whether an ``oauthAccount`` names the pin: the recorded
+    account ``pinned``, or with no record any account once pinned here. None
+    when there is neither."""
+    if pinned:
+        return lambda account: isinstance(account, dict) and \
+            _config_names_the_pin(switcher, account, pinned)
+    listed = _pinned_accounts(switcher)
+    if not listed:
+        return None
+    return lambda account: isinstance(account, dict) and any(
+        account.get("accountUuid") == uuid
+        and (not org or (account.get("organizationUuid") or org) == org)
+        for uuid, org in listed)
+
+
+def _same_account(one: dict, other: dict) -> bool:
+    """Whether two ``oauthAccount`` carry one account's ids. An organization
+    one of them lacks does not tell them apart."""
+    orgs = one.get("organizationUuid"), other.get("organizationUuid")
+    return bool(one.get("accountUuid")) \
+        and one.get("accountUuid") == other.get("accountUuid") \
+        and (not all(orgs) or orgs[0] == orgs[1])
+
+
+def _live_login_for_config(switcher) -> "dict | None":
+    """The ``oauthAccount`` this terminal's config may be given, on the proof
+    `_config_logins` asks for, else None, which the package reads as "leave the
+    field alone". It calls this in its clear and in the rollback of a failed
+    pin.
+    """
+    from claude_swap.paths import get_global_config_path
+
+    here = get_global_config_path()
+    names_pin = _names_pin(switcher, pinned_identity(switcher))
+    return _config_logins(switcher, names_pin, {}, [here])[here]
 
 
 def identity_move_is_not_a_login(switcher, before, now) -> bool:
@@ -759,8 +883,8 @@ def identity_for_config(switcher, email: str | None = None,
     ``set_pin``, because this argument is evaluated BEFORE ``apply_pin``
     writes the record, ``repin_current``, which re-pins ``email`` and
     must not read the record for it, and ``heal_pin``; and here,
-    `_config_names_the_pin` and `_live_login_for_config`, each with an address
-    it has already read.
+    `_config_names_the_pin`, `_config_logins` and `_server_name`, each with an
+    address it has already read.
 
     ``num`` is a slot the caller already resolved, and passing it skips the
     lookup. `_resolve_account_identifier` RAISES when one address matches two
@@ -1137,64 +1261,69 @@ def _safe(exc: object) -> str:
     return re.sub(r"(?<=://)[^/\s@]+@", "***@", text)
 
 
-def _config_still_names(email: str, instead_of: "dict | None") -> bool:
-    """A config still carrying ``email`` that is NOT what the clear meant.
+def _at_address(email: str):
+    """A test of whether an ``oauthAccount`` names ``email``, whatever its ids."""
+    return lambda account: isinstance(account, dict) \
+        and _config_address(account) == email.casefold()
 
-    `clear_pin` decides on the record and the env block and NEITHER sees the
-    `oauthAccount` splice, so every reason the un-splice did not happen ends
-    at the same sentence a finished clear prints.
 
-    ``instead_of`` is the identity the clear handed the un-splice, and it is
-    what separates the two states: pinning the account you are logged in as
-    is ordinary, and a FINISHED clear then leaves that same address named,
-    correctly. The accountUuid tells them apart. An identity WITHOUT one
-    cannot exempt anything, so the address alone decides and this warns --
-    the safe direction here, because the cost of a wrong warning is a
-    sentence and the cost of a wrong silence is a stranded config.
-
-    AN UNREADABLE CONFIG COUNTS AS NAMING IT, matching `env_keys_survive`,
-    the sibling reader that decides this same message: "I cannot check it"
-    must not render as "it is clean" in the one sentence a purged user gets.
-
-    AN ABSENT ONE DOES NOT -- a different question wearing the same
-    `OSError`. `env_keys_survive` only ever iterates configs that WERE wired,
-    hence existed; this walks every path `_each_config` can name.
-    """
-    want = (instead_of or {}).get("accountUuid")
-    for path in _each_config():
+def _still_named(says_pin, logins: dict) -> list:
+    """The configs of ``logins`` that pass ``says_pin`` while their login is
+    not shown to be the account they name. One that cannot be read counts, an
+    absent one names nobody."""
+    left = []
+    for path, login in logins.items() if says_pin else ():
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            continue        # a config that is not there names nobody
+            continue
         except (OSError, ValueError):
-            return True     # cannot check is not clean -- see the docstring
-        oauth = raw.get("oauthAccount") if isinstance(raw, dict) else None
-        if not isinstance(oauth, dict):
+            left.append(path)
             continue
-        if _config_address(oauth) != email.casefold():
+        current = raw.get("oauthAccount") if isinstance(raw, dict) else None
+        if says_pin(current) and not (login and _same_account(current, login)):
+            left.append(path)
+    return left
+
+
+def _left_wiring(survivors: dict) -> dict:
+    """``{config path: env keys that still lead to the pin}``: ``survivors``,
+    and receipt or none the port key, the proxies at its port and a CA file in
+    the pin's folder. With that file and no port key, any loopback proxy
+    beside it counts too: a loopback proxy alone is not the pin's."""
+    left = {path: list(keys) for path, keys in survivors.items()}
+    for path in _each_config():
+        env = (_read_config(path) or {}).get("env")
+        if not isinstance(env, dict):
             continue
-        if want and oauth.get("accountUuid") == want:
-            continue        # this IS the identity the clear put there
-        return True
-    return False
+        ported, ca = "CSWAP_PIN_PORT" in env, _pins_ca(env)
+        if not (ported or ca):
+            continue
+        port = re.escape(str(env["CSWAP_PIN_PORT"])) if ported else r"\d+"
+        keys = [k for k in _PROXY_KEYS if _leads_to(env.get(k, ""), port)]
+        keys += ["NODE_EXTRA_CA_CERTS"] * ca + ["CSWAP_PIN_PORT"] * ported
+        left[path] = list(dict.fromkeys(left.get(path, []) + keys))
+    return left
 
 
-def _local_pin_record(switcher) -> bool:
-    """Whether settings.local.json holds a pinned address. The package writes
-    settings.json only, so its clear leaves this one."""
-    from claude_swap import settings as _s
-
-    local = _s.settings_path(switcher.backup_dir).with_name(_s.LOCAL_SETTINGS_FILENAME)
-    section = _s._read_file(local).get("remoteControl")
-    return isinstance(section, dict) and bool(section.get("pinnedEmail"))
+def _forget_pinned_name(switcher) -> None:
+    """Remove the package's memo of the pinned account, which its clear keeps
+    over a wiring it could not undo: with the record gone, its heal would write
+    the record again from it."""
+    for name in ("pin-identity.json", "pin-profile.json"):
+        try:
+            (_certdir(switcher) / name).unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 (the clear is done already)
+            _logger.warning("could not remove %s: %s", name, exc)
 
 
 def _clear_pin_record(switcher, everywhere: bool = False) -> None:
     """Drop the pin record from settings.json and the settings.local.json read
     over it. Never raises.
 
-    Only for `clear_pin`'s undo: normally the package owns this file's pin
-    section, and going around it would race the daemon's own writes.
+    Only for `clear_pin`, after the package's own clear: it writes settings.json
+    only, and may be absent. Normally the package owns this file's pin section,
+    and going around it would race the daemon's own writes.
 
     A settings.json that is a symlink is ONE record for every host linking it,
     and the write goes through the link, so dropping the pair there unpins them
@@ -1245,98 +1374,121 @@ def _clear_pin_record(switcher, everywhere: bool = False) -> None:
 
 
 def _is_verdict(answer) -> bool:
-    """A package's ``(flag, message)``, as `clear_pin` and `heal` take it."""
+    """A package's ``(flag, message)``, as `heal` takes it."""
     return (isinstance(answer, tuple) and len(answer) == 2
             and isinstance(answer[0], bool) and isinstance(answer[1], str))
 
 
 def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
-    """Remove the pin AND its wiring. ``(ok, message)``.
+    """Remove the pin AND its wiring. ``(ok, message)``. It never refuses and
+    never keeps the record: what it could not do, the message says.
 
-    Clearing and wording it are the package's ``clear_pin``. Its answer is
-    taken when it reports a failure (it has tried the same undo), or when the
-    record is gone and no wired key survives, and in neither case over a pair
-    left in settings.local.json. Otherwise the wiring is undone here and the
-    record dropped last.
+    The undo here runs first and gives each config its own login's name; the
+    package's ``clear_pin`` follows for the record, its marker and its memo,
+    and what it left is finished here. Over a config the undo could not
+    rewrite the package is not asked: its own undo takes a proxy the user set
+    since. ``ok`` is False while a config still leads to the pin or a second
+    clear has something to do.
 
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
     """
     record = _raw_pin_record if everywhere else _pinned_email_now
-    # All three are read before anything unwires: afterwards no receipt says
-    # which keys were wired, and no record says whom the config may name.
+    # All read before anything unwires: afterwards no receipt says which keys
+    # were wired, and no record says whom a config may name.
     pinned = record(switcher)
     before = wired_env_keys(switcher)
     _pinned_accounts(switcher)  # while the record still says which
+    names_pin = _names_pin(switcher, pinned)
+    # Imported before anything is removed: an exit raised while the package
+    # imports must pass with nothing changed, so not `_ask`.
     try:
-        back_to = _live_login_for_config(switcher)
-    except Exception:  # noqa: BLE001 — nothing optional may block a clear
-        back_to = None
-    # Not `_ask`: an exit raised while the package imports must pass too, with
-    # nothing removed.
-    try:
-        answer = _impl().clear_pin(switcher, everywhere=everywhere)
+        package = _impl()
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
-        answer = None
-    if _is_verdict(answer) and not _local_pin_record(switcher) and (
-        not answer[0]
-        or (record(switcher) is None and not env_keys_survive(before))
-    ):
-        return answer
-    survivors = clear_wiring(
-        switcher, before=before,
-        unsplice=(pinned, back_to) if pinned and back_to else None)
-    # THE RECORD GOES LAST, and only once the wiring is gone: a process killed
-    # with the record kept converges on a re-run. With the record gone first, a
-    # re-run still finds the receipt but has no name to take out of the config.
-    if not survivors:
-        _clear_pin_record(switcher, everywhere=everywhere)
+        package = None
+    asked: dict = {}
+    answers = _server_names.set({})
+    try:
+        logins = _config_logins(switcher, names_pin, asked)
+        named_before = _still_named(names_pin, logins)
+        survivors = clear_wiring(
+            switcher, before=before, unsplice=(names_pin, logins, asked))
+        if package is not None and not survivors:
+            try:
+                package.clear_pin(switcher, everywhere=everywhere)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:  # noqa: BLE001 (finished below)
+                _logger.debug("the package's clear failed: %s", _safe(exc))
+    finally:
+        _server_names.reset(answers)
+    _clear_pin_record(switcher, everywhere=everywhere)
     still_pinned = record(switcher) is not None
-    # The marker goes with the wiring and the record, or this host would still
-    # read as cleared once the record is pinned again.
-    if everywhere and not survivors and not still_pinned:
-        try:
-            _pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
-        except OSError as exc:
-            _logger.warning(
-                "could not remove the clear marker (%s); this host keeps "
-                "reading as unpinned until it is removed by hand", exc)
-    if still_pinned or survivors:
-        what = " and ".join(
-            w for w, on in (("the pin", still_pinned), ("the wiring", bool(survivors)))
-            if on
-        )
-        return False, f"Could not remove {what}; re-run once it frees up"
-    # Asked before the stale-receipt ending, which must not swallow it.
-    left_spliced = bool(pinned and _config_still_names(pinned[0], back_to))
+    if not still_pinned:
+        _forget_pinned_name(switcher)
+        # The marker goes with the record, or this host would still read as
+        # cleared once the record is pinned again.
+        if everywhere:
+            try:
+                _pin_cleared_path(switcher.backup_dir).unlink(missing_ok=True)
+            except OSError as exc:
+                _logger.warning(
+                    "could not remove the clear marker (%s); this host keeps "
+                    "reading as unpinned until it is removed by hand", exc)
+
+    left = _left_wiring(survivors)
+    named = _still_named(
+        _at_address(pinned[0]) if pinned else names_pin, logins)
+    todo = []
+    for path, keys in left.items():
+        said = f"{path} still leads to the pin (wiring: {', '.join(keys)})"
+        # A second clear undoes what has its receipt still, or cannot be read.
+        if path in survivors and (_read_config(path) is None or _wiring(path)):
+            todo.append(f"{said}: run `cswap pin --clear` again to finish")
+        else:
+            todo.append(
+                f"{said} and cswap cannot undo that: delete those entries from "
+                "its \"env\" block")
+    # A proven name the undo should have written and did not.
+    owed = [p for p in _still_named(names_pin, logins) if logins[p]]
+    todo += [
+        f"{path} still names the pinned account: run `cswap pin --clear` "
+        "again to finish"
+        for path in owed if path not in left]
+    ok = not (todo or still_pinned)
+    if kept := [str(p) for p in named if p not in owed]:
+        todo.append(
+            "a config still names the pinned account as logged in "
+            f"({' and '.join(kept)}): it stays until a switch, or `/login` in "
+            "Claude Code, corrects it")
+
     stale = [p for p in _each_config()
-             if _read_config(p) is not None and _read_ledger(p).get(_WIRE_MARK)]
-    if stale:
+             if p not in survivors and _read_config(p) is not None
+             and _read_ledger(p).get(_WIRE_MARK)]
+    if still_pinned:
+        said = "Could not remove the pin record; run `cswap pin --clear` again"
+    elif stale:
         # Nothing dials a dead port any more; only the bookkeeping is stuck, and
         # a re-run cannot rewrite a directory it may not write. Name the file.
-        return True, (
+        said = (
             "Removed the cloud pin wiring. A stale receipt could not be "
             "deleted; remove "
             + " and ".join(str(_ledger_path(p)) for p in stale)
-            + " by hand, or a later pin may bring back a proxy that is gone"
-            + (". A config also still names the ex-pin as the logged-in "
-               "account; switch to the account you want."
-               if left_spliced else "")
-        )
-    if left_spliced:
-        # A config still names it, or cannot be read: new sessions may still be
-        # owned by an account nothing is pinned to.
-        return True, (
-            "Unpinned the cloud account, but a config still names it as the "
-            "logged-in account. Switch to the account you want, so new "
-            "sessions stop being owned by the old one"
-        )
-    if not before and pinned is None:
+            + " by hand, or a later pin may bring back a proxy that is gone")
+    elif not (todo or before or pinned or named_before):
         return True, "No cloud account pinned"
-    return True, "Unpinned the cloud account"
+    elif left:
+        said = "Removed the pin record"
+    else:
+        said = "Unpinned the cloud account"
+    if todo:
+        rest = "; ".join(todo)
+        said += f". {rest[0].upper()}{rest[1:]}" if stale or still_pinned \
+            else f", but {rest}"
+    return ok, said
 
 
 def heal(
