@@ -393,6 +393,21 @@ class TestTheMissingExtraIsReported:
         # extra only warns, so the hint must also say where to go then.
         assert "cswap-pin#readme" in str(e.value)
 
+    @pytest.mark.parametrize("method, command", [
+        ("uv", "uv tool install --force"),
+        ("pipx", "pipx install --force"),
+        (None, "pip install"),
+    ])
+    def test_the_install_hint_reaches_an_install_that_is_already_there(
+        self, monkeypatch, method, command,
+    ):
+        from claude_swap import pin
+
+        monkeypatch.setattr(
+            "claude_swap.update_check._detect_install_method", lambda: method)
+
+        assert f"{command} 'claude-swap[pin]'" in pin._install_hint()
+
     def test_a_broken_package_ROOT_is_not_reported_as_missing(
         self, posix, tmp_path, monkeypatch
     ):

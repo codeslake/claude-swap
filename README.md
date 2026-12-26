@@ -328,7 +328,7 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 <details>
 <summary>Keep Remote Control and Artifacts on one account while inference follows the swap</summary>
 
-Install the pin with the command in the [cswap-pin README's Install section](https://github.com/codeslake/cswap-pin#install), which pins the claude-swap commit and the cswap-pin version together. A plain `uv tool install 'claude-swap[pin]'` resolves from the index, and a release that predates the extra only warns and installs a cswap without `cswap pin`. Then point the pin at an account:
+Install the pin with the command in the [cswap-pin README's Install section](https://github.com/codeslake/cswap-pin#install), which pins the claude-swap commit and the cswap-pin version together. A plain `uv tool install --force 'claude-swap[pin]'` resolves from the index, and a release that predates the extra only warns and installs a cswap without `cswap pin`. Then point the pin at an account:
 
 ```bash
 cswap list                           # the numbers come from here

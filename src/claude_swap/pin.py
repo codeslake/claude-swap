@@ -455,9 +455,11 @@ def _install_hint() -> str:
     """
     from claude_swap.update_check import _detect_install_method
 
+    # `--force`: the install is usually there already, and uv and pipx take the
+    # flag to act on one.
     how = {
-        "uv": "uv tool install 'claude-swap[pin]'",
-        "pipx": "pipx install 'claude-swap[pin]'",
+        "uv": "uv tool install --force 'claude-swap[pin]'",
+        "pipx": "pipx install --force 'claude-swap[pin]'",
     }.get(_detect_install_method() or "", "pip install 'claude-swap[pin]'")
     return (
         f"The cloud pin requires 'cswap-pin'. Install with: {how}. If that "
