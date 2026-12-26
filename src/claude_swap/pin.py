@@ -1632,8 +1632,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     if still_pinned:
         said = "Could not remove the pin record; run `cswap pin --clear` again"
     elif stale:
-        # Nothing dials a dead port any more; only the bookkeeping is stuck, and
-        # a re-run cannot rewrite a directory it may not write. Name the file.
+        # A re-run cannot rewrite a directory it may not write, so name the
+        # file. What still leads to the pin is said after it.
         said = (
             (removed if left else "Removed the cloud pin wiring")
             + ". A stale receipt could not be deleted; remove "
