@@ -1388,3 +1388,31 @@ def test_a_store_not_read_for_certain_is_not_taken_to_hold_no_token(
 
     assert switcher._read_credentials() == before
     assert stored(switcher)["2"] == "rt-2n"
+
+
+def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_name(
+        switcher, temp_home, monkeypatch, capsys):
+    """``cswap add`` files account 3's login into its slot, and the config keeps
+    the name of account 2."""
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    server(monkeypatch, {"sk-3x": says("3")})
+    switcher.add_account()
+    assert name_in(switcher._get_claude_config_path()) == "user2"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "second"))
+    posted: list = []
+
+    def refresh(credentials, *_a, **_kw):
+        posted.append(grant(credentials))
+        return oauth.RefreshOutcome(None, "invalid_grant")
+
+    def fetch(num, email, credentials, *_a, refresh_via=None, **_kw):
+        if refresh_via:  # as for an expired login
+            refresh_via(num, email, credentials)
+        return oauth.UsageOutcome({})
+
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account", fetch)
+
+    switcher.usage_entries_by_account()
+
+    assert "rt-3x" not in posted

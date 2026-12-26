@@ -938,6 +938,12 @@ def around_a_pin(switcher):
         _name_before_pin.reset(token)
 
 
+def was_pinned_here(switcher, account: dict) -> bool:
+    """Whether an ``oauthAccount`` names an account once pinned here."""
+    names = _names_pin(switcher, None)
+    return bool(names and names(account))
+
+
 def names_once_pinned(switcher, account: dict) -> bool:
     """Whether ``account``, what this terminal's config names, is an account
     once pinned here that nothing on this machine shows the live login to be.

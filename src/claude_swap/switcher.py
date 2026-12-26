@@ -6696,9 +6696,10 @@ class ClaudeAccountSwitcher:
 
         Read from the default profile's config on purpose: the identity this
         process resolves as current is the other profile's. Under a pin that
-        config names the pinned account whoever is signed in, so the default
-        store's login answers: the slot's backup lineage, else its sign-in
-        stamp. A login that cannot be read or compared counts as the slot's.
+        config names the pinned account whoever is signed in, and a clear can
+        leave the name, so then the default store's login answers: the slot's
+        backup lineage, else its sign-in stamp. A login that cannot be read or
+        compared counts as the slot's.
         """
         default_config = get_default_global_config_path()
         if self._get_claude_config_path() == default_config:
@@ -6710,7 +6711,10 @@ class ClaudeAccountSwitcher:
             account.get("emailAddress", ""),
             account.get("organizationUuid", "") or "",
         )
-        if not self._config_names_the_pin(*named):
+        from claude_swap import pin as _pin
+
+        if not (self._config_names_the_pin(*named)
+                or _pin.was_pinned_here(self, account)):
             return named == (email, org_uuid or "")
         from claude_swap.session import read_config_dir_credentials
 
