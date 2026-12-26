@@ -3354,7 +3354,7 @@ def _stranded(pin, email, login) -> bool:
     """Whether a clear that put ``login`` into each config still finds one that
     names ``email``."""
     return bool(pin._still_named(
-        pin._at_address(email), dict.fromkeys(pin._each_config(), login)))
+        None, pin._at_address(email), dict.fromkeys(pin._each_config(), login)))
 
 
 class TestTheStrandedConfigCheck:
@@ -9606,7 +9606,7 @@ class TestTheSwitchSplicePicksTheSlotNotTheAddress:
                             lambda _s, e, o: seen.append((e, o)))
         sw._resolve_account_identifier = lambda email: "3"
         got = pin.identity_for_config(sw, email="someone-else@example.com")
-        assert seen == [], (
+        assert ("someone-else@example.com", self.ORG_B) not in seen, (
             "the composite default fired for an address the caller named: "
             + repr(seen))
         assert got is not None and got.get("accountUuid") == "PINNED-UUID"

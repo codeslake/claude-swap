@@ -290,6 +290,30 @@ def test_a_receipt_that_stays_is_named_beside_a_config_left_to_hand(
     assert "Removed the cloud pin wiring" not in out
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs a folder its owner cannot write")
+def test_a_receipt_that_stays_keeps_the_package_off_the_users_proxy(
+        switcher, monkeypatch, capsys):
+    """The user took the pin's entries out by hand and set a proxy of their
+    own. The package's undo would go by the receipt and take that too."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    env = {"HTTPS_PROXY": "http://mine.example.com:3128", "KEEP": "1"}
+    switcher._write_json(path, read(path) | {"env": env})
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+    receipt = pin._ledger_path(path)
+    receipt.parent.chmod(0o500)  # the receipt cannot be emptied
+    try:
+        rc, out = clear(switcher, capsys)
+    finally:
+        receipt.parent.chmod(0o700)
+    assert read(path)["env"] == env
+    assert f"remove {receipt} by hand" in out
+    assert pin._raw_pin_record(switcher) is None
+
+
 def test_another_local_proxy_is_not_the_pins(switcher, capsys):
     path = switcher._get_claude_config_path()
     switcher._write_json(path, {"oauthAccount": who("1"), "env": {
@@ -720,15 +744,22 @@ def test_a_foreign_stored_config_without_a_row_uuid_names_nobody(
     assert pin.identity_for_config(switcher, email, "1") is None
 
 
-def one_person(switcher, stored: str = "whole") -> tuple[dict, dict]:
+def one_person(switcher, stored: str = "whole",
+               blank: str = "") -> tuple[dict, dict]:
     """Slots 1 and 2 are one person's accounts in two organizations, so they
     share an address and an account uuid. Slot 2 is pinned and slot 1 is live.
-    The package remembers slot 2's identity, newer than any stored config."""
+    The package remembers slot 2's identity, newer than any stored config.
+    The slot ``blank`` records no organization, as a personal account does."""
     mine = who("1") | {"profileFetchedAt": 1000}
     pinned = mine | {"organizationUuid": "org-2"}
     email = mine["emailAddress"]
     data = read(switcher.sequence_file)
     data["accounts"]["2"] |= {"email": email, "uuid": mine["accountUuid"]}
+    if blank:
+        data["accounts"][blank]["organizationUuid"] = ""
+        del (mine if blank == "1" else pinned)["organizationUuid"]
+    if blank == "2":
+        mine["organizationName"] = "Org One"
     switcher._write_json(switcher.sequence_file, data)
     switcher._write_account_credentials("2", email, creds("2"))
     switcher._write_account_config(
@@ -738,7 +769,8 @@ def one_person(switcher, stored: str = "whole") -> tuple[dict, dict]:
     switcher._write_account_config(
         "1", email, json.dumps({"oauthAccount": mine}))
     record(switcher).write_text(json.dumps({"remoteControl": {
-        "pinnedEmail": email, "pinnedOrganizationUuid": "org-2"}}))
+        "pinnedEmail": email,
+        "pinnedOrganizationUuid": pinned.get("organizationUuid", "")}}))
     memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
     memo.parent.mkdir(exist_ok=True)
     memo.write_text(json.dumps(pinned | {"profileFetchedAt": 2000}))
@@ -761,6 +793,63 @@ def test_the_pins_remembered_copy_is_not_the_other_organizations_name(
     assert rc == 0 and out.startswith("Unpinned the cloud account")
     assert "still names" not in out
     assert read(path)["oauthAccount"]["organizationUuid"] == "org-1"
+
+
+@pytest.mark.parametrize("blank", ["1", "2"])
+def test_a_sibling_slot_without_an_organization_is_another_account(
+        switcher, monkeypatch, capsys, blank):
+    mine, pinned = one_person(switcher, blank=blank)
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_json(path, read(path) | {"oauthAccount": pinned})
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+
+    rc, out = clear(switcher, capsys)
+
+    assert rc == 0 and out.startswith("Unpinned the cloud account")
+    assert "still names" not in out
+    assert read(path)["oauthAccount"] == mine
+
+
+@pytest.mark.parametrize("blank", ["1", "2"])
+def test_a_kept_name_of_the_sibling_without_an_organization_is_seen(
+        switcher, monkeypatch, blank):
+    mine, pinned = one_person(switcher, blank=blank)
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+    pin._pinned_accounts(switcher)
+    record(switcher).unlink()
+    assert pin.names_once_pinned(switcher, pinned)
+    assert not pin.names_once_pinned(switcher, mine)
+
+
+def test_a_lone_row_without_an_organization_takes_copies_that_have_one(
+        switcher, monkeypatch):
+    """No other slot is named by the stored or the remembered organization."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["organizationUuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": who("2")["emailAddress"]}}))
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir(exist_ok=True)
+    memo.write_text(json.dumps(who("2") | {"profileFetchedAt": 2000}))
+    real_package(monkeypatch)
+    assert pin.identity_for_config(switcher) == \
+        who("2") | {"profileFetchedAt": 2000}
+
+
+def test_the_pins_remembered_copy_counts_under_the_servers_address(
+        switcher, monkeypatch):
+    """The copy's address is the server's, which need not be the row's."""
+    _mine, pinned = one_person(switcher)
+    renamed = pinned | {
+        "emailAddress": "renamed@example.com", "profileFetchedAt": 2000}
+    (switcher.backup_dir / "pin-proxy" / "pin-identity.json").write_text(
+        json.dumps(renamed))
+    real_package(monkeypatch)
+    assert pin.identity_for_config(switcher) == renamed
 
 
 def test_the_servers_name_for_the_other_organization_is_not_the_pins(
