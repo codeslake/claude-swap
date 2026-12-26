@@ -11953,8 +11953,10 @@ class ClaudeAccountSwitcher:
                         )
                         # The locks hold off a renewal, not a /login: read once
                         # more and set aside a login that landed since.
-                        latest = self._read_credentials()
-                        if latest is None:
+                        read = self._read_active_credentials()
+                        latest = read.value
+                        if (latest is None or read.degraded
+                                or read.keychain_unavailable):
                             return _left("live store unreadable")
                         if latest and (
                             oauth.credential_fingerprint(latest) != live_fp

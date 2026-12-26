@@ -36388,6 +36388,34 @@ class TestLoginRestore:
             assert outcome is LoginRestoreOutcome.RESTORED
             assert kept == [later]
 
+    @pytest.mark.parametrize(
+        "failed", ["keychain_unavailable", "degraded"])
+    def test_nothing_is_restored_when_the_last_read_fails(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, failed,
+    ):
+        """A Keychain read that fails just before the write gives nothing, or
+        the fallback file: neither shows what the live login is by then."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        prepare = s._prepare_credentials_for_activation
+        read = (
+            ActiveCredentials("", True) if failed == "keychain_unavailable"
+            else ActiveCredentials(login, False, True)
+        )
+
+        def keychain_goes_away(*args):
+            activating = prepare(*args)
+            monkeypatch.setattr(
+                s._store, "_read_active_credentials", lambda: read)
+            return activating
+
+        monkeypatch.setattr(
+            s, "_prepare_credentials_for_activation", keychain_goes_away)
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+        monkeypatch.undo()
+        assert s._read_credentials() == login
+
     @pytest.mark.parametrize("known_by", ["the server", "its ids"])
     def test_a_stored_login_known_to_be_anothers_is_not_restored(
         self, temp_home: Path, sample_sequence_data: dict, known_by,
