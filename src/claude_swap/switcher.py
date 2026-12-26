@@ -14635,6 +14635,10 @@ class ClaudeAccountSwitcher:
             if not preferred:
                 raise ConfigError("No accounts are managed yet")
 
+            def dead(num: str) -> bool:
+                email = data.get("accounts", {}).get(num, {}).get("email", "")
+                return self._slot_token_dead(num, email)
+
             def _fresh_machine_switchable(num: str) -> bool:
                 # Skip a slot already known dead the same way the "best"
                 # ranking does (`_select_best_switchable`) — the live probe
@@ -14643,11 +14647,10 @@ class ClaudeAccountSwitcher:
                 # excludes a candidate THIS call already proved dead,
                 # independent of `_slot_token_dead` (see its exclude
                 # docstring).
-                email = data.get("accounts", {}).get(num, {}).get("email", "")
                 return (
                     num not in struck
                     and self._account_is_switchable(num)
-                    and not self._slot_token_dead(num, email)
+                    and not dead(num)
                 )
 
             target = str(preferred)
@@ -14665,6 +14668,8 @@ class ClaudeAccountSwitcher:
                     reason = console_reason = (
                         f"(login ended, run cswap login {target})"
                     )
+                elif self._account_is_switchable(target) and dead(target):
+                    reason = console_reason = "(credential rejected by the API)"
                 else:
                     reason = "(no stored credentials)"
                     console_reason = (
@@ -14683,8 +14688,15 @@ class ClaudeAccountSwitcher:
                         fallback = num
                         break
                 if not fallback:
+                    # Enabling cannot help where a stored login is rejected
+                    # and no disabled slot has one that is not.
+                    stored = [n for n in map(str, sequence)
+                              if self._account_is_switchable(n)]
+                    rejected = any(map(dead, stored)) and not any(
+                        self._disabled_from_data(data, n) and not dead(n)
+                        for n in stored)
                     # An enabled slot that only needs a login comes first.
-                    if any(
+                    if rejected or any(
                         not self._disabled_from_data(data, str(num))
                         and self._account_is_switchable(str(num))
                         and not self._account_is_rotation_eligible(str(num))

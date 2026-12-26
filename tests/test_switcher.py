@@ -17426,6 +17426,32 @@ class TestSwitchTargetLivenessGuard:
         assert struck_entry.auth_dead_strikes == 1
         assert not struck_entry.token_dead()  # doubted first strike
 
+    @pytest.mark.parametrize(
+        "struck", [("1",), ("1", "2")], ids=["preferred", "all"])
+    def test_a_fresh_machine_names_a_struck_slot_as_rejected(
+        self, temp_home: Path, struck
+    ):
+        s = self._setup(temp_home)
+        for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+            self._seed(s, int(num), email)
+            if num in struck:
+                s._usage_store.record(
+                    {num: FetchRecord(error="invalid_grant")},
+                    {num: self._identity(email)},
+                )
+
+        if len(struck) == 2:
+            # Nothing is disabled, so enabling an account cannot help.
+            with pytest.raises(ConfigError, match="Log in again with: cswap login"):
+                s.switch(json_output=True)
+            return
+
+        result = s.switch(json_output=True)
+
+        assert result["to"]["number"] == 2
+        assert result["warnings"] == [
+            "Skipped Account-1 (credential rejected by the API)"]
+
     def test_reconcile_self_switch_runs_no_probe_and_no_consume(
         self, temp_home: Path
     ):
