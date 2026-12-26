@@ -17807,16 +17807,27 @@ class ClaudeAccountSwitcher:
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
+                    # A live login without a refresh token is half of one,
+                    # however late it ends.
+                    live_login = oauth.extract_oauth_data(original_creds) or {}
+                    half = not (live_login.get("refreshToken")
+                                or oauth.is_setup_token(live_login))
                     self._logger.info(
                         f"Backed up account {current_account} (config only; "
-                        "its stored login is newer than the live one)"
+                        + ("the live login has no refresh token)" if half
+                           else "its stored login is newer than the live one)")
                     )
                     if kind == "unresolved":
+                        why = (
+                            "stored login was kept, since the live one has no "
+                            "refresh token" if half
+                            else "stored login ends later and was kept"
+                        )
                         msg = (
                             "The live credential's ownership could not be "
                             "verified. It was not written into "
-                            f"Account-{current_account}, whose stored login "
-                            "ends later and was kept. If it has not expired, "
+                            f"Account-{current_account}, whose {why}. "
+                            "If it has not expired, "
                             "`cswap unclaimed` lists it. If it was another "
                             "account's, sign in as that account and run: "
                             "cswap add"

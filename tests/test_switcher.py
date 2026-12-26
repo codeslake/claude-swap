@@ -2032,6 +2032,25 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == successor
         assert bool(s.list_unclaimed_credentials()) is (live_ends > 2e12)
 
+    def test_a_half_login_set_aside_is_not_said_to_end_sooner(
+        self, temp_home, sample_sequence_data, caplog
+    ):
+        live = self._login(
+            "", access="at-half", expires_at=8_000_000_000_000,
+            stamp=9_000_000_000_000,
+        )
+        successor = self._login("rt-successor", "uuid-1", stamp=9_000_000_000_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": successor})
+        with self._lookup(False), caplog.at_level(
+            logging.INFO, logger="claude-swap"
+        ):
+            op = s.switch_to("2", json_output=True)
+
+        (said,) = [w for w in op["warnings"] if "could not be verified" in w]
+        assert "has no refresh token" in said and "ends later" not in said
+        assert "newer than the live one" not in caplog.text
+        assert self._backup(s, "1") == successor
+
     @pytest.mark.parametrize("ruled_out_by", ["its-ids", "a-verdict"])
     def test_a_switch_away_repairs_a_backup_holding_another_accounts_login(
         self, temp_home, sample_sequence_data, ruled_out_by
