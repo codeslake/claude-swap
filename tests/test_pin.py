@@ -3568,8 +3568,8 @@ class TestAConfigWhoseEmailIsNotAString:
 
         SCOPE, stated honestly: this is the reader's own contract, tested at
         the reader. A route to it through `clear_pin` is NOT established --
-        the un-splice is gated on a proven login for that config -- so this pins the guard, not a reproduced
-        end-to-end failure.
+        the un-splice is gated on a proven login for that config -- so this
+        pins the guard, not a reproduced end-to-end failure.
         """
         from claude_swap import pin
         from claude_swap import switcher as _sw

@@ -189,9 +189,6 @@ def test_each_config_takes_only_a_proven_name(
     rc, out = clear(switcher, capsys)
 
     tested, other = paths if mine else paths[::-1]
-    print(f"CELL {state} {config} {package}: name={name_in(tested)} "
-          f"record={pin._raw_pin_record(switcher)} "
-          f"wired={'CSWAP_PIN_PORT' in read(tested)['env']} rc={rc} | {out}")
     assert name_in(tested) == ("user2" if state == "unknown" else "user3")
     assert name_in(other) == "user1"
     for path in paths:
@@ -365,6 +362,38 @@ def test_a_server_answer_is_dropped_when_something_moved(
     assert name_in(path) == ("user2" if moved == "login" else "user1")
 
 
+def test_a_login_that_cannot_be_read_again_counts_as_moved(
+        switcher, monkeypatch, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    sign_in(switcher, "3x")
+    server(monkeypatch, {"sk-3x": says("3")})
+    read_login, calls = pin._profile_login, []
+
+    def once(*args):
+        calls.append(args)
+        if len(calls) > 1:
+            raise OSError("unreadable")
+        return read_login(*args)
+
+    monkeypatch.setattr(pin, "_profile_login", once)
+    rc, out = clear(switcher, capsys)
+    assert_unwired(path)
+    assert name_in(path) == "user2"
+    assert rc == 1 and "run `cswap pin --clear` again" in out
+
+
+def test_a_config_wired_again_after_the_undo_is_left_to_a_second_clear(
+        switcher, monkeypatch, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    use_package(monkeypatch, types.SimpleNamespace(
+        clear_pin=lambda *a, **k: wire(switcher, path)))
+    rc, out = clear(switcher, capsys)
+    assert rc == 1
+    assert "run `cswap pin --clear` again" in out and "delete" not in out
+
+
 def test_a_login_in_another_secure_store_proves_nothing(
         switcher, temp_home, monkeypatch, capsys):
     path = switcher._get_claude_config_path()
@@ -461,7 +490,6 @@ def test_a_local_record_behind_a_linked_file_is_cleared(
     assert clear(switcher, capsys)[0] == 0
     assert pin._raw_pin_record(switcher) is None
     assert shared.read_text() == "{}"
-    print(f"MARKER {package}:", pin._pin_cleared_path(switcher.backup_dir).exists())
 
 
 @pytest.mark.parametrize("everywhere", [False, True])
@@ -595,7 +623,6 @@ def test_no_stored_login_is_lost_after_a_clear_that_kept_the_name(
             switcher, load_settings(switcher.backup_dir), lambda _e: None).tick()
     else:
         switcher.switch_to(then.split()[1], json_output=True)
-    print("REFRESHED", then, login, refreshed)
     assert_nothing_lost(switcher, login)
 
 

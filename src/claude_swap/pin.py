@@ -316,8 +316,8 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                 unspliced = bool(
                     login and names_pin and names_pin(current)
                     and not _same_account(current, login)
-                    and (path not in asked or asked[path] == _profile_login(
-                        switcher, switcher._get_sequence_data() or {}, path)[1]))
+                    and (path not in asked
+                         or _still_holds(switcher, path, asked[path])))
                 if unspliced:
                     raw["oauthAccount"] = login
                 if found:
@@ -743,6 +743,17 @@ def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]
     return slot, active.value
 
 
+def _still_holds(switcher, path, login: str) -> bool:
+    """Whether the profile of ``path`` holds ``login`` still. Where that cannot
+    be read, it does not."""
+    try:
+        data = switcher._get_sequence_data() or {}
+        return _profile_login(switcher, data, path)[1] == login
+    except Exception as exc:  # noqa: BLE001 (the unwiring goes on)
+        _logger.debug("no second read of %s: %s", path, _safe(exc))
+        return False
+
+
 def _server_name(switcher, token: str) -> "dict | None":
     """The ``oauthAccount`` of the account the server says ``token`` is for,
     None without an answer naming an address and an organization. A request,
@@ -900,7 +911,6 @@ def around_a_pin(switcher):
 
     before = None
     try:
-        # A session shell's login is not the one the list records.
         if pinned_identity(switcher) is None and not _wiring_present(switcher):
             before = (_read_config(get_global_config_path()) or {}).get(
                 "oauthAccount")
@@ -1584,7 +1594,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     for path, keys in left.items():
         said = f"{path} still leads to the pin (wiring: {', '.join(keys)})"
         # A second clear undoes what has its receipt still, or cannot be read.
-        if path in survivors and (_read_config(path) is None or _wiring(path)):
+        if _read_config(path) is None or _wiring(path):
             todo.append(f"{said}: run `cswap pin --clear` again to finish")
         else:
             todo.append(
@@ -1604,7 +1614,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             "Claude Code, corrects it")
 
     stale = [p for p in _each_config()
-             if p not in survivors and _read_config(p) is not None
+             if p not in left and _read_config(p) is not None
              and _read_ledger(p).get(_WIRE_MARK)]
     if still_pinned:
         said = "Could not remove the pin record; run `cswap pin --clear` again"
