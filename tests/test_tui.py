@@ -2996,6 +2996,7 @@ def _warm_fixture_accounts():
 
 
 ROOM_KEY = "7d reset within 24h, then most room"
+WALK_KEY = "soonest 7d reset"
 WARM_KEY = f"warm, then {ROOM_KEY}"
 COLD_PARTITION_KEY = (
     "warm, then cold that clear their landing cost, then other cold, "
@@ -3628,9 +3629,8 @@ class TestPanelOrderIsTheEnginesOrder:
         ordered, axis, *_ = tui_data.rank_switch_candidates(
             snap, AutoSwitchSettings(strategy="dynamic"), time.time(), "1", state=state
         )
-        assert axis.startswith("expiring window") is (lands_on == 2), (ordered, axis)
-        if lands_on == 2:
-            assert ordered[0] == "2", ordered
+        # 2 takes over now, or follows once 1 is spent: it leads either way.
+        assert (ordered, axis) == (["2", "3"], "soonest 7d reset")
 
     @pytest.mark.asyncio
     async def test_the_engine_log_states_the_plan_of_a_held_primary_without_a_turn(
@@ -3970,7 +3970,7 @@ class TestPanelOrderIsTheEnginesOrder:
         "five, resets, pick, header",
         [
             (97.0, True, "2", f"expiring window, then {COLD_PARTITION_KEY}"),
-            (10.0, True, "2", f"expiring window, then {ROOM_KEY}"),
+            (10.0, True, "2", WALK_KEY),
             (99.0, False, "3", COLD_PARTITION_KEY),
         ],
         ids=["walled-primary", "healthy-primary", "walled-no-reset-known"],
@@ -3981,7 +3981,7 @@ class TestPanelOrderIsTheEnginesOrder:
         """Account 2 (7d 40%, a reset 20 h out) is the soonest reset, the primary, so
         it is pulled ahead of 3 (98 points of room), which the most-room key alone
         ranks first. The tick lands on 2, and the panel's order and header are the
-        tick's, never "(soonest reset)". With no reset known there is no primary."""
+        tick's. With no reset known there is no primary."""
         def w(five_pct, seven_pct, secs):
             seven = {"pct": seven_pct}
             if resets:
@@ -4028,8 +4028,8 @@ class TestPanelOrderIsTheEnginesOrder:
 
     def test_a_walled_active_lists_the_accounts_in_the_order_it_escapes_by(self, temp_home):
         """Every account is full on Fable, so the tick and the list read 5h/7d:
-        1 has 5 points left and is worked on, and the list is the rotation's,
-        most room first (2), not the walled escape's soonest recovery (3)."""
+        1 has 5 points left and is worked on, and the list is the walk's, soonest
+        7d reset first (2), not the walled escape's soonest recovery (3)."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 0.0},
@@ -4044,7 +4044,7 @@ class TestPanelOrderIsTheEnginesOrder:
         )
         assert engine_pick == "1"
         assert ordered == ["2", "3"], ordered
-        assert f"Next best ({ROOM_KEY})" in rendered, rendered
+        assert f"Next best ({WALK_KEY})" in rendered, rendered
 
     def test_a_walled_active_with_no_escape_lists_the_rotation_order(self, temp_home):
         """Every account is full on Fable, so 1, with 80 points on 5h/7d, is a
@@ -4354,8 +4354,8 @@ class TestSharedAccountOrder:
     async def test_listing_screens_read_a_tick_that_lands_while_they_render(
         self, tmp_path, monkeypatch
     ):
-        """A burn record ticked as the state file is read holds the primary on the
-        active, so the warm 3 lists before the sooner cold 2."""
+        """A burn record ticked as the state file is read drains 2, with 1.5 points
+        left, so 3 lists before it though 2 resets sooner."""
         from textual.widgets import ListView
 
         from claude_swap.tui.dashboard import SwitchScreen
@@ -4381,7 +4381,7 @@ class TestSharedAccountOrder:
                 "since": now - 3 * 3600, "at": now, "levels": {},
                 "rises": [[now, 6.0]],
             }
-            return {**read(backup_dir), "burn": burn, "lastActiveAt": {"3": now - 1200}}
+            return {**read(backup_dir), "burn": burn, "drain": {}}
 
         monkeypatch.setattr(tui_data, "read_engine_state", read_after_a_tick)
         # The panel's minis keep slot order in its text, so its own order is read.
@@ -4394,7 +4394,7 @@ class TestSharedAccountOrder:
 
         monkeypatch.setattr(tui_data, "ordered_accounts", recorded)
         accounts = [
-            account(1, 32.0, 6, active=True), account(2, 60.0, 5),
+            account(1, 32.0, 6, active=True), account(2, 97.5, 5),
             account(3, 10.0, 6.5),
         ]
         app = make_app(FakeSwitcher(accounts, tmp_path))
@@ -5409,14 +5409,13 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
-    @pytest.mark.parametrize(
-        ("latch", "first"), [({"drain": {}}, "2"), ({}, "3")], ids=["drain", "no-key"]
-    )
+    @pytest.mark.parametrize("latch", [{"drain": {}}, {}], ids=["drain", "no-key"])
     async def test_candidates_lead_with_the_primary_behind_a_draining_active(
-        self, tmp_path, fake_engine, latch, first
+        self, tmp_path, fake_engine, latch
     ):
-        """1 is at 97.5% of its 7d and drains, so 2, the next to reset, goes ahead of
-        3, which has the most room. Without the ``drain`` key nothing drains."""
+        """1 is at 97.5% of its 7d, so 2, the next to reset, goes ahead of 3, which
+        has the most room: 1 drains to it now or, without the ``drain`` key, is left
+        for it at its wall."""
         now = time.time()
         (tmp_path / "settings.json").write_text(json.dumps({
             "schemaVersion": 1, "autoswitch": {"strategy": "dynamic"},
@@ -5451,7 +5450,7 @@ class TestAutoScreen:
 
             plain = app.screen.query_one("#candidates", Static).render().plain
             shown = sorted("23", key=lambda n: plain.index(f"user{n}@example.com"))
-            assert shown[0] == first, plain
+            assert shown[0] == "2", plain
 
     async def test_candidates_rank_by_policy_headroom_under_a_weekly_line(
         self, tmp_path, fake_engine
@@ -10207,7 +10206,7 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
     assert h.active_number() == lands
     assert ordered[0] == str(lands)
-    assert key.startswith("expiring window, then ") is (lands == 2)
+    assert key == (WALK_KEY if lands == 2 else ESCAPE_KEY)
 
 
 def test_dynamic_panel_drops_a_model_window_that_has_just_reset(temp_home):
@@ -10257,7 +10256,7 @@ def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_ho
     ordered, key, *_ = _panel_of(h, entries)
     h.tick_with_entries(entries)
     assert (h.active_number(), ordered[0]) == (3, "3")
-    assert key.startswith("expiring window, then ")
+    assert key == WALK_KEY
 
 
 def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):
@@ -10302,7 +10301,7 @@ def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackou
 @pytest.mark.usefixtures("quick_pilot")
 async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_engine):
     """Fable is full or nearly so everywhere (3 has 4 points): the screen lists the
-    account resetting first, 2, under the expiring-window header."""
+    account resetting first, 2, under the soonest-reset header."""
     import json
     from types import SimpleNamespace
 
@@ -10324,21 +10323,23 @@ async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_en
         await push_auto(app)
         await settle(pilot)
         header, first, *_ = app.screen.query_one("#candidates", Static).render().plain.split("\n")
-    assert header.startswith("Next best (expiring window, then "), header
+    assert header == f"Next best ({WALK_KEY})", header
     assert "user2@example.com" in first, first
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("quick_pilot")
 @pytest.mark.parametrize(
-    ("left_on_2", "known_reset"), [(7.0, False), (4.0, True)], ids=["no-primary", "sooner-2"]
+    ("left_on_2", "known_reset", "key"),
+    [(7.0, False, ROOM_KEY), (4.0, True, WALK_KEY)],
+    ids=["no-primary", "sooner-2"],
 )
 async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
-    tmp_path, fake_engine, left_on_2, known_reset
+    tmp_path, fake_engine, left_on_2, known_reset, key
 ):
     """Fable is full or nearly so everywhere and the user is on 3, full: the
-    screen lists the rotation's order, not the walled escape's, nor a switch to 2
-    for its sooner reset."""
+    screen lists no walled escape. With no primary it lists the rotation's order;
+    with one, who follows once 3 is spent."""
     import json
     from types import SimpleNamespace
 
@@ -10367,7 +10368,7 @@ async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
         await push_auto(app)
         await settle(pilot)
         header = app.screen.query_one("#candidates", Static).render().plain.split("\n")[0]
-    assert header == "Next best (7d reset within 24h, then most room)", header
+    assert header == f"Next best ({key})", header
 
 
 def _hand_held_fleet(temp_home, model=None):
@@ -10408,9 +10409,8 @@ def test_dynamic_panel_agrees_with_the_tick_on_a_hand_switch(temp_home, model, b
     )
     h.tick_with_usage(fleet)
     assert h.active_number() == (2 if moves else 3)
-    assert key.startswith("expiring window") is moves, (ordered, key)
-    if moves:
-        assert ordered[0] == "2", ordered
+    # 2 takes over now, or follows once 3 is spent.
+    assert (ordered[0], key) == ("2", WALK_KEY), ordered
 
 
 @pytest.mark.asyncio
@@ -10498,6 +10498,60 @@ def test_dynamic_panel_prices_the_primary_over_those_an_escape_admits(temp_home)
     ordered, _key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet))
     h.tick_with_usage(fleet)
     assert (trigger, ordered[0], h.active_number()) == ("at-limit", "3", 3)
+
+
+@pytest.mark.parametrize(
+    ("burn", "order"), [(7.0, "95436"), (1.0, "96543")], ids=["fast", "slow"]
+)
+def test_dynamic_panel_lists_a_healthy_primarys_successors_as_the_walk_names_them(
+    temp_home, burn, order
+):
+    """7 is active and the primary. 9 drains next; 6, with 3 points, has under an
+    hour of the fast burn left, so it takes over from nobody there and follows last."""
+    from tests.test_autoswitch import EngineHarness, _xw, _xw_burn, _xw_state
+
+    h = EngineHarness(temp_home, strategy="dynamic", threshold=90.0)
+    h.clock.now = time.time()
+    for n in (3, 4, 5, 6, 7, 9):
+        h.seed(n, f"acct{n}@example.invalid")
+    h.make_live("acct7@example.invalid", 7)
+    h.switcher.set_account_threshold("7", 99)
+    h.switcher.set_account_weekly_cap("9", 90)
+    _xw_burn(h, burn)
+    _xw_state(h, drain={})
+    fleet = {
+        str(n): _xw(h, 10.0, seven, hours * 3600)
+        for n, seven, hours in (
+            (7, 78.0, 150.0), (9, 71.0, 35.4), (6, 96.0, 91.4),
+            (5, 0.0, 117.4), (4, 0.0, 129.4), (3, 0.0, 144.0),
+        )
+    }
+    ordered, key, trigger, _unmodeled = _panel_of(h, _entries(h, fleet), active="7")
+    assert (trigger, "".join(ordered), key) == ("dynamic-healthy", order, "soonest 7d reset")
+
+
+def test_dynamic_panel_lists_first_the_account_a_healthy_primary_is_left_for(temp_home):
+    """1 is the primary, hours before its drain: the tick holds it, then leaves for
+    2, next to reset, not for 3 with the most room. The list says so from the start."""
+    from tests.test_autoswitch import _xw, _xw_burn, _xw_harness, _xw_spent
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    fleet = {
+        "1": _xw(h, 10.0, 70.0, 86400),
+        "2": _xw(h, 10.0, 60.0, 3 * 86400),
+        "3": _xw(h, 10.0, 10.0, 6 * 86400),
+        "4": _xw_spent(h),
+    }
+    _xw_burn(h, 6.0)
+    ordered, *_ = _panel_of(h, _entries(h, fleet))
+    for _ in range(40):  # a quarter of an hour each, at 6 points an hour
+        h.tick_with_usage(fleet)
+        if h.active_number() != 1:
+            break
+        h.clock.advance(900.0)
+        fleet["1"]["seven_day"]["pct"] += 1.5
+    assert str(h.active_number()) == ordered[0], ordered
 
 
 def _next_best_entry(five, seven, days=5, five_h=3, scoped=None, **kw):

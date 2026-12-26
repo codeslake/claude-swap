@@ -524,9 +524,11 @@ def rank_switch_candidates(
         here). The active's own never-widened reading, or the widened one for an
         account the user switched to, picks the healthy arm's walled
         escape, over the candidates the tick's escape admits; where it admits nobody
-        the list is the rotation's. Whether a rotation happens now (the step, the
-        dwell, the landing floor) is a tick-only decision: the list is the order it
-        would take them in.
+        the list is the rotation's. A healthy active short of its wall is left by the
+        walk, so the accounts it names lead, in the order it takes them: who takes
+        over now (the tick's ``ahead`` arm), then who follows once the active is
+        spent; the rest keep the rotation's. Whether a switch happens now (the step,
+        the dwell, the landing floor) is a tick-only decision.
         """
         headroom = _headroom_by_account(usage, axis)
         pool = healthy_peers
@@ -540,6 +542,21 @@ def rank_switch_candidates(
             trigger=trigger, model_window_dropped=dropped, reasons=reasons,
             raw_active_headroom=walled_reading, models=models,
         )
+        if trigger == "dynamic-healthy" and not _about_to_wall(
+            walled_reading, _departure_wall(active_number, expiring, bars)
+        ):
+            named: list[str] = []
+            rest = {n: value for n, value in usage.items() if n != active_number}
+            for values in (usage, rest):
+                room = _headroom_by_account(values, models)
+                # Asked again without those named, until it names the active or nobody.
+                while rows := _walk([n for n in healthy_peers if n not in named], values, room):
+                    if rows[0][0] == active_number:
+                        break
+                    named.append(rows[0][0])
+            if named:
+                ordered = [*named, *(n for n in ordered if n not in named)]
+                rank_axis = "soonest 7d reset"
         return ordered, (rank_axis if ordered else None)
 
     last_pass: dict = {}   # the readings of the last pass-ranked call, which the hold's refusal is worded from
@@ -645,10 +662,11 @@ def rank_switch_candidates(
         models = ()  # as the tick's `_axis`
         model_headroom = _headroom_by_account(usage, ())
     by_hand = _newest_switch(state, now) == (active_number, "manual")
-    # The engine keeps the latch only while draining is armed, so its key is the switch.
-    taken_back = _drain_latch(state["drain"]) if "drain" in state else None
 
     def _walk(peers: list[str], values: dict, headroom: dict) -> list:
+        # The engine keeps the latch only while draining is armed, so its key is the switch.
+        # Read anew each time: a walk adds to the latch it is given.
+        taken_back = _drain_latch(state["drain"]) if "drain" in state else None
         return dynamic_expiring_walk(
             active_number, peers, values, headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,

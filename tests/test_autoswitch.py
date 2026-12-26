@@ -25929,15 +25929,16 @@ class TestThePrimaryDrainsBeforeItsWall:
         assert h.state()["drain"] == {}
 
     @pytest.mark.parametrize(
-        ("latch", "first"),
-        [({}, "2"), ("torn", "2"), ({"1": "torn"}, "2"), ("latched", "3"), (None, "3")],
+        ("latch", "lands"),
+        [({}, 2), ("torn", 2), ({"1": "torn"}, 2), ("latched", 1), (None, None)],
         ids=["armed", "torn", "torn-entry", "taken-back", "unarmed"],
     )
     def test_the_panel_names_the_primary_the_tick_names(
-        self, temp_home, monkeypatch, latch, first
+        self, temp_home, monkeypatch, latch, lands
     ):
-        """1 is at 97.5% and drains. The rotation alone lists 3, with the most room;
-        the primary 2 goes in front of it. The panel reads the latch, never the pin."""
+        """1 is at 97.5%. The list leads with 2, next to reset, not with 3, which has
+        the most room, whether 1 drains to it now or is left at its wall. The panel
+        never reads the pin."""
         from claude_swap.tui.data import rank_switch_candidates
 
         h = _xw_harness(temp_home)
@@ -25964,11 +25965,11 @@ class TestThePrimaryDrainsBeforeItsWall:
         ordered, _axis, trigger, _unmodeled = rank_switch_candidates(
             snap, h.settings, h.clock.now, "1", state=h.state()
         )
-        assert (ordered[0], trigger) == (first, "dynamic-healthy")
+        assert (ordered[0], trigger) == ("2", "dynamic-healthy")
         if latch is not None:
             _xw_pin(monkeypatch)
             self._tick(h, usage)
-            assert h.active_number() == (int(first) if first == "2" else 1)
+            assert h.active_number() == lands
 
     def test_a_dry_run_drains_and_writes_nothing(self, temp_home, monkeypatch):
         _xw_pin(monkeypatch)
