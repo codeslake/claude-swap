@@ -526,7 +526,6 @@ def import_accounts(
     # Pass 2: writes. Validation is complete; remaining failures (disk I/O,
     # Keychain) are environmental and don't reflect on the file's integrity.
     switcher._setup_directories()
-    switcher._init_sequence_file()
 
     imported = 0
     skipped = 0

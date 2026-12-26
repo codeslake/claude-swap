@@ -300,6 +300,8 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
+    # The account id the account list records for the slot, "" for none.
+    account_uuid: str = ""
 
     @property
     def display_tag(self) -> str:
@@ -314,6 +316,7 @@ class AccountSnapshot:
             "email": self.email,
             "organizationName": self.org_name,
             "organizationUuid": self.org_uuid,
+            "uuid": self.account_uuid,
         }
 
 

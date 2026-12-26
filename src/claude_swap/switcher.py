@@ -3716,6 +3716,9 @@ class ClaudeAccountSwitcher:
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     policy=self._policy_from_data(seq_data, n),
                     subscription_plan=plans.get(n),
+                    account_uuid=(
+                        seq_data.get("accounts", {}).get(n) or {}
+                    ).get("uuid") or "",
                 )
             )
         return AccountsSnapshot(
@@ -4166,11 +4169,23 @@ class ClaudeAccountSwitcher:
             raise ConfigError("No accounts are managed yet")
 
         with FileLock(self.lock_file):
-            self._set_disabled_locked(identifier, disabled)
+            taken_out = self._set_disabled_locked(identifier, disabled)
+        # With the lock released: the check reads every account's stored login.
+        if not taken_out:
+            return
+        data = self._get_sequence_data() or {}
+        # One pass serves both: the gate is "every readable slot is
+        # disabled", which is vacuously true when none is readable.
+        readable = [
+            n for n in map(str, data.get("sequence", []))
+            if self._account_is_switchable(n)
+        ]
+        if all(self._disabled_from_data(data, n) for n in readable):
+            warning("  " + self._empty_rotation_advice(bool(readable)))
 
-    def _set_disabled_locked(self, identifier: str, disabled: bool) -> None:
+    def _set_disabled_locked(self, identifier: str, disabled: bool) -> bool:
         """Rest of :meth:`set_account_disabled`; the caller holds
-        ``self.lock_file``.
+        ``self.lock_file``. True when it took an account out of rotation.
         """
         # resolve_account migrates org fields and hard-errors on ambiguity.
         account_num, email, _ = self.resolve_account(identifier)
@@ -4183,7 +4198,7 @@ class ClaudeAccountSwitcher:
         verb = "disabled" if disabled else "enabled"
         if bool(record.get("disabled")) == disabled:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return
+            return False
 
         if disabled:
             record["disabled"] = True
@@ -4204,16 +4219,9 @@ class ClaudeAccountSwitcher:
                     "(trigger: disabled-active). With auto not running it stays "
                     "live until you switch away."
                 ))
-            # One pass serves both: the gate is "every readable slot is
-            # disabled", which is vacuously true when none is readable.
-            readable = [
-                n for n in map(str, data.get("sequence", []))
-                if self._account_is_switchable(n)
-            ]
-            if all(self._disabled_from_data(data, n) for n in readable):
-                warning("  " + self._empty_rotation_advice(bool(readable)))
         else:
             print(dimmed("  It is back in the rotation."))
+        return disabled
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
