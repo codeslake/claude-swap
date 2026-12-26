@@ -1943,12 +1943,17 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == live
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
+    @pytest.mark.parametrize("live_stamp, stored_stamp", [
+        (None, None), (_LINE_2, _LINE_1),
+    ], ids=["undated", "refused-one-dated-later"])
     def test_a_switch_away_replaces_a_stored_login_the_server_refused(
-        self, temp_home, sample_sequence_data
+        self, temp_home, sample_sequence_data, live_stamp, stored_stamp
     ):
-        """The new sign-in ends sooner and carries no date."""
-        live = self._login("rt-signed-in", expires_at=8_000_000_000_000)
-        refused = self._login("rt-refused")
+        """The new sign-in ends sooner. A refused login is not kept aside."""
+        live = self._login(
+            "rt-signed-in", expires_at=8_000_000_000_000, stamp=live_stamp
+        )
+        refused = self._login("rt-refused", stamp=stored_stamp)
         s = self._switcher(sample_sequence_data, live, backups={"1": refused})
         s._usage_store.record(
             {"1": FetchRecord(
@@ -2121,16 +2126,47 @@ class TestActiveSlotFromLogin:
         live = self._login(
             "rt-live", expires_at=expires_at, stamp=self._LINE_1 + stamp_step
         )
-        s = self._switcher(sample_sequence_data, live, backups={
-            "1": self._login(
-                "rt-stored", expires_at=stored_ends, stamp=self._LINE_1
-            ),
-        })
+        stored = self._login(
+            "rt-stored", expires_at=stored_ends, stamp=self._LINE_1
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
         with self._lookup(True):
             s.switch_to("2", json_output=True)
 
         assert self._backup(s, "1") == live
-        assert self._stash_rows(s) == []
+        # A stored login dated later may be a later sign-in: it is kept aside.
+        assert self._stash_rows(s) == (
+            [("replaced-stored-login", "1", stored)]
+            if stamp_step < -5_000 else []
+        )
+
+    @pytest.mark.parametrize("by, fault, broken", [
+        ("resync", "_write_unclaimed_credential",
+         {"side_effect": OSError("disk full")}),
+        ("switch", "_read_unclaimed_credential",
+         {"return_value": ("", True)}),
+    ], ids=["a-resync-not-written", "a-switch-not-read-back"])
+    def test_a_later_dated_login_that_cannot_be_kept_aside_stays(
+        self, temp_home, sample_sequence_data, caplog, by, fault, broken
+    ):
+        live = self._login("rt-live", stamp=self._LINE_2)
+        stored = self._login(
+            "rt-stored", expires_at=8_000_000_000_000, stamp=self._LINE_1
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        stops = (
+            pytest.raises(CredentialWriteError)
+            if by == "switch" else contextlib.nullcontext()
+        )
+        with self._lookup(True), patch.object(s._store, fault, **broken), stops:
+            if by == "switch":
+                s.switch_to("2", json_output=True)
+            else:
+                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, stored)
+        if by == "resync":
+            assert "so it was not replaced" in caplog.text
 
     @staticmethod
     def _live_token_of(s) -> str:
@@ -35513,15 +35549,20 @@ class TestALoginLandsInItsOwnSlot:
         assert sw._slot_owning_resolved_identity(
             data, {"uuid": "u-1", "email": "u@x"}) is None
 
-    @pytest.mark.parametrize("live_stamp, live_expiry", [
-        (1_000_000, 2_000), (10_000_000, 500),
-    ], ids=["a-lowered-date-ending-later", "a-later-sign-in-ending-earlier"])
+    @pytest.mark.parametrize("live_stamp, live_expiry, kept_aside", [
+        (1_000_000, 2_000, True), (10_000_000, 500, False),
+        (8_999_700, 2_000, False),
+    ], ids=[
+        "a-lowered-date-ending-later", "a-later-sign-in-ending-earlier",
+        "a-rotation-within-the-jitter",
+    ])
     def test_the_resync_takes_a_later_expiry_or_a_later_sign_in(
         self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict, live_stamp, live_expiry,
+        sample_sequence_data: dict, live_stamp, live_expiry, kept_aside,
     ):
         """A refresh can lower the sign-in date, so the later date on the
-        stored login does not keep the live one out."""
+        stored login does not keep the live one out. It may still be a later
+        sign-in, so it is kept aside."""
         s = self._owner_slot_fixture(sample_sequence_data)
         (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "emailAddress": "c@example.com", "accountUuid": "u-1",
@@ -35543,6 +35584,11 @@ class TestALoginLandsInItsOwnSlot:
             s._resync_rotated_backup("1", "c@example.com", "o-1", live)
 
         assert s._read_account_credentials("1", "c@example.com") == live
+        assert [
+            (m["reason"], m["configSlot"],
+             s._store._read_unclaimed_credential(i)[0])
+            for i, m in s._store._list_unclaimed_credentials().items()
+        ] == ([("replaced-stored-login", "1", stored)] if kept_aside else [])
 
     @pytest.mark.parametrize("live_stamp, written", [
         (10_000_000, False), (50_000_000, True),

@@ -5810,7 +5810,8 @@ class ClaudeAccountSwitcher:
         """Internal safety copies preserved at switch time (diagnostics only).
 
         Write-only storage: entries are created when a switch replaces live
-        credential bytes without storing them in the slot it leaves, and are
+        credential bytes without storing them in the slot it leaves, or a
+        stored login dated later than the live one is replaced, and are
         never consumed automatically — recovery from any such state is the
         documented ``cswap login N``.
         """
@@ -11667,6 +11668,7 @@ class ClaudeAccountSwitcher:
                 # The access expiry orders the two, unless the live login's
                 # sign-in date is the later one. A later date on the backup
                 # proves nothing: a refresh can lower it within one sign-in.
+                # It may still be a later sign-in, so it is kept aside below.
                 if (
                     backup_exp > live_exp
                     and not self._live_is_a_newer_login(live, backup_now)
@@ -11688,6 +11690,9 @@ class ClaudeAccountSwitcher:
                 # login).
                 is_login = not backup_now or self._live_is_a_newer_login(
                     live, backup_now
+                )
+                self._set_aside_later_sign_in(
+                    account_num, email, backup_now, live
                 )
                 self._write_account_credentials(
                     account_num, email, live
@@ -16314,6 +16319,16 @@ class ClaudeAccountSwitcher:
                 return ("foreign-synced", num)
         return ("unresolved", None)
 
+    def _write_safety_copy(self, creds: str, context: dict) -> str:
+        """Stash ``creds`` and read it back; returns the entry id. No sweep
+        here: it drops a copy of what a slot still stores."""
+        entry_id = self._store._write_unclaimed_credential(creds, context)
+        if self._store._read_unclaimed_credential(entry_id)[0] != creds:
+            raise CredentialWriteError(
+                f"The safety copy {entry_id} could not be read back."
+            )
+        return entry_id
+
     def _stash_live_credential(
         self,
         original_creds: str,
@@ -16346,7 +16361,7 @@ class ClaudeAccountSwitcher:
                 live_oauth_account = config.get("oauthAccount")
         except Exception:
             pass
-        entry_id = self._store._write_unclaimed_credential(
+        entry_id = self._write_safety_copy(
             original_creds,
             {
                 "reason": reason,
@@ -16357,10 +16372,6 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
-        if self._store._read_unclaimed_credential(entry_id)[0] != original_creds:
-            raise CredentialWriteError(
-                f"The safety copy {entry_id} could not be read back."
-            )
         if reason in ("foreign", "alien", "known-foreign"):
             # Issue #117's corruption signature, and only these three earn it:
             # they are ownership VERDICTS — the live bytes provably are not
@@ -17815,6 +17826,9 @@ class ClaudeAccountSwitcher:
                         int(candidate_slot),
                         data["accounts"][candidate_slot].get("email", ""),
                     )
+                # The outgoing slot's stored login, as `_backup_is_ahead`
+                # reads it below.
+                outgoing_stored: list[str] = []
                 if kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into this slot;
                     # never silently destroyed. The safety copy (which raises
@@ -17958,6 +17972,7 @@ class ClaudeAccountSwitcher:
                         current_account, current_email, original_creds,
                         # Only an "own-rotated" login is written into the slot.
                         unreadable_stops=kind == "own-rotated",
+                        read=outgoing_stored,
                     )
                 ):
                     # Neither the lookup nor the ids say which copy is newer: a
@@ -18048,6 +18063,11 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
+                    if kind == "own-rotated":
+                        self._set_aside_later_sign_in(
+                            current_account, current_email,
+                            "".join(outgoing_stored), original_creds,
+                        )
                     self._write_account_credentials(
                         current_account, current_email, original_creds
                     )
@@ -18193,7 +18213,7 @@ class ClaudeAccountSwitcher:
 
     def _backup_is_ahead(
         self, account_num: str, email: str, live: str, *,
-        unreadable_stops: bool = False,
+        unreadable_stops: bool = False, read: "list[str] | None" = None,
     ) -> bool:
         """Whether the slot's backup is a later copy of its account's login
         than ``live``: a token pair with a later access expiry, ``live`` not
@@ -18210,7 +18230,9 @@ class ClaudeAccountSwitcher:
 
         A stored login that cannot be read is not ahead. With
         ``unreadable_stops``, for a caller that would otherwise write over it,
-        it raises :class:`CredentialReadError`: it may be the later copy."""
+        it raises :class:`CredentialReadError`: it may be the later copy.
+        ``read`` receives the stored login, for a caller that goes on to
+        write over it."""
         login = oauth.extract_oauth_data(live)
         if not login:
             return False  # an API key has no date to order
@@ -18223,6 +18245,8 @@ class ClaudeAccountSwitcher:
                 "switch N --force`, N being the account to switch to, which "
                 "keeps the live login only as a safety copy (`cswap unclaimed`)."
             )
+        if read is not None:
+            read.append(backup)
         if not self._has_oauth_token_pair(backup):
             return False
         # An access token alone is half a login, whatever it dates. A setup
@@ -18253,6 +18277,38 @@ class ClaudeAccountSwitcher:
         )) is False:
             return False
         return not self._stored_login_refused(account_num, email, backup)
+
+    def _set_aside_later_sign_in(
+        self, account_num: str, email: str, stored: str, live: str
+    ) -> None:
+        """Keep a safety copy of the slot's stored login, ``stored``, where it
+        is dated later than ``live``, which is about to be written over it.
+
+        A refresh can lower the date within one sign-in, so the write goes
+        ahead: the date cannot tell the two cases apart. Raises
+        :class:`CredentialWriteError` when the copy cannot be made or read
+        back, and the caller then must not write."""
+        if not (
+            self._has_oauth_token_pair(stored)
+            and newer_login(_refresh_expiry(stored), _refresh_expiry(live))
+            and not self._stored_login_refused(account_num, email, stored)
+        ):
+            return
+        try:
+            entry_id = self._write_safety_copy(stored, {
+                "reason": "replaced-stored-login",
+                "configSlot": account_num,
+                "fingerprint": oauth.credential_fingerprint(stored),
+            })
+        except Exception as e:
+            raise CredentialWriteError(
+                f"Account-{account_num} ({email}): no safety copy of its "
+                f"stored login could be made ({e}), so it was not replaced."
+            ) from e
+        self._logger.info(
+            "Account-%s's stored login is dated later than the one replacing "
+            "it: stashed as %s.", account_num, entry_id,
+        )
 
     def _stored_login_refused(
         self, account_num: str, email: str, backup: str
