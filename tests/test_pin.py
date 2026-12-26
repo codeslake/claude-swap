@@ -3354,7 +3354,7 @@ def _stranded(pin, email, login) -> bool:
     """Whether a clear that put ``login`` into each config still finds one that
     names ``email``."""
     return bool(pin._still_named(
-        None, pin._at_address(email), dict.fromkeys(pin._each_config(), login)))
+        pin._at_address(email), dict.fromkeys(pin._each_config(), login)))
 
 
 class TestTheStrandedConfigCheck:

@@ -18616,7 +18616,7 @@ class ClaudeAccountSwitcher:
                 # While the backups, which prove a login, are still there. A
                 # token the server answered for the clear is not asked again.
                 named = _pin._still_named(
-                    self, says_pin, _pin._config_logins(self, says_pin, {}))
+                    says_pin, _pin._config_logins(self, says_pin, {}))
             # RE-READ, not the clear's verdict, and name each config and its
             # keys: after the purge, editing by hand is the only cure.
             survivors = _pin._left_wiring(_pin.env_keys_survive(before))

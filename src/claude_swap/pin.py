@@ -315,7 +315,7 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                 login = logins.get(path)
                 unspliced = bool(
                     login and names_pin and names_pin(current)
-                    and not _same_account(switcher, current, login)
+                    and not _same_account(current, login)
                     and (path not in asked
                          or _still_holds(switcher, path, asked[path])))
                 if unspliced:
@@ -845,19 +845,14 @@ def _names_pin(switcher, pinned):
         for uuid, org in listed)
 
 
-def _same_account(switcher, one: dict, other: dict) -> bool:
-    """Whether two ``oauthAccount`` carry one account's ids. An organization
-    one of them lacks does not tell them apart, unless the list of accounts
-    gives each its own slot."""
+def _same_account(one: dict, other: dict) -> bool:
+    """Whether two ``oauthAccount`` carry one account's ids: the account uuid
+    and the organization. One person's accounts share the uuid, so an
+    organization only one of the two has tells them apart."""
     uuid = one.get("accountUuid")
-    if not uuid or other.get("accountUuid") != uuid:
-        return False
-    orgs = one.get("organizationUuid"), other.get("organizationUuid")
-    if all(orgs):
-        return orgs[0] == orgs[1]
-    slots = {_slot_for(switcher, o.get("emailAddress"), o.get("organizationUuid"))
-             for o in (one, other)}
-    return len(slots - {None}) < 2
+    return bool(uuid) and other.get("accountUuid") == uuid and \
+        (one.get("organizationUuid") or "") == \
+        (other.get("organizationUuid") or "")
 
 
 def _live_login_for_config(switcher) -> "dict | None":
@@ -954,7 +949,7 @@ def names_once_pinned(switcher, account: dict) -> bool:
         return False
     here = get_global_config_path()
     login = _config_logins(switcher, None, {}, [here])[here]
-    return not (login and _same_account(switcher, login, account))
+    return not (login and _same_account(login, account))
 
 
 def identity_move_is_not_a_login(switcher, before, now) -> bool:
@@ -1072,19 +1067,24 @@ def identity_for_config(switcher, email: str | None = None,
         # The list of accounts says whose an identity is, by address and
         # organization: it alone knows of a sibling. Where it has no such row
         # the two fields decide, never the account uuid, which an add in place
-        # leaves as it was in the row. The server can spell the remembered
-        # copy's address otherwise than the row does.
+        # leaves as it was in the row. A row without an organization takes any
+        # but one of an account pinned here, whose row can be gone. The server
+        # can spell the remembered copy's address otherwise than the row does.
         def is_rows(said, any_address: bool = False) -> bool:
             if not isinstance(said, dict):
                 return False
             address = said.get("emailAddress")
-            slot = _slot_for(switcher, address, said.get("organizationUuid"))
+            theirs = said.get("organizationUuid")
+            slot = _slot_for(switcher, address, theirs)
             if slot is not None:
                 return slot == str(num)
+            own = row.get("organizationUuid")
             return (any_address and bool(address)
                     or address == (row.get("email") or email)) \
-                and len({said.get("organizationUuid"),
-                         row.get("organizationUuid")} - {None, ""}) < 2
+                and len({theirs, own} - {None, ""}) < 2 \
+                and (bool(own) or not theirs
+                     or (said.get("accountUuid"), theirs)
+                     not in _pinned_accounts(switcher))
 
         if not is_rows(oauth):
             oauth = None
@@ -1092,8 +1092,7 @@ def identity_for_config(switcher, email: str | None = None,
             kept = _fresher_remembered(switcher, oauth)
             said = kept if is_rows(kept, any_address=True) else oauth
             # With the row's organization where the copy has none: without it
-            # the same person's other organization reads as this one
-            # (`_same_account`).
+            # this account's own name reads as another's (`_same_account`).
             org = row.get("organizationUuid")
             return said | {"organizationUuid": org} if org else said
         # A machine that has never switched INTO the pinned account has no
@@ -1453,7 +1452,7 @@ def _at_address(email: str):
         and _config_address(account) == email.casefold()
 
 
-def _still_named(switcher, says_pin, logins: dict) -> list:
+def _still_named(says_pin, logins: dict) -> list:
     """The configs of ``logins`` that pass ``says_pin`` while their login is
     not shown to be the account they name. One that cannot be read counts, an
     absent one names nobody."""
@@ -1467,8 +1466,7 @@ def _still_named(switcher, says_pin, logins: dict) -> list:
             left.append(path)
             continue
         current = raw.get("oauthAccount") if isinstance(raw, dict) else None
-        if says_pin(current) and not (
-                login and _same_account(switcher, current, login)):
+        if says_pin(current) and not (login and _same_account(current, login)):
             left.append(path)
     return left
 
@@ -1608,7 +1606,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     asked: dict = {}
     with _keeping_server_answers():
         logins = _config_logins(switcher, names_pin, asked)
-        named_before = _still_named(switcher, names_pin, logins)
+        named_before = _still_named(names_pin, logins)
         survivors = clear_wiring(
             switcher, before=before, unsplice=(names_pin, logins, asked))
         # Nor over a receipt that stays: the package's undo goes by it.
@@ -1635,7 +1633,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                     "reading as unpinned until it is removed by hand", exc)
 
     left = _left_wiring(survivors)
-    named = _still_named(switcher, says_pin, logins)
+    named = _still_named(says_pin, logins)
     todo = []
     for path, keys in left.items():
         said = f"{path} still leads to the pin (wiring: {', '.join(keys)})"
@@ -1647,7 +1645,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                 f"{said} and cswap cannot undo that: delete those entries from "
                 "its \"env\" block")
     # A proven name the undo should have written and did not.
-    owed = [p for p in _still_named(switcher, names_pin, logins) if logins[p]]
+    owed = [p for p in _still_named(names_pin, logins) if logins[p]]
     todo += [
         f"{path} still names the pinned account: run `cswap pin --clear` "
         "again to finish"

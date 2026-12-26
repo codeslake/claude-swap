@@ -841,6 +841,50 @@ def test_a_kept_name_of_the_sibling_without_an_organization_is_seen(
     assert not pin.names_once_pinned(switcher, mine)
 
 
+@pytest.mark.parametrize("memo", [True, False])
+def test_removing_the_pinned_sibling_takes_its_name_off_the_config(
+        switcher, monkeypatch, capsys, memo):
+    """With its row gone, the list of accounts pinned here still tells the
+    removed organization from a row that records none."""
+    mine, pinned = one_person(switcher, blank="1")
+    if not memo:
+        (switcher.backup_dir / "pin-proxy" / "pin-identity.json").unlink()
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_json(path, read(path) | {"oauthAccount": pinned})
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+
+    switcher.remove_account("2", assume_yes=True)
+
+    out = capsys.readouterr()
+    said = " ".join((out.out + out.err).split())
+    assert "Unpinned" in said and "still names" not in said
+    assert read(path)["oauthAccount"] == mine
+    assert pin.names_once_pinned(switcher, pinned)
+
+
+def test_the_servers_name_is_written_over_a_pinned_row_without_an_organization(
+        switcher, monkeypatch, capsys):
+    """The login is the same person's in an organization no row records."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["organizationUuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": who("2")["emailAddress"]}}))
+    bare = {k: v for k, v in who("2").items() if k != "organizationUuid"}
+    switcher._write_account_config(
+        "2", bare["emailAddress"], json.dumps({"oauthAccount": bare}))
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_json(path, read(path) | {"oauthAccount": bare})
+    sign_in(switcher, "2x")
+    server(monkeypatch, {"sk-2x": says("2") | {"organizationUuid": "org-1"}})
+
+    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
+    assert read(path)["oauthAccount"] == bare | {"organizationUuid": "org-1"}
+
+
 def test_a_lone_row_without_an_organization_takes_copies_that_have_one(
         switcher, monkeypatch):
     """No other slot is named by the stored or the remembered organization."""
