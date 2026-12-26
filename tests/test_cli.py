@@ -2528,6 +2528,19 @@ class TestUnclaimedCommand:
         assert "consume-gate-persist-lock-failed" in out
         assert "2" in out
 
+    def test_a_row_without_a_slot_names_its_email(self, temp_home, capsys):
+        switcher, slotted = self._stashed(temp_home)
+        entry_id = switcher._store._write_unclaimed_credential(
+            "other-bytes",
+            {"reason": "replaced-session-login", "configSlot": None,
+             "email": "other@example.com"},
+        )
+        with patch("os.geteuid", return_value=1000, create=True):
+            cli._unclaimed_command([])
+        out = capsys.readouterr().out
+        assert f"{entry_id}  other@example.com  replaced-session-login" in out
+        assert f"{slotted}  slot 2  consume-gate-persist-lock-failed" in out
+
     def test_a_row_that_is_no_object_lists_as_orphaned(self, temp_home, capsys):
         switcher, entry_id = self._stashed(temp_home)
         switcher._store._write_stash_manifest({entry_id: "no object"})

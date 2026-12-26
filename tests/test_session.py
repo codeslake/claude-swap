@@ -6135,6 +6135,10 @@ _RENEWED_LOGIN = _dated_login("rt-renewed", 8_000_000_000_000)
 _SESSION_LOGIN = _dated_login(
     "rt-session", 5_000_000_000_000, _SIGNED_IN + 86_400_000
 )
+# The shape `cswap add-token` stores: no refresh token and no dates.
+_SETUP_TOKEN = json.dumps({"claudeAiOauth": {
+    "accessToken": "at-setup", "scopes": ["user:inference"],
+}})
 
 
 def _rows(switcher) -> list[tuple]:
@@ -6332,11 +6336,49 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
             return read(service, account)
 
         monkeypatch.setattr(macos_keychain, "get_password", locked)
+        reads = []
+        strict = session_mod.read_config_dir_credentials
+        monkeypatch.setattr(
+            session_mod, "read_config_dir_credentials",
+            lambda *a, **k: (reads.append(a), strict(*a, **k))[1],
+        )
 
         self._write(switcher)
 
+        # A locked item can hang each read for seconds under the lock.
+        assert len(reads) == 1
         assert read(item, session_mod._keychain_account_name()) == _SESSION_LOGIN
         assert session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("stored", [_SETUP_TOKEN, ""],
+                             ids=["a-setup-token", "nothing"])
+    def test_a_stored_login_that_orders_nothing_keeps_the_profiles(
+        self, switcher, stored
+    ):
+        """A setup token or an empty key has no date to compare."""
+        if stored:
+            session_dir = _profile(switcher, _SESSION_LOGIN)
+            self._write(switcher, stored)
+        else:
+            switcher._delete_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+            session_dir = _profile(switcher, _SESSION_LOGIN)
+            switcher._post_backup_write(ACCOUNT_NUM, ACCOUNT_EMAIL)
+
+        assert _rows(switcher) == [_SESSION_ROW]
+        assert _profile_item(session_dir) is None
+
+    def test_a_profile_login_the_server_refused_is_not_kept(self, switcher):
+        self._write(switcher, _SESSION_LOGIN)
+        assert switcher._record_refused_login(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ORG_UUID,
+            oauth.credential_fingerprint(_SESSION_LOGIN),
+        )
+        session_dir = _profile(switcher, _SESSION_LOGIN)
+
+        self._write(switcher, _SETUP_TOKEN)
+
+        assert _rows(switcher) == []
+        assert _profile_item(session_dir) is None
 
     def test_a_login_dropped_again_is_kept_once(self, switcher, monkeypatch):
         """An item that cannot be deleted is dropped again at a later write."""

@@ -1738,7 +1738,7 @@ class SessionManager:
             # another `cswap run` may have bootstrapped while we waited.
             dropped = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
-                kept = self.switcher._invalidate_session_credentials(
+                kept, _ = self.switcher._invalidate_session_credentials(
                     account_num, email
                 )
                 if kept:

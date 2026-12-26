@@ -2332,6 +2332,45 @@ class TestTheRollbackDecidesPerKey:
             f"marker, and nothing said so: {said!r}"
         )
 
+    def test_a_crossed_profile_left_its_login_unmarked_is_counted(
+        self, temp_home: Path, sample_sequence_data_with_org: dict, monkeypatch
+    ):
+        """No copy of the profile's login can be made, so it stays, and the
+        marker is refused: the invalidation itself raises nothing."""
+        import claude_swap.session as session_mod
+
+        switcher = ClaudeAccountSwitcher()
+        self._write(switcher, sample_sequence_data_with_org)
+        mail_a, mail_b = "a@example.com", "b@example.com"
+        switcher._write_account_credentials("1", mail_a, "creds-a")
+        switcher._write_account_credentials("2", mail_b, "creds-b")
+        moved = self._one_crossed_one_home(switcher, mail_a, mail_b)
+        crossed = switcher._session_dir("1", mail_b)
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "at-session", "refreshToken": "rt-session",
+        }})
+        (crossed / ".credentials.json").write_text(login)
+        (crossed / ".claude.json").write_text("not json")
+
+        def full(*a):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(
+            switcher._store, "_write_unclaimed_credential", full
+        )
+        monkeypatch.setattr(session_mod, "mark_session_stale", lambda _d: False)
+        with caplog_at_error() as records:
+            switcher._rollback_swap(
+                "1", mail_a, "creds-a", "{}",
+                "2", mail_b, "creds-b", "{}",
+                staging={}, moved=moved, wrote_backups=True,
+            )
+
+        assert (crossed / ".credentials.json").read_text() == login
+        assert "1 of which could not be invalidated or marked stale" in (
+            " ".join(records)
+        )
+
     def test_a_refused_overlap_clear_is_not_called_a_restore(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
@@ -2953,9 +2992,9 @@ class TestTheRollbackDecidesPerKey:
         reached: list[tuple[str, str]] = []
         real = switcher._invalidate_session_credentials
 
-        def recording(num, email):
+        def recording(num, email, **kwargs):
             reached.append((num, email))
-            return real(num, email)
+            return real(num, email, **kwargs)
 
         switcher._invalidate_session_credentials = recording
         with caplog_at_error():

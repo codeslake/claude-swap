@@ -18646,7 +18646,10 @@ class TestMacosKeychainFallback:
     def _no_session(self, s):
         return (
             patch.object(s, "_live_session_pids", return_value=[]),
-            patch.object(s, "_invalidate_session_credentials"),
+            patch.object(
+                s, "_invalidate_session_credentials",
+                return_value=(None, True),
+            ),
         )
 
     def test_backup_read_enc_wins_over_stale_keychain(
@@ -32727,10 +32730,11 @@ class TestGateUltraReviewFixes:
             sw._session_dir = lambda n, e: sess
             sw._live_session_pids = lambda n, e: []
 
-            def _invalidate(n, e, _raise=invalidation_raises):
+            def _invalidate(n, e, _raise=invalidation_raises, **_kw):
                 if _raise:
                     raise PermissionError(13, "Permission denied")
                 wrote["invalidated"] = True
+                return None, True
 
             sw._invalidate_session_credentials = _invalidate
             sw._logger = type("L", (), {"info": lambda *a, **k: None,

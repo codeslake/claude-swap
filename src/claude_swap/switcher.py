@@ -1708,8 +1708,13 @@ class ClaudeAccountSwitcher:
     def _delete_backup_keychain_quiet(self, account_num: str, email: str) -> None:
         self._store._delete_backup_keychain_quiet(account_num, email)
 
-    def _post_backup_write(self, account_num: str, email: str) -> bool:
+    def _post_backup_write(
+        self, account_num: str, email: str,
+        read_error: CredentialReadError | None = None,
+    ) -> bool:
         """Invalidate the slot's session profile after backup credentials change.
+        ``read_error`` is the caller's failed read of the profile's login, so it
+        is not tried again.
 
         Called only for a write that left the profile behind (see
         ``_write_account_credentials``).
@@ -1730,9 +1735,10 @@ class ClaudeAccountSwitcher:
         # ANSWERED, NOT ONLY LOGGED. The live branch cannot invalidate a
         # profile in use, so a refused marker leaves it serving a superseded
         # generation -- logged below, but a caller that must decide whether
-        # recovery material is still needed cannot act on a log line. The
-        # forward path at `_write_account_credentials` ignores this; the
-        # rollback's repair counts it.
+        # recovery material is still needed cannot act on a log line. So does
+        # a profile that keeps its login unmarked. The forward path at
+        # `_write_account_credentials` ignores this; the rollback's repair
+        # counts it.
         from claude_swap.session import mark_session_stale, profile_is_quiescent
 
         # BOTH, because they answer different halves. `_live_session_pids`
@@ -1753,9 +1759,11 @@ class ClaudeAccountSwitcher:
                     account_num,
                 )
                 return False
-        else:
-            self._invalidate_session_credentials(account_num, email)
-        return True
+            return True
+        _, answered = self._invalidate_session_credentials(
+            account_num, email, read_error=read_error
+        )
+        return answered
 
     def _read_account_credentials(
         self, account_num: str, email: str, *, cached: bool = False
@@ -1938,16 +1946,17 @@ class ClaudeAccountSwitcher:
                 )
 
                 session_dir = self._session_dir(account_num, email)
+                profile = read_error = None
                 try:
                     profile = read_config_dir_credentials(
                         str(session_dir), strict_keychain=True
                     )
-                except CredentialReadError:
-                    profile = None
+                except CredentialReadError as e:
+                    read_error = e
                 if profile and oauth.credential_fingerprint(profile) == written:
                     clear_session_stale(session_dir)
                     return retained
-                self._post_backup_write(account_num, email)
+                self._post_backup_write(account_num, email, read_error)
         except OSError:
             from claude_swap.session import mark_session_stale
 
@@ -3042,9 +3051,10 @@ class ClaudeAccountSwitcher:
                                 try:
                                     if not self._post_backup_write(
                                             other, email):
-                                        # THE LIVE DOOR TO THE SAME STATE. No
-                                        # raise here -- the chokepoint took
-                                        # its marker branch and the marker was
+                                        # THE QUIET DOOR TO THE SAME STATE. No
+                                        # raise here -- the chokepoint left a
+                                        # live profile, or a login it could
+                                        # not drop, and the marker was
                                         # refused, so the profile keeps a
                                         # superseded credential unmarked. It
                                         # is counted so the summary says
@@ -3055,10 +3065,10 @@ class ClaudeAccountSwitcher:
                                         self._logger.error(
                                             "Rollback restored slot %s but "
                                             "its crossed session profile is "
-                                            "LIVE and could not be marked "
-                                            "stale; it may keep serving the "
-                                            "superseded generation until it "
-                                            "exits.", other,
+                                            "live or kept its login, and "
+                                            "could not be marked stale; it "
+                                            "may keep serving the superseded "
+                                            "generation.", other,
                                         )
                                 except OSError:
                                     from claude_swap.session import (
@@ -5820,10 +5830,11 @@ class ClaudeAccountSwitcher:
         """Internal safety copies preserved at switch time (diagnostics only).
 
         Write-only storage: entries are created when a switch replaces live
-        credential bytes without storing them in the slot it leaves, or a
-        switch or a resync replaces a stored login dated or ending later than
-        the live one, and are never consumed automatically. Recovery from any
-        such state is the documented ``cswap login N``.
+        credential bytes without storing them in the slot it leaves, a switch
+        or a resync replaces a stored login dated or ending later than the live
+        one, or a login that may be held nowhere else is taken out of a session
+        profile, and are never consumed automatically. Recovery from any such
+        state is the documented ``cswap login N``.
         """
         return self._store._list_unclaimed_credentials()
 
@@ -5978,8 +5989,9 @@ class ClaudeAccountSwitcher:
         )
 
     def _invalidate_session_credentials(
-        self, account_num: str, email: str
-    ) -> str | None:
+        self, account_num: str, email: str, *,
+        read_error: CredentialReadError | None = None,
+    ) -> tuple[str | None, bool]:
         """Drop a session profile's credential material, keeping its history.
 
         The next `cswap run` fails the reuse check and re-bootstraps from
@@ -5995,9 +6007,11 @@ class ClaudeAccountSwitcher:
 
         A login that nothing else may hold is set aside first
         (``_set_aside_session_login``). Where that cannot be done, or the
-        profile's login cannot be read, nothing is deleted and the profile is
-        marked stale. Returns why no copy could be made, else None: a run must
-        not seed over that login.
+        profile's login cannot be read (``read_error``: the caller has just
+        failed to), nothing is deleted and the profile is marked stale.
+
+        Returns why no copy could be made, else None: a run must not seed over
+        that login. And whether the profile was invalidated or marked stale.
         """
         from claude_swap.session import (
             clear_session_stale,
@@ -6008,11 +6022,14 @@ class ClaudeAccountSwitcher:
 
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
-            return None
+            return None, True
         try:
+            if read_error:
+                raise read_error
             self._set_aside_session_login(account_num, email, session_dir)
         except (ClaudeSwitchError, OSError) as e:
-            if not mark_session_stale(session_dir):
+            marked = mark_session_stale(session_dir)
+            if not marked:
                 self._logger.error(
                     "Account %s's session profile kept its login and could "
                     "not be marked stale.", account_num,
@@ -6023,7 +6040,8 @@ class ClaudeAccountSwitcher:
             )
             # An unreadable login does not stop a run: it seeds the profile,
             # as where the Keychain item cannot be deleted.
-            return None if isinstance(e, CredentialReadError) else str(e)
+            why = None if isinstance(e, CredentialReadError) else str(e)
+            return why, marked
         dropped = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
         if dropped:
@@ -6035,9 +6053,11 @@ class ClaudeAccountSwitcher:
                 )
             except CredentialReadError:
                 dropped = False
+        answered = True
         if dropped:
             clear_session_stale(session_dir)
         elif not mark_session_stale(session_dir):
+            answered = False
             self._logger.error(
                 "Account %s's session profile kept a Keychain item and "
                 "could not be marked stale.", account_num,
@@ -6045,7 +6065,7 @@ class ClaudeAccountSwitcher:
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
-        return None
+        return None, answered
 
     @staticmethod
     def _has_oauth_token_pair(credentials: str) -> bool:
@@ -18409,7 +18429,9 @@ class ClaudeAccountSwitcher:
         """Keep a safety copy of ``stored`` where it is dated later or its
         access token ends later than ``live``'s, which is about to replace it.
         ``stored`` is the slot's stored login, or with ``in_session`` the one in
-        its session profile and ``live`` the stored one.
+        its session profile and ``live`` the stored one. With ``in_session`` it
+        is kept too where ``live`` is no complete token pair (a setup token, an
+        API key, nothing), so no date orders the two.
 
         A later date may be a later sign-in. A later end may be the only
         successor of a spent ``live``, whose date the refresh lowered. Neither
@@ -18429,6 +18451,7 @@ class ClaudeAccountSwitcher:
         if not (
             ends_later
             or newer_login(_refresh_expiry(stored), _refresh_expiry(live))
+            or (in_session and not self._has_oauth_token_pair(live))
         ) or self._stored_login_refused(account_num, email, stored):
             return
         which, reason, outcome = (
@@ -18448,8 +18471,8 @@ class ClaudeAccountSwitcher:
                 f"could be made ({e}), so it was {outcome}."
             ) from e
         self._logger.info(
-            "Account-%s: %s is dated or ends later than the one replacing it: "
-            "stashed as %s.", account_num, which, entry_id,
+            "Account-%s: %s may be held nowhere else: stashed as %s.",
+            account_num, which, entry_id,
         )
 
     def _stored_login_refused(
