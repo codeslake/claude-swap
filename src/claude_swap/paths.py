@@ -199,9 +199,9 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     migration apart from a foreign collision on the next run:
 
     * Flag present, legacy still there → resume (copy what legacy still has
-      over the target, then delete legacy).
-    * Flag present, legacy gone → previous run completed but didn't get to
-      clean the flag; just unlink it.
+      over the target, then delete legacy, or only the link if it is one).
+    * Flag present, legacy gone or the same folder as the target → nothing is
+      left to move; a previous run didn't get to clean the flag, so unlink it.
     * No flag, both paths exist → genuine collision, refuse — *unless* the
       target only holds throwaway artifacts (cache/, log files, .lock) that any
       prior cswap run may have laid down before legacy reappeared (e.g.
@@ -225,45 +225,50 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         same_path = legacy.resolve() == target.resolve()
     except OSError:
         same_path = legacy == target
-    if same_path:
-        return False
-
     flag = migration_flag_for(target)
 
-    if not legacy.exists():
-        # Successful prior run that died before unlinking the flag. Looked up
+    if same_path or not legacy.exists():
+        # Nothing to move. A run that died may have left the flag. Looked up
         # first: a read-only file system refuses the unlink of an absent file.
         # Another start may remove the flag in between.
         if flag.exists():
             flag.unlink(missing_ok=True)
         return False
 
+    inside_legacy = (
+        f"The new backup path ({target}) is inside the old one ({legacy}), "
+        f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
+        f"folder outside {legacy} and re-run."
+    )
     try:
         # shutil.move can miss this through a link, then delete both folders.
         # Refused before the lock, whose file would lie inside the old folder.
-        if legacy.resolve() in target.resolve().parents and (
-            flag.exists() or not legacy.is_symlink()
-        ):
-            raise MigrationError(
-                f"The new backup path ({target}) is inside the old one ({legacy}), "
-                f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
-                f"folder outside {legacy} and re-run."
-            )
+        # A linked old folder moves as a link, which is safe. The link is read
+        # first, since another start may move it at any moment.
+        if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
+            raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
-            # Another start may have moved the folder since it was seen.
-            if not legacy.exists():
+            # Another start may have moved the folder since it was seen, or
+            # stopped in a move of a link with both paths on the same folder.
+            if not legacy.exists() or (target.exists() and legacy.samefile(target)):
                 flag.unlink(missing_ok=True)
                 return False
             if flag.exists():
                 # Prior run was interrupted, in the copy or in the delete: a file
                 # may be whole only in the target, so never delete the target.
                 if target.exists():
+                    # Only a linked old folder gets here with the target inside.
+                    if legacy.resolve() in target.resolve().parents:
+                        raise MigrationError(inside_legacy)
                     # copytree replaces neither a symlink nor a read-only file.
                     for path in legacy.rglob("*"):
                         if path.is_symlink() or not path.is_dir():
                             (target / path.relative_to(legacy)).unlink(missing_ok=True)
                     shutil.copytree(legacy, target, symlinks=True, dirs_exist_ok=True)
-                    shutil.rmtree(legacy)
+                    if legacy.is_symlink():
+                        legacy.unlink()  # what it points to stays
+                    else:
+                        shutil.rmtree(legacy)
                     flag.unlink(missing_ok=True)
                     return True
             elif target.exists():
