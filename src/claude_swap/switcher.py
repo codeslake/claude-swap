@@ -14823,14 +14823,19 @@ class ClaudeAccountSwitcher:
                         break
                 if not fallback:
                     # Enabling cannot help where a stored login is rejected
-                    # and no disabled slot has one that is not.
+                    # or ended and no disabled slot has one that is neither.
                     stored = [n for n in map(str, sequence)
                               if self._account_is_switchable(n)]
-                    rejected = any(map(dead, stored)) and not any(
-                        self._disabled_from_data(data, n) and not dead(n)
+
+                    def unusable(num: str) -> bool:
+                        return (dead(num)
+                                or not self._account_is_rotation_eligible(num))
+
+                    relogin = any(map(unusable, stored)) and not any(
+                        self._disabled_from_data(data, n) and not unusable(n)
                         for n in stored)
                     # An enabled slot that only needs a login comes first.
-                    if rejected or any(
+                    if relogin or any(
                         not self._disabled_from_data(data, str(num))
                         and self._account_is_switchable(str(num))
                         and not self._account_is_rotation_eligible(str(num))

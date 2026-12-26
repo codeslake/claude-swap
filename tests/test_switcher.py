@@ -17471,6 +17471,27 @@ class TestSwitchTargetLivenessGuard:
         assert result["warnings"] == [
             "Skipped Account-1 (credential rejected by the API)"]
 
+    def test_a_disabled_slot_with_an_ended_login_is_no_reason_to_enable(
+        self, temp_home: Path
+    ):
+        s = self._setup(temp_home)
+        for num, email in (("1", "a@example.com"), ("2", "b@example.com")):
+            self._seed(s, int(num), email)
+        s._usage_store.record(
+            {"1": FetchRecord(error="invalid_grant")},
+            {"1": self._identity("a@example.com")},
+        )
+        s._write_account_credentials("2", "b@example.com", json.dumps(
+            {"claudeAiOauth": {
+                "accessToken": "sk-2", "refreshToken": "rt-2",
+                "refreshTokenExpiresAt": 1_000_000_000_000}}))
+        data = s._get_sequence_data()
+        data["accounts"]["2"]["disabled"] = True
+        s._write_json(s.sequence_file, data)
+
+        with pytest.raises(ConfigError, match="Log in again with: cswap login"):
+            s.switch(json_output=True)
+
     @pytest.mark.parametrize("scopes", [
         None, ["user:inference"],
     ], ids=["half-login", "setup-token"])
