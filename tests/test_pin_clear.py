@@ -675,7 +675,10 @@ def test_a_stored_config_counts_where_one_side_lacks_an_id(switcher, lacks):
     email = who("1")["emailAddress"]
     switcher._write_account_config(
         "1", email, json.dumps({"oauthAccount": identity}))
-    assert pin.identity_for_config(switcher, email, "1") == identity
+    # The row's organization is carried where the stored config has none.
+    expected = identity | (
+        {"organizationUuid": "org-1"} if lacks == "stored organization" else {})
+    assert pin.identity_for_config(switcher, email, "1") == expected
 
 
 @pytest.mark.parametrize("foreign", ["address", "organization"])
@@ -691,6 +694,66 @@ def test_a_foreign_stored_config_without_a_row_uuid_names_nobody(
     switcher._write_account_config(
         "1", email, json.dumps({"oauthAccount": identity}))
     assert pin.identity_for_config(switcher, email, "1") is None
+
+
+def one_person(switcher, stored: str = "whole") -> tuple[dict, dict]:
+    """Slots 1 and 2 are one person's accounts in two organizations, so they
+    share an address and an account uuid. Slot 2 is pinned and slot 1 is live.
+    The package remembers slot 2's identity, newer than any stored config."""
+    mine = who("1") | {"profileFetchedAt": 1000}
+    pinned = mine | {"organizationUuid": "org-2"}
+    email = mine["emailAddress"]
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"] |= {"email": email, "uuid": mine["accountUuid"]}
+    switcher._write_json(switcher.sequence_file, data)
+    switcher._write_account_credentials("2", email, creds("2"))
+    switcher._write_account_config(
+        "2", email, json.dumps({"oauthAccount": pinned}))
+    if stored == "no organization":
+        del mine["organizationUuid"]
+    switcher._write_account_config(
+        "1", email, json.dumps({"oauthAccount": mine}))
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": email, "pinnedOrganizationUuid": "org-2"}}))
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir(exist_ok=True)
+    memo.write_text(json.dumps(pinned | {"profileFetchedAt": 2000}))
+    return mine, pinned
+
+
+@pytest.mark.parametrize("stored", ["whole", "no organization"])
+def test_the_pins_remembered_copy_is_not_the_other_organizations_name(
+        switcher, monkeypatch, capsys, stored):
+    _mine, pinned = one_person(switcher, stored)
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_json(path, read(path) | {"oauthAccount": pinned})
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+
+    rc, out = clear(switcher, capsys)
+
+    # The package may log after the clear's own words.
+    assert rc == 0 and out.startswith("Unpinned the cloud account")
+    assert "still names" not in out
+    assert read(path)["oauthAccount"]["organizationUuid"] == "org-1"
+
+
+def test_the_servers_name_for_the_other_organization_is_not_the_pins(
+        switcher, monkeypatch):
+    mine, _pinned = one_person(switcher)
+    real_package(monkeypatch)
+    server(monkeypatch, {"sk-1x": {
+        "uuid": "uuid-1", "email": mine["emailAddress"],
+        "organizationUuid": "org-1"}})
+    assert pin._server_name(switcher, "sk-1x") == mine
+
+
+def test_the_pins_own_remembered_copy_still_wins(switcher, monkeypatch):
+    _mine, pinned = one_person(switcher)
+    real_package(monkeypatch)
+    assert pin.identity_for_config(switcher) == \
+        pinned | {"profileFetchedAt": 2000}
 
 
 # -- purge --------------------------------------------------------------------

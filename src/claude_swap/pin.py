@@ -1057,16 +1057,27 @@ def identity_for_config(switcher, email: str | None = None,
         oauth = json.loads(raw).get("oauthAccount") if raw else None
         row = ((switcher._get_sequence_data() or {})
                .get("accounts", {}).get(str(num)) or {})
+
         # A stored config can name another account (`_config_naming_slot`), and
-        # that one is nobody's name here. Address and organization decide, not
-        # the account uuid, which an add in place leaves as it was in the row.
-        if not isinstance(oauth, dict) \
-                or oauth.get("emailAddress") != (row.get("email") or email) \
-                or len({oauth.get("organizationUuid"),
-                        row.get("organizationUuid")} - {None, ""}) > 1:
+        # the package can remember this one's person in another organization.
+        # Address and organization decide, not the account uuid, which an add
+        # in place leaves as it was in the row.
+        def is_rows(said) -> bool:
+            return isinstance(said, dict) \
+                and said.get("emailAddress") == (row.get("email") or email) \
+                and len({said.get("organizationUuid"),
+                         row.get("organizationUuid")} - {None, ""}) < 2
+
+        if not is_rows(oauth):
             oauth = None
         if oauth and oauth.get("accountUuid"):
-            return _fresher_remembered(switcher, oauth) or oauth
+            kept = _fresher_remembered(switcher, oauth)
+            said = kept if is_rows(kept) else oauth
+            # With the row's organization where the copy has none: without it
+            # the same person's other organization reads as this one
+            # (`_same_account`).
+            org = row.get("organizationUuid")
+            return said | {"organizationUuid": org} if org else said
         # A machine that has never switched INTO the pinned account has no
         # stored config to copy, and None here makes `_perform_switch` fall
         # back to the account being switched TO. The roster answers: its
