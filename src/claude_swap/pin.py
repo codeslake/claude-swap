@@ -950,8 +950,7 @@ def names_once_pinned(switcher, account: dict) -> bool:
     A clear can leave such a name."""
     from claude_swap.paths import get_global_config_path
 
-    names = _names_pin(switcher, None)
-    if not (names and names(account)):
+    if not was_pinned_here(switcher, account):
         return False
     here = get_global_config_path()
     login = _config_logins(switcher, None, {}, [here])[here]
