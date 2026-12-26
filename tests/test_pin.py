@@ -5285,7 +5285,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
         )
         cfg = tmp_path / ".claude.json"
         cfg.write_text(json.dumps({
-            # The marker is present and the port key is no port — a shape the
+            # The marker is present and the port key is no port: a shape the
             # seam must not read as "nothing is serving".
             "env": {"HTTPS_PROXY": "http://127.0.0.1:0", "CSWAP_PIN_PORT": "0"},
             "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
