@@ -5370,9 +5370,11 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
     ) -> bool:
         """Strike the slot in the usage store for a stored login the token
-        endpoint refused, so every surface sees "re-login needed" and
-        auto-switch passes over the slot, whichever caller asked for the
-        refresh and however long the stored access token still has to run.
+        endpoint refused, whichever caller asked for the refresh. It counts as
+        one refusal. On a row that already has a reading the first one is only
+        doubted: a later successful usage check clears it (the stored access
+        token may still get one), and a second refusal condemns the login
+        ("re-login needed").
 
         Only while the slot still stores the refused login, and not while a
         session runs in its profile: that claude rotates its own copy, so a

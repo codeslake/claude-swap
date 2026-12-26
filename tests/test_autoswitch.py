@@ -23418,8 +23418,9 @@ class TestPerAccountSwitchThreshold:
 
 class TestLoginRefusedBySessionLaunch:
     """`cswap run` refreshes the stored login before it seeds a profile. A
-    refusal there holds for auto-switch too, even though the stored access
-    token has not reached its expiry and the last usage reading is fresh."""
+    refusal there holds for auto-switch too, until a usage check succeeds, even
+    though the stored access token has not reached its expiry and the last
+    usage reading is fresh."""
 
     FAR = 9_999_999_999_000
     IDENTITIES = {
