@@ -12,11 +12,12 @@ import types
 
 import pytest
 
-from claude_swap import claude_locks, cli, macos_keychain, oauth, pin
+from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, transfer
 from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.exceptions import ConfigError
 from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
+from claude_swap.session import SessionManager
 from claude_swap.settings import load_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from tests.test_tui_pin import use_package
@@ -1214,3 +1215,60 @@ def test_only_a_pin_keeps_the_name_and_records(switcher, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli._pin_command([])
     assert active(switcher) == 2
+
+
+def exported(switcher, tmp_path, account: str | None) -> dict:
+    """``{slot: refresh token}`` of what ``cswap export`` writes."""
+    out = tmp_path / "accounts.json"
+    transfer.export_accounts(switcher, str(out), account)
+    return {one["number"]: one["credentials"]["claudeAiOauth"]["refreshToken"]
+            for one in read(out)["accounts"]}
+
+
+@pytest.mark.parametrize("account", [None, "2"])
+@pytest.mark.parametrize("answers", [False, True])
+@pytest.mark.parametrize("login", ["rot1", "3x"])
+def test_export_files_no_other_login_under_a_left_name(
+        switcher, monkeypatch, capsys, tmp_path, login, answers, account):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, login)
+    server(monkeypatch,
+           {f"sk-{login}": says(OWNER[login])} if answers else {})
+
+    assert exported(switcher, tmp_path, account)[2] == "rt-2"
+
+
+@pytest.mark.parametrize("answers", [False, True])
+def test_export_takes_the_left_names_own_login_on_the_servers_word(
+        switcher, monkeypatch, capsys, tmp_path, answers):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "2x")
+    server(monkeypatch, {"sk-2x": says("2")} if answers else {})
+
+    wrote = exported(switcher, tmp_path, "2")
+
+    assert wrote == {2: "rt-2x" if answers else "rt-2"}
+    said = capsys.readouterr().err
+    assert ("exported from its stored backup" in said) is not answers
+
+
+@pytest.mark.parametrize("login", ["rot1", "3x", "2x"])
+def test_run_asks_whose_login_a_left_name_covers(
+        switcher, temp_home, monkeypatch, capsys, login):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, login)
+    server(monkeypatch, {f"sk-{login}": says(OWNER[login])})
+    launched: list = []
+
+    def launch(_manager, _claude, _args, env):
+        launched.append(env)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(
+        "claude_swap.session.shutil.which", lambda _name, **_kw: "claude")
+    monkeypatch.setattr(SessionManager, "_exec", launch)
+    monkeypatch.setattr(SessionManager, "setup_session", lambda *_a, **_kw: (
+        temp_home / "session", "2", who("2")["emailAddress"]))
+
+    with pytest.raises(SystemExit):
+        SessionManager(switcher).run("2", [])
+
+    # Plain claude on the default login only where that login is account 2's.
+    assert ("CLAUDE_CONFIG_DIR" not in launched[0]) is (login == "2x")

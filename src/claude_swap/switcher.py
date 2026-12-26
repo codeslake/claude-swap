@@ -7546,9 +7546,18 @@ class ClaudeAccountSwitcher:
 
         Under a pin ``_live_login_identity`` falls back to the recorded slot
         when the server cannot answer, which shows nothing about the login.
+
+        With ``ask_server``, a name a clear left counts as a pin's. Only the
+        one-time commands go by it, since they can ask. For a person who uses
+        the account once pinned that name is right for good, and the views and
+        the usage pass, going by it, would hold off for good wherever nothing
+        on this machine proves the login.
         """
-        identity = self._get_current_account()
-        if identity is None or not self._config_names_the_pin(*identity):
+        named = self._get_current_identity_triple()
+        if named is None or not (
+            self._name_is_a_pins(named) if ask_server
+            else self._config_names_the_pin(*named[:2])
+        ):
             return True
         ids = self._login_ids_without_pin_stamp(
             self._store._without_stripped_ids(live)
@@ -8095,6 +8104,21 @@ class ClaudeAccountSwitcher:
         except Exception:  # noqa: BLE001 -- an optional extra cannot decide this
             return False
 
+    def _name_is_a_pins(self, named: tuple[str, str, str]) -> bool:
+        """Whether ``named``, what this terminal's config names, is a pin's
+        name now or one a clear left (``pin.names_once_pinned``). No request
+        and no lock."""
+        from claude_swap import pin as _pin
+
+        email, org_uuid, account_uuid = named
+        return self._config_names_the_pin(email, org_uuid) or (
+            _pin.names_once_pinned(self, {
+                "emailAddress": email,
+                "organizationUuid": org_uuid,
+                "accountUuid": account_uuid,
+            })
+        )
+
     def _login_identity_from_the_oracle(
         self, *, ask_server: bool = True, creds: str | None = None,
         read: Callable[[], ActiveCredentials] | None = None,
@@ -8230,15 +8254,7 @@ class ClaudeAccountSwitcher:
         # token against below. Without this, after a /login as another slot
         # under the pin, `cswap add` refuses as "does not belong to
         # <pin>", and the login reaches its slot only through a failover.
-        from claude_swap import pin as _pin
-
-        if self._config_names_the_pin(current_email, current_org_uuid) or (
-            _pin.names_once_pinned(self, {
-                "emailAddress": current_email,
-                "organizationUuid": current_org_uuid,
-                "accountUuid": current_account_uuid,
-            })
-        ):
+        if self._name_is_a_pins(identity):
             self._refuse_degraded_capture()
             looked_up = self._read_capture_credentials()
             resolved = looked_up and self._login_identity_from_the_oracle(

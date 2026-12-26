@@ -1151,10 +1151,24 @@ class SessionManager:
         of the way. None when it cannot say: a session is built, as for an
         unreadable default config. ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` wins for
         the store and stays; under a pin the recorded slot can answer instead.
+        A name a clear left is put to the server too, and stands without an
+        answer.
         """
         preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
         try:
-            return self.switcher._live_login_identity()
+            switcher = self.switcher
+            current = switcher._live_login_identity()
+            if current is None:
+                return None
+            data = switcher._get_sequence_data() or {}
+            slot = switcher._find_account_slot(data, *current)
+            if slot and not switcher._live_login_is_shown(
+                data, slot, switcher._read_credentials() or "", ask_server=True
+            ):
+                said = switcher._login_identity_from_the_oracle(ask_server=False)
+                if said:
+                    return said[:2]
+            return current
         except Exception:  # noqa: BLE001 -- a launch must not die on this read
             return None
         finally:
