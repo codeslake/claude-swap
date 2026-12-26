@@ -1722,7 +1722,8 @@ class ClaudeAccountSwitcher:
         (history is preserved). A LIVE session keeps its own copy untouched — claude
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
-        re-bootstraps it once it is no longer live.
+        re-bootstraps it once it is no longer live. A login nothing else may
+        hold is set aside before it is dropped.
 
         Returns whether the profile was invalidated or marked stale.
         """
@@ -5908,7 +5909,77 @@ class ClaudeAccountSwitcher:
                 f"retry {action}."
             )
 
-    def _invalidate_session_credentials(self, account_num: str, email: str) -> None:
+    def _set_aside_session_login(
+        self, account_num: str, email: str, session_dir: Path
+    ) -> None:
+        """Keep a safety copy of the login about to be dropped from the slot's
+        session profile, where nothing else may hold it.
+
+        Raises :class:`CredentialReadError` when the profile's login cannot be
+        read, and :class:`CredentialWriteError` when the stored login cannot be
+        read or no copy can be made. The caller then must not drop it."""
+        from claude_swap.session import (
+            read_config_dir_credentials,
+            read_session_identity,
+            session_identity_drifted,
+            session_identity_unreadable,
+        )
+
+        login = read_config_dir_credentials(
+            str(session_dir), strict_keychain=True
+        )
+        if not self._has_oauth_token_pair(login or ""):
+            return
+        org = self.account_identity(account_num)["organizationUuid"]
+        fp = oauth.credential_fingerprint(login)
+        drifted = session_identity_drifted(session_dir, email, org)
+        if not (drifted or session_identity_unreadable(session_dir)):
+            stored, unreadable = self._read_account_credentials_ex(
+                account_num, email
+            )
+            if unreadable:
+                raise CredentialWriteError(
+                    f"Account-{account_num} ({email}): its stored login cannot "
+                    "be read, so the login in its session profile was left "
+                    "there."
+                )
+            if oauth.credential_fingerprint(stored) != fp:
+                self._set_aside_later_dated_or_ending_login(
+                    account_num, email, login, stored, in_session=True
+                )
+            return
+        # Dates do not order two accounts: only a slot storing it will do.
+        data = self._get_sequence_data() or {}
+        for num, row in data.get("accounts", {}).items():
+            held = self._read_account_credentials(num, row.get("email", ""))
+            if oauth.credential_fingerprint(held) == fp:
+                return
+        named_num, named_email, named_org = account_num, email, org
+        if drifted:
+            named_email, named_org = (
+                read_session_identity(session_dir) or (email, org)
+            )
+            named_num = self._find_account_slot(data, named_email, named_org)
+        try:
+            entry_id = self._set_aside_login(
+                login, "replaced-session-login",
+                named_num, named_email, named_org,
+            )
+        except Exception as e:
+            raise CredentialWriteError(
+                f"Account-{account_num} ({email}): no safety copy of the login "
+                f"in its session profile could be made ({e}), so it was left "
+                "there."
+            ) from e
+        self._logger.info(
+            "The login in Account-%s's session profile may be another "
+            "account's and no slot stores it: stashed as %s.",
+            account_num, entry_id,
+        )
+
+    def _invalidate_session_credentials(
+        self, account_num: str, email: str
+    ) -> str | None:
         """Drop a session profile's credential material, keeping its history.
 
         The next `cswap run` fails the reuse check and re-bootstraps from
@@ -5921,6 +5992,12 @@ class ClaudeAccountSwitcher:
         may hold the dropped login, and the mark keeps the next run from
         reading it as a newer one. A login made by hand into the profile's
         own item while it is marked is dropped by that run as well.
+
+        A login that nothing else may hold is set aside first
+        (``_set_aside_session_login``). Where that cannot be done, or the
+        profile's login cannot be read, nothing is deleted and the profile is
+        marked stale. Returns why no copy could be made, else None: a run must
+        not seed over that login.
         """
         from claude_swap.session import (
             clear_session_stale,
@@ -5931,7 +6008,22 @@ class ClaudeAccountSwitcher:
 
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
-            return
+            return None
+        try:
+            self._set_aside_session_login(account_num, email, session_dir)
+        except (ClaudeSwitchError, OSError) as e:
+            if not mark_session_stale(session_dir):
+                self._logger.error(
+                    "Account %s's session profile kept its login and could "
+                    "not be marked stale.", account_num,
+                )
+            self._logger.warning(
+                "Account %s's session profile keeps its login: %s",
+                account_num, e,
+            )
+            # An unreadable login does not stop a run: it seeds the profile,
+            # as where the Keychain item cannot be deleted.
+            return None if isinstance(e, CredentialReadError) else str(e)
         dropped = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
         if dropped:
@@ -5953,6 +6045,7 @@ class ClaudeAccountSwitcher:
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
+        return None
 
     @staticmethod
     def _has_oauth_token_pair(credentials: str) -> bool:
@@ -18291,12 +18384,32 @@ class ClaudeAccountSwitcher:
             return False
         return not self._stored_login_refused(account_num, email, backup)
 
+    def _set_aside_login(
+        self, login: str, reason: str, num: str | None, email: str, org: str
+    ) -> str:
+        """The id of a safety copy of ``login``, named as that account's. An
+        entry that already holds these bytes is that copy, so a drop that is
+        repeated adds none. Raises when none can be made."""
+        store = self._store
+        for entry_id in store._list_unclaimed_credentials():
+            if store._read_unclaimed_credential(entry_id)[0] == login:
+                return entry_id
+        return self._write_safety_copy(login, {
+            "reason": reason,
+            "configSlot": num,
+            "email": email,
+            "organizationUuid": org,
+            "fingerprint": oauth.credential_fingerprint(login),
+        })
+
     def _set_aside_later_dated_or_ending_login(
-        self, account_num: str, email: str, stored: str, live: str
+        self, account_num: str, email: str, stored: str, live: str, *,
+        in_session: bool = False,
     ) -> None:
-        """Keep a safety copy of the slot's stored login, ``stored``, where it
-        is dated later or its access token ends later than ``live``'s, which is
-        about to be written over it.
+        """Keep a safety copy of ``stored`` where it is dated later or its
+        access token ends later than ``live``'s, which is about to replace it.
+        ``stored`` is the slot's stored login, or with ``in_session`` the one in
+        its session profile and ``live`` the stored one.
 
         A later date may be a later sign-in. A later end may be the only
         successor of a spent ``live``, whose date the refresh lowered. Neither
@@ -18318,23 +18431,25 @@ class ClaudeAccountSwitcher:
             or newer_login(_refresh_expiry(stored), _refresh_expiry(live))
         ) or self._stored_login_refused(account_num, email, stored):
             return
+        which, reason, outcome = (
+            ("the login in its session profile", "replaced-session-login",
+             "left there")
+            if in_session
+            else ("its stored login", "replaced-stored-login", "not replaced")
+        )
         try:
-            entry_id = self._write_safety_copy(stored, {
-                "reason": "replaced-stored-login",
-                "configSlot": account_num,
-                "email": email,
-                "organizationUuid":
-                    self.account_identity(account_num)["organizationUuid"],
-                "fingerprint": oauth.credential_fingerprint(stored),
-            })
+            entry_id = self._set_aside_login(
+                stored, reason, account_num, email,
+                self.account_identity(account_num)["organizationUuid"],
+            )
         except Exception as e:
             raise CredentialWriteError(
-                f"Account-{account_num} ({email}): no safety copy of its "
-                f"stored login could be made ({e}), so it was not replaced."
+                f"Account-{account_num} ({email}): no safety copy of {which} "
+                f"could be made ({e}), so it was {outcome}."
             ) from e
         self._logger.info(
-            "Account-%s's stored login is dated or ends later than the one "
-            "replacing it: stashed as %s.", account_num, entry_id,
+            "Account-%s: %s is dated or ends later than the one replacing it: "
+            "stashed as %s.", account_num, which, entry_id,
         )
 
     def _stored_login_refused(

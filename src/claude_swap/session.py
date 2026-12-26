@@ -1738,7 +1738,11 @@ class SessionManager:
             # another `cswap run` may have bootstrapped while we waited.
             dropped = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
-                self.switcher._invalidate_session_credentials(account_num, email)
+                kept = self.switcher._invalidate_session_credentials(
+                    account_num, email
+                )
+                if kept:
+                    raise SessionError(f"{kept} Fix that and run this again.")
                 dropped = True
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
