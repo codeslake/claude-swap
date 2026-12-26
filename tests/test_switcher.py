@@ -39104,6 +39104,13 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
     No pin, no `_wiring_present` stub -- the REAL sidecar receipt on disk,
     the same file `pin.py` itself reads and writes."""
 
+    @staticmethod
+    def _wire_env(config_path: Path) -> None:
+        """The env half of a wiring: without it a receipt is no wiring."""
+        raw = json.loads(config_path.read_text()) if config_path.exists() else {}
+        raw["env"] = {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"}
+        config_path.write_text(json.dumps(raw))
+
     def _witness_gap_switch_harness(self, temp_home: Path, monkeypatch):
         """A real, on-disk witness gap: settings.json absent (never
         written), the sidecar wiring receipt present (the exact file
@@ -39129,6 +39136,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         switcher._write_json(switcher.sequence_file, sequence)
 
         config_path = _sw.get_global_config_path()
+        self._wire_env(config_path)
         ledger_path = _pin._ledger_path(config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))
@@ -39258,6 +39266,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
                                "organizationUuid": "", "uuid": "uuid-2"}},
         })
         config_path = _sw.get_global_config_path()
+        self._wire_env(config_path)
         ledger_path = _pin._ledger_path(config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))

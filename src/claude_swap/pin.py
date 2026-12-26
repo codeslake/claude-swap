@@ -35,6 +35,9 @@ from claude_swap.exceptions import ClaudeSwitchError
 
 _logger = logging.getLogger("claude-swap")
 
+_CERTDIR_NAME = "pin-proxy"
+
+
 def _certdir(switcher):
     """Where the pin keeps its own files. The ONLY spelling of this path.
 
@@ -43,7 +46,7 @@ def _certdir(switcher):
     one twice while other call sites still built the path themselves."""
     from pathlib import Path
 
-    return Path(switcher.backup_dir) / "pin-proxy"
+    return Path(switcher.backup_dir) / _CERTDIR_NAME
 
 
 # -- the wiring, and its undo -------------------------------------------------
@@ -54,9 +57,12 @@ def _certdir(switcher):
 #
 # A receipt says which env keys the pin wrote and what they displaced: a file
 # of the config's own under the account store, or, from an older pin, two keys
-# inside the config. Both are read.
+# inside the config. Both are read. It outlives a wiring the user removed or
+# changed by hand, so it counts only for what the env block still shows as the
+# pin's.
 
 _WIRE_MARK = "_cswapPinWiredKeys"
+_PROXY_KEYS = ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")
 
 # What the launch path waits for a config lock and for one connect: far below
 # the human defaults. A lock it gives up on is tried by the next launch.
@@ -145,6 +151,20 @@ def _read_ledger(config_path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _theirs(env: dict, port: int) -> set:
+    """The names whose value is the user's by now: a proxy that does not lead
+    to ``port`` on this machine, and a CA file outside the pin's folder."""
+    import re
+    from pathlib import Path
+
+    leads = re.compile(
+        rf"(?:^|//|@)(?:127\.0\.0\.1|localhost|\[::1\]):{port}(?!\d)", re.I)
+    theirs = {k for k in _PROXY_KEYS if not leads.search(str(env.get(k, "")))}
+    if _CERTDIR_NAME not in Path(str(env.get("NODE_EXTRA_CA_CERTS", ""))).parts:
+        theirs.add("NODE_EXTRA_CA_CERTS")
+    return theirs
+
+
 def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] | None":
     """The pin wiring one config carries, or None.
 
@@ -153,11 +173,18 @@ def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] |
     displaced values come from ONE place, the config's receipt or, when that
     names no keys, the marker inside the config. The port is the env block's
     own: a receipt outlives its wiring, so its port says nothing about the env.
+
+    No ``CSWAP_PIN_PORT`` in the env block is no wiring. What `_theirs` names
+    is in neither dict. A port that is no port number cannot judge a value, so
+    then the whole receipt counts and a clear can still take the wiring out.
     """
     if raw is None:
         raw = _read_config(path)
         if raw is None:
             return None
+    env = raw.get("env")
+    if not isinstance(env, dict) or "CSWAP_PIN_PORT" not in env:
+        return None
     for source in (_read_ledger(path), raw):
         mark = source.get(_WIRE_MARK)
         # A list naming no key is no wiring: it cannot say what is the pin's.
@@ -169,18 +196,21 @@ def _wiring(path, raw: "dict | None" = None) -> "tuple[dict, dict, int | None] |
         return None
     saved = source.get(f"{_WIRE_MARK}Saved")
     saved = saved if isinstance(saved, dict) else {}
+    # Range-checked here: a connect outside 1-65535 raises no OSError.
+    try:
+        port = int(env["CSWAP_PIN_PORT"])
+    except (TypeError, ValueError, OverflowError):
+        port = 0
+    port = port if 0 < port <= 65535 else None
+    if port:
+        theirs = _theirs(env, port)
+        mark = [k for k in mark if k not in theirs]
+        saved = {k: v for k, v in saved.items() if k not in theirs}
     # A displaced block naming CSWAP_PIN_PORT is itself a pin wiring, not the
     # user's: none of it counts as put back.
     put_back = {} if "CSWAP_PIN_PORT" in saved else saved
     keys = {k: put_back.get(k) for k in mark}
-    env = raw.get("env")
-    port = env.get("CSWAP_PIN_PORT") if isinstance(env, dict) else None
-    # Range-checked here: a connect outside 1-65535 raises no OSError.
-    try:
-        port = int(port)
-    except (TypeError, ValueError, OverflowError):
-        port = 0
-    return keys, saved, port if 0 < port <= 65535 else None
+    return keys, saved, port
 
 
 def wired_env_keys(_switcher=None) -> dict:
@@ -226,7 +256,8 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
     Returns ``{config path: keys still in its env}``, empty when nothing is
     left. It touches no proxy, no daemon and no credential: only keys the pin
     recorded, restoring what they displaced, so a proxy set beforehand comes
-    back.
+    back, and one set since stays (`_wiring`). A receipt whose config is not
+    wired is emptied.
 
     ``only`` narrows it to ``{config path: the port found dead on it}``: one
     that names another port under the lock is left, and dropped from ``only``
@@ -289,7 +320,7 @@ def clear_wiring(switcher, timeout: float | None = None, *, only=None,
                     # The switcher's writer: atomic and 0600, and this file
                     # can hold credentials.
                     switcher._write_json(path, raw)
-                if found:
+                if found or _read_ledger(path).get(_WIRE_MARK):
                     # The config first, then the receipt. EMPTIED, not deleted:
                     # the package's `_read_ledger` stops at an emptied one and
                     # goes on to the config's marker past a missing one. Its
@@ -313,7 +344,7 @@ def _empty_ledger(switcher, config_path) -> None:
         switcher._write_json(receipt, {_WIRE_MARK: []})
     except Exception as exc:  # noqa: BLE001
         _logger.warning(
-            "%s could not be emptied (%s), so cswap keeps reading %s as wired",
+            "%s could not be emptied (%s), so it still names env keys of %s",
             receipt, exc, config_path)
 
 
@@ -1270,7 +1301,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         return False, f"Could not remove {what}; re-run once it frees up"
     # Asked before the stale-receipt ending, which must not swallow it.
     left_spliced = bool(pinned and _config_still_names(pinned[0], back_to))
-    stale = wired_env_keys(switcher)
+    stale = [p for p in _each_config()
+             if _read_config(p) is not None and _read_ledger(p).get(_WIRE_MARK)]
     if stale:
         # Nothing dials a dead port any more; only the bookkeeping is stuck, and
         # a re-run cannot rewrite a directory it may not write. Name the file.
@@ -1278,7 +1310,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             "Removed the cloud pin wiring. A stale receipt could not be "
             "deleted; remove "
             + " and ".join(str(_ledger_path(p)) for p in stale)
-            + " by hand, or cswap will keep reporting a wiring that is gone"
+            + " by hand, or a later pin may bring back a proxy that is gone"
             + (". A config also still names the ex-pin as the logged-in "
                "account; switch to the account you want."
                if left_spliced else "")
@@ -1332,7 +1364,7 @@ def heal(
                   if (found := _wiring(p)) and found[2] is None]
         if unread:
             return False, (
-                "A cloud pin wiring or receipt names no readable "
+                "A cloud pin wiring names no readable "
                 "CSWAP_PIN_PORT in " + " and ".join(map(str, unread))
                 + " and is left alone; run `cswap pin --clear` to remove it")
     except (KeyboardInterrupt, SystemExit):

@@ -1200,6 +1200,26 @@ class TestWithoutThePackagesSurface:
             assert cleared == [app.switcher]
             assert menu_title(app) == "menu"
 
+    async def test_a_receipt_over_a_proxy_of_the_users_own_has_no_row(
+        self, tmp_path, temp_home, monkeypatch
+    ):
+        """The wiring was removed by hand and its receipt stayed: nothing of
+        the pin's is left in the config to offer to clear."""
+        from claude_swap import paths, pin
+
+        use_package(monkeypatch, None)
+        cfg = paths.get_global_config_path()
+        cfg.write_text(json.dumps(
+            {"env": {"HTTPS_PROXY": "http://mine.example.com:8080"}}))
+        receipt = pin._ledger_path(cfg)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(json.dumps({"_cswapPinWiredKeys": ["HTTPS_PROXY"]}))
+        app = self._app(tmp_path)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            rows = menu_rows_shown(app)
+            assert not [r for r in rows if r[1].startswith("pin")], rows
+
     async def test_a_package_that_panics_at_import_leaves_the_clear_row(
         self, tmp_path, monkeypatch
     ):

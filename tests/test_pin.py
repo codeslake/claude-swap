@@ -1846,7 +1846,8 @@ class TestClearReachesBothConfigsWithTheExtraINSTALLED:
             cfg.write_text(
                 json.dumps(
                     {
-                        "env": {"HTTPS_PROXY": "http://127.0.0.1:44444"},
+                        "env": {"HTTPS_PROXY": "http://127.0.0.1:44444",
+                                "CSWAP_PIN_PORT": "44444"},
                         "_cswapPinWiredKeys": ["HTTPS_PROXY"],
                     }
                 )
@@ -2258,7 +2259,9 @@ class TestTheTwoWiringPredicatesAgree:
         import claude_swap.paths as paths
 
         cfg = tmp_path / ".claude.json"
-        cfg.write_text(_json.dumps({"env": {"HTTPS_PROXY": "x"}, "_cswapPinWiredKeys": mark}))
+        cfg.write_text(_json.dumps({
+            "env": {"HTTPS_PROXY": "x", "CSWAP_PIN_PORT": "x"},
+            "_cswapPinWiredKeys": mark}))
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
         return cfg
@@ -3684,11 +3687,13 @@ class TestClearRunsWithTheExtraGone:
 
         src = str(Path(__file__).resolve().parent.parent / "src")
         cfg = tmp_path / ".claude.json"
+        port = _dead_port()
         cfg.write_text(
             json.dumps(
                 {
-                    "env": {"HTTPS_PROXY": f"http://127.0.0.1:{_dead_port()}", "K": "v"},
-                    "_cswapPinWiredKeys": ["HTTPS_PROXY"],
+                    "env": {"HTTPS_PROXY": f"http://127.0.0.1:{port}",
+                            "CSWAP_PIN_PORT": str(port), "K": "v"},
+                    "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
                 }
             )
         )
@@ -5280,10 +5285,10 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
         )
         cfg = tmp_path / ".claude.json"
         cfg.write_text(json.dumps({
-            # The marker is present. The port is not — a shape the seam must
-            # not read as "nothing is serving".
-            "env": {"HTTPS_PROXY": "http://127.0.0.1:0"},
-            "_cswapPinWiredKeys": ["HTTPS_PROXY"],
+            # The marker is present and the port key is no port — a shape the
+            # seam must not read as "nothing is serving".
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:0", "CSWAP_PIN_PORT": "0"},
+            "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
         }))
         return types.SimpleNamespace(
             backup_dir=backup,
@@ -9079,7 +9084,7 @@ class TestTheUndo:
         pytest.param({"HTTPS_PROXY": "http://mine:1"}, id="restored"),
         pytest.param({}, id="empty"),
     ])
-    def test_a_stale_receipt_over_a_clean_env_is_left_alone(
+    def test_a_stale_receipt_over_a_clean_env_is_no_wiring(
             self, temp_home, monkeypatch, env):
         from claude_swap import pin
 
@@ -9092,9 +9097,7 @@ class TestTheUndo:
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
         monkeypatch.setattr(pin, "_DEAD_PROBE_GAP_S", 0.0)
 
-        changed, msg = pin.heal(self._switcher())
-
-        assert not changed and "left alone" in msg, msg
+        assert pin.heal(self._switcher()) == (False, "Nothing to heal")
         assert cfg.read_bytes() == before
 
     @pytest.mark.parametrize("port", [0, 65536, -1, "x", 1e999, None])
@@ -9372,7 +9375,7 @@ class TestHealAsksThePackageOnce:
         use_package(monkeypatch, None)
 
         assert pin.heal(sw) == (False, (
-            "A cloud pin wiring or receipt names no readable CSWAP_PIN_PORT "
+            "A cloud pin wiring names no readable CSWAP_PIN_PORT "
             f"in {session} and is left alone; run `cswap pin --clear` to "
             "remove it"))
         assert session.read_bytes() == before
@@ -10249,7 +10252,8 @@ class TestAClearOnASharedSettingsFileIsLocal:
             (backup / "settings.json").symlink_to(shared)
             cfg = tmp_path / f"{name}.claude.json"
             cfg.write_text(json.dumps(
-                {"env": {"HTTPS_PROXY": "x"}, "_cswapPinWiredKeys": ["HTTPS_PROXY"]}
+                {"env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
+                 "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}
                 if wired else {"env": {}}))
             return types.SimpleNamespace(
                 backup_dir=backup, _write_json=_s.atomic_write_json), cfg
@@ -10757,8 +10761,10 @@ class TestAddAccountUnderAWitnessGapRegistersTheLogin:
                                "refreshToken": "rt-slot2"}}))
 
         config_path = sw._get_claude_config_path()
-        config_path.write_text(_json.dumps({"oauthAccount": {
-            "emailAddress": "slot3@example.com", "accountUuid": "uuid-3"}}))
+        config_path.write_text(_json.dumps({
+            "env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
+            "oauthAccount": {
+                "emailAddress": "slot3@example.com", "accountUuid": "uuid-3"}}))
 
         ledger_path = _pin._ledger_path(config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
@@ -12607,3 +12613,75 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
         assert (listed.read_bytes() == before) is unread, (
             "a list that was not read may be whole, and only one that was "
             "read and is damaged is written again")
+
+
+class TestWhatTheUserSetSinceTheWiringIsTheirs:
+    """A receipt says what the pin wrote, not what stands there now. A proxy
+    that no longer leads to the pin's port, and a CA outside the pin's folder,
+    are the user's: the undo neither takes them out nor puts the older
+    displaced value back over them."""
+
+    MINE = "http://mine.example.com:8080"
+    OLD = "http://old.example.com:3128"
+    KEYS = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "NODE_EXTRA_CA_CERTS",
+            "CSWAP_PIN_PORT"]
+
+    def _wired(self, monkeypatch, env):
+        from claude_swap import paths, pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+        from tests.test_tui_pin import use_package
+
+        use_package(monkeypatch, None)
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        cfg = paths.get_global_config_path()
+        s._write_json(cfg, {"env": env})
+        receipt = pin._ledger_path(cfg)
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        s._write_json(receipt, {
+            "_cswapPinWiredKeys": self.KEYS,
+            "_cswapPinWiredKeysSaved": {
+                k: self.OLD for k in self.KEYS if k != "CSWAP_PIN_PORT"},
+        })
+        return s, cfg, receipt
+
+    @pytest.mark.parametrize("verb", ["clear", "heal"])
+    def test_an_undo_leaves_it(self, temp_home, monkeypatch, verb):
+        from claude_swap import pin
+
+        port = _dead_port()
+        s, cfg, receipt = self._wired(monkeypatch, {
+            "HTTPS_PROXY": self.MINE,
+            "https_proxy": f"http://user:token@127.0.0.1:{port}",
+            "ALL_PROXY": f"http://127.0.0.1:{port}9",
+            "NODE_EXTRA_CA_CERTS": "/etc/corp/ca.pem",
+            "CSWAP_PIN_PORT": str(port),
+        })
+
+        if verb == "clear":
+            ok, msg = pin.clear_pin(s)
+        else:
+            ok, msg = pin.heal(s)
+
+        assert ok, msg
+        assert json.loads(cfg.read_text())["env"] == {
+            "HTTPS_PROXY": self.MINE,
+            "https_proxy": self.OLD,
+            "ALL_PROXY": f"http://127.0.0.1:{port}9",
+            "NODE_EXTRA_CA_CERTS": "/etc/corp/ca.pem",
+        }
+        assert json.loads(receipt.read_text())["_cswapPinWiredKeys"] == []
+
+    def test_a_clear_empties_a_receipt_whose_config_is_not_wired(
+            self, temp_home, monkeypatch):
+        from claude_swap import pin
+
+        s, cfg, receipt = self._wired(monkeypatch, {"HTTPS_PROXY": self.MINE})
+        before = cfg.read_bytes()
+
+        assert not pin._wiring_present(s)
+        ok, msg = pin.clear_pin(s)
+
+        assert ok, msg
+        assert cfg.read_bytes() == before
+        assert json.loads(receipt.read_text())["_cswapPinWiredKeys"] == []
