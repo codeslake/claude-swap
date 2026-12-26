@@ -943,17 +943,25 @@ def test_a_pin_over_a_standing_pin_records_nothing(
     ("leftover wiring", 3),
 ])
 def test_without_proof_the_label_counts_only_where_nothing_speaks_against_it(
-        switcher, monkeypatch, case, recorded):
+        switcher, monkeypatch, block_real_keychain, case, recorded):
+    def as_claude_code_writes(login):
+        """With its ids, which cswap's own write strips, and on macOS in the
+        Keychain item too, which is read first."""
+        get_credentials_path().write_text(login)
+        if Platform.detect() is Platform.MACOS:
+            block_real_keychain.set_password(
+                "Claude Code-credentials",
+                macos_keychain.keychain_account_name(), login)
+
     signed_in_by_hand(switcher, "3x", "1", recorded=3)
     if case == "label once pinned":
         (switcher.backup_dir / "pin-accounts.json").write_text(
             json.dumps([["uuid-1", "org-1"]]))
     elif case == "ids rule the label out":
-        # As Claude Code writes it: cswap's own write strips the ids.
-        get_credentials_path().write_text(
+        as_claude_code_writes(
             creds("4x", accountUuid="uuid-9", organizationUuid="org-9"))
     elif case == "another account's ids":
-        get_credentials_path().write_text(
+        as_claude_code_writes(
             creds("3x", accountUuid="uuid-3", organizationUuid="org-3"))
         data = read(switcher.sequence_file)
         data["accounts"]["3"]["uuid"] = ""
