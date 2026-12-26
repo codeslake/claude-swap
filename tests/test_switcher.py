@@ -12402,6 +12402,23 @@ class TestAccountListUnderTheLock:
         }
         assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
 
+    def test_remove_refuses_a_slot_swapped_while_asking_which_number(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO_ORGS)
+
+        def swap_then_pick(prompt):
+            if "number" not in prompt:
+                return "y"
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            return "1"
+
+        with patch("builtins.input", swap_then_pick), \
+             pytest.raises(ClaudeSwitchError, match="Slot 1 now holds"):
+            switcher.remove_account("me@x.com")
+
+        assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
+
     def test_remove_refuses_a_slot_swapped_once_an_alias_resolved(self, temp_home):
         switcher = _managing(_TWO_ORGS)
         switcher.set_alias("1", "dev")
@@ -13281,6 +13298,18 @@ class TestQuestionGoneStale:
         )
 
         assert _tokens(switcher) == {"1": "at-a", "2": "tok-d"}
+
+    def test_a_slot_that_is_still_what_the_caller_showed_is_removed(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+
+        switcher.remove_account(
+            "2", assume_yes=True,
+            shown={"email": "b@x.com", "organizationUuid": ""},
+        )
+
+        assert sorted(_rows(switcher)) == ["1"]
 
     @pytest.mark.parametrize("read", ["question", "dash", "prompt"])
     def test_add_token_with_stdin_closed_ends_in_a_sentence(
