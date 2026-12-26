@@ -36124,6 +36124,35 @@ class TestTheRecordFollowsItsAccount:
 
         assert s._get_sequence_data()["activeAccountNumber"] is None
 
+    @pytest.mark.parametrize("record", [None, 2], ids=["none", "another"])
+    def test_status_names_what_the_config_says_under_a_pin(
+        self, temp_home: Path, capsys, record
+    ):
+        """A live login no slot owns, the config naming the pinned account
+        and the server silent: the record is not what the config says."""
+        s = self._two(temp_home, pinned=True)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = record
+        s._write_json(s.sequence_file, data)
+        s._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "a@example.com"}}))
+        # Ids that rule the recorded slot out and fit no other.
+        data["accounts"]["1"]["uuid"] = "u-1"
+        data["accounts"]["2"]["uuid"] = "u-2"
+        s._write_json(s.sequence_file, data)
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps(
+            {"claudeAiOauth": {
+                "accessToken": "sk-x", "refreshToken": "rt-x",
+                "accountUuid": "u-9", "organizationUuid": "o-9"}}))
+        capsys.readouterr()
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            s.status()
+
+        assert capsys.readouterr().out.splitlines()[0].endswith(
+            "the live login is not a managed account "
+            "(.claude.json names a@example.com)")
+
     def test_a_token_that_moves_the_recorded_account(self, temp_home: Path):
         s = self._two(temp_home, pinned=False)
 

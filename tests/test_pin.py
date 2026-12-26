@@ -7634,6 +7634,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # Wants the uuid the file holds, and takes it only while the file
             # names the pinned account. No slot is derived from it.
             "pin.py:_pinned_accounts",
+            # Quotes what the file says in a sentence about the file. Whose
+            # login is live comes from `_live_login_identity`.
+            "switcher.py:status",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "

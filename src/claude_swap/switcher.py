@@ -9281,6 +9281,10 @@ class ClaudeAccountSwitcher:
             state = (
                 f"Claude Code is still signed in as {live[0]}."
                 if live
+                # Under a pin, signed in and nobody can say as whom.
+                else "Claude Code is still signed in, to an account that is "
+                     "not managed."
+                if self.has_live_login()
                 else "Claude Code is not signed in."
             )
             print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
@@ -14313,8 +14317,16 @@ class ClaudeAccountSwitcher:
         # names the PIN after a rotation. See `_live_login_identity`.
         # Read-only, the server is not asked.
         identity = self._live_login_identity(ask_server=not read_only)
+        # What the file says: under a pin, the pinned account.
+        named = self._get_current_account()
+        unmanaged = (
+            f"{bolded('Status:')} "
+            f"{dimmed('the live login is not a managed account')} "
+            f"{muted(f'(.claude.json names {named[0]})') if named else ''}"
+        )
         if identity is None:
-            print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
+            print(unmanaged if named
+                  else f"{bolded('Status:')} {dimmed('No active Claude account')}")
             return None
         current_email, current_org_uuid = identity
 
@@ -14352,12 +14364,8 @@ class ClaudeAccountSwitcher:
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
         elif self._find_account_slot(data, current_email, current_org_uuid):
-            # The config names a managed account, and the login is not its.
-            print(
-                f"{bolded('Status:')} "
-                f"{dimmed('the live login is not a managed account')} "
-                f"{muted(f'(.claude.json names {current_email})')}"
-            )
+            # A managed account is taken as named, and the login is not its.
+            print(unmanaged)
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
         return None

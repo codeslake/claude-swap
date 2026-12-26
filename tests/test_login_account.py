@@ -147,6 +147,23 @@ def test_a_new_account_with_no_live_login_says_how_to_start_using_it(
     assert "Claude Code is not signed in" in out and "cswap switch 1" in out
 
 
+def test_under_a_pin_a_login_nobody_can_name_still_counts_as_signed_in(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home)
+    (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": A[0], "pinnedOrganizationUuid": A[1]}}))
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = None
+    s._write_json(s.sequence_file, data)
+
+    with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+        _login(s, _sign_in(*B))
+
+    assert ("still signed in, to an account that is not managed"
+            in capsys.readouterr().out)
+
+
 def test_the_same_address_in_another_organization_is_a_new_account(temp_home: Path):
     s = _switcher(temp_home)
 
