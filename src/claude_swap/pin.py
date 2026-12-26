@@ -524,8 +524,9 @@ def wire_launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
     try:
         wired = _impl().launch_env(switcher, dict(env))
         # This reaches `os.execvpe`: None would give the child the parent's
-        # environment, and a value that is not text would raise there.
-        if isinstance(wired, dict) and all(
+        # environment, an empty one none, and a value that is not text would
+        # raise there.
+        if wired and isinstance(wired, dict) and all(
             isinstance(k, str) and isinstance(v, str) for k, v in wired.items()
         ):
             return wired
@@ -731,13 +732,15 @@ def _profile_login(switcher, data: dict, path) -> "tuple[str | None, str | None]
 
     if _store_elsewhere(path):
         return None, None
-    read = None
+    other = None
     if path != get_global_config_path():  # the default profile's
-        read = ActiveCredentials(_default_profile_login(switcher), False)
+        # Read here: a raise is the caller's, never a label's slot.
+        other = ActiveCredentials(_default_profile_login(switcher), False)
     # ("", "") is no label, so only the login itself names a slot.
     slot, active = switcher._active_slot(
-        data, ("", ""), cached=False, read=read)
-    active = active or read or switcher._read_active_credentials()
+        data, ("", ""), cached=False,
+        read=None if other is None else lambda: other)
+    active = active or other or switcher._read_active_credentials()
     if active.keychain_unavailable or active.degraded or not active.value:
         return None, None
     return slot, active.value
@@ -1222,6 +1225,12 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
                 listed.append((uuid, pinned[1]))
                 if not unread:
                     _s.atomic_write_json(path, listed)
+            elif not uuid:
+                # The config still says it while it names that account. Not
+                # certain enough to be listed.
+                named = switcher._get_current_identity_triple()
+                if named and named[:2] == pinned and named[2]:
+                    listed.append((named[2], pinned[1]))
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("The accounts pinned here could not be listed: %r", e)
     return listed

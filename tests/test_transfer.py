@@ -1526,6 +1526,42 @@ class TestExportUnderARelabelledConfig:
         assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
 
 
+class TestExportUnderAPinWithNoAnswer:
+    """Under a pin the config names the pinned account whoever is logged in,
+    and only the list says the live login is the recorded slot's."""
+
+    @pytest.mark.parametrize("answers", [False, True], ids=["silent", "says"])
+    def test_a_live_login_nothing_shows_to_be_the_slots_is_not_exported(
+        self, temp_home, tmp_path, capsys, answers,
+    ):
+        s = _linux_switcher(temp_home)
+        stored = {"claudeAiOauth": SAMPLE_CREDS}
+        _seed_account(s, 1, "a@example.com", creds=stored)
+        _seed_account(s, 2, "pin@example.com", creds=stored)
+        (s.backup_dir / "settings.json").write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "pin@example.com"}}))
+        s._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "pin@example.com"}}))
+        s._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "tok-new", "refreshToken": "rtok-new"}}))
+        profile = {"uuid": "acct-1", "email": "a@example.com",
+                   "organizationUuid": ""}
+        out = tmp_path / "out.json"
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile if answers else None):
+            export_accounts(s, str(out))
+
+        first = json.loads(out.read_text())["accounts"][0]["credentials"]
+        said = "Account-1 is exported from its stored backup"
+        if answers:
+            assert first["claudeAiOauth"]["refreshToken"] == "rtok-new"
+            assert said not in capsys.readouterr().err
+        else:
+            assert first["claudeAiOauth"]["refreshToken"] == "rtok-1"
+            assert said in capsys.readouterr().err
+
+
 class TestExportSkipsBrokenSlots:
     """Issue #41: --export (all accounts) should warn-and-skip slots whose
     backup credentials or config are missing, instead of aborting. --export

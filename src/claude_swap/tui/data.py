@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable
 
 from claude_swap import oauth, printer, usage_store
 from claude_swap.autoswitch import (
+    AutoSwitchEngine,
     CONSUME_FIRST_STRATEGIES,
     STATE_FILENAME,
     _ESCAPE_TRIGGERS,
@@ -69,7 +70,10 @@ if TYPE_CHECKING:
 
 # Triggers where the ranking pass never runs -- keys the auto view's own
 # `_UNMODELED_TEXT` shares (kept in sync by a test, not by import).
-_UNMODELED_TRIGGERS = frozenset({"below-threshold", "unreadable-active", "active-stale"})
+_UNMODELED_TRIGGERS = frozenset({
+    "below-threshold", "unreadable-active", "active-stale",
+    "no-managed-active", "api-key-active",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +456,14 @@ def rank_switch_candidates(
     def _trigger_for(active_headroom: float | None, active_disabled: bool) -> str:
         if active_disabled:
             return "disabled-active"
+        # Nothing is judged in these two states, however long they last.
+        if active_number is None:
+            return "no-managed-active"
+        if not settings.include_api_key_accounts and any(
+            acc.number == active_number and acc.kind == "api_key"
+            for acc in snap.accounts
+        ):
+            return "api-key-active"
         if overloaded and active_headroom is not None:
             # The tick reads the burst before its cap and headroom branches: the API itself is not honouring what it reports. An unreadable active
             # stays `unreadable-active`: the burst outranks the headroom read only on the tick's own gates (an API-key active it may not leave, a
@@ -560,6 +572,20 @@ def rank_switch_candidates(
                 models=axis,
                 overload_backoff=bars_up,
             )
+            for num in oauth_candidates:
+                if num in ordered:
+                    continue
+                room = headroom.get(num)
+                if room is None:
+                    reasons[num] = "usage unreadable"
+                elif room <= 0:
+                    reasons[num] = "at its limit"
+                elif not AutoSwitchEngine._priority_ready(
+                    usage.get(num), room, settings, bars[num], axis
+                ):
+                    reasons[num] = "over the switch threshold"
+                else:
+                    reasons[num] = "ranks after the active account"
             # The legend names `_rank_priority_candidates`'s own sort key.
             return ordered, ("highest tier, then soonest reset" if ordered else None)
         ordered, any_known, reset_ts, waiting, rank_axis = rank_candidates_pass(
@@ -727,6 +753,14 @@ def rank_switch_candidates(
     reasons.update(dict.fromkeys(vetoed, "at or over its own threshold"))
     reasons.update(dict.fromkeys(quarantined, "quarantined"))
     reasons.update(dict.fromkeys(dead, "its login is dead"))
+    # An API-key account nothing ranked says which way the setting has it.
+    api_cause = (
+        "API key: last resort only" if settings.include_api_key_accounts
+        else "API key, not included"
+    )
+    for acc in snap.accounts:
+        if acc.kind == "api_key" and acc.number not in (active_number, *ordered):
+            reasons.setdefault(acc.number, api_cause)
     for num in oauth_candidates:
         if num in ordered or num in dead:
             continue

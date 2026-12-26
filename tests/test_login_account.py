@@ -147,6 +147,36 @@ def test_a_new_account_with_no_live_login_says_how_to_start_using_it(
     assert "Claude Code is not signed in" in out and "cswap switch 1" in out
 
 
+@pytest.mark.parametrize("live, said", [
+    (None, "Claude Code is not signed in."),
+    ('{"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}',
+     "Claude Code is not signed in."),
+    (_creds("old1"),
+     "Claude Code is still signed in; whose account that is could not be told."),
+    ('{"claudeAiOauth": {"accessToken": "sk-x", "accountUuid": "u-9", '
+     '"organizationUuid": "o-9"}}',
+     "Claude Code is still signed in, to an account that is not managed."),
+    ('{"claudeAiOauth": {', "Claude Code's live login could not be read."),
+], ids=["empty", "blank", "unnamed", "another-s-ids", "unreadable"])
+def test_under_a_pin_the_live_login_is_said_as_the_store_shows_it(
+    temp_home: Path, capsys, live, said
+):
+    """No record and no answer from the server: nobody is named."""
+    s = _switcher(temp_home)
+    (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": A[0], "pinnedOrganizationUuid": A[1]}}))
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = None
+    s._write_json(s.sequence_file, data)
+    if live is not None:
+        (temp_home / ".claude" / ".credentials.json").write_text(live)
+
+    with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+        _login(s, _sign_in(*B))
+
+    assert said in capsys.readouterr().out
+
+
 def test_the_same_address_in_another_organization_is_a_new_account(temp_home: Path):
     s = _switcher(temp_home)
 

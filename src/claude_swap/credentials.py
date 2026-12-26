@@ -1009,7 +1009,13 @@ class CredentialStore:
                 return None
             text = cred_file.read_text(encoding="utf-8")
             file_mtime = cred_file.stat().st_mtime
-        except Exception:      # noqa: BLE001 — the Keychain value still stands
+            if text.strip():
+                json.loads(text)  # a torn file belongs in the log line
+        except Exception as e:  # noqa: BLE001, the Keychain value still stands
+            self._host._logger.debug(
+                "Unreadable .credentials.json, the Keychain item stays: %s",
+                type(e).__name__,
+            )
             return None
         if not text.strip():
             return None
@@ -1025,7 +1031,11 @@ class CredentialStore:
             kc_exp = _credential_stamp(keychain_value, "expiresAt")
             file_exp = _credential_stamp(text, "expiresAt")
             if kc_exp is not None and file_exp is not None and file_exp > kc_exp:
-                return text
+                # An access token alone is half a login: a switch would store
+                # it over the slot's complete one.
+                login = oauth.extract_oauth_data(text) or {}
+                if login.get("accessToken") and login.get("refreshToken"):
+                    return text
             return None
 
         stamps_confidently_apart = (

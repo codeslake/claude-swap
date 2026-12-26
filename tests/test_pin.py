@@ -527,7 +527,7 @@ class TestLaunchIsNeverBlocked:
 
     @pytest.mark.parametrize("port", ["dead", "serving"])
     @pytest.mark.parametrize("answer", [
-        None, "not a dict", {"PORT": 41234}, {1: "a"},
+        None, "not a dict", {}, {"PORT": 41234}, {1: "a"},
         RuntimeError("boom"), _Panic("boom")])
     def test_an_answer_that_cannot_launch_leaves_the_env_as_it_was(
         self, tmp_path, monkeypatch, answer, port
@@ -7670,6 +7670,12 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # so it cannot call it. It takes the roster's slot where the file
             # names the pin.
             "switcher.py:_file_login_may_replace_blank",
+            # Wants the uuid the file holds, and takes it only while the file
+            # names the pinned account. No slot is derived from it.
+            "pin.py:_pinned_accounts",
+            # Quotes what the file says in a sentence about the file. Whose
+            # login is live comes from `_live_login_identity`.
+            "switcher.py:status",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -10598,13 +10604,18 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
                 sw.add_account()
             assert seen == [expected], seen
 
-    def test_a_server_that_cannot_say_still_refuses(self):
+    @pytest.mark.parametrize("answer", [
+        None,
+        {"uuid": "u-2", "email": "b@example.com", "organizationUuid": None},
+    ], ids=["no-answer", "no-organization"])
+    def test_a_server_that_cannot_say_still_refuses(self, answer):
         """CONTROL: no answer is not the pin's account, and it is not a login
-        either. Refuse, and say which of the two the reader is missing."""
+        either. Refuse, and say which of the two the reader is missing. A
+        reply with no organization block is no personal account."""
         import pytest
         from claude_swap.exceptions import ConfigError
         sw, seen, past, _ = self._sw(None)
-        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value=None), \
+        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value=answer), \
                 pytest.raises(ConfigError, match="could not say whose"):
             sw.add_account()
         assert seen == [], "add_account wrote past a login nobody could name"
@@ -10649,6 +10660,47 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         assert _json.loads(sw._read_account_credentials(
             "2", "b@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live"
         assert sw._get_sequence_data()["activeAccountNumber"] == 2
+
+    def test_a_login_that_changed_after_the_server_named_it_is_not_stored(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """A /login, or a renewal, lands after the lookup, and the server does
+        not answer again: only the login it was asked about has a name."""
+        from claude_swap import settings as _s
+        from claude_swap.exceptions import ConfigError
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs["2"].update(email="b@example.com", uuid="u-2", organizationUuid="o-2")
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        _s.settings_path(sw.backup_dir).write_text(json.dumps({"remoteControl": {
+            "pinnedEmail": "test@example.com", "pinnedOrganizationUuid": ""}}))
+
+        def login(tag):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{tag}", "refreshToken": f"rt-{tag}",
+                "expiresAt": 99_999_999_999_999}})
+
+        sw._write_account_credentials("2", "b@example.com", login("old"))
+        sw._write_credentials(login("b"))
+        answered = []
+
+        def name_once(_token):
+            if answered:
+                return None
+            answered.append(True)
+            sw._write_credentials(login("c"))
+            return {"uuid": "u-2", "email": "b@example.com",
+                    "organizationUuid": "o-2"}
+
+        with _patch("claude_swap.oauth.fetch_oauth_profile", name_once), \
+                pytest.raises(ConfigError, match="login changed"):
+            sw.add_account()
+
+        assert "rt-old" in sw._read_account_credentials("2", "b@example.com")
 
     def test_a_new_login_under_the_pin_stores_a_config_naming_itself(
         self, temp_home, mock_claude_config, sample_sequence_data
@@ -12545,6 +12597,38 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
         assert s.sequence_file.read_bytes() == roster, (
             "the list of pinned accounts is this host's, and the roster is "
             "copied between hosts")
+
+    def test_the_config_gives_the_uuid_the_list_lacks(
+        self, temp_home, mock_claude_config
+    ):
+        from claude_swap import oauth, pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1],
+            "accounts": {"1": {"email": "1@example.com", "uuid": "",
+                               "organizationUuid": "",
+                               "added": "2024-01-01T00:00:00Z"}},
+        })
+        (s.backup_dir / "settings.json").write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "1@example.com"}}))
+
+        def ids_of(num):
+            mock_claude_config.write_text(json.dumps({"oauthAccount": {
+                "emailAddress": f"{num}@example.com",
+                "accountUuid": f"uuid-{num}"}}))
+            login = json.dumps({"claudeAiOauth": {
+                "accessToken": "a", "refreshToken": "r",
+                "accountUuid": f"uuid-{num}"}})
+            return oauth.login_account_ids(pin.without_pinned_ids(s, login))
+
+        assert ids_of("1") is None
+        # A config that names another account says nothing about the pin's.
+        assert ids_of("2") is not None
+        assert not (s.backup_dir / "pin-accounts.json").exists()
 
     def test_a_clear_lists_the_account_it_unpins(self, temp_home, monkeypatch):
         from claude_swap import pin

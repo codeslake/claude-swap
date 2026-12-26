@@ -21103,6 +21103,37 @@ class TestSettleWiring:
             *(["active-changed"] if restored_by == "the-collect" else []),
         ]
 
+    def test_a_restore_in_the_refetch_holds_that_tick(self, temp_home: Path):
+        """consume-first fetches once more before it switches, and that pass
+        can restore too."""
+        h = EngineHarness(temp_home, strategy="consume-first")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        stored = {
+            "1": _usage7(20, 20, _R_LATER), "2": _usage7(10, 10, _R_SOON),
+        }
+
+        def collect(fetch=None, **_kwargs):
+            view = stored
+            if fetch == {"1", "2"}:  # the refetch
+                h.make_live("b@example.com", 2)
+                h.switcher._restored_login_to = "2"
+                view = {**stored, "2": _usage7(100, 100, _R_SOON)}
+            return {
+                num: _entry_for(value, h.clock.now)
+                for num, value in view.items()
+            }
+
+        with patch.object(
+            h.switcher, "usage_entries_by_account", side_effect=collect
+        ):
+            outcome = h.engine.tick()
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert [e.reason for e in h.events if e.kind == "no-switch"] == [
+            "login-restored"]
+
     def test_a_restore_a_refresh_made_is_not_announced_by_a_later_tick(
         self, temp_home: Path,
     ):

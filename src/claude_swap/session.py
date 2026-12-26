@@ -1526,6 +1526,16 @@ class SessionManager:
             if outcome.error == "profile-unreadable":
                 # Also ahead of the warning below.
                 raise self._unreadable_profile_error(account_num)
+            if outcome.error == "identity-unreadable":
+                # Stops here, ahead of the warning, where the seed below
+                # would refuse the profile's login.
+                with FileLock(
+                    self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT
+                ):
+                    self._resolve_expecting(account_num, identity)
+                    self._keep_profile_login(
+                        session_dir, account_num, email, org_uuid
+                    )
             # The gate's other answers that leave the stored login unfit to
             # copy: spent, older than another copy, or another account's.
             # ``_bootstrap`` would write it over the profile's login.
@@ -1691,6 +1701,7 @@ class SessionManager:
                         f"over any login it holds for another account (a /login "
                         f"in the session): if there is one, sign in to that "
                         f"account with cswap login first."
+                        f"{session_details(_live)}"
                     )
             if verdict in ("unknown", "unreachable"):
                 raise SessionError(
@@ -1869,11 +1880,22 @@ class SessionManager:
                 raise self._unreadable_profile_error(account_num) from e
             from claude_swap import oauth as _oauth
 
-            if not login or _oauth.credential_fingerprint(
-                login
-            ) == _oauth.credential_fingerprint(backup):
+            if not login:
                 return
-        remedy = self._sign_in_remedy(account_num, email, backup)
+            # Without a refresh token the fingerprint covers the whole file,
+            # so another key beside the same token would count as another
+            # login. A login that has one is compared whole: the seed would
+            # drop it.
+            access = _oauth.access_token_fingerprint(login)
+            if _oauth.credential_fingerprint(
+                login
+            ) == _oauth.credential_fingerprint(backup) or (
+                not self._has_refresh_token(login)
+                and access
+                and access == _oauth.access_token_fingerprint(backup)
+            ):
+                return
+        remedy = self._sign_in_remedy(account_num, email, org_uuid, backup)
         sessions = scan_live_sessions(session_dir)[0]
         raise SessionError(
             f"Account-{account_num}'s session profile may hold a newer login "
@@ -1886,16 +1908,25 @@ class SessionManager:
         )
 
     @staticmethod
-    def _sign_in_remedy(account_num: str, email: str, stored: str) -> str:
+    def _sign_in_remedy(
+        account_num: str, email: str, org_uuid: str, stored: str
+    ) -> str:
         """The command that stores a new login for a slot holding ``stored``,
         which retires its session profile. `login` cannot do that for a slot
-        added from a token."""
-        if SessionManager._has_refresh_token(stored):
-            return f"cswap login {account_num}"
-        return (
-            f"cswap add-token --slot {account_num} --email {email} "
-            "with a new token"
-        )
+        added from a token. `add-token` records no organization or account id,
+        so it is not named for a slot that has an organization."""
+        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
+
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or (
+            stored
+            and not org_uuid
+            and not SessionManager._has_refresh_token(stored)
+        ):
+            return (
+                f"cswap add-token --slot {account_num} --email {email} "
+                "with a new token"
+            )
+        return f"cswap login {account_num}"
 
     @staticmethod
     def _unreadable_backup_error(account_num: str) -> SessionError:

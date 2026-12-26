@@ -232,6 +232,19 @@ def export_accounts(
         active_num, live_login = switcher._active_slot(
             sequence_data, current_identity, cached=False
         )
+    # Under a pin with no server answer the recorded slot can stand in for
+    # anyone's login, which is not to be exported under that slot's name.
+    if active_num in target_nums and not switcher._live_login_is_shown(
+        sequence_data, active_num,
+        (live_login.value if live_login is not None
+         else switcher._read_credentials()) or "",
+        ask_server=True,
+    ):
+        _eprint(
+            "Notice: the server did not say whose the live login is, so "
+            f"Account-{active_num} is exported from its stored backup."
+        )
+        active_num = None
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:

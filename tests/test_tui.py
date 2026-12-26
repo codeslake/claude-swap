@@ -1901,7 +1901,8 @@ class TestDashboard:
         # the one trailing marker field, in order, is whole and starts at one
         # column, cut or not, whatever kinds the rows carry
         marker = r"(?:\(ahead\)|○ cloud|\(not applying\)|\(disabled\))"
-        fields = {2: "(ahead)", 5: "(ahead) (disabled)", 6: "(disabled)", 7: "(disabled)",
+        # no pace marker beside a week that is full
+        fields = {2: "(ahead)", 5: "(disabled)", 6: "(disabled)", 7: "(disabled)",
                   8: "(disabled)", 9: "(ahead) (disabled)",
                   10: "(ahead) ○ cloud (not applying) (disabled)"}
         for lines in (rows, cut):
@@ -3218,8 +3219,9 @@ class TestRankSwitchReasons:
 
     def test_consume_first_names_a_later_or_an_unknown_weekly_reset(self):
         """"weekly reset not sooner" claims the candidate's reset is KNOWN and
-        no sooner than the active's; an unknown reset (on either side, or
-        already past) is "weekly reset unknown", never the first wording."""
+        no sooner than the active's; an unknown reset (or one already past) is
+        never the first wording, and is named for the account it is missing
+        from."""
         settings = AutoSwitchSettings(strategy="consume-first", threshold=90.0)
         reasons = self._reasons(
             settings,
@@ -3235,7 +3237,7 @@ class TestRankSwitchReasons:
             make_account(1, active=True, entry=self._weekly(None)),
             make_account(2, entry=self._weekly(6 * 86400)),
         )
-        assert reasons == {"2": "weekly reset unknown"}, reasons
+        assert reasons == {"2": "active account's weekly reset unknown"}, reasons
 
     def test_dynamic_names_an_unreadable_and_a_spent_candidate(self):
         reasons = self._reasons(
@@ -9317,7 +9319,7 @@ class TestNextBestFollowsTheTick:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)][-1] == "active-api-key"
         assert h.engine.overloaded_account == "1"
         text = _next_best_text(snap, "1", h.settings, engine=h.engine)
-        assert "not previewed (active status unknown)" in text, text
+        assert "API key with no quota to watch: nothing judged" in text, text
 
     def test_a_peer_the_tick_cannot_read_is_not_short_of_room(self, temp_home):
         """A reading too old to decide on is unreadable to the tick (it drops
@@ -10906,7 +10908,7 @@ async def test_next_best_marks_a_spend_only_row_after_a_failed_poll(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("width", [70, 44])
+@pytest.mark.parametrize("width", [56, 44])
 @pytest.mark.parametrize("reset", ["", " · resets 3d"], ids=["no-reset", "reset"])
 async def test_next_best_narrows_a_spend_only_row(tmp_path, fake_engine, width, reset):
     """The amounts go and stay gone; the percentage and the reset stay."""
@@ -10938,3 +10940,137 @@ async def test_dashboard_row_shows_a_refused_probes_reset_time(tmp_path, width):
         row = next(ln for ln in panel.render().plain.splitlines() if "user2@" in ln)
         assert re.search(r"rejected\(⟳2h01m\) \(!\)", row), row
         assert "re-login in 3d" in row and cell_len(row) <= panel.size.width, row
+
+
+async def _shown_at_width(tmp_path, accounts, width, **autoswitch) -> list[str]:
+    """The "Next best" block's lines as the auto view shows them at ``width``."""
+    from textual.widgets import Static
+
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"schemaVersion": 1, "autoswitch": autoswitch})
+    )
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(width, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        return app.screen.query_one("#candidates", Static).render().plain.splitlines()
+
+
+def _slot_line(lines: list[str], number: int) -> str:
+    return next(ln for ln in lines if ln.split()[:1] == [str(number)])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 100])
+class TestNextBestSaysWhy:
+    """A row auto-switch leaves out says why, in words that are true of it."""
+
+    async def test_a_row_without_a_figure_says_disabled_or_quarantined(
+        self, tmp_path, fake_engine, width
+    ):
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "quarantine": {n: {"reason": "x"} for n in ("3", "5", "6")},
+        }))
+        expired = make_entry(sentinel=USAGE_TOKEN_EXPIRED)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+            make_account(2, disabled=True, entry=expired),
+            make_account(3, entry=expired),
+            make_account(4, kind="api_key", disabled=True,
+                         entry=make_entry(sentinel=USAGE_API_KEY)),
+            make_account(5, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
+            make_account(6, disabled=True, entry=expired),
+        ], width)
+
+        off = re.compile(r"(auto-swap off| off)$")
+        assert off.search(_slot_line(lines, 2)), lines
+        assert re.search(r"quarantined(, its login needs a repair)?$",
+                         _slot_line(lines, 3)), lines
+        assert off.search(_slot_line(lines, 4)), lines
+        # The command that repairs a dead login stays the end of its row.
+        assert _slot_line(lines, 5).endswith("cswap login 5"), lines
+        # Both: the user's own setting, which a repaired login does not lift.
+        both = _slot_line(lines, 6)
+        assert off.search(both) and "quarantined" not in both, lines
+
+    async def test_a_row_with_no_window_is_not_called_unreadable(
+        self, tmp_path, fake_engine, width
+    ):
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD"}
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(50.0, 20.0)),
+            make_account(2, entry=make_entry(None, None, spend=spend)),
+            make_account(3, entry=make_entry(None, None)),
+        ], width, strategy="dynamic")
+
+        assert "$$ 25%" in _slot_line(lines, 2), lines
+        assert "usage unknown" in _slot_line(lines, 3), lines
+        assert "unreadable" not in "\n".join(lines), lines
+
+    async def test_the_active_accounts_unknown_reset_is_not_the_peers(
+        self, tmp_path, fake_engine, width
+    ):
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=UsageEntry(
+                last_good={"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}},
+                fetched_at=time.time(), age_s=0.0,
+            )),
+            make_account(2, entry=make_entry(10.0, 10.0)),
+        ], width, strategy="consume-first")
+
+        assert re.search(
+            r"(active account's weekly reset|active reset) unknown$",
+            _slot_line(lines, 2),
+        ), lines
+
+    @pytest.mark.parametrize("kind, active, said", [
+        ("oauth", False, "no managed active account: nothing judged"),
+        ("api_key", True,
+         "active account is an API key with no quota to watch: nothing judged"),
+    ], ids=["no-active", "api-key-active"])
+    async def test_nothing_judged_is_not_a_failed_reading(
+        self, tmp_path, fake_engine, width, kind, active, said
+    ):
+        entry = make_entry(sentinel=USAGE_API_KEY) if kind == "api_key" else None
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=active, kind=kind, entry=entry),
+            make_account(2),
+        ], width)
+
+        assert f"  {said}" in lines, lines
+
+    @pytest.mark.parametrize("included, said", [
+        (False, r"(API key, not included|not included)$"),
+        (True, r"(API key: last resort only|last resort)$"),
+    ], ids=["left-out", "last-resort"])
+    async def test_an_api_key_row_says_whether_it_is_used(
+        self, tmp_path, fake_engine, width, included, said
+    ):
+        api = make_entry(sentinel=USAGE_API_KEY)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+            make_account(2, entry=make_entry(10.0, 10.0)),
+            make_account(3, kind="api_key", entry=api),
+            make_account(4, kind="api_key", disabled=True, entry=api),
+        ], width, includeApiKeyAccounts=included)
+
+        assert re.search(said, _slot_line(lines, 3)), lines
+        assert re.search(r"(auto-swap off| off)$", _slot_line(lines, 4)), lines
+
+    async def test_priority_rows_say_why(self, tmp_path, fake_engine, width):
+        old = make_entry(10.0, 10.0, age_s=STALE_OK_S + 60)
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=make_entry(20.0, 20.0)),
+            make_account(2, entry=make_entry(95.0, 20.0)),
+            make_account(3, entry=make_entry(100.0, 20.0)),
+            make_account(4, entry=old),
+            make_account(5, entry=make_entry(20.0, 20.0)),
+        ], width, strategy="priority-consume-first", threshold=90)
+
+        assert re.search(r"(limit )?90% reached$", _slot_line(lines, 2)), lines
+        assert re.search(r"5h (limit reached|full)$", _slot_line(lines, 3)), lines
+        assert re.search(r"(usage )?unreadable$", _slot_line(lines, 4)), lines
+        assert re.search(r"(ranks after the active account|after active)$",
+                         _slot_line(lines, 5)), lines
+        assert "not picked" not in "\n".join(lines), lines

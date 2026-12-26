@@ -371,17 +371,36 @@ class TestBackupReadCache:
 
 
 class TestDisplaySitesUseTheCache:
+    @pytest.mark.parametrize("under_a_pin", [False, True])
     def test_a_snapshot_pass_spawns_once_per_slot_then_only_the_live_read(
-        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        under_a_pin: bool,
     ):
         """The probe from #496 as a test: 2N+1 spawns per pass became N+1 on
-        the first pass and 1 (the live item) on every pass within the TTL."""
+        the first pass and 1 (the live item) on every pass within the TTL.
+        Under a pin one more live read names the login before the read whose
+        bytes the pass uses."""
         n = 5
         s = _switcher(temp_home, block_real_keychain, n)
+        live = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        if under_a_pin:
+            # The config names the pinned account and the live login is a
+            # renewal of slot 2's, known by its sign-in stamp alone, so the
+            # pass has to ask whose it is.
+            (s.backup_dir / "settings.json").write_text(json.dumps(
+                {"remoteControl": {"pinnedEmail": _email(1),
+                                   "pinnedOrganizationUuid": "org-1"}}))
+            stamped = {_backup_key(i): i for i in range(1, n + 1)} | {live: 2}
+            for key, num in stamped.items():
+                login = json.loads(block_real_keychain.data[key])
+                login["claudeAiOauth"]["refreshTokenExpiresAt"] = (
+                    5_000_000_000_000 + 100_000 * num)
+                block_real_keychain.data[key] = json.dumps(login)
+        passes = 2 if under_a_pin else 1
         snap = s.accounts_snapshot(fetch=set())
         assert [a.switchable for a in snap.accounts] == [True] * n
         assert [a.usage.sentinel for a in snap.accounts] == [None] * n
-        assert keychain.live_calls() == 1
+        assert keychain.live_calls() == passes
         # N-1 idle backups (_build_accounts_info) + the active slot's backup
         # (_account_is_switchable). Not N+2: with no strike on the row the
         # strike scan reads nothing (it used to read the active backup every
@@ -392,9 +411,12 @@ class TestDisplaySitesUseTheCache:
         keychain.calls.clear()
         snap = s.accounts_snapshot(fetch=set())
         assert [a.switchable for a in snap.accounts] == [True] * n
-        assert keychain.calls == [
-            (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
-        ], "a repaint within the TTL must spawn for the live item only"
+        assert keychain.calls == [live] * passes, (
+            "a repaint within the TTL must spawn for the live item only")
+
+        keychain.calls.clear()
+        assert s.current_account_number() == "1"
+        assert keychain.calls == [live]
 
     def test_a_locked_keychain_is_probed_once_per_cooldown(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain

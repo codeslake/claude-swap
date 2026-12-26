@@ -518,7 +518,8 @@ def _mini_body(
 ) -> tuple[dict[str, Text], Text | None, bool]:
     """A compact row's window cells (label -> cell), or the note that stands in
     for them when it has no window to show, and whether the weekly window is
-    ahead of pace (a row state, shown in the marker field, not in a cell)."""
+    ahead of pace and not yet full (a row state, shown in the marker field, not
+    in a cell)."""
     sentinel = acc.usage.sentinel
     if sentinel is not None:
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
@@ -560,7 +561,7 @@ def _mini_body(
         cell.append(f"{pct:3.0f}%", style=f"{color} dim" if stale else color)
         if key == "seven_day":
             result = pace.compute_pace(window, fetched_at=fetched_at)
-            ahead = bool(result and result.ahead)
+            ahead = pct < 100 and bool(result and result.ahead)
         cells[label] = cell
     for window in last_good.get("scoped") or []:
         if not isinstance(window["name"], str):

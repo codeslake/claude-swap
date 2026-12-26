@@ -39,7 +39,11 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
 )
 from claude_swap import pin
-from claude_swap.json_output import USAGE_API_KEY, USAGE_NO_CREDENTIALS
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_NO_CREDENTIALS,
+    USAGE_RELOGIN_REQUIRED,
+)
 from claude_swap.lines import BindingWindow, weekly_capped
 from claude_swap.models import AccountsSnapshot
 from claude_swap.settings import (
@@ -92,6 +96,9 @@ _UNMODELED_TEXT = {
     "below-threshold": "not previewed (active below threshold)",
     "unreadable-active": "not previewed (active status unknown)",
     "active-stale": "not previewed (active status stale)",
+    "no-managed-active": "no managed active account: nothing judged",
+    "api-key-active":
+        "active account is an API key with no quota to watch: nothing judged",
 }
 
 _NO_PLAN_TEXT = "no active plan"
@@ -102,15 +109,21 @@ _NO_PLAN_TEXT = "no active plan"
 _REFUSAL_WORDS = {
     "weekly reset not sooner": ("weekly reset comes later", "later reset"),
     "weekly reset unknown": ("weekly reset unknown", "reset unknown"),
+    "active account's weekly reset unknown": (
+        "active account's weekly reset unknown", "active reset unknown"),
     "recovers no sooner": ("recovers no sooner", "no sooner"),
     "headroom margin too small": ("too little headroom", "low headroom"),
     "at its limit": ("at its limit", "at limit"),
     "just left": ("just switched away", "just left"),
+    "ranks after the active account": (
+        "ranks after the active account", "after active"),
     "no headroom left": ("no headroom left", "no headroom"),
     "quarantined": ("quarantined, its login needs a repair", "quarantined"),
     "barred after an API refusal": ("barred after an API refusal", "barred"),
     "barred after an overload": ("barred after an overload", "overload"),
     "its login is dead": ("its login is dead", "dead login"),
+    "API key, not included": ("API key, not included", "not included"),
+    "API key: last resort only": ("API key: last resort only", "last resort"),
 }
 _UNREADABLE_OPENINGS = ("usage unreadable", "usage overdue", "last read ", "last fetch failed", "rate-limited until", "no poll before")
 
@@ -1029,6 +1042,18 @@ class AutoScreen(Screen):
                     data.sentinel_label(acc.usage.sentinel, acc.number),
                     style=palette.muted,
                 )
+                # Why auto-switch leaves the row out. Nothing goes after a
+                # dead login's note: the command that repairs it ends the row.
+                why = reasons.get(acc.number)
+                if acc.usage.sentinel == USAGE_RELOGIN_REQUIRED:
+                    pass
+                elif acc.disabled:
+                    status["disabled"] = Text("auto-swap off", style=palette.muted)
+                    short["disabled"] = Text("off", style=palette.muted)
+                elif why == "quarantined" or (why or "").startswith("API key"):
+                    words, short_words = _refusal_words(why)
+                    status["not-candidate"] = Text(words, style=palette.muted)
+                    short["not-candidate"] = Text(short_words, style=palette.muted)
                 # `ordered_rank` first: the API-key last resort (data.rank_
                 # switch_candidates) can name THIS row as the engine's actual
                 # next pick, and it must not sort behind every refused row.
@@ -1053,7 +1078,11 @@ class AutoScreen(Screen):
                 if acc.disabled:
                     status["disabled"] = Text("auto-swap off", style=palette.muted)
                     short["disabled"] = Text("off", style=palette.muted)
-                elif acc.number not in ordered_rank and not unmodeled and reasons.get(acc.number):
+                elif acc.number not in ordered_rank and not unmodeled and reasons.get(acc.number) and not (
+                    # The spend, or "usage unknown", already stands where a
+                    # reading would.
+                    reasons[acc.number] == "usage unreadable" and (spend is not None or not drawn)
+                ):
                     words, short_words = _refusal_words(reasons[acc.number])
                     status["not-candidate"] = Text(words, style=palette.muted)
                     short["not-candidate"] = Text(short_words, style=palette.muted)

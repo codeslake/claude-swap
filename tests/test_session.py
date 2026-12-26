@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -921,6 +922,10 @@ class TestBootstrap:
             )
 
         monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
+        # Asking where a session runs shells out too.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
 
         with pytest.raises(SessionError) as raised:
             manager.setup_session("2", share=False)
@@ -929,6 +934,10 @@ class TestBootstrap:
             assert "could not be verified" in said
         else:
             assert "is live against it" in said
+            which = session_mod.session_details(
+                session_mod.scan_live_sessions(session_dir)[0]
+            )
+            assert which and which in said
             # What running again may do after a /login to another account, and
             # how to store that account first.
             assert f"the profile in as Account-{ACCOUNT_NUM} over" in said
@@ -1128,6 +1137,9 @@ class TestBootstrap:
                     "accessToken": "stored-access", "expiresAt": 1,
                 }}),
             )
+            data = seeded_switcher._get_sequence_data()
+            data["accounts"][ACCOUNT_NUM]["organizationUuid"] = ""
+            seeded_switcher._write_json(seeded_switcher.sequence_file, data)
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -2922,6 +2934,85 @@ class TestBootstrap:
             manager.setup_session("2", share=False)
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    @pytest.mark.parametrize("kept, held, refused", [
+        ({}, {"accessToken": "setup-token"}, False),
+        ({}, {"accessToken": "another-token"}, True),
+        ({}, {"accessToken": "setup-token", "refreshToken": "only-copy"}, True),
+        ({"refreshToken": "stored"}, {"accessToken": "setup-token"}, False),
+    ], ids=["the-stored-token", "another-token", "with-a-refresh-token",
+            "the-stored-one-has-it"])
+    def test_a_token_login_beside_another_key_is_the_stored_one(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, kept, held, refused,
+    ):
+        """With no refresh token the fingerprint covers the whole file. A
+        profile login that has one is more than the stored login."""
+        stored = {"claudeAiOauth": {"accessToken": "setup-token", **kept}}
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        profile = json.dumps({"claudeAiOauth": held, "mcpOAuth": {}})
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, profile
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+
+        if refused:
+            with pytest.raises(SessionError, match="may hold a newer login"):
+                manager.setup_session("2", share=False)
+            assert (session_dir / ".credentials.json").read_text() == profile
+            return
+        manager.setup_session("2", share=False)
+
+        assert json.loads(
+            (session_dir / ".credentials.json").read_text()
+        ) == stored
+        assert token_endpoint.posted == []
+
+    @pytest.mark.parametrize("held, refused", [
+        (ROTATED_CREDS, True), (CREDS, False),
+    ], ids=["another-login", "the-stored-login"])
+    def test_only_a_run_that_goes_on_says_it_continues(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, capsys, held, refused,
+    ):
+        self._profile_with_unreadable_identity(seeded_switcher, held)
+        self._reuse_needs_an_identity(monkeypatch)
+
+        with (
+            pytest.raises(SessionError, match="may hold a newer login")
+            if refused else contextlib.nullcontext()
+        ):
+            manager.setup_session("2", share=False)
+
+        said = capsys.readouterr()
+        assert ("continuing" in said.out + said.err) is not refused
+        assert token_endpoint.posted == []
+
+    @pytest.mark.parametrize("org, email, stored, remedy", [
+        (ORG_UUID, ACCOUNT_EMAIL, {"accessToken": "a"}, "cswap login 2"),
+        ("", ACCOUNT_EMAIL, {"accessToken": "a"}, "cswap add-token --slot 2"),
+        ("", ACCOUNT_EMAIL, {}, "cswap login 2"),
+        ("", "account-2@token.local", {"accessToken": "a"},
+         "cswap add-token --slot 2"),
+    ], ids=["organization", "setup-token", "nothing-stored", "placeholder"])
+    def test_a_slot_with_an_organization_is_signed_in_to_not_given_a_token(
+        self, seeded_switcher, org, email, stored, remedy,
+    ):
+        """``add-token`` records no organization or account id, so it would
+        replace the row of an account that has them."""
+        data = seeded_switcher._get_sequence_data()
+        data["accounts"]["2"].update(organizationUuid=org, email=email)
+        seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        if stored:
+            seeded_switcher._write_account_credentials(
+                "2", email, json.dumps({"claudeAiOauth": stored})
+            )
+        else:
+            seeded_switcher._delete_account_credentials("2", email)
+
+        assert seeded_switcher._sign_in_command("2", email).startswith(remedy)
 
 
 class TestRelocationReadsTheProfile:

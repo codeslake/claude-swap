@@ -47,7 +47,7 @@ Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) add
 | Field | Meaning |
 |---|---|
 | `expectedPct` | Where usage would sit if spread evenly across the week. |
-| `aheadOfPace` | `true` when meaningfully above that: the same signal the human views show as an `(ahead)`/`(ahead of pace)` marker. |
+| `aheadOfPace` | `true` when meaningfully above that: the same signal the human views show as an `(ahead)`/`(ahead of pace)` marker (a compact row leaves it out at 100%). |
 | `projectedExhaustionAt` | The current rate extrapolated into an ETA to 100%. |
 | `willLastToReset` | Whether the quota will last to the reset at the current rate. |
 
