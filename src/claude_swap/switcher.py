@@ -9217,9 +9217,9 @@ class ClaudeAccountSwitcher:
         slot, so one that found the slot holding a newer login than the live
         store would replace the new login with the old one.
 
-        The ownership check, and under a pin the server's answer for the live
-        login, run before the locks are taken; under them there is only local
-        I/O.
+        The ownership check, and under a pin's name or one a clear left the
+        server's answer for the live login, run before the locks are taken;
+        under them there is only local I/O.
 
         Without ``open_browser`` the sign-in finishes only when the code is
         pasted on standard input. Input that cannot carry it is refused
@@ -9320,6 +9320,13 @@ class ClaudeAccountSwitcher:
 
         # Memoizes whose the live login is, for `_store_sign_in` under the locks.
         self._live_login_identity()
+        # The resolver asks nothing for a name a clear left.
+        unproven = False  # the name is this account's; the login may not be
+        named = self._get_current_identity_triple()
+        if (named and not self._config_names_the_pin(*named[:2])
+                and self._name_is_a_pins(named)):
+            unproven = (self._login_identity_from_the_oracle() is None
+                        and named[:2] == identity)
         activation_error: Exception | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
@@ -9402,6 +9409,11 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
         if is_live:
             print(dimmed("Claude Code now uses the new login."))
+        elif unproven:
+            print(dimmed(
+                "Claude Code's own login was not changed; to replace it, run: "
+                f"cswap switch {account_num} --force"
+            ))
         if target is None:
             print(dimmed(self._OTHER_ACCOUNT_HINT))
 
@@ -9477,17 +9489,29 @@ class ClaudeAccountSwitcher:
         # not the resolver's fallback to the recorded slot: the live credential
         # is that slot's, or the server (memo: none under these locks) names
         # its account. Otherwise nothing is live and the live login is left.
-        if live is not None and self._config_names_the_pin(*live[:2]):
-            recorded = data.get("activeAccountNumber")
-            mine = accounts.get(str(recorded)) or {}
-            if mine.get("email") and self._live_credential_is(
-                str(recorded), mine["email"]
-            ) is True:
-                live = (
-                    mine["email"],
-                    mine.get("organizationUuid") or "",
-                    mine.get("uuid") or "",
-                )
+        # A name a clear left is no better, and has no switch's record behind
+        # it, so the signed-in slot's own login counts there too. Over a store
+        # with no token there is no login to lose, and the name stands.
+        pinned = live is not None and self._config_names_the_pin(*live[:2])
+        left = (
+            not pinned and live is not None and self._name_is_a_pins(live)
+            and self._unnamed_live_login() != "none"
+        )
+        if pinned or left:
+            proofs = [str(data.get("activeAccountNumber"))]
+            if left:
+                proofs.append(slot)
+            for num in proofs:
+                mine = accounts.get(num) or {}
+                if mine.get("email") and self._live_credential_is(
+                    num, mine["email"]
+                ) is True:
+                    live = (
+                        mine["email"],
+                        mine.get("organizationUuid") or "",
+                        mine.get("uuid") or "",
+                    )
+                    break
             else:
                 live = self._login_identity_from_the_oracle(ask_server=False)
         is_live = (

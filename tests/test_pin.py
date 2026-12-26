@@ -7654,6 +7654,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # the server's memo instead: the resolver's recorded-slot fallback
             # is a guess, and `is_live` rewrites the live credential.
             "switcher.py:_store_sign_in",
+            # Asks only whether the file names an account a clear left, to put
+            # the login to the server before the locks. No slot is derived.
+            "switcher.py:login_account",
             # THE STRICT-MODE RAISE INSIDE `_live_identity_matches`
             # the resolver's own merge literal combines
             # #199's `strict=` fail-closed check with #210's

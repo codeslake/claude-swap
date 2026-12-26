@@ -12,7 +12,9 @@ import types
 
 import pytest
 
-from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, transfer
+from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, signin
+from claude_swap import transfer
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.exceptions import ConfigError
 from claude_swap.models import Platform
@@ -1272,3 +1274,117 @@ def test_run_asks_whose_login_a_left_name_covers(
 
     # Plain claude on the default login only where that login is account 2's.
     assert ("CLAUDE_CONFIG_DIR" not in launched[0]) is (login == "2x")
+
+
+def signs_in(switcher, monkeypatch, num: str, *args) -> None:
+    """``cswap login``, where the sign-in returns ``num``'s new login."""
+    account = who(num)
+    result = signin.SignIn(
+        email=account["emailAddress"], organization_name="",
+        organization_uuid=account["organizationUuid"],
+        account_uuid=account["accountUuid"], credentials=creds(f"{num}n"),
+        config=json.dumps({"oauthAccount": account}))
+    monkeypatch.setattr(signin, "run", lambda *_a, **_kw: result)
+    switcher.login_account(*args, open_browser=True)
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_sign_in_as_the_left_name_leaves_another_accounts_login_live(
+        switcher, monkeypatch, capsys, answers, by_number):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    server(monkeypatch, {"sk-3x": says("3")} if answers else {})
+
+    signs_in(switcher, monkeypatch, "2", *["2"] * by_number)
+
+    assert grant(switcher._read_credentials()) == "rt-3x"
+    assert stored(switcher)["2"] == "rt-2n"
+    said = capsys.readouterr().out
+    assert "Updated credentials" in said
+    assert "Claude Code now uses" not in said
+    # Said only where nothing shows whose the login is.
+    assert ("cswap switch 2 --force" in said) is not answers
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+def test_a_sign_in_as_the_account_in_use_under_a_left_name_knows_it_is(
+        switcher, monkeypatch, capsys, by_number):
+    """Account 3's stored login is live, under the name of account 2."""
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    switcher._write_account_credentials(
+        "3", who("3")["emailAddress"], switcher._read_credentials())
+
+    signs_in(switcher, monkeypatch, "3", *["3"] * by_number)
+
+    # As without a left name: kept, or replaced where its number was named.
+    assert grant(switcher._read_credentials()) == (
+        "rt-3n" if by_number else "rt-3x")
+    assert stored(switcher)["3"] == ("rt-3n" if by_number else "rt-3x")
+
+
+def test_a_sign_in_as_the_left_names_own_login_replaces_it_on_the_servers_word(
+        switcher, monkeypatch, capsys):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "2x")
+    server(monkeypatch, {"sk-2x": says("2")})
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert grant(switcher._read_credentials()) == "rt-2n"
+
+
+def test_a_sign_in_as_the_pinned_account_offers_no_switch(
+        switcher, monkeypatch, capsys):
+    """Under a pin the config's name is meant to differ from the login."""
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    sign_in(switcher, "rot1")
+    server(monkeypatch, {})
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert "--force" not in capsys.readouterr().out
+
+
+# The second is what Claude Code leaves when a refresh is rejected.
+NO_TOKEN = {"signed out": "", "emptied": json.dumps(
+    {"claudeAiOauth": {"accessToken": "", "refreshToken": ""}})}
+
+
+def leave_no_token(switcher, how: str) -> str:
+    if NO_TOKEN[how]:
+        switcher._write_credentials(NO_TOKEN[how])
+    else:
+        get_credentials_path().unlink()
+    return switcher._read_credentials()
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+@pytest.mark.parametrize("store", NO_TOKEN)
+def test_a_sign_in_as_the_left_name_over_no_token_goes_live(
+        switcher, monkeypatch, capsys, store, by_number):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    leave_no_token(switcher, store)
+    # Without its number, only a login marked dead is replaced.
+    monkeypatch.setattr(switcher, "_slot_token_dead", lambda *_a: True)
+
+    signs_in(switcher, monkeypatch, "2", *["2"] * by_number)
+
+    assert grant(switcher._read_credentials()) == "rt-2n"
+    assert "Claude Code now uses" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("read_as", [
+    ActiveCredentials(None, False),
+    ActiveCredentials("", True, True),
+    ActiveCredentials(NO_TOKEN["emptied"], False, True),
+], ids=["read error", "keychain unavailable", "a fallback's"])
+def test_a_store_not_read_for_certain_is_not_taken_to_hold_no_token(
+        switcher, monkeypatch, capsys, read_as):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "3x")
+    before = leave_no_token(switcher, "signed out")
+    monkeypatch.setattr(switcher, "_read_active_credentials", lambda: read_as)
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert switcher._read_credentials() == before
+    assert stored(switcher)["2"] == "rt-2n"
