@@ -25980,7 +25980,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
-            land_on_empty=True,
+            land_on_empty=True, live_was_stored=False,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -36241,6 +36241,47 @@ class TestLoginRestore:
         assert s._get_sequence_data()["activeAccountNumber"] == 1
         assert s._settle_login_restore() is LoginRestoreOutcome.NONE
         assert s._read_credentials() == login
+
+    @pytest.mark.parametrize("between", ["a_is_back", "d_renewed"])
+    def test_a_switch_it_cannot_record_is_not_answered_already_on(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        between,
+    ):
+        """Another process puts the recorded account back, or the signed in
+        login is renewed, between the switch's check and its lock."""
+        s, login, active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        renewed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+            "expiresAt": 99_999_999_999_999}})
+        check = s._self_switch_action
+
+        def checked(*args):
+            answer = check(*args)
+            if between == "a_is_back":
+                s._write_credentials(active_backup)
+                (temp_home / ".claude.json").write_text(
+                    s._read_account_config("2", "b@example.com"))
+            else:
+                s._write_credentials(renewed)
+            return answer
+
+        monkeypatch.setattr(s, "_self_switch_action", checked)
+
+        if between == "d_renewed":
+            with pytest.raises(SwitchError, match="run the command again"):
+                s.switch_to("1", json_output=True)
+            assert s._read_credentials() == renewed
+            assert s._read_account_credentials("1", "c@example.com") == login
+            assert s._get_sequence_data()["activeAccountNumber"] == 2
+            return
+
+        result = s.switch_to("1", json_output=True)
+
+        assert (result["from"]["number"], result["switched"]) == (2, True)
+        assert oauth.credential_fingerprint(s._read_credentials()) == (
+            oauth.credential_fingerprint(login))
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
 
     def test_the_pass_that_saw_it_need_not_be_by_the_same_switcher(
         self, temp_home: Path, sample_sequence_data: dict,
