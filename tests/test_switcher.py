@@ -36210,6 +36210,26 @@ class TestLoginRestore:
             assert outcome is LoginRestoreOutcome.RESTORED
             assert kept == [later]
 
+    @pytest.mark.parametrize("known_by", ["the server", "its ids"])
+    def test_a_stored_login_known_to_be_anothers_is_not_restored(
+        self, temp_home: Path, sample_sequence_data: dict, known_by,
+    ):
+        s, login, active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        if known_by == "the server":
+            s._probe_verdicts[s._lineage_key(
+                "2", "b@example.com",
+                oauth.credential_fingerprint(active_backup))] = False
+        else:
+            other = json.loads(active_backup)
+            other["claudeAiOauth"].update(
+                accountUuid="u-9", organizationUuid="o-9")
+            s._write_account_credentials(
+                "2", "b@example.com", json.dumps(other))
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+        assert s._read_credentials() == login
+
     def test_nothing_is_restored_from_inside_a_run_shell(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
     ):

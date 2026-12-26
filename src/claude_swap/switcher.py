@@ -11796,6 +11796,13 @@ class ClaudeAccountSwitcher:
                     )
                 ):
                     return _left("quarantined")
+                if (
+                    self._confirmed_foreign(
+                        a_num, a_email, oauth.credential_fingerprint(backup)
+                    )
+                    or self._login_ids_verdict(a_num, backup) is False
+                ):
+                    return _left("its stored login is another account's")
                 expires_at = backup_oauth.get("expiresAt")
                 if not isinstance(expires_at, (int, float)) or (
                     isinstance(expires_at, float) and not math.isfinite(expires_at)
