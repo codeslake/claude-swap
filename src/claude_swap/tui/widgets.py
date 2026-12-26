@@ -518,7 +518,8 @@ def _mini_body(
 ) -> tuple[dict[str, Text], Text | None, bool]:
     """A compact row's window cells (label -> cell), or the note that stands in
     for them when it has no window to show, and whether the weekly window is
-    ahead of pace (a row state, shown in the marker field, not in a cell)."""
+    ahead of pace and not yet full (a row state, shown in the marker field, not
+    in a cell)."""
     sentinel = acc.usage.sentinel
     if sentinel is not None:
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
