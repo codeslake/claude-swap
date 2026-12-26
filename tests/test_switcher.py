@@ -36153,6 +36153,37 @@ class TestTheRecordFollowsItsAccount:
             "the live login is not a managed account "
             "(.claude.json names a@example.com)")
 
+    @pytest.mark.parametrize(
+        "pinned, signed_in, record",
+        [(True, True, 2), (True, False, None), (False, True, None)],
+        ids=["pin", "pin-signed-out", "no-pin"],
+    )
+    def test_a_switch_to_the_login_records_it_after_a_remove(
+        self, temp_home: Path, pinned, signed_in, record
+    ):
+        """The recorded account is removed and the user signs in as b."""
+        s = self._two(temp_home, pinned)
+        s.add_account_from_token(
+            "sk-ant-oat01-three", email="c@example.com", slot=3)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 3
+        s._write_json(s.sequence_file, data)
+        s.remove_account("3", assume_yes=True)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = None
+        s._write_json(s.sequence_file, data)
+        s._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}}))
+        if signed_in:
+            (temp_home / ".claude" / ".credentials.json").write_text(
+                s._read_account_credentials("2", "b@example.com"))
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["reason"] == "already-active"
+        assert s._get_sequence_data()["activeAccountNumber"] == record
+
     def test_a_token_that_moves_the_recorded_account(self, temp_home: Path):
         s = self._two(temp_home, pinned=False)
 

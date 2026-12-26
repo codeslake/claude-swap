@@ -15571,18 +15571,27 @@ class ClaudeAccountSwitcher:
         """Record slot ``num`` as the active account when the live login is
         its stored one and the config names it. After a ``/login`` the list
         still names another account, whose login the restore would put back.
+        An empty record is filled only under a pin, where the config cannot
+        say who is logged in and the record does.
 
         False where the live login is read and is not that any more. True
         otherwise: recorded, nothing to record, or nothing can be told.
         """
+        from claude_swap import pin as _pin
+
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             recorded = data.get("activeAccountNumber")
-            if recorded is None or str(recorded) == num:
+            if str(recorded) == num or (
+                recorded is None and not _pin.pinned_identity(self)
+            ):
                 return True
             identity = self._live_login_identity(ask_server=False)
             read = self._read_active_credentials()
             if identity is None or read.degraded or read.keychain_unavailable:
+                return True
+            # No login at all is nobody's, whatever the config names.
+            if recorded is None and not read.value:
                 return True
             if (
                 self._find_account_slot(data, *identity) != num
