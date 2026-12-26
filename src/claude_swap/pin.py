@@ -474,8 +474,9 @@ def wire_launch_env(switcher, env: dict[str, str]) -> dict[str, str]:
     try:
         wired = _impl().launch_env(switcher, dict(env))
         # This reaches `os.execvpe`: None would give the child the parent's
-        # environment, and a value that is not text would raise there.
-        if isinstance(wired, dict) and all(
+        # environment, an empty one none, and a value that is not text would
+        # raise there.
+        if wired and isinstance(wired, dict) and all(
             isinstance(k, str) and isinstance(v, str) for k, v in wired.items()
         ):
             return wired

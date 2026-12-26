@@ -512,7 +512,7 @@ class TestLaunchIsNeverBlocked:
 
     @pytest.mark.parametrize("port", ["dead", "serving"])
     @pytest.mark.parametrize("answer", [
-        None, "not a dict", {"PORT": 41234}, {1: "a"},
+        None, "not a dict", {}, {"PORT": 41234}, {1: "a"},
         RuntimeError("boom"), _Panic("boom")])
     def test_an_answer_that_cannot_launch_leaves_the_env_as_it_was(
         self, tmp_path, monkeypatch, answer, port
