@@ -36175,6 +36175,23 @@ class TestLoginRestore:
         assert s._settle_login_restore() is LoginRestoreOutcome.NONE
         assert s._read_credentials() == login
 
+    def test_nothing_is_restored_from_inside_a_run_shell(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """There the live store is the session's own profile: a restore would
+        put the recorded account's grant in a second place."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        profile = s._session_dir("1", "c@example.com")
+        profile.mkdir(parents=True)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        s._write_credentials(login)
+        (profile / ".claude.json").write_text(
+            (temp_home / ".claude.json").read_text())
+        self._make_settled_candidate(s, login)
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.NONE
+        assert s._read_credentials() == login
+
     def test_a_switch_to_the_account_signed_in_to_is_recorded(
         self, temp_home: Path, sample_sequence_data: dict,
     ):

@@ -11638,6 +11638,10 @@ class ClaudeAccountSwitcher:
         """
         from claude_swap.session import profile_is_quiescent
 
+        try:
+            self._refuse_session_shell()  # its live store is the profile
+        except SwitchError:
+            return LoginRestoreOutcome.NONE
         active = self._read_active_credentials()
         live = active.value
         if active.degraded or not live or looks_like_api_key(live):
