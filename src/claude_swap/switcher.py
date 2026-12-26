@@ -5081,15 +5081,16 @@ class ClaudeAccountSwitcher:
                 "Refresh for account %s ended without a successor (%s).",
                 account_num, result.error or "empty reply",
             )
-            if result.error == "invalid_grant":
-                self._record_refused_login(
-                    account_num, email, org_uuid, consumed_fp
-                )
+            struck = result.error == "invalid_grant" and self._record_refused_login(
+                account_num, email, org_uuid, consumed_fp
+            )
             # Strike binding must follow the POSTed bytes: the gate may have
             # substituted a locked re-read or the session profile for the
             # caller's snapshot, and failures are the only outcomes that
             # strike.
-            return dataclasses.replace(result, consumed_fp=consumed_fp)
+            return dataclasses.replace(
+                result, consumed_fp=consumed_fp, struck=struck
+            )
 
         try:
             outcome_creds = result.credentials
@@ -5367,7 +5368,7 @@ class ClaudeAccountSwitcher:
 
     def _record_refused_login(
         self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
-    ) -> None:
+    ) -> bool:
         """Strike the slot in the usage store for a stored login the token
         endpoint refused, so every surface sees "re-login needed" and
         auto-switch passes over the slot, whichever caller asked for the
@@ -5381,7 +5382,8 @@ class ClaudeAccountSwitcher:
         on the row is live while it calls the gate, and ``UsageStore.record``
         leaves a leased row to the holder, so that refusal counts once.
 
-        Never raises, as the gate does not.
+        Returns whether this call recorded it. Never raises, as the gate does
+        not.
         """
         from claude_swap.session import profile_is_quiescent
 
@@ -5395,18 +5397,19 @@ class ClaudeAccountSwitcher:
                 or oauth.credential_fingerprint(stored) != refused_fp
                 or not profile_is_quiescent(self._session_dir(account_num, email))
             ):
-                return
-            self._usage_store.record(
+                return False
+            return bool(self._usage_store.record(
                 {account_num: FetchRecord(
                     error="invalid_grant", struck_fp=refused_fp
                 )},
                 {account_num: (email, org_uuid)},
-            )
+            ))
         except Exception:
             self._logger.warning(
                 "Could not record that account %s's stored login was refused.",
                 account_num, exc_info=True,
             )
+            return False
 
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
@@ -17247,9 +17250,11 @@ class ClaudeAccountSwitcher:
             )
             return False, None, True, None
         if outcome.error in PERMANENT_AUTH_ERRORS:
-            self._strike_dead_target(
-                num, email, outcome.consumed_fp or oauth.credential_fingerprint(creds)
-            )
+            if not outcome.struck:
+                self._strike_dead_target(
+                    num, email,
+                    outcome.consumed_fp or oauth.credential_fingerprint(creds),
+                )
             return False, None, True, None
         # A kind with a note of its own is reported by that note, which says
         # what clears it. Another gate holding the slot clears itself and is

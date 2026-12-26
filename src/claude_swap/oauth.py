@@ -494,6 +494,9 @@ class RefreshOutcome:
     # it says nothing about the token. The same rule as the usage path's
     # ``"network"`` kind: a timeout or a TLS refusal is not marked.
     offline: bool = False
+    # The consume gate already recorded this refusal in the usage store. A
+    # second record of it would read as a second refusal.
+    struck: bool = False
 
 
 def try_refresh_oauth_credentials(
