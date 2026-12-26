@@ -7475,10 +7475,13 @@ class ClaudeAccountSwitcher:
                 return owner, active
         return (None if label_slot in ruled_out else label_slot), active
 
-    def _live_login_is_shown(self, data: dict, num: str, live: str) -> bool:
+    def _live_login_is_shown(
+        self, data: dict, num: str, live: str, *, ask_server: bool = False
+    ) -> bool:
         """Whether something besides the list's record says the live login is
         slot ``num``'s: a config that names no pin, the login's own ids, the
-        slot's backup or its sign-in stamp, or a server answer already held.
+        slot's backup or its sign-in stamp, or a server answer (one already
+        held, unless ``ask_server``).
 
         Under a pin ``_live_login_identity`` falls back to the recorded slot
         when the server cannot answer, which shows nothing about the login.
@@ -7494,7 +7497,7 @@ class ClaudeAccountSwitcher:
         email = ((data.get("accounts") or {}).get(num) or {}).get("email", "")
         if self._live_credential_is(num, email) is True:
             return True
-        answer = self._login_identity_from_the_oracle(ask_server=False)
+        answer = self._login_identity_from_the_oracle(ask_server=ask_server)
         return answer is not None and (
             self._find_account_slot(data, answer[0], answer[1]) == num
         )
