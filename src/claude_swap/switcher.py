@@ -8869,6 +8869,16 @@ class ClaudeAccountSwitcher:
         gone = {int(old_num) for old_num, _ in leaving}
         data["sequence"] = sorted(set(data["sequence"]) - gone | {int(num)})
         data["accounts"][num] = record
+        # The record follows a moved account. Under a pin it says who is
+        # logged in, so it is not left on a slot that changed hands.
+        from claude_swap import pin as _pin
+
+        recorded = str(data.get("activeAccountNumber"))
+        if recorded == migrate_from:
+            data["activeAccountNumber"] = int(num)
+        elif (displaced and recorded == num and not adopted_live
+              and _pin.pinned_identity(self)):
+            data["activeAccountNumber"] = None
         data["lastUpdated"] = get_timestamp()
         publishing = False
         try:
@@ -9584,6 +9594,13 @@ class ClaudeAccountSwitcher:
         # Update sequence.json
         del data["accounts"][account_num]
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
+        # Under a pin the record says who is logged in, and the next account
+        # may take this number.
+        from claude_swap import pin as _pin
+
+        if (str(data.get("activeAccountNumber")) == account_num
+                and _pin.pinned_identity(self)):
+            data["activeAccountNumber"] = None
         # Claude Code may stay signed in to it, and a login no slot owns is
         # otherwise given one. A slot with no uuid has nothing to record.
         uuid = (account_info.get("uuid") or "").strip()

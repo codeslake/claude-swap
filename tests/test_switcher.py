@@ -36081,6 +36081,59 @@ class TestALoginLandsInItsOwnSlot:
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
 
+class TestTheRecordFollowsItsAccount:
+    """``activeAccountNumber`` is a slot number. Under a pin it also says who
+    is logged in, so it must not be left on a number that changed hands."""
+
+    def _two(self, temp_home: Path, pinned: bool) -> ClaudeAccountSwitcher:
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.LINUX
+        s._setup_directories()
+        s._init_sequence_file()
+        s.add_account_from_token(
+            "sk-ant-oat01-one", email="a@example.com", slot=1)
+        s.add_account_from_token(
+            "sk-ant-oat01-two", email="b@example.com", slot=2)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 2
+        s._write_json(s.sequence_file, data)
+        if pinned:
+            (s.backup_dir / "settings.json").write_text(json.dumps(
+                {"remoteControl": {"pinnedEmail": "a@example.com"}}))
+        return s
+
+    @pytest.mark.parametrize(
+        "pinned, record", [(True, None), (False, 2)], ids=["pin", "no-pin"])
+    def test_removing_the_recorded_account(
+        self, temp_home: Path, pinned, record
+    ):
+        s = self._two(temp_home, pinned)
+
+        s.remove_account("2", assume_yes=True)
+
+        assert s._get_sequence_data()["activeAccountNumber"] == record
+
+    def test_a_token_that_takes_the_recorded_slot_under_a_pin(
+        self, temp_home: Path
+    ):
+        s = self._two(temp_home, pinned=True)
+
+        s.add_account_from_token(
+            "sk-ant-oat01-three", email="c@example.com", slot=2,
+            assume_yes=True)
+
+        assert s._get_sequence_data()["activeAccountNumber"] is None
+
+    def test_a_token_that_moves_the_recorded_account(self, temp_home: Path):
+        s = self._two(temp_home, pinned=False)
+
+        s.add_account_from_token(
+            "sk-ant-oat01-two", email="b@example.com", slot=5,
+            assume_yes=True)
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 5
+
+
 class TestLoginRestore:
     """A ``/login`` for a DIFFERENT managed slot (N) is enrolment, never a
     switch -- the sibling class already pins that for ``activeAccountNumber``.
