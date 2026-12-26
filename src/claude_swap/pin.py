@@ -773,7 +773,7 @@ def _server_name(switcher, token: str) -> "dict | None":
 
 
 # Inside a clear, the server's answers by token: one request for each, the
-# package's call of `_live_login_for_config` included.
+# package's call of `_live_login_for_config` and a purge's check included.
 _server_names: "ContextVar[dict | None]" = ContextVar("server_names", default=None)
 
 
@@ -787,6 +787,7 @@ def _keeping_server_answers():
         yield
     finally:
         _server_names.reset(token)
+
 
 # While a first pin runs, the ``oauthAccount`` a failed one puts back.
 _name_before_pin: "ContextVar[dict | None]" = ContextVar(

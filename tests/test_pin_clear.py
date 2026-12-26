@@ -443,7 +443,7 @@ def test_a_clear_on_a_second_profile_leaves_the_environment_alone(
     (json.dumps({"claudeAiOauth": {
         "accessToken": "", "refreshToken": "",
         "accountUuid": "uuid-1", "organizationUuid": "org-1"}}), None),
-])
+], ids=["newer file", "blanked item"])
 def test_the_default_profiles_login_beside_a_keychain_item(
         switcher, temp_home, monkeypatch, block_real_keychain, item, slot):
     default = switcher._get_claude_config_path()
