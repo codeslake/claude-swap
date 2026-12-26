@@ -27590,6 +27590,28 @@ class TestConsumeGate:
         assert third == second
         assert caplog.text.count("is quarantined") == 1
 
+    def test_a_refusal_binds_an_unbound_strike_to_the_login(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """An older build's strike names no login, so no new one would lift it."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._usage_store.record(
+            {"1": FetchRecord(error="invalid_grant")},
+            {"1": ("test@example.com", "")},
+        )
+        new = oauth.credential_fingerprint(self._NEW)
+        assert self._row(s).token_dead(stored_fp=new)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")):
+            outcome = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        row = self._row(s)
+        assert outcome.struck
+        assert row.struck_fingerprint == oauth.credential_fingerprint(self._OLD)
+        assert not row.token_dead(stored_fp=new)
+
     @pytest.mark.parametrize("error", ["transient", "invalid_client"])
     def test_a_failure_that_is_no_verdict_on_the_login_does_not_strike(
         self, temp_home: Path, sample_sequence_data: dict, error: str

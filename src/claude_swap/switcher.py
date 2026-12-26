@@ -5385,7 +5385,9 @@ class ClaudeAccountSwitcher:
         leaves a leased row to the holder, so that refusal counts once.
 
         A login already condemned is not recorded again: a caller may ask for
-        every request it serves, and each record lengthens the backoff.
+        every request it serves, and each record lengthens the backoff. A
+        strike bound to no login (an older build's) is recorded once more: that
+        binds it, so a new sign-in lifts it.
 
         Returns whether the refusal is counted, by this call or because the
         login is already condemned. Never raises, as the gate does not.
@@ -5393,8 +5395,12 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import profile_is_quiescent
 
         try:
-            row = self._usage_store.entries({account_num: (email, org_uuid)})
-            if row[account_num].token_dead(stored_fp=refused_fp):
+            row = self._usage_store.entries(
+                {account_num: (email, org_uuid)}
+            )[account_num]
+            if row.struck_fingerprint is not None and row.token_dead(
+                stored_fp=refused_fp
+            ):
                 return True
             stored, unreadable = self._read_account_credentials_ex(
                 account_num, email
