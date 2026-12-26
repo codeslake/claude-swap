@@ -18397,8 +18397,8 @@ class ClaudeAccountSwitcher:
                         f"({type(exc).__name__}: {exc}). Continuing the purge; "
                         "the wiring check below still reports what survived."
                     )
-                # While the backups, which prove a login, are still there. The
-                # server has answered the clear already: it is not asked again.
+                # While the backups, which prove a login, are still there. A
+                # token the server answered for the clear is not asked again.
                 named = _pin._still_named(
                     says_pin, _pin._config_logins(self, says_pin, {}))
             # RE-READ, not the clear's verdict, and name each config and its

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sys
 import types
 
 import pytest
@@ -264,6 +265,29 @@ def test_the_port_line_deleted_by_hand_still_leads_to_the_pin(switcher, capsys):
     # No record is left for a second clear to remove.
     rc, out = clear(switcher, capsys)
     assert rc == 1 and out.startswith("No cloud account pinned, but")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs a folder its owner cannot write")
+def test_a_receipt_that_stays_is_named_beside_a_config_left_to_hand(
+        switcher, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    raw = read(path)
+    del raw["env"]["CSWAP_PIN_PORT"]
+    switcher._write_json(path, raw)
+    receipt = pin._ledger_path(path)
+    receipt.parent.chmod(0o500)  # the receipt cannot be emptied
+    try:
+        rc, out = clear(switcher, capsys)
+    finally:
+        receipt.parent.chmod(0o700)
+    assert rc == 1
+    assert f"remove {receipt} by hand" in out
+    assert "delete those entries" in out
+    # Nothing came out of that config.
+    assert "Removed the cloud pin wiring" not in out
 
 
 def test_another_local_proxy_is_not_the_pins(switcher, capsys):

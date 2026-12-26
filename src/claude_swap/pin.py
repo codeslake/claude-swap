@@ -1626,22 +1626,23 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             "Claude Code, corrects it")
 
     stale = [p for p in _each_config()
-             if p not in left and _read_config(p) is not None
-             and _read_ledger(p).get(_WIRE_MARK)]
+             if p not in survivors and not _wiring(p)
+             and _read_config(p) is not None and _read_ledger(p).get(_WIRE_MARK)]
+    removed = "Removed the pin record" if pinned else "No cloud account pinned"
     if still_pinned:
         said = "Could not remove the pin record; run `cswap pin --clear` again"
     elif stale:
         # Nothing dials a dead port any more; only the bookkeeping is stuck, and
         # a re-run cannot rewrite a directory it may not write. Name the file.
         said = (
-            "Removed the cloud pin wiring. A stale receipt could not be "
-            "deleted; remove "
+            (removed if left else "Removed the cloud pin wiring")
+            + ". A stale receipt could not be deleted; remove "
             + " and ".join(str(_ledger_path(p)) for p in stale)
             + " by hand, or a later pin may bring back a proxy that is gone")
     elif not (todo or before or pinned or named_before):
         return True, "No cloud account pinned"
     elif left:
-        said = "Removed the pin record" if pinned else "No cloud account pinned"
+        said = removed
     else:
         said = "Unpinned the cloud account"
     if todo:
