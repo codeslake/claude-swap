@@ -106,6 +106,8 @@ _NO_PLAN_TEXT = "no active plan"
 _REFUSAL_WORDS = {
     "weekly reset not sooner": ("weekly reset comes later", "later reset"),
     "weekly reset unknown": ("weekly reset unknown", "reset unknown"),
+    "active account's weekly reset unknown": (
+        "active account's weekly reset unknown", "active reset unknown"),
     "recovers no sooner": ("recovers no sooner", "no sooner"),
     "headroom margin too small": ("too little headroom", "low headroom"),
     "at its limit": ("at its limit", "at limit"),

@@ -3218,8 +3218,9 @@ class TestRankSwitchReasons:
 
     def test_consume_first_names_a_later_or_an_unknown_weekly_reset(self):
         """"weekly reset not sooner" claims the candidate's reset is KNOWN and
-        no sooner than the active's; an unknown reset (on either side, or
-        already past) is "weekly reset unknown", never the first wording."""
+        no sooner than the active's; an unknown reset (or one already past) is
+        never the first wording, and is named for the account it is missing
+        from."""
         settings = AutoSwitchSettings(strategy="consume-first", threshold=90.0)
         reasons = self._reasons(
             settings,
@@ -3235,7 +3236,7 @@ class TestRankSwitchReasons:
             make_account(1, active=True, entry=self._weekly(None)),
             make_account(2, entry=self._weekly(6 * 86400)),
         )
-        assert reasons == {"2": "weekly reset unknown"}, reasons
+        assert reasons == {"2": "active account's weekly reset unknown"}, reasons
 
     def test_dynamic_names_an_unreadable_and_a_spent_candidate(self):
         reasons = self._reasons(
@@ -11005,6 +11006,22 @@ class TestNextBestSaysWhy:
         assert "$$ 25%" in _slot_line(lines, 2), lines
         assert "usage unknown" in _slot_line(lines, 3), lines
         assert "unreadable" not in "\n".join(lines), lines
+
+    async def test_the_active_accounts_unknown_reset_is_not_the_peers(
+        self, tmp_path, fake_engine, width
+    ):
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=True, entry=UsageEntry(
+                last_good={"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}},
+                fetched_at=time.time(), age_s=0.0,
+            )),
+            make_account(2, entry=make_entry(10.0, 10.0)),
+        ], width, strategy="consume-first")
+
+        assert re.search(
+            r"(active account's weekly reset|active reset) unknown$",
+            _slot_line(lines, 2),
+        ), lines
 
     @pytest.mark.parametrize("included, said", [
         (False, r"(API key, not included|not included)$"),

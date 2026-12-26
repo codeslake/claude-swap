@@ -7385,7 +7385,7 @@ class AutoSwitchEngine:
                         and _walled_may_take_any_room(about_to_wall, h)
                     ):
                         if active_reset_ts is None:
-                            reasons[num] = "weekly reset unknown"
+                            reasons[num] = "active account's weekly reset unknown"
                             continue
                         if reset_ts is None:
                             # UNKNOWN IS NOT DISQUALIFIED — this candidate has
