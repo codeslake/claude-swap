@@ -6738,6 +6738,8 @@ class ClaudeAccountSwitcher:
             backup = self._read_account_credentials(account_num, email)
             own = _refresh_expiry(backup)
             for held in {item or "", text}:
+                if _half_written(held):
+                    return True
                 if not (oauth.extract_oauth_data(held) or {}).get("refreshToken"):
                     continue
                 if (oauth.credential_fingerprint(held)

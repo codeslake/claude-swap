@@ -1472,6 +1472,10 @@ DEFAULT_STORES = {
         creds("2", **dated("2")), ["rt-1", "rt-3"]),
     "undated": (creds("1"), creds("2", **dated("2")), ["rt-3"]),
     "file undated": (creds("1", **dated("1")), creds("2"), ["rt-3"]),
+    "file undated, in no slot": (
+        creds("1", **dated("1")), creds("old"), []),
+    "file half-written": (
+        creds("1", **dated("1")), creds("2", **dated("2"))[:40], []),
     "unreadable": (None, creds("2", **dated("2")), []),
 }
 
@@ -1503,5 +1507,46 @@ def test_another_profile_spends_no_grant_either_default_store_holds(
 
     posted = posted_from_another_profile(switcher, temp_home, monkeypatch)
 
-    # A login that cannot be read counts as every slot's.
+    # A login that cannot be read or compared counts as every slot's.
     assert sorted(posted) == free
+
+
+def test_another_profile_spends_no_grant_beside_a_half_written_login_file(
+        switcher, temp_home, monkeypatch, capsys):
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "2x")
+    date_the_backups(switcher, "1", "2", "3")
+    (temp_home / ".claude" / ".credentials.json").write_text(creds("2x")[:40])
+
+    assert posted_from_another_profile(switcher, temp_home, monkeypatch) == []
+
+
+def beside_an_undated_login(switcher, temp_home, monkeypatch, capsys):
+    """Another profile's terminal, an undated default login that no slot
+    stores. Returns whether that login counts as slot 1's."""
+    left_with_the_pins_name(switcher, monkeypatch, capsys, "old")
+    date_the_backups(switcher, "1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "second"))
+    return lambda: switcher._is_default_login_from_another_profile(
+        "1", who("1")["emailAddress"], who("1")["organizationUuid"])
+
+
+def test_an_undated_login_is_the_slots_when_the_roster_cannot_be_read(
+        switcher, temp_home, monkeypatch, capsys):
+    judged = beside_an_undated_login(switcher, temp_home, monkeypatch, capsys)
+
+    def unreadable():
+        raise ConfigError("unreadable")
+
+    monkeypatch.setattr(switcher, "_get_sequence_data", unreadable)
+
+    assert judged()
+
+
+def test_a_slots_own_backup_does_not_make_an_undated_login_anothers(
+        switcher, temp_home, monkeypatch, capsys):
+    """As where slot 1's backup is rewritten between the two reads of it."""
+    judged = beside_an_undated_login(switcher, temp_home, monkeypatch, capsys)
+    monkeypatch.setattr(
+        switcher, "_backup_holds_login", lambda _a, num, _held: num == "1")
+
+    assert judged()
