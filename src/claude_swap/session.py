@@ -1869,9 +1869,17 @@ class SessionManager:
                 raise self._unreadable_profile_error(account_num) from e
             from claude_swap import oauth as _oauth
 
-            if not login or _oauth.credential_fingerprint(
+            if not login:
+                return
+            # Without a refresh token the fingerprint covers the whole file,
+            # so another key beside the same token would count as another
+            # login.
+            access = _oauth.access_token_fingerprint(login)
+            if _oauth.credential_fingerprint(
                 login
-            ) == _oauth.credential_fingerprint(backup):
+            ) == _oauth.credential_fingerprint(backup) or (
+                access and access == _oauth.access_token_fingerprint(backup)
+            ):
                 return
         remedy = self._sign_in_remedy(account_num, email, backup)
         sessions = scan_live_sessions(session_dir)[0]
