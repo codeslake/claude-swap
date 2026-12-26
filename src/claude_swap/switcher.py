@@ -5384,12 +5384,18 @@ class ClaudeAccountSwitcher:
         on the row is live while it calls the gate, and ``UsageStore.record``
         leaves a leased row to the holder, so that refusal counts once.
 
-        Returns whether this call recorded it. Never raises, as the gate does
-        not.
+        A login already condemned is not recorded again: a caller may ask for
+        every request it serves, and each record lengthens the backoff.
+
+        Returns whether the refusal is counted, by this call or because the
+        login is already condemned. Never raises, as the gate does not.
         """
         from claude_swap.session import profile_is_quiescent
 
         try:
+            row = self._usage_store.entries({account_num: (email, org_uuid)})
+            if row[account_num].token_dead(stored_fp=refused_fp):
+                return True
             stored, unreadable = self._read_account_credentials_ex(
                 account_num, email
             )

@@ -27557,6 +27557,39 @@ class TestConsumeGate:
         assert row.token_dead(stored_fp=oauth.credential_fingerprint(self._OLD))
         assert not row.token_dead(stored_fp=oauth.credential_fingerprint(self._NEW))
 
+    def test_a_condemned_login_refused_again_is_not_recorded_again(
+        self, temp_home: Path, sample_sequence_data: dict, caplog
+    ):
+        """A caller may ask again for every request it serves."""
+        import logging
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._usage_store.record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 10.0}})},
+            {"1": ("test@example.com", "")},
+        )
+        rows, outcomes = [], []
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
+             caplog.at_level(logging.WARNING, logger="claude-swap"):
+            for _ in range(3):
+                outcomes.append(
+                    s.consume_backup_grant("1", "test@example.com", self._OLD)
+                )
+                rows.append(self._row(s))
+
+        old = oauth.credential_fingerprint(self._OLD)
+        assert [r.token_dead(stored_fp=old) for r in rows] == [False, True, True]
+        assert [o.struck for o in outcomes] == [True, True, True]
+        second, third = (
+            (r.auth_dead_strikes, r.consecutive_failures, r.backoff_until)
+            for r in rows[1:]
+        )
+        assert third == second
+        assert caplog.text.count("is quarantined") == 1
+
     @pytest.mark.parametrize("error", ["transient", "invalid_client"])
     def test_a_failure_that_is_no_verdict_on_the_login_does_not_strike(
         self, temp_home: Path, sample_sequence_data: dict, error: str
