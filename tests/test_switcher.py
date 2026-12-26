@@ -5433,16 +5433,25 @@ def _ex_reads_what_the_plain_reader_returns(monkeypatch):
 @pytest.fixture
 def locked_reads_follow_the_stand_in():
     """Under its locks the active refresh reads the live store twice, before
-    the request and before the live write, and asks how each read went
-    (``_read_active_credentials``). The tests that use this stand in for the
-    store through ``_read_credentials``; here both reads answer from that
-    stand-in, as reads with nothing wrong. A test about a read that went
-    wrong patches ``_read_active_credentials`` on its own switcher."""
+    the request (the switcher's ``_read_active_credentials``) and before the
+    live write (the store's), and asks how each read went. The tests that use
+    this stand in for the store through ``_read_credentials``; here both
+    reads answer from that stand-in, as reads with nothing wrong. A test
+    about a read that went wrong patches those reads on its own switcher."""
 
     def read(switcher):
         return ActiveCredentials(switcher._read_credentials(), False)
 
-    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+    real = CredentialStore._read_active_credentials
+
+    def store_read(store):
+        # Only where a stand-in is set: the real read is under the others.
+        if "_read_credentials" in vars(store._host):
+            return read(store._host)
+        return real(store)
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read), \
+         patch.object(CredentialStore, "_read_active_credentials", store_read):
         yield
 
 
@@ -5766,7 +5775,7 @@ class TestActiveAccountRefresh:
                  switcher, "_read_credentials", side_effect=lambda: store["live"]
              ), \
              patch.object(
-                 switcher, "_read_active_credentials", side_effect=read
+                 switcher._store, "_read_active_credentials", side_effect=read
              ), \
              patch.object(
                  switcher, "_read_account_credentials", return_value=self._EXPIRED
@@ -10221,6 +10230,9 @@ class TestPerformSwitchPostDisplay:
         patches = [
             patch.object(
                 switcher, "_read_active_credentials", side_effect=read_active
+            ),
+            patch.object(
+                switcher._store, "_read_active_credentials", side_effect=read_active
             ),
             patch.object(switcher, "_read_account_credentials", side_effect=read_creds),
             patch.object(
@@ -40734,13 +40746,53 @@ class TestLoginOnlyInTheCredentialsFile:
         file = temp_home / ".claude" / ".credentials.json"
         assert "rt-renewed" in file.read_text()
 
-    def _kept(self, s):
-        return [
-            oauth.extract_oauth_data(
-                s._store._read_unclaimed_credential(entry_id)[0]
-            )["refreshToken"]
-            for entry_id in s._store._list_unclaimed_credentials()
-        ]
+    @pytest.mark.parametrize("landed", [False, True], ids=["served", "landed"])
+    def test_a_renewed_file_login_reaches_the_blank_item(
+        self, temp_home, block_real_keychain, landed
+    ):
+        """Keychain mode: the served file login is also the backup's, and the
+        server refuses its access token. A login saved to the file while the
+        request is out stays, and the item is left as it was."""
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=self._new)
+        renewed = self._login("rt-renewed", "sk-renewed", self._FUTURE)
+        other = self._login("rt-other", "sk-other", self._FUTURE, uuid="uuid-9")
+        file = temp_home / ".claude" / ".credentials.json"
+
+        def answer(*_args, **_kwargs):
+            if landed:
+                file.write_text(other)
+            return oauth.RefreshOutcome(renewed, None)
+
+        with self._server() as post, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome(None, "http-401"),
+        ):
+            post.side_effect = answer
+            s._fetch_active_usage("1", self._E1, self._new)
+        post.assert_called_once()
+        assert self._stored(s) == "rt-renewed"
+        assert self._held(kc) == ("" if landed else "rt-renewed")
+        if landed:
+            assert file.read_text() == other
+        assert self._stashed(s) == []
+
+    def test_a_saved_successor_reaches_an_item_whose_file_was_passed_over(
+        self, temp_home, block_real_keychain
+    ):
+        """Claude Code blanks the item as the pass begins, beside a file holding
+        another account's login. Nothing lands after that, so the successor an
+        earlier pass could not save is written."""
+        kc = block_real_keychain
+        two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
+        s = self._world(temp_home, kc, item=self._blank, file=two,
+                        backup=self._old)
+        s._unpersisted["1"] = (
+            oauth.credential_fingerprint(self._old), self._new)
+        with self._server():
+            s._fetch_active_usage("1", self._E1, self._old)
+        assert self._held(kc) == "rt-new"
 
     @pytest.mark.parametrize("landed", [False, True], ids=["served", "landed"])
     @pytest.mark.parametrize(

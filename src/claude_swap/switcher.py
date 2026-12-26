@@ -10798,7 +10798,12 @@ class ClaudeAccountSwitcher:
                                 # covered all leave what Claude Code holds
                                 # unseen.
                                 try:
-                                    seen = self._read_active_credentials()
+                                    seen = self._store._read_active_credentials()
+                                    # Judged now, it loses to its successor.
+                                    if oauth.credential_fingerprint(
+                                        seen.value
+                                    ) != oauth.credential_fingerprint(live):
+                                        seen = self._judge_file_login(seen)
                                 except Exception:
                                     seen = None
                                 unseen = (
