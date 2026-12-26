@@ -6439,6 +6439,7 @@ class ClaudeAccountSwitcher:
         # naming the ACTIVE slot, stores the pin's fresh credential there, and
         # leaves the pin's own slot holding the dead one.
         self._forget_live_login_warnings()
+        # Handed down only by a view pass, to what it asks below.
         shared = {} if read is None else {"read": read}
         if self._live_credential_is(
             str(recorded), slot["email"], **shared
@@ -8196,8 +8197,9 @@ class ClaudeAccountSwitcher:
         if self._config_names_the_pin(current_email, current_org_uuid):
             self._refuse_degraded_capture()
             looked_up = self._read_capture_credentials()
-            resolved = self._login_identity_from_the_oracle(creds=looked_up)
-            if resolved is None:
+            resolved = looked_up and self._login_identity_from_the_oracle(
+                creds=looked_up)
+            if not resolved:
                 raise ConfigError(
                     "The cloud pin is rewriting this machine's account "
                     "identity, and the server could not say whose the live "
@@ -14354,14 +14356,16 @@ class ClaudeAccountSwitcher:
         identity = self._live_login_identity(ask_server=not read_only)
         # What the file says: under a pin, the pinned account.
         named = self._get_current_account()
+        if named is None:
+            print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
+            return None
         unmanaged = (
             f"{bolded('Status:')} "
             f"{dimmed('the live login is not a managed account')} "
-            f"{muted(f'(.claude.json names {named[0]})') if named else ''}"
+            f"{muted(f'(.claude.json names {named[0]})')}"
         )
         if identity is None:
-            print(unmanaged if named
-                  else f"{bolded('Status:')} {dimmed('No active Claude account')}")
+            print(unmanaged)
             return None
         current_email, current_org_uuid = identity
 
@@ -17965,11 +17969,11 @@ class ClaudeAccountSwitcher:
         (``refreshTokenExpiresAt``, which a refresh does not move), or one
         with a later access expiry, ``live`` not being a later sign-in
         (``_live_is_a_newer_login``), or any complete pair where ``live``
-        lacks a refresh token and is no setup token. Never for a backup its ids or a verdict
-        give to another account (a date does not order two accounts' logins),
-        nor for one the server refused: a new sign-in may end sooner and must
-        still be saved. Under a pin, a backup of ``live``'s own sign-in (both
-        carry a ``refreshTokenExpiresAt``, within
+        lacks a refresh token and is no setup token. Never for a backup its
+        ids or a verdict give to another account (a date does not order two
+        accounts' logins), nor for one the server refused: a new sign-in may
+        end sooner and must still be saved. Under a pin, a backup of
+        ``live``'s own sign-in (both carry a ``refreshTokenExpiresAt``, within
         ``_LINEAGE_STAMP_JITTER_MS``) is read without the pinned account's
         ids: there they are the pin's stamp, not an owner.
 
