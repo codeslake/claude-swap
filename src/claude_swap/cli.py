@@ -948,11 +948,14 @@ def _unclaimed_command(argv: list[str]) -> None:
     unreadable until a keychain is unlocked or a mode is fixed, one whose
     metadata was lost, which no pass can ever adopt, and one already adopted
     whose removal failed, which keeps its bytes. A replaced stored or session
-    login is never adopted back: ``cswap login N`` is the way back, and the row
-    goes once both its tokens have expired, when a slot stores it again, or by
-    ``--purge``. ``--json`` lists only bare ids, so without this there is
-    nothing to look at and nothing to drop short of hand-editing the manifest.
-    A row is listed under its slot, or under its email where it has none.
+    login is never adopted back. The way back is ``cswap login N`` for a row
+    with a slot, and for one without it ``cswap login``, which signs in to that
+    account and gives it a slot (``cswap add`` where Claude Code is signed in
+    to it). The row goes once both its tokens have expired, when a slot stores
+    it again, or by ``--purge``. ``--json`` lists only bare ids, so without this
+    there is nothing to look at and nothing to drop short of hand-editing the
+    manifest. A row is listed under its slot, or under its email where it has
+    none.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} unclaimed",

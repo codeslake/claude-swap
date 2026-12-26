@@ -5834,7 +5834,9 @@ class ClaudeAccountSwitcher:
         or a resync replaces a stored login dated or ending later than the live
         one, or a login that may be held nowhere else is taken out of a session
         profile, and are never consumed automatically. Recovery from any such
-        state is the documented ``cswap login N``.
+        state is the documented ``cswap login N``, or for an account with no
+        slot ``cswap login`` (``cswap add`` where Claude Code is signed in to
+        it).
         """
         return self._store._list_unclaimed_credentials()
 
