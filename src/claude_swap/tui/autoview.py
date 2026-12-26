@@ -96,6 +96,9 @@ _UNMODELED_TEXT = {
     "below-threshold": "not previewed (active below threshold)",
     "unreadable-active": "not previewed (active status unknown)",
     "active-stale": "not previewed (active status stale)",
+    "no-managed-active": "no managed active account: nothing judged",
+    "api-key-active":
+        "active account is an API key with no quota to watch: nothing judged",
 }
 
 _NO_PLAN_TEXT = "no active plan"

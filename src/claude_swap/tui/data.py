@@ -69,7 +69,10 @@ if TYPE_CHECKING:
 
 # Triggers where the ranking pass never runs -- keys the auto view's own
 # `_UNMODELED_TEXT` shares (kept in sync by a test, not by import).
-_UNMODELED_TRIGGERS = frozenset({"below-threshold", "unreadable-active", "active-stale"})
+_UNMODELED_TRIGGERS = frozenset({
+    "below-threshold", "unreadable-active", "active-stale",
+    "no-managed-active", "api-key-active",
+})
 
 
 # ---------------------------------------------------------------------------
@@ -452,6 +455,14 @@ def rank_switch_candidates(
     def _trigger_for(active_headroom: float | None, active_disabled: bool) -> str:
         if active_disabled:
             return "disabled-active"
+        # Nothing is judged in these two states, however long they last.
+        if active_number is None:
+            return "no-managed-active"
+        if not settings.include_api_key_accounts and any(
+            acc.number == active_number and acc.kind == "api_key"
+            for acc in snap.accounts
+        ):
+            return "api-key-active"
         if overloaded and active_headroom is not None:
             # The tick reads the burst before its cap and headroom branches: the API itself is not honouring what it reports. An unreadable active
             # stays `unreadable-active`: the burst outranks the headroom read only on the tick's own gates (an API-key active it may not leave, a

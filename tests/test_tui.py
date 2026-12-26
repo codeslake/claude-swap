@@ -9318,7 +9318,7 @@ class TestNextBestFollowsTheTick:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)][-1] == "active-api-key"
         assert h.engine.overloaded_account == "1"
         text = _next_best_text(snap, "1", h.settings, engine=h.engine)
-        assert "not previewed (active status unknown)" in text, text
+        assert "API key with no quota to watch: nothing judged" in text, text
 
     def test_a_peer_the_tick_cannot_read_is_not_short_of_room(self, temp_home):
         """A reading too old to decide on is unreadable to the tick (it drops
@@ -11022,6 +11022,22 @@ class TestNextBestSaysWhy:
             r"(active account's weekly reset|active reset) unknown$",
             _slot_line(lines, 2),
         ), lines
+
+    @pytest.mark.parametrize("kind, active, said", [
+        ("oauth", False, "no managed active account: nothing judged"),
+        ("api_key", True,
+         "active account is an API key with no quota to watch: nothing judged"),
+    ], ids=["no-active", "api-key-active"])
+    async def test_nothing_judged_is_not_a_failed_reading(
+        self, tmp_path, fake_engine, width, kind, active, said
+    ):
+        entry = make_entry(sentinel=USAGE_API_KEY) if kind == "api_key" else None
+        lines = await _shown_at_width(tmp_path, [
+            make_account(1, active=active, kind=kind, entry=entry),
+            make_account(2),
+        ], width)
+
+        assert f"  {said}" in lines, lines
 
     @pytest.mark.parametrize("included, said", [
         (False, r"(API key, not included|not included)$"),
