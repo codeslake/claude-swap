@@ -16960,6 +16960,29 @@ class TestSwitchTargetLivenessGuard:
             {"2": self._identity("b@example.com")}
         )["2"].token_dead()
 
+    @pytest.mark.parametrize("force", [False, True], ids=["plain", "force"])
+    def test_a_refusal_names_the_account_in_use(self, temp_home: Path, force):
+        """The config names the refused target while slot 1's login is live."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._make_live(temp_home, "b@example.com", 2)
+        creds_path = temp_home / ".claude" / ".credentials.json"
+        creds_path.write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1"}}))
+
+        with patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=False
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ):
+            result = s.switch_to("2", json_output=True, force=force)
+
+        assert result["reason"] == "target-credential-dead"
+        assert result["from"] == result["to"] == {
+            "number": 1, "email": "a@example.com"}
+
     @pytest.mark.parametrize(
         "scan, said",
         [

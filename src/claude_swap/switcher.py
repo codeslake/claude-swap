@@ -15316,12 +15316,6 @@ class ClaudeAccountSwitcher:
         # (_active_slot): a target the config names while another slot's
         # login is live is a real switch, and the classifier keeps that login
         # out of the target's backup.
-        # Resolved once, here, before the probe — reused verbatim by the
-        # `except TargetCredentialDead` refusal below instead of re-reading
-        # `~/.claude.json` a second time: under a pin splice that file names
-        # the pin, not the account this switch is actually leaving, so a
-        # second, later read can answer a different question than this one.
-        identity: tuple[str, str] | None = None
         provenance: dict | None = None
         if not force and data:
             identity = self._live_login_identity()
@@ -15376,14 +15370,16 @@ class ClaudeAccountSwitcher:
         except TargetCredentialDead as exc:
             if not json_output:
                 raise
+            # Nothing was activated: the login in use is still the current
+            # account, also under --force, which skipped the read above.
+            cur_ref = None
+            identity = self._live_login_identity()
             if identity is not None:
-                cur_num = self._find_account_slot(data, identity[0], identity[1])
-                cur_ref = (
-                    account_ref(int(cur_num), identity[0])
-                    if cur_num else account_ref(None, identity[0])
+                slot = self._active_slot(data, identity, cached=False)[0]
+                cur_ref = account_ref(
+                    int(slot) if slot else None,
+                    data["accounts"].get(slot, {}).get("email") or identity[0],
                 )
-            else:
-                cur_ref = None
             message = str(exc)
             reason = (
                 "target-credential-unconfirmed"
