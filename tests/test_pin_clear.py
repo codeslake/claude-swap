@@ -783,6 +783,19 @@ def test_a_failed_pin_puts_back_a_name_that_no_login_proves(
     assert active(switcher) == 1
 
 
+@pytest.mark.parametrize("login, named", [("3", "user3"), ("3x", "user2")])
+def test_a_failed_pin_puts_no_old_pins_name_over_a_proven_login(
+        switcher, monkeypatch, capsys, login, named):
+    """The config still names a once-pinned account after a clear without
+    proof, and the login is slot 3's, or one nobody can name."""
+    pin._pinned_accounts(switcher)
+    signed_in_by_hand(switcher, login, "2")
+    asked = server(monkeypatch, {})
+    assert first_pin(switcher, monkeypatch, proxy_start=fails, account="1") == 1
+    assert name_in(switcher._get_claude_config_path()) == named
+    assert asked == []
+
+
 def test_a_pin_over_a_standing_pin_records_nothing(
         switcher, monkeypatch, capsys):
     switcher._write_json(

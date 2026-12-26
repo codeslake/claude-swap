@@ -765,7 +765,7 @@ def _server_name(switcher, token: str) -> "dict | None":
 # package's call of `_live_login_for_config` included.
 _server_names: "ContextVar[dict | None]" = ContextVar("server_names", default=None)
 
-# While a first pin runs, the ``oauthAccount`` that stood in the config.
+# While a first pin runs, the ``oauthAccount`` a failed one puts back.
 _name_before_pin: "ContextVar[dict | None]" = ContextVar(
     "name_before_pin", default=None)
 
@@ -831,8 +831,8 @@ def _live_login_for_config(switcher) -> "dict | None":
     """The ``oauthAccount`` this terminal's config may be given, on the proof
     `_config_logins` asks for, else None, which the package reads as "leave the
     field alone". It calls this in its clear and in the rollback of a failed
-    pin. While a first pin runs (`around_a_pin`) the answer is what the config
-    named before it, which is what a rollback puts back.
+    pin. While a first pin runs (`around_a_pin`) the answer is what that one
+    kept for the rollback.
     """
     from claude_swap.paths import get_global_config_path
 
@@ -881,7 +881,9 @@ def _record_login_slot(switcher) -> None:
 def around_a_pin(switcher):
     """Around the package's pin. With no pin standing and no wiring left, the
     config's name is still the login's: record the login's slot, and keep the
-    name for the package to put back should the pin fail. It refuses nothing."""
+    name for the package to put back should the pin fail. Where that name is an
+    old pin's and the login is proven another's, the login's is kept instead.
+    It refuses nothing."""
     from claude_swap.paths import get_global_config_path
 
     before = None
@@ -893,6 +895,12 @@ def around_a_pin(switcher):
             # Raises in a session shell, whose login is not the one the list
             # records.
             switcher._refuse_session_shell()
+            # An old pin's name is not put back over a login proven to be
+            # another's. No server.
+            if names_once_pinned(switcher, before):
+                here = get_global_config_path()
+                before = _config_logins(
+                    switcher, None, {}, [here])[here] or before
             _record_login_slot(switcher)
     except Exception as exc:  # noqa: BLE001 (the pin goes ahead)
         _logger.warning("The login's slot was not recorded: %s", _safe(exc))
