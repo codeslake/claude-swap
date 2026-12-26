@@ -7965,6 +7965,7 @@ class TestPinnedIdentityIsWhatTheBridgeOwnerBecomes:
             '{"oauthAccount": {"accountUuid": "PIN-UUID",'
             ' "emailAddress": "pinned@example.com"}}'
             if (num, email) == ("2", "pinned@example.com") else "")
+        sw._get_sequence_data = lambda: {"accounts": {"2": {}}}
 
         got = pin.identity_for_config(sw)
         assert got == {"accountUuid": "PIN-UUID",
@@ -9565,7 +9566,7 @@ class TestTheSwitchSplicePicksTheSlotNotTheAddress:
             _read_account_config=lambda num, email: (
                 (backup / str(num) / ".claude.json").read_text()
                 if (backup / str(num) / ".claude.json").exists() else None),
-            _load_sequence=lambda: {"accounts": {
+            _get_sequence_data=lambda: {"accounts": {
                 "2": {"email": self.EMAIL, "organizationUuid": self.ORG_A},
                 "3": {"email": self.EMAIL, "organizationUuid": self.ORG_B},
             }},

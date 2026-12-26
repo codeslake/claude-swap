@@ -553,6 +553,73 @@ def test_no_stored_login_is_lost_after_a_clear_that_kept_the_name(
     assert_nothing_lost(switcher, login)
 
 
+@pytest.mark.parametrize("stored_name", ["2", "3"])
+def test_a_slots_stored_config_naming_another_account_is_not_its_name(
+        switcher, monkeypatch, capsys, stored_name):
+    """Slot 1 is live and proven; its backup config names the pin, or a third
+    account."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path)
+    switcher._write_account_config(
+        "1", who("1")["emailAddress"],
+        json.dumps({"oauthAccount": who(stored_name)}))
+    server(monkeypatch, {})
+    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
+    assert name_in(path) == "user1"
+    switcher.add_account()
+    assert stored(switcher) == {n: f"rt-{n}" for n in "123"}
+
+
+def test_an_add_is_not_told_its_login_is_the_pin_by_a_stored_config(
+        switcher, monkeypatch):
+    """The config names a once-pinned account and slot 1's stored config does
+    too, while the login is slot 1's: that proves nothing about the label."""
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    switcher._write_account_config(
+        "1", who("1")["emailAddress"], json.dumps({"oauthAccount": who("2")}))
+    pin._pinned_accounts(switcher)
+    record(switcher).unlink()
+    server(monkeypatch, {})
+    before = stored(switcher)
+    with pytest.raises(ConfigError, match="once the server can be reached"):
+        switcher.add_account()
+    assert stored(switcher) == before
+
+
+@pytest.mark.parametrize("lacks", [
+    "row organization", "row uuid", "stored organization"])
+def test_a_stored_config_counts_where_one_side_lacks_an_id(switcher, lacks):
+    identity = who("1") | {"displayName": "One"}
+    data = read(switcher.sequence_file)
+    if lacks == "row organization":
+        data["accounts"]["1"]["organizationUuid"] = ""
+    elif lacks == "row uuid":
+        data["accounts"]["1"]["uuid"] = ""
+    else:
+        del identity["organizationUuid"]
+    switcher._write_json(switcher.sequence_file, data)
+    email = who("1")["emailAddress"]
+    switcher._write_account_config(
+        "1", email, json.dumps({"oauthAccount": identity}))
+    assert pin.identity_for_config(switcher, email, "1") == identity
+
+
+@pytest.mark.parametrize("foreign", ["address", "organization"])
+def test_a_foreign_stored_config_without_a_row_uuid_names_nobody(
+        switcher, foreign):
+    identity = who("1") | (
+        {"emailAddress": who("3")["emailAddress"]} if foreign == "address"
+        else {"organizationUuid": "org-3"})
+    data = read(switcher.sequence_file)
+    data["accounts"]["1"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    email = who("1")["emailAddress"]
+    switcher._write_account_config(
+        "1", email, json.dumps({"oauthAccount": identity}))
+    assert pin.identity_for_config(switcher, email, "1") is None
+
+
 # -- purge --------------------------------------------------------------------
 
 
