@@ -7483,8 +7483,8 @@ class ClaudeAccountSwitcher:
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
         separate from it.
 
-        ``read`` answers another profile's login, and stands in for the read
-        of the live store.
+        ``read`` is a caller's own fresh read, of this profile or another, and
+        stands in for the read of the live store.
         """
         label_slot = self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
@@ -9686,8 +9686,6 @@ class ClaudeAccountSwitcher:
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
         # Under a pin the record says who is logged in, and the next account
         # may take this number.
-        from claude_swap import pin as _pin
-
         if (str(data.get("activeAccountNumber")) == account_num
                 and _pin.pinned_identity(self)):
             data["activeAccountNumber"] = None
