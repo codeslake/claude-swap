@@ -891,6 +891,12 @@ def _pinned_accounts(switcher) -> "list[tuple[str, str]]":
                 listed.append((uuid, pinned[1]))
                 if not unread:
                     _s.atomic_write_json(path, listed)
+            elif not uuid:
+                # The config still says it while it names that account. Not
+                # certain enough to be listed.
+                named = switcher._get_current_identity_triple()
+                if named and named[:2] == pinned and named[2]:
+                    listed.append((named[2], pinned[1]))
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("The accounts pinned here could not be listed: %r", e)
     return listed

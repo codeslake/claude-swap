@@ -7631,6 +7631,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # so it cannot call it. It takes the roster's slot where the file
             # names the pin.
             "switcher.py:_file_login_may_replace_blank",
+            # Wants the uuid the file holds, and takes it only while the file
+            # names the pinned account. No slot is derived from it.
+            "pin.py:_pinned_accounts",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -12524,6 +12527,38 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
         assert s.sequence_file.read_bytes() == roster, (
             "the list of pinned accounts is this host's, and the roster is "
             "copied between hosts")
+
+    def test_the_config_gives_the_uuid_the_list_lacks(
+        self, temp_home, mock_claude_config
+    ):
+        from claude_swap import oauth, pin
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1],
+            "accounts": {"1": {"email": "1@example.com", "uuid": "",
+                               "organizationUuid": "",
+                               "added": "2024-01-01T00:00:00Z"}},
+        })
+        (s.backup_dir / "settings.json").write_text(json.dumps({
+            "remoteControl": {"pinnedEmail": "1@example.com"}}))
+
+        def ids_of(num):
+            mock_claude_config.write_text(json.dumps({"oauthAccount": {
+                "emailAddress": f"{num}@example.com",
+                "accountUuid": f"uuid-{num}"}}))
+            login = json.dumps({"claudeAiOauth": {
+                "accessToken": "a", "refreshToken": "r",
+                "accountUuid": f"uuid-{num}"}})
+            return oauth.login_account_ids(pin.without_pinned_ids(s, login))
+
+        assert ids_of("1") is None
+        # A config that names another account says nothing about the pin's.
+        assert ids_of("2") is not None
+        assert not (s.backup_dir / "pin-accounts.json").exists()
 
     def test_a_clear_lists_the_account_it_unpins(self, temp_home, monkeypatch):
         from claude_swap import pin
