@@ -1458,20 +1458,31 @@ def mac(monkeypatch) -> None:
         Platform, "detect", classmethod(lambda _c: Platform.MACOS))
 
 
-# What an item Claude Code has not rewritten can hold.
-STALE_ITEM = {
-    "older login": creds("old", refreshTokenExpiresAt=1_000_000),
-    "blanked": NO_TOKEN["emptied"],
+# The Keychain item and the login file of the default profile, and the grants
+# then free to post. An item of None cannot be read.
+DEFAULT_STORES = {
+    "older login": (
+        creds("old", refreshTokenExpiresAt=1_000_000),
+        creds("2", **dated("2")), ["rt-1", "rt-3"]),
+    "blanked": (
+        NO_TOKEN["emptied"], creds("2", **dated("2")), ["rt-1", "rt-3"]),
+    "blanked, its date kept": (
+        json.dumps({"claudeAiOauth": {
+            "accessToken": "", "refreshToken": "", **dated("1")}}),
+        creds("2", **dated("2")), ["rt-1", "rt-3"]),
+    "undated": (creds("1"), creds("2", **dated("2")), ["rt-3"]),
+    "file undated": (creds("1", **dated("1")), creds("2"), ["rt-3"]),
+    "unreadable": (None, creds("2", **dated("2")), []),
 }
 
 
-@pytest.mark.parametrize("item", [*STALE_ITEM, "unreadable"])
+@pytest.mark.parametrize("stores", DEFAULT_STORES)
 @pytest.mark.parametrize("name", ["left", "pinned"])
-def test_another_profile_reads_the_newer_file_behind_a_keychain_item(
+def test_another_profile_spends_no_grant_either_default_store_holds(
         mac, switcher, temp_home, monkeypatch, capsys, block_real_keychain,
-        name, item):
-    """The config rightly names account 2, once or still pinned, and the file
-    holds its login beside an item written before it."""
+        name, stores):
+    """The config rightly names account 2, once or still pinned."""
+    item, file, free = DEFAULT_STORES[stores]
     if name == "left":
         left_with_the_pins_name(switcher, monkeypatch, capsys, "2x")
     else:
@@ -1480,12 +1491,9 @@ def test_another_profile_reads_the_newer_file_behind_a_keychain_item(
     date_the_backups(switcher, "1", "2", "3")
     service = "Claude Code-credentials"
     account = macos_keychain.keychain_account_name()
-    block_real_keychain.set_password(
-        service, account, STALE_ITEM.get(item, ""))
-    block_real_keychain.mtimes[(service, account)] = 0
-    (temp_home / ".claude" / ".credentials.json").write_text(
-        creds("2", **dated("2")))
-    if item == "unreadable":
+    block_real_keychain.set_password(service, account, item or "")
+    (temp_home / ".claude" / ".credentials.json").write_text(file)
+    if item is None:
         def get_password(name, *args, **kwargs):
             if name == service:
                 raise macos_keychain.KeychainError("locked")
@@ -1496,4 +1504,4 @@ def test_another_profile_reads_the_newer_file_behind_a_keychain_item(
     posted = posted_from_another_profile(switcher, temp_home, monkeypatch)
 
     # A login that cannot be read counts as every slot's.
-    assert sorted(posted) == ([] if item == "unreadable" else ["rt-1", "rt-3"])
+    assert sorted(posted) == free

@@ -6697,48 +6697,66 @@ class ClaudeAccountSwitcher:
         Read from the default profile's config on purpose: the identity this
         process resolves as current is the other profile's. Under a pin that
         config names the pinned account whoever is signed in, and a clear can
-        leave the name, so then the default store's login answers: the slot's
-        backup lineage, else its sign-in stamp. A login that cannot be read or
-        compared counts as the slot's, unless it has no stamp and another
-        slot stores that very login.
+        leave the name, so then the default store's logins answer: the
+        Keychain item (macOS) and ``.credentials.json``. Two logins cannot
+        always be ordered, so each is judged alone, by the slot's backup
+        lineage, else its sign-in stamp, and either one can be the slot's. A
+        login that cannot be read or compared counts as the slot's, unless it
+        has no stamp and another slot stores that very login.
         """
-        default_config = get_default_global_config_path()
-        if self._get_claude_config_path() == default_config:
-            return False
-        if not default_config.exists():
-            return False
-        account = (self._read_json(default_config) or {}).get("oauthAccount") or {}
-        named = (
-            account.get("emailAddress", ""),
-            account.get("organizationUuid", "") or "",
-        )
-        from claude_swap import pin as _pin
-
-        if not (self._config_names_the_pin(*named)
-                or _pin.was_pinned_here(self, account)):
-            return named == (email, org_uuid or "")
-        login_file = get_default_claude_config_home() / ".credentials.json"
         try:
-            # That read gives "" for an item Claude Code blanked, and the grant
-            # in the file beside it is held all the same.
-            held = _pin._default_profile_login(self) or (
+            default_config = get_default_global_config_path()
+            if self._get_claude_config_path() == default_config:
+                return False
+            if not default_config.exists():
+                return False
+            account = (self._read_json(default_config) or {}).get("oauthAccount") or {}
+            named = (
+                account.get("emailAddress", ""),
+                account.get("organizationUuid", "") or "",
+            )
+            from claude_swap import pin as _pin
+
+            if not (self._config_names_the_pin(*named)
+                    or _pin.was_pinned_here(self, account)):
+                return named == (email, org_uuid or "")
+            from claude_swap.session import read_config_dir_credentials
+
+            home = get_default_claude_config_home()
+            # A remembered item would miss a switch another process just made.
+            with macos_keychain.fresh_reads():
+                item = read_config_dir_credentials(
+                    str(home),
+                    strict_keychain=True,
+                    keychain_service=CLAUDE_CODE_KEYCHAIN_SERVICE,
+                )
+            login_file = home / ".credentials.json"
+            text = (
                 login_file.read_text(encoding="utf-8")
                 if login_file.exists() else ""
             )
-        except Exception:  # noqa: BLE001 -- a usage worker: a raise loses the pass
-            return True
-        if not (oauth.extract_oauth_data(held) or {}).get("refreshToken"):
+            backup = self._read_account_credentials(account_num, email)
+            own = _refresh_expiry(backup)
+            for held in {item or "", text}:
+                if not (oauth.extract_oauth_data(held) or {}).get("refreshToken"):
+                    continue
+                if (oauth.credential_fingerprint(held)
+                        == oauth.credential_fingerprint(backup)):
+                    return True
+                signed_in = _refresh_expiry(held)
+                if signed_in is None:
+                    accounts = (self._get_sequence_data() or {}).get("accounts", {})
+                    if not any(
+                        self._backup_holds_login(accounts, num, held)
+                        for num in accounts if num != str(account_num)
+                    ):
+                        return True
+                elif own is None or _same_sign_in(signed_in, own):
+                    return True
             return False
-        backup = self._read_account_credentials(account_num, email)
-        if oauth.credential_fingerprint(held) == oauth.credential_fingerprint(backup):
+        except Exception:  # noqa: BLE001 -- a usage worker: a raise loses the pass
+            self._logger.debug("default profile's login not judged", exc_info=True)
             return True
-        signed_in, own = _refresh_expiry(held), _refresh_expiry(backup)
-        if signed_in is None:  # not this slot's where another stores this login
-            accounts = (self._get_sequence_data() or {}).get("accounts", {})
-            return not any(
-                self._backup_holds_login(accounts, num, held) for num in accounts
-            )
-        return own is None or _same_sign_in(signed_in, own)
 
     def _resolved_matches_slot_identity(
         self, account_num: str, resolved: dict
