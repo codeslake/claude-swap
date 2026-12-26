@@ -1179,6 +1179,16 @@ def _config_still_names(email: str, instead_of: "dict | None") -> bool:
     return False
 
 
+def _local_pin_record(switcher) -> bool:
+    """Whether settings.local.json holds a pinned address. The package writes
+    settings.json only, so its clear leaves this one."""
+    from claude_swap import settings as _s
+
+    local = _s.settings_path(switcher.backup_dir).with_name(_s.LOCAL_SETTINGS_FILENAME)
+    section = _s._read_file(local).get("remoteControl")
+    return isinstance(section, dict) and bool(section.get("pinnedEmail"))
+
+
 def _clear_pin_record(switcher, everywhere: bool = False) -> None:
     """Drop the pin record from settings.json and the settings.local.json read
     over it. Never raises.
@@ -1245,8 +1255,9 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
 
     Clearing and wording it are the package's ``clear_pin``. Its answer is
     taken when it reports a failure (it has tried the same undo), or when the
-    record is gone and no wired key survives. Otherwise the wiring is undone
-    here and the record dropped last.
+    record is gone and no wired key survives, and in neither case over a pair
+    left in settings.local.json. Otherwise the wiring is undone here and the
+    record dropped last.
 
     On a settings.json shared across machines this clears THIS host only (see
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
@@ -1270,7 +1281,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         raise
     except BaseException:  # noqa: BLE001 (this command must work when the pin does not)
         answer = None
-    if _is_verdict(answer) and (
+    if _is_verdict(answer) and not _local_pin_record(switcher) and (
         not answer[0]
         or (record(switcher) is None and not env_keys_survive(before))
     ):

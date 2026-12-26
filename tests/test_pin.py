@@ -10401,6 +10401,31 @@ class TestAClearOnASharedSettingsFileIsLocal:
         assert not linked or shared.read_bytes() == before
         assert marker.exists() is (linked and shared_record)
 
+    @pytest.mark.parametrize("linked", [True, False], ids=["linked", "own-file"])
+    @pytest.mark.parametrize("answer", [(True, "theirs"), (False, "theirs")])
+    def test_the_packages_answer_does_not_stand_over_a_local_record(
+            self, tmp_path, monkeypatch, linked, answer):
+        """The package writes ``settings.json`` only, or behind a link this
+        host's marker, so the local pair is still there after its answer."""
+        from claude_swap import pin
+
+        pair = {"pinnedEmail": "a@b.c", "pinnedOrganizationUuid": ""}
+        sw, shared, marker = self._shared_host(
+            tmp_path, monkeypatch, {"remoteControl": pair})
+        if not linked:
+            (sw.backup_dir / "settings.json").unlink()
+            (sw.backup_dir / "settings.json").write_text(shared.read_text())
+        local = sw.backup_dir / "settings.local.json"
+        local.write_text(json.dumps({"remoteControl": pair}))
+        package = _clearing(answer, drops=marker.touch if linked else None)
+        monkeypatch.setattr(pin, "_impl", lambda: package)
+
+        ok, msg = pin.clear_pin(sw)
+
+        assert ok and msg != "theirs", msg
+        assert pin._pinned_email_now(sw) is None
+        assert json.loads(local.read_text()) == {}
+
     def test_the_everywhere_fallback_keeps_the_files_key_order(self, tmp_path, monkeypatch):
         """The shared file is committed, so a rewrite that moves
         `remoteControl` to the end shows up as a diff that says nothing."""
