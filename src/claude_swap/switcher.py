@@ -1410,20 +1410,15 @@ class ClaudeAccountSwitcher:
         possibly-stale plaintext fallback anyway.
         """
         active = (read or self._read_active_credentials)()
-        # A MANAGED API KEY IS NOT OURS TO REFUSE. It has no generation to
-        # supersede, and its real door is `--add-token`, which
-        # `_reject_live_api_key_capture` names when `add_account` runs it right
-        # after this read. Raising here reaches the user with a remedy for a
-        # different cause AND hides the one that would work: on a session with
-        # no GUI the Keychain does not become readable inside this process, so
-        # the correct message is never printed at all.
+        # A managed API key is left to `_reject_live_api_key_capture`, which
+        # `add_account` runs right after this read and which names
+        # `cswap add-token`. A key has no generation to supersede, and in a
+        # session with no GUI the Keychain stays unreadable for this process,
+        # so a refusal here would be the only message the user gets.
         if active.degraded and not looks_like_api_key(active.value or ""):
-            # SAYS WHAT IS KNOWN IN EVERY ARM. Two of the reachable ones have
-            # nothing readable at all, so a message about a readable fallback
-            # would be vacuous there. What holds throughout is that a capture
-            # taken from a degraded read is either empty or possibly already
-            # superseded: with no GUI Claude Code writes the plaintext file
-            # itself, and then the fallback IS the live generation.
+            # The message has to hold for every degraded read: some leave a
+            # readable plaintext copy, which may be superseded, and some leave
+            # nothing readable at all.
             raise CredentialReadError(
                 "The OAuth Keychain read failed, so a capture now would "
                 "either store nothing or store a possibly superseded "
@@ -3879,8 +3874,8 @@ class ClaudeAccountSwitcher:
             "No managed account is usable — their stored credentials/config "
             "could not be read, so auto-switch and bare switch have nothing "
             "to pick. If a credential store is locked or a volume is "
-            "unmounted, fix that first; otherwise re-add a slot with "
-            "cswap --add-account --slot <number>."
+            "unmounted, fix that first; otherwise sign in to a slot again with: "
+            "cswap login <number>"
         )
 
     @staticmethod
@@ -5086,6 +5081,10 @@ class ClaudeAccountSwitcher:
                 "Refresh for account %s ended without a successor (%s).",
                 account_num, result.error or "empty reply",
             )
+            if result.error == "invalid_grant":
+                self._record_refused_login(
+                    account_num, email, org_uuid, consumed_fp
+                )
             # Strike binding must follow the POSTed bytes: the gate may have
             # substituted a locked re-read or the session profile for the
             # caller's snapshot, and failures are the only outcomes that
@@ -5365,6 +5364,49 @@ class ClaudeAccountSwitcher:
         return oauth.RefreshOutcome(
             outcome_creds, None, result.token_account, consumed_fp
         )
+
+    def _record_refused_login(
+        self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
+    ) -> None:
+        """Strike the slot in the usage store for a stored login the token
+        endpoint refused, so every surface sees "re-login needed" and
+        auto-switch passes over the slot, whichever caller asked for the
+        refresh and however long the stored access token still has to run.
+
+        Only while the slot still stores the refused login, and not while a
+        session runs in its profile: that claude rotates its own copy, so a
+        refused backup says nothing about the login the session holds.
+
+        The usage collector records the outcome of its own refresh. Its lease
+        on the row is live while it calls the gate, and ``UsageStore.record``
+        leaves a leased row to the holder, so that refusal counts once.
+
+        Never raises, as the gate does not.
+        """
+        from claude_swap.session import profile_is_quiescent
+
+        try:
+            stored, unreadable = self._read_account_credentials_ex(
+                account_num, email
+            )
+            if (
+                unreadable
+                or not stored
+                or oauth.credential_fingerprint(stored) != refused_fp
+                or not profile_is_quiescent(self._session_dir(account_num, email))
+            ):
+                return
+            self._usage_store.record(
+                {account_num: FetchRecord(
+                    error="invalid_grant", struck_fp=refused_fp
+                )},
+                {account_num: (email, org_uuid)},
+            )
+        except Exception:
+            self._logger.warning(
+                "Could not record that account %s's stored login was refused.",
+                account_num, exc_info=True,
+            )
 
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
@@ -5911,9 +5953,10 @@ class ClaudeAccountSwitcher:
         keeps a fresh re-login in the backup from reading as drift -- there
         the backup is the later one.
 
-        Three shapes answer None outright: a profile that an in-session
-        /login re-pointed at another account (a different family, not a
-        newer generation of this one); a profile flagged stale (its login is
+        Four shapes answer None outright: an API-key slot, which has no
+        login family to follow; a profile that an in-session /login
+        re-pointed at another account (a different family, not a newer
+        generation of this one); a profile flagged stale (its login is
         retired, under a live session or with a Keychain item left behind,
         and cswap has already decided it re-bootstraps); and anything
         unreadable, because a read error is not evidence of drift. An
@@ -5933,6 +5976,10 @@ class ClaudeAccountSwitcher:
             session_identity_drifted,
         )
 
+        # An API-key slot has no login to follow: a session profile signed in
+        # to the same email is another credential, never a newer generation.
+        if self._account_kind(account_num) == "api_key":
+            return None
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
@@ -6184,6 +6231,15 @@ class ClaudeAccountSwitcher:
             self.account_identity(account_num)["organizationUuid"],
             self.read_account_credentials(account_num, email) or "",
         )
+
+    def _empty_slot_remedy(self, account_num: str, email: str) -> tuple[str, str]:
+        """How to fill a slot that holds no login: the words, then the command."""
+        if self._account_kind(account_num) == "api_key":
+            return (
+                "re-add with",
+                f"cswap add-token --slot {account_num} --email {email}",
+            )
+        return "sign in again with", self._sign_in_command(account_num, email)
 
     def _delete_session_profile(self, account_num: str, email: str) -> None:
         """Remove an account's session profile dir and its keychain entry.
@@ -14676,7 +14732,8 @@ class ClaudeAccountSwitcher:
             models: Per-model weekly windows folded into every usage
                   comparison of the usage-aware strategies (parsed display
                   names, or the ``all`` sentinel — see
-                  ``oauth.relevant_windows``). Empty = 5h/7d only.
+                  ``oauth.relevant_windows``). ``None`` = the configured
+                  ``autoswitch.model``; empty = 5h/7d only.
             model_source: Where ``models`` came from (``"cli"`` or
                   ``"autoswitch.model"``) — announced up front so a config
                   fallback silently steering the pick is impossible.
@@ -14767,10 +14824,12 @@ class ClaudeAccountSwitcher:
         def pass_over(num: str, failure: SwitchError) -> None:
             struck.add(num)
             if isinstance(failure, TargetLoginGone):
+                verb, command = self._empty_slot_remedy(
+                    num, data["accounts"][num]["email"]
+                )
                 skip(
                     num, "(no stored credentials)",
-                    "(no stored credentials, re-add with "
-                    f"cswap --add-account --slot {num})",
+                    f"(no stored credentials, {verb} {command})",
                 )
                 return
             refused[num] = failure
@@ -14893,10 +14952,10 @@ class ClaudeAccountSwitcher:
                     reason = console_reason = "(credential rejected by the API)"
                 else:
                     reason = "(no stored credentials)"
-                    console_reason = (
-                        "(no stored credentials, re-add with "
-                        f"cswap --add-account --slot {target})"
+                    verb, command = self._empty_slot_remedy(
+                        target, data["accounts"][target]["email"]
                     )
+                    console_reason = f"(no stored credentials, {verb} {command})"
                 skip(target, reason, console_reason)
                 fallback = None
                 for num in map(str, sequence):
@@ -15297,10 +15356,12 @@ class ClaudeAccountSwitcher:
                     skip(candidate, "(disabled)")
                     continue
                 if not self._account_is_switchable(candidate):
+                    verb, command = self._empty_slot_remedy(
+                        candidate, data["accounts"][candidate]["email"]
+                    )
                     skip(
                         candidate, "(no stored credentials)",
-                        "(no stored credentials, re-add with "
-                        f"cswap --add-account --slot {candidate})",
+                        f"(no stored credentials, {verb} {command})",
                     )
                     continue
                 if not self._account_is_rotation_eligible(candidate):
@@ -15380,10 +15441,9 @@ class ClaudeAccountSwitcher:
 
             if next_account is None:
                 no_target = "No other accounts have valid stored credentials/config."
-                remedy = "Re-add a skipped slot with: cswap --add-account --slot <number>"
+                remedy = "Sign in to a skipped slot again with: cswap login <number>"
                 if skipped_lapsed:
                     no_target = "No other account can be switched to."
-                    remedy = "Log a skipped slot in again with: cswap login <number>"
                 if excluded_slots:
                     no_target += f" (excluded: {', '.join(sorted(excluded_slots))})"
                 if json_output:
@@ -16977,13 +17037,11 @@ class ClaudeAccountSwitcher:
         why. ``allow_empty`` returns "" for an absent one, never an unreadable one,
         and not for an API-key slot, which `/login` cannot fill.
 
-        One helper because `_perform_switch` reads the target twice — the
-        direct-activation branch (fresh machine, post-import, --force) and
-        the normal branch (every ordinary switch on a working install) — and
-        only the first carried the unreadable check. The normal branch sent
-        every ordinary `cswap switch` to "Re-add with: cswap --add-account",
-        which burns the stored grant of a slot whose backup is merely behind
-        a locked Keychain. `session.py`'s `_bootstrap` carried a third copy.
+        One helper because `_perform_switch` reads the target twice: in the
+        direct-activation branch (fresh machine, post-import, --force) and in
+        the normal branch (every ordinary switch on a working install). Both
+        need the unreadable check, so a slot whose backup is merely behind a
+        locked Keychain is not sent to sign in again.
         """
         creds, unreadable = self._read_account_credentials_ex(
             account_num, email
@@ -17006,14 +17064,10 @@ class ClaudeAccountSwitcher:
         is_key = self._account_kind(account_num) == "api_key"
         if allow_empty and not is_key:
             return ""
-        # `--add-account` stores the Claude login, never a key.
-        again = (
-            f"cswap add-token --slot {account_num} --email {email}"
-            if is_key else f"cswap --add-account --slot {account_num}"
-        )
+        verb, command = self._empty_slot_remedy(account_num, email)
         raise TargetLoginGone(
             f"Account-{account_num} has no stored credentials. "
-            f"Re-add with: {again}"
+            f"{verb[0].upper()}{verb[1:]}: {command}"
         )
 
     def _strike_dead_target(
@@ -17347,7 +17401,9 @@ class ClaudeAccountSwitcher:
         pre_data = self._get_sequence_data() or {}
         pre_account = pre_data.get("accounts", {}).get(target_account, {})
         pre_email = pre_account.get("email", "")
-        if pre_email:
+        # A key has no refresh token to go stale, and its slot adopts no
+        # session login (_session_profile_ahead).
+        if pre_email and self._account_kind(target_account) != "api_key":
             pre_org = pre_account.get("organizationUuid", "") or ""
 
             def strictly(check):

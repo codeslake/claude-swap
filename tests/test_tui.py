@@ -860,10 +860,8 @@ class TestSnapshotSource:
         assert len(fake.fetch_sets) == 2
 
     def test_expired_sentinel_retained_until_fetched_at_advances(self, tmp_path):
-        # The credential is genuinely STILL the rejected bytes here (same
-        # access_token_fp on both passes) — the worker just hasn't produced
-        # a new fetch yet. Distinct from the healthy-credential-under-backoff
-        # case below.
+        # The credential is still the rejected bytes (same access_token_fp on
+        # both passes): the worker just has not produced a new fetch yet.
         expired = make_account(
             1,
             active=True,
@@ -884,11 +882,8 @@ class TestSnapshotSource:
         assert source.take(store_only=True).accounts[0].usage.sentinel is None
 
     def test_expired_sentinel_clears_once_credential_is_healthy_again(self, tmp_path):
-        # The sentinel was minted on a genuinely rejected credential;
-        # Claude Code then refreshed it (a new access_token_fp) while a 429
-        # backoff held `fetched_at` still (no fetch can run). The next
-        # snapshot must drop the badge — a local fingerprint re-check, not
-        # the frozen fetch.
+        # Claude Code refreshed the rejected credential (a new fingerprint)
+        # while a 429 backoff held `fetched_at` still: the badge must go.
         expired = make_account(
             1,
             active=True,
@@ -2345,6 +2340,39 @@ class TestDashboard:
             await pilot.press("n")
             await settle(pilot)
             assert not fake.calls
+
+    async def test_an_unexpected_sign_in_error_keeps_the_dashboard_open(
+        self, tmp_path, monkeypatch
+    ):
+        """Reported like the error of any other action, once the app has the
+        terminal back."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        resumed: list[bool] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            resumed.append(True)
+
+        def login_account():
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        monkeypatch.setattr(fake, "login_account", login_account)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert resumed == [True]
+            assert isinstance(app.screen, DashboardScreen)
+            assert [n.message for n in app._notifications] == [
+                "Action failed: [Errno 28] No space left on device"
+            ]
 
     async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
         """No sign-in is started; the notice names the command to run."""

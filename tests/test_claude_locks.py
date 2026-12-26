@@ -368,6 +368,20 @@ class TestProperLockfile:
         assert time.monotonic() - start < 5.0
         assert lock_dir.is_dir()  # the holder's lock is left alone
 
+    def test_a_folder_denied_on_windows_still_ends_at_the_budget(
+        self, lock_dir, monkeypatch
+    ):
+        """A folder we may not write refuses `mkdir` with the same EACCES as a
+        pending delete, and holds no lock. It ends as the timeout, which names
+        the lock."""
+        fake = _RefusingOs(lock_dir, "nt", "mkdir", float("inf"))
+        monkeypatch.setattr(claude_locks, "os", fake)
+        _scripted_time(monkeypatch, 1.0)
+        with pytest.raises(ClaudeCodeLockTimeout, match=lock_dir.name):
+            with proper_lockfile(lock_dir, timeout=1.0):
+                pass
+        assert fake.refused > 1 and not lock_dir.exists()
+
     def test_stale_lock_is_taken_over(self, lock_dir):
         lock_dir.mkdir()
         past = time.time() - 30
