@@ -1526,6 +1526,16 @@ class SessionManager:
             if outcome.error == "profile-unreadable":
                 # Also ahead of the warning below.
                 raise self._unreadable_profile_error(account_num)
+            if outcome.error == "identity-unreadable":
+                # Stops here, ahead of the warning, where the seed below
+                # would refuse the profile's login.
+                with FileLock(
+                    self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT
+                ):
+                    self._resolve_expecting(account_num, identity)
+                    self._keep_profile_login(
+                        session_dir, account_num, email, org_uuid
+                    )
             # The gate's other answers that leave the stored login unfit to
             # copy: spent, older than another copy, or another account's.
             # ``_bootstrap`` would write it over the profile's login.

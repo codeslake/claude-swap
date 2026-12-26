@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -2953,6 +2954,26 @@ class TestBootstrap:
         assert json.loads(
             (session_dir / ".credentials.json").read_text()
         ) == stored
+
+    @pytest.mark.parametrize("held, refused", [
+        (ROTATED_CREDS, True), (CREDS, False),
+    ], ids=["another-login", "the-stored-login"])
+    def test_only_a_run_that_goes_on_says_it_continues(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, capsys, held, refused,
+    ):
+        self._profile_with_unreadable_identity(seeded_switcher, held)
+        self._reuse_needs_an_identity(monkeypatch)
+
+        with (
+            pytest.raises(SessionError, match="may hold a newer login")
+            if refused else contextlib.nullcontext()
+        ):
+            manager.setup_session("2", share=False)
+
+        said = capsys.readouterr()
+        assert ("continuing" in said.out + said.err) is not refused
+        assert token_endpoint.posted == []
 
 
 class TestRelocationReadsTheProfile:
