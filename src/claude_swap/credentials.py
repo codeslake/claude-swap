@@ -168,12 +168,14 @@ LINEAGE_STAMP_JITTER_MS = 5_000
 
 
 def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
-    """Whether ``a_at`` is a NEWER LOGIN than ``b_at``, not a same-lineage rotation.
+    """Whether ``a_at`` is later than ``b_at`` by more than a rotation's jitter.
 
     Both are ``refreshTokenExpiresAt`` stamps. The server re-mints this field on
     every refresh of the same lineage, with sub-second jitter (sign arbitrary),
     so a stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is that jitter,
-    not a later login. Undated on either side is no evidence.
+    not a later login. A refresh can also lower the date within one sign-in, so
+    a later ``a_at`` is a newer login only where ``b`` cannot be a refreshed
+    copy of ``a``'s. Undated on either side is no evidence.
     """
     return (
         a_at is not None

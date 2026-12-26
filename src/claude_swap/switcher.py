@@ -674,9 +674,10 @@ _POLICY_FETCH_BUDGET_S = 2.0
 def _refresh_expiry(blob: str) -> "float | None":
     """A credential's ``refreshTokenExpiresAt``, or None when it carries none.
 
-    A refresh does NOT extend this field — only a fresh login mints a new one —
-    so it ORDERS LOGINS and never two generations of one. Its readers, the two
-    adopts among them (reader-side and switch-time), refuse an older login on
+    A refresh does NOT extend this field, only a fresh login mints a later one,
+    so it orders logins. It can LOWER it within one sign-in, so an earlier date
+    does not alone prove an older sign-in. Its readers, the two adopts among
+    them (reader-side and switch-time), refuse an older login on
     that. Were the field to slide on refresh, every one of them would admit an
     older credential, because an older chain could then outrank a newer login.
     The compare also assumes the minted lifetime does not SHRINK between logins:
@@ -11638,9 +11639,8 @@ class ClaudeAccountSwitcher:
                 # mid-POST can leave live = the consumed predecessor while
                 # backup = the successor; writing live over it would destroy
                 # that successor and kill the account. Refuse on either the
-                # backup moving since the pre-lock read, or `live` being the
-                # older login: of an earlier sign-in, or an earlier generation
-                # of the same one.
+                # backup moving since the pre-lock read, or the backup being
+                # the later copy.
                 backup_now, unreadable = self._read_account_credentials_ex(
                     account_num, email
                 )
@@ -11664,16 +11664,15 @@ class ClaudeAccountSwitcher:
                     oauth.extract_oauth_data(backup_now) or {}
                 ).get("expiresAt") or 0
                 live_exp = live_oauth.get("expiresAt") or 0
-                live_at = _refresh_expiry(live)
-                backup_at = _refresh_expiry(backup_now)
-                # An access expiry orders only the generations of one sign-in.
+                # The access expiry orders the two, unless the live login's
+                # sign-in date is the later one. A later date on the backup
+                # proves nothing: a refresh can lower it within one sign-in.
                 if (
-                    newer_login(backup_at, live_at) or (
-                        backup_exp > live_exp
-                        and not newer_login(live_at, backup_at)
+                    backup_exp > live_exp
+                    and not self._live_is_a_newer_login(live, backup_now)
+                    and not self._stored_login_refused(
+                        account_num, email, backup_now
                     )
-                ) and not self._stored_login_refused(
-                    account_num, email, backup_now
                 ):
                     self._store._log_detected_login(
                         creds, slot=account_num,
@@ -13485,10 +13484,11 @@ class ClaudeAccountSwitcher:
         """Whether the live bytes are a NEW LOGIN rather than a rotation.
 
         A refresh does not extend ``refreshTokenExpiresAt``; only a fresh
-        login mints a new one. So a live refresh lifetime that ends LATER than
-        the backup's is the signature of a login, and nothing else produces
-        it. The date says nothing about whose login it is: by itself it may
-        hold a write back, never release a strike or adopt a login.
+        login mints a later one. So a live refresh lifetime that ends LATER
+        than the backup's is taken as the sign of a login, though a backup
+        whose date a refresh lowered reads the same way. The date says nothing
+        about whose login it is: by itself it may hold a write back, never
+        release a strike or adopt a login.
 
         Undated on either side is no evidence and answers False.
         """
@@ -18196,17 +18196,17 @@ class ClaudeAccountSwitcher:
         unreadable_stops: bool = False,
     ) -> bool:
         """Whether the slot's backup is a later copy of its account's login
-        than ``live``: a token pair of a later sign-in
-        (``refreshTokenExpiresAt``, which a refresh does not move), or one
-        with a later access expiry, ``live`` not being a later sign-in
-        (``_live_is_a_newer_login``), or any complete pair where ``live``
-        lacks a refresh token and is no setup token. Never for a backup its
-        ids or a verdict give to another account (a date does not order two
-        accounts' logins), nor for one the server refused: a new sign-in may
-        end sooner and must still be saved. Under a pin, a backup of
-        ``live``'s own sign-in (both carry a ``refreshTokenExpiresAt``, within
-        ``_LINEAGE_STAMP_JITTER_MS``) is read without the pinned account's
-        ids: there they are the pin's stamp, not an owner.
+        than ``live``: a token pair with a later access expiry, ``live`` not
+        being a later sign-in (``_live_is_a_newer_login``), or any complete
+        pair where ``live`` lacks a refresh token and is no setup token. A
+        later ``refreshTokenExpiresAt`` on the backup proves nothing by
+        itself, since a refresh can lower the date within one sign-in. Never
+        for a backup its ids or a verdict give to another account (a date
+        does not order two accounts' logins), nor for one the server refused:
+        a new sign-in may end sooner and must still be saved. Under a pin, a
+        backup whose ``refreshTokenExpiresAt`` is within
+        ``_LINEAGE_STAMP_JITTER_MS`` of ``live``'s is read without the pinned
+        account's ids: there they are the pin's stamp, not an owner.
 
         A stored login that cannot be read is not ahead. With
         ``unreadable_stops``, for a caller that would otherwise write over it,
@@ -18225,6 +18225,18 @@ class ClaudeAccountSwitcher:
             )
         if not self._has_oauth_token_pair(backup):
             return False
+        # An access token alone is half a login, whatever it dates. A setup
+        # token is complete without a refresh token. The dates come first, so
+        # an ordinary rotation reads neither the account list nor the usage
+        # cache.
+        half = not login.get("refreshToken") and not oauth.is_setup_token(login)
+        if not half:
+            stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
+            held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
+            if not all(isinstance(at, (int, float)) for at in (stored, held)):
+                return False
+            if not stored > held or self._live_is_a_newer_login(live, backup):
+                return False
         accounts = (self._get_sequence_data() or {}).get("accounts", {})
         stripped = self._store._without_stripped_ids(backup)
         at, own = _refresh_expiry(backup), _refresh_expiry(live)
@@ -18240,18 +18252,7 @@ class ClaudeAccountSwitcher:
             account_num, email, oauth.credential_fingerprint(backup) or ""
         )) is False:
             return False
-        if self._stored_login_refused(account_num, email, backup):
-            return False
-        # An access token alone is half a login, whatever it dates. A setup
-        # token is complete without a refresh token.
-        half = not login.get("refreshToken") and not oauth.is_setup_token(login)
-        if half or newer_login(at, own):
-            return True
-        stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
-        held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
-        if not all(isinstance(at, (int, float)) for at in (stored, held)):
-            return False
-        return stored > held and not self._live_is_a_newer_login(live, backup)
+        return not self._stored_login_refused(account_num, email, backup)
 
     def _stored_login_refused(
         self, account_num: str, email: str, backup: str
