@@ -2103,21 +2103,28 @@ class TestActiveSlotFromLogin:
 
         assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
 
-    @pytest.mark.parametrize("expires_at, stamp_step", [
-        (9_999_999_999_500, 300), (8_000_000_000_000, 86_400_000),
-        (9_999_999_999_500, -60_000),
+    @pytest.mark.parametrize("expires_at, stamp_step, stored_ends", [
+        (9_999_999_999_500, 300, 9_999_999_999_000),
+        (8_000_000_000_000, 86_400_000, 9_999_999_999_000),
+        (9_999_999_999_500, -60_000, 9_999_999_999_000),
+        (None, 0, 9_999_999_999_000),
+        (8_000_000_000_000, 0, "9999999999000"),
     ], ids=[
         "claude-codes-rotation", "a-later-sign-in-that-ends-sooner",
-        "a-rotation-that-lowered-the-date",
+        "a-rotation-that-lowered-the-date", "a-live-login-without-an-expiry",
+        "a-stored-expiry-that-is-text",
     ])
     def test_a_newer_live_login_still_updates_the_backup(
-        self, temp_home, sample_sequence_data, expires_at, stamp_step
+        self, temp_home, sample_sequence_data, expires_at, stamp_step,
+        stored_ends,
     ):
         live = self._login(
             "rt-live", expires_at=expires_at, stamp=self._LINE_1 + stamp_step
         )
         s = self._switcher(sample_sequence_data, live, backups={
-            "1": self._login("rt-stored", stamp=self._LINE_1),
+            "1": self._login(
+                "rt-stored", expires_at=stored_ends, stamp=self._LINE_1
+            ),
         })
         with self._lookup(True):
             s.switch_to("2", json_output=True)
