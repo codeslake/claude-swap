@@ -1083,11 +1083,14 @@ class TestCswapDrawsWhatThePackageNames:
             await settle(pilot)
             screen = app.screen
             assert set(asked) == {"consume-first"}
-            footer = [k.description for k in screen.query(FooterKey)]
-            assert footer == [
-                "Go live / dry-run", "Threshold", "Strategy", "Zap",
-                "Gizmo", "Back", "Theme",
-            ], footer
+            await wait_for(
+                pilot,
+                lambda: [k.description for k in screen.query(FooterKey)],
+                [
+                    "Go live / dry-run", "Threshold", "Strategy", "Zap",
+                    "Gizmo", "Back", "Theme",
+                ],
+            )
             summary = screen.query_one("#auto-summary", Static)
             assert (" \u00b7 consume-first \u00b7 zap idle \u00b7 poll every 60s"
                     " \u00b7 gizmo off \u00b7 taken") in summary.render().plain
