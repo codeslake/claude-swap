@@ -975,6 +975,29 @@ def test_purge_says_nothing_of_a_name_that_is_right(
     assert "still names" not in out
 
 
+def test_purge_judges_a_name_on_proof_taken_before_the_clear(
+        switcher, monkeypatch, capsys):
+    """Only the remembered copy has the organization, and the clear drops it."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["organizationUuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": who("2")["emailAddress"]}}))
+    bare = {k: v for k, v in who("2").items() if k != "organizationUuid"}
+    switcher._write_account_config(
+        "2", bare["emailAddress"], json.dumps({"oauthAccount": bare}))
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir(exist_ok=True)
+    memo.write_text(json.dumps(who("2") | {"profileFetchedAt": 2000}))
+    wire(switcher, switcher._get_claude_config_path())
+    sign_in(switcher, "2")
+    real_package(monkeypatch)
+    server(monkeypatch, {})
+    out = purge(switcher, monkeypatch, capsys)
+    assert "Cloud pin wiring in .claude.json" in out
+    assert "still names" not in out
+
+
 def test_purge_keeps_the_answer_the_server_gave_its_clear(
         switcher, monkeypatch, capsys):
     """A fresh login as the pinned account, which no backup holds yet."""

@@ -18601,6 +18601,11 @@ class ClaudeAccountSwitcher:
             before = _pin.wired_env_keys(self)
             says_pin = _pin._says_pin(self, _pin.pinned_identity(self))
             with _pin._keeping_server_answers():
+                # While the backups, which prove a login, are still there, and
+                # before the clear drops the package's remembered copy, which
+                # alone can have the organization a right name carries. A token
+                # the server answers here is not asked again by the clear.
+                logins = _pin._config_logins(self, says_pin, {})
                 # GUARDED: `clear_pin` may raise, and a purge the user
                 # confirmed warns and continues.
                 try:
@@ -18611,10 +18616,7 @@ class ClaudeAccountSwitcher:
                         f"({type(exc).__name__}: {exc}). Continuing the purge; "
                         "the wiring check below still reports what survived."
                     )
-                # While the backups, which prove a login, are still there. A
-                # token the server answered for the clear is not asked again.
-                named = _pin._still_named(
-                    says_pin, _pin._config_logins(self, says_pin, {}))
+            named = _pin._still_named(says_pin, logins)
             # RE-READ, not the clear's verdict, and name each config and its
             # keys: after the purge, editing by hand is the only cure.
             survivors = _pin._left_wiring(_pin.env_keys_survive(before))
