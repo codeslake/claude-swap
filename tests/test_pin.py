@@ -10536,13 +10536,18 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
                 sw.add_account()
             assert seen == [expected], seen
 
-    def test_a_server_that_cannot_say_still_refuses(self):
+    @pytest.mark.parametrize("answer", [
+        None,
+        {"uuid": "u-2", "email": "b@example.com", "organizationUuid": None},
+    ], ids=["no-answer", "no-organization"])
+    def test_a_server_that_cannot_say_still_refuses(self, answer):
         """CONTROL: no answer is not the pin's account, and it is not a login
-        either. Refuse, and say which of the two the reader is missing."""
+        either. Refuse, and say which of the two the reader is missing. A
+        reply with no organization block is no personal account."""
         import pytest
         from claude_swap.exceptions import ConfigError
         sw, seen, past, _ = self._sw(None)
-        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value=None), \
+        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value=answer), \
                 pytest.raises(ConfigError, match="could not say whose"):
             sw.add_account()
         assert seen == [], "add_account wrote past a login nobody could name"

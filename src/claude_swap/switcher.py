@@ -8065,9 +8065,12 @@ class ClaudeAccountSwitcher:
             return None
         if not resolved or not resolved.get("uuid") or not resolved.get("email"):
             return None
+        # None is a reply with no organization block, "" a personal account.
+        if resolved.get("organizationUuid") is None:
+            return None
         answer = (
             resolved["email"],
-            resolved.get("organizationUuid") or "",
+            resolved["organizationUuid"],
             resolved["uuid"],
         )
         if key:
