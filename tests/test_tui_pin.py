@@ -14,9 +14,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import sys
 import threading
 import time
 import types
+from importlib.machinery import ModuleSpec
 
 import pytest
 from cswap_pin import proxy
@@ -55,15 +57,13 @@ async def workers_done(pilot) -> None:
 
 def use_package(monkeypatch, package) -> None:
     """Make ``package`` the one cswap finds; None is an install without it."""
-    from claude_swap import pin
-
-    def _impl():
-        if package is None:
-            raise ClaudeSwitchError("The cloud pin requires 'cswap-pin'")
-        return package
-
-    monkeypatch.setattr(pin, "_impl", _impl)
-    monkeypatch.setattr(pin, "_live_impl", lambda: package)
+    root = None
+    if package is not None:
+        root = types.ModuleType("cswap_pin")
+        root.__spec__ = ModuleSpec("cswap_pin", None)
+        root.proxy = package
+    monkeypatch.setitem(sys.modules, "cswap_pin", root)
+    monkeypatch.setitem(sys.modules, "cswap_pin.proxy", package)
 
 
 def menu_rows_shown(app) -> list[tuple[str, str]]:
@@ -323,7 +323,7 @@ class TestThePinBadgeDoesNotOverstate:
         )
         assert pin_is_broken(acc), "an API-key account read as pinnable"
 
-    def test_a_daemon_that_cannot_mint_is_not_a_healthy_pin(self, tmp_path):
+    def test_a_daemon_that_cannot_mint_is_not_a_healthy_pin(self, tmp_path, monkeypatch):
         """SET is not APPLYING, and the badge was lit on SET alone.
 
         Measured: `○ cloud` in the TUI, `pinned#1` in the
@@ -347,8 +347,6 @@ class TestThePinBadgeDoesNotOverstate:
         import json
         import types
 
-        from claude_swap import pin
-
         certdir = tmp_path / "pin-proxy"
         certdir.mkdir(parents=True)
         sw = types.SimpleNamespace(backup_dir=tmp_path)
@@ -364,41 +362,38 @@ class TestThePinBadgeDoesNotOverstate:
             except OSError:
                 return None
 
-        real_live = pin._live_impl
-        pin._live_impl = lambda: types.SimpleNamespace(read_daemon_state=_fake_read)
-        try:
-            # A record that says: serving, current, and CANNOT mint.
-            (certdir / "proxy.json").write_text(
-                json.dumps({"port": 53749, "pid": 41798, "unpinnable": True})
-            )
-            assert pin_host.pin_is_applying(sw) is False, (
-                "a daemon that marked itself unable to mint the pinned token "
-                "read as a healthy pin — this is the state the badge lit green on"
-            )
+        use_package(
+            monkeypatch, types.SimpleNamespace(read_daemon_state=_fake_read))
+        # A record that says: serving, current, and CANNOT mint.
+        (certdir / "proxy.json").write_text(
+            json.dumps({"port": 53749, "pid": 41798, "unpinnable": True})
+        )
+        assert pin_host.pin_is_applying(sw) is False, (
+            "a daemon that marked itself unable to mint the pinned token "
+            "read as a healthy pin: this is the state the badge lit green on"
+        )
 
-            # Control: the same record without the flag must NOT be flagged, or
-            # the badge cries wolf on every healthy machine.
-            (certdir / "proxy.json").write_text(
-                json.dumps({"port": 53749, "pid": 41798})
-            )
-            assert pin_host.pin_is_applying(sw) is not False, (
-                "a healthy daemon read as broken — a warning that fires on the "
-                "normal case is one people stop reading"
-            )
+        # Control: the same record without the flag must NOT be flagged, or
+        # the badge cries wolf on every healthy machine.
+        (certdir / "proxy.json").write_text(
+            json.dumps({"port": 53749, "pid": 41798})
+        )
+        assert pin_host.pin_is_applying(sw) is not False, (
+            "a healthy daemon read as broken: a warning that fires on the "
+            "normal case is one people stop reading"
+        )
 
-            # AND NO RECORD AT ALL must not read as broken either. This is the
-            # common case, not an edge: every machine between a pin being set
-            # and the daemon first writing its record, and every machine
-            # without the extra. Mutating the `not state` branch to False
-            # survived the two assertions above — they both supply a record, so
-            # neither reached it.
-            (certdir / "proxy.json").unlink()
-            assert pin_host.pin_is_applying(sw) is not False, (
-                "no daemon record read as BROKEN — that lights the alarm on "
-                "every machine that has not started one yet"
-            )
-        finally:
-            pin._live_impl = real_live
+        # AND NO RECORD AT ALL must not read as broken either. This is the
+        # common case, not an edge: every machine between a pin being set
+        # and the daemon first writing its record, and every machine
+        # without the extra. Mutating the `not state` branch to False
+        # survived the two assertions above: they both supply a record, so
+        # neither reached it.
+        (certdir / "proxy.json").unlink()
+        assert pin_host.pin_is_applying(sw) is not False, (
+            "no daemon record read as BROKEN: that lights the alarm on "
+            "every machine that has not started one yet"
+        )
 
     def test_the_stubbed_reader_matches_the_real_package(self):
         """The stub above is only honest while the real seam still exists.
@@ -409,13 +404,8 @@ class TestThePinBadgeDoesNotOverstate:
         is really there. Where it is not, there is nothing to drift from and
         the check is correctly silent — not skipped for convenience.
         """
-        from claude_swap import pin
-
-        impl = pin._live_impl()
-        if impl is None:
-            return
-        assert callable(getattr(impl, "read_daemon_state", None)), (
-            "cswap_pin no longer exposes read_daemon_state — pin_is_applying "
+        assert callable(getattr(proxy, "read_daemon_state", None)), (
+            "cswap_pin no longer exposes read_daemon_state: pin_is_applying "
             "calls it, and the badge would silently fall back to 'healthy'"
         )
 
@@ -583,33 +573,26 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
             await app.screen._dispatch("pin-menu")
             assert ("Clear cloud pin", "pin:clear") in menu_rows_shown(app)
 
-    async def test_clear_reaches_pin_py_without_the_package(self, tmp_path):
-        """The dispatcher resolved _impl() for EVERY pin: action, so the one
-        operation still available was the one it refused."""
+    async def test_clear_reaches_pin_py_without_the_package(
+            self, tmp_path, monkeypatch):
+        """The one pin operation left without the package is not refused."""
         from claude_swap import pin
 
+        use_package(monkeypatch, None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         started, cleared = [], []
-        real = (pin._impl, pin.clear_pin)
-        pin._impl = lambda: (_ for _ in ()).throw(
-            ClaudeSwitchError("The cloud pin requires 'cswap-pin'")
-        )
-        pin.clear_pin = lambda sw: cleared.append(sw) or (True, "Unpinned")
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await settle(pilot)
-                app._start_action = lambda label, fn: (
-                    started.append(label), fn()
-                )[0]
-                await app.screen._dispatch("pin:clear")
-            assert cleared, (
-                "clear never reached pin.clear_pin — the TUI refused the only "
-                "pin operation that works without the package"
-            )
-            assert started == ["clear cloud pin"]
-        finally:
-            pin._impl, pin.clear_pin = real
+        monkeypatch.setattr(
+            pin, "clear_pin",
+            lambda sw: cleared.append(sw) or (True, "Unpinned"))
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._start_action = lambda label, fn: (
+                started.append(label), fn()
+            )[0]
+            await app.screen._dispatch("pin:clear")
+        assert cleared == [fake]
+        assert started == ["clear cloud pin"]
 
     async def test_a_snapshot_actually_rebuilds_the_root_menu(
         self, tmp_path, monkeypatch
@@ -974,23 +957,20 @@ class TestCswapDrawsWhatThePackageNames:
             assert any("frobbed" in n for n in notes), notes
             assert menu_title(app) == "menu", "the submenu was not left"
 
-    async def test_a_pin_op_runs_inside_the_pins_frame_and_a_clear_does_not(
+    async def test_a_pin_op_and_a_clear_list_the_pin_first(
         self, tmp_path, monkeypatch
     ):
         from claude_swap import pin
 
-        inside: list = []
-
-        @contextlib.contextmanager
-        def around(_switcher):
-            inside.append("in")
-            yield
-            inside.append("out")
-
-        monkeypatch.setattr(pin, "around_a_pin", around)
-        monkeypatch.setattr(pin, "clear_pin", lambda _sw: (True, "cleared"))
+        ran: list = []
+        monkeypatch.setattr(
+            pin_host, "accounts_pinned_here",
+            lambda _sw, **_kw: ran.append("listed"))
+        monkeypatch.setattr(
+            pin, "clear_pin",
+            lambda _sw: (ran.append("clear"), (True, "cleared"))[1])
         self._package(monkeypatch, lambda *_a: (
-            "frob it", lambda: (inside.append("op"), (True, "frobbed"))[1]))
+            "frob it", lambda: (ran.append("op"), (True, "frobbed"))[1]))
         app = self._app(tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
@@ -998,7 +978,7 @@ class TestCswapDrawsWhatThePackageNames:
                 await app.screen._dispatch("pin-menu")
                 await app.screen._dispatch(action)
                 await workers_done(pilot)
-        assert inside == ["in", "op", "out"]
+        assert ran == ["listed", "clear", "listed", "op"]
 
     async def test_a_failing_op_opens_the_modal(self, tmp_path, monkeypatch):
         from claude_swap.tui.modals import OutputModal
@@ -1231,7 +1211,8 @@ class TestWithoutThePackagesSurface:
         cfg = paths.get_global_config_path()
         cfg.write_text(json.dumps(
             {"env": {"HTTPS_PROXY": "http://mine.example.com:8080"}}))
-        receipt = pin._ledger_path(cfg)
+        receipt = pin._receipt(
+            types.SimpleNamespace(backup_dir=tmp_path), cfg)
         receipt.parent.mkdir(parents=True, exist_ok=True)
         receipt.write_text(json.dumps({"_cswapPinWiredKeys": ["HTTPS_PROXY"]}))
         app = self._app(tmp_path)
@@ -1248,7 +1229,7 @@ class TestWithoutThePackagesSurface:
         def _impl():
             raise _Panic("the binding panicked")
 
-        monkeypatch.setattr(pin, "_impl", _impl)
+        use_package(monkeypatch, _impl)
         monkeypatch.setattr(pin_host, "wiring_present", lambda _sw: True)
         app = self._app(tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:

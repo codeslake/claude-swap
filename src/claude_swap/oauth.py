@@ -143,16 +143,27 @@ def open_no_redirect(
     server's token, as that server answered.
 
     ``context`` replaces the default TLS context for this call; its opener is
-    built each time, as ``urlopen(context=...)`` builds its own.
+    built each time, as ``urlopen(context=...)`` builds its own. Without one a
+    call to the API host takes the rule below.
     """
-    opener = (
-        _no_redirect_opener()
-        if context is None
-        else urllib.request.build_opener(
-            _NoRedirect, urllib.request.HTTPSHandler(context=context)
-        )
-    )
-    return opener.open(req, timeout=timeout)
+    # A pinned session's environment sends the call through the pin's proxy,
+    # which re-signs the API host, and only its package knows what to trust
+    # there. Any other environment goes past the proxy. The token refresh goes
+    # to another host. Not the usage probe: through the pin its POST reaches
+    # the pin's wall logic and moves live sessions' state.
+    if (context is None and req.host == "api.anthropic.com"
+            and req.full_url != USAGE_PROBE_URL):
+        if "CSWAP_PIN_PORT" in os.environ:
+            # It imports this module.
+            from claude_swap import pin
+
+            context = pin.ask("client_ssl_context")
+        context = context or _default_ssl_context()
+    if context is None:
+        return _no_redirect_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=context)
+    ).open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -895,9 +906,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     }
     req = bearer_request(url, access_token, headers)
     try:
-        with open_no_redirect(
-            req, timeout=5, context=_pin_aware_ssl_context()
-        ) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -962,9 +971,7 @@ def probe_oauth_profile_live(access_token: str, timeout_s: float = 5.0) -> bool 
     }
     req = bearer_request(url, access_token, headers)
     try:
-        with open_no_redirect(
-            req, timeout=timeout_s, context=_pin_aware_ssl_context()
-        ) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp.read()
         return True
     except urllib.error.HTTPError as e:
@@ -1084,9 +1091,7 @@ def request_usage_data(
     req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with open_no_redirect(
-            req, timeout=5, context=_pin_aware_ssl_context()
-        ) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -2289,9 +2294,7 @@ def fetch_policy_limits(access_token: str,
         "anthropic-client-platform": "cli",
     })
     try:
-        with open_no_redirect(
-            req, timeout=timeout_s, context=_pin_aware_ssl_context()
-        ) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode())
     except Exception as e:  # noqa: BLE001 — a switch must not fail on this
         _logger.debug("policy_limits fetch failed: %r", e)
@@ -2303,16 +2306,3 @@ def fetch_policy_limits(access_token: str,
 def _default_ssl_context() -> ssl.SSLContext:
     # Loads the whole system trust store, and this sits on the polling path.
     return ssl.create_default_context()
-
-
-def _pin_aware_ssl_context() -> ssl.SSLContext:
-    """The context for a call to the API host: the pin's, else the default one.
-
-    The pin re-signs that host, so the pin's own call answers what to trust,
-    and adding its CA to the roots rather than replacing them is the pin's to
-    keep. The token refresh does not use this: it goes to another host.
-    """
-    from claude_swap import pin as _pin
-
-    ctx = _pin.client_ssl_context()
-    return ctx if ctx is not None else _default_ssl_context()

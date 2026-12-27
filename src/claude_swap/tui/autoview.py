@@ -473,7 +473,7 @@ class AutoScreen(Screen):
         """``(key, footer label, group, summary text, flip)`` per switch, none
         where the package cannot be asked. Asked on each use, so the texts are
         what the files hold now."""
-        return pin._ask(
+        return pin.ask(
             "view_switches", self.app.switcher, self._configured_strategy) or []
 
     def _bind_switches(self, switches: list) -> None:

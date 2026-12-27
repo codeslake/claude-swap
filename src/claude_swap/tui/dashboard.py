@@ -135,7 +135,7 @@ class DashboardScreen(Screen):
     def _root_entries(self) -> MenuEntries:
         # No "Refresh" entry: every view auto-refreshes, so a menu item would
         # wrongly imply the user has to. `f` stays as a hidden escape hatch.
-        cloud = pin._ask("menu_root", self.app.switcher)
+        cloud = pin.ask("menu_root", self.app.switcher)
         return [
             ("Switch account…", "switch"),
             ("Watch accounts", "watch"),
@@ -164,11 +164,11 @@ class DashboardScreen(Screen):
     def _pin_menu(self) -> tuple[str, MenuEntries]:
         """The Cloud submenu's title and rows, both the package's."""
         snap = self.app.snapshot
-        rows = pin._ask(
+        rows = pin.ask(
             "menu_rows", self.app.switcher, snap.accounts if snap else ())
         if rows is None:
             rows = self._leftover_entries()
-        cloud = pin._ask("menu_root", self.app.switcher)
+        cloud = pin.ask("menu_root", self.app.switcher)
         return cloud[1] if cloud else "cloud account", [*rows, _BACK]
 
     def _add_entries(self) -> MenuEntries:
@@ -339,23 +339,30 @@ class DashboardScreen(Screen):
             await self._push_menu(*self._pin_menu())
         elif action_id.startswith("pin:"):
             # CLEAR does not need the package, and must not: uninstalling the
-            # extra is precisely when a leftover wiring has to come out, and
-            # clear_pin is written to work without it (see pin.clear_wiring).
-            # Every other id is the package's to act on.
+            # extra is precisely when a leftover wiring has to come out. Every
+            # other id is the package's to act on.
             #
-            # THROUGH _start_action, like every sibling action in this file.
-            # clear_wiring takes a 9s lock; run inline it freezes the dashboard
-            # for that long with no toast and no keystrokes while Claude Code
-            # holds .claude.json.lock — routine during a credential refresh.
+            # THROUGH _start_action, like every sibling action in this file: a
+            # clear waits on config locks that Claude Code holds during a
+            # credential refresh, and inline it would freeze the dashboard.
+            def listed(op):
+                # While the record still says which: a login can carry the ids
+                # of the pin that this replaces or clears.
+                pin_host.accounts_pinned_here(app.switcher, clearing=True)
+                return op()
+
             if action_id == "pin:clear":
                 app._start_action(
                     "clear cloud pin",
-                    partial(self._run_pin_op, partial(pin.clear_pin, app.switcher)),
+                    partial(self._run_pin_op, partial(
+                        listed, partial(pin.clear_pin, app.switcher))),
                 )
             else:
                 snap = app.snapshot
                 try:
-                    action = pin._impl().menu_action(
+                    from cswap_pin import proxy
+
+                    action = proxy.menu_action(
                         app.switcher, action_id, snap.accounts if snap else ())
                 except (KeyboardInterrupt, SystemExit):
                     raise
@@ -367,13 +374,8 @@ class DashboardScreen(Screen):
                         app.notify(action)
                     else:
                         title, op = action
-
-                        def pinning(op=op):
-                            with pin.around_a_pin(app.switcher):
-                                return op()
-
                         app._start_action(
-                            title, partial(self._run_pin_op, pinning))
+                            title, partial(self._run_pin_op, partial(listed, op)))
             # From the root menu (the leftover row) there is nothing to pop.
             await self._pop_menu()
         elif not action_id:

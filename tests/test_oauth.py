@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 import types
 import urllib.error
 from datetime import datetime, timezone
@@ -2269,7 +2270,6 @@ class TestUsageRequestLog:
     def test_default_logs_nothing(self, caplog):
         """The trace is opt-in: a plain call sends one request and logs nothing."""
         with patch("claude_swap.oauth.urllib.request.urlopen", return_value=self._ok()), \
-                patch("claude_swap.oauth._pin_aware_ssl_context", return_value=None), \
                 caplog.at_level(logging.DEBUG, logger="claude-swap"):
             assert oauth.request_usage_data(self.TOKEN) == {"ok": 1}
         assert caplog.records == []
@@ -3628,25 +3628,63 @@ class TestProbeOauthProfileLive:
         assert received == {"first": ["Bearer sk-live"], "elsewhere": []}
 
 
+def pinned_session(monkeypatch, package) -> list:
+    """A session the pin wired, ``package`` the ``cswap_pin.proxy`` it finds
+    (None: none). Returns ``(url, TLS context)`` per request sent."""
+    monkeypatch.setenv("CSWAP_PIN_PORT", "1234")
+    root = None
+    if package is not None:
+        root = types.ModuleType("cswap_pin")
+        root.proxy = package
+    monkeypatch.setitem(sys.modules, "cswap_pin", root)
+    monkeypatch.setitem(sys.modules, "cswap_pin.proxy", package)
+    sent: list = []
+
+    class _Resp:
+        headers: dict = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    def build(*handlers):
+        context = next(
+            (h._context for h in handlers if hasattr(h, "_context")), None)
+
+        def send(req, timeout):
+            sent.append((req.full_url, context))
+            return _Resp()
+
+        return types.SimpleNamespace(open=send)
+
+    monkeypatch.setattr(oauth.urllib.request, "build_opener", build)
+    return sent
+
+
+@pytest.mark.no_oauth_profile_fake
 class TestThePinAwareContextWithoutAnAnswerFromThePin:
     """With nothing from the pin, a caller gets a verifying default context."""
 
     @pytest.mark.parametrize(
         "case", ["no-package", "no-function", "raises", "answers-none"])
-    def test_one_verifying_default_context(self, monkeypatch, case):
-        from claude_swap import pin
-
+    def test_one_verifying_default_context(
+            self, real_open_no_redirect, monkeypatch, case):
         def boom():
             raise RuntimeError("pin refactored")
 
-        impl = {
+        package = {
             "no-package": None,
             "no-function": types.SimpleNamespace(),
             "raises": types.SimpleNamespace(client_ssl_context=boom),
             "answers-none": types.SimpleNamespace(
                 client_ssl_context=lambda: None),
         }[case]
-        monkeypatch.setattr(pin, "_live_impl", lambda: impl)
+        sent = pinned_session(monkeypatch, package)
         default = ssl.create_default_context()
         builds = []
         monkeypatch.setattr(
@@ -3656,27 +3694,28 @@ class TestThePinAwareContextWithoutAnAnswerFromThePin:
         oauth._default_ssl_context.cache_clear()
 
         try:
-            context = oauth._pin_aware_ssl_context()
-            assert context is default
-            assert oauth._pin_aware_ssl_context() is default
+            oauth.fetch_oauth_profile("tok")
+            oauth.fetch_oauth_profile("tok")
+            assert [context for _url, context in sent] == [default] * 2
             assert builds == [((), {})]
-            assert context.verify_mode == ssl.CERT_REQUIRED
-            assert context.check_hostname
+            assert default.verify_mode == ssl.CERT_REQUIRED
+            assert default.check_hostname
         finally:
             oauth._default_ssl_context.cache_clear()
 
 
-def test_the_installed_pin_answers_the_context_handed_out(monkeypatch):
+@pytest.mark.no_oauth_profile_fake
+def test_the_installed_pin_answers_the_context_handed_out(
+        real_open_no_redirect, monkeypatch):
     proxy = pytest.importorskip("cswap_pin.proxy")
-    from claude_swap import pin
-
-    # `_impl` refuses on Windows before it looks for the package.
-    monkeypatch.setattr(pin, "_live_impl", lambda: proxy)
     theirs = proxy.client_ssl_context()
+    sent = pinned_session(monkeypatch, proxy)
+
+    oauth.fetch_oauth_profile("tok")
 
     assert theirs.verify_mode == ssl.CERT_REQUIRED
     assert theirs.check_hostname
-    assert oauth._pin_aware_ssl_context() is theirs
+    assert sent[0][1] is theirs
 
 
 class TestInvalidGrantTaxonomy:
@@ -3935,109 +3974,63 @@ class TestConsumeBusyIsDeterministic:
 # suite for a merge convenience.
 @pytest.mark.no_oauth_profile_fake
 class TestEveryPinRoutedCallCarriesThePinAwareContext:
-    """The helper existing is not the helper being USED.
+    """The rule existing is not the rule being APPLIED: each call to the API
+    host must reach it, or in a pinned session it dies
+    CERTIFICATE_VERIFY_FAILED.
 
-    A right answer from `_pin_aware_ssl_context` proves nothing about whether
-    any call site passes it. That is the shape where a fix ships and changes
-    nothing: the builder is correct, the callers still hand urllib the default
-    context, and every request through the pin keeps dying
-    CERTIFICATE_VERIFY_FAILED exactly as before.
-
-    Measured through the pin on all three machines, each with its own
-    interpreter and its port read from `cswap pin --get_port`:
-
-        host-b      default FAIL -> +pin CA HTTP 429
-        host-c  default FAIL -> +pin CA HTTP 429
-        host-a-docker      default FAIL -> +pin CA HTTP 429
-
-    So every one of these calls needs the context, not just the usage poll
-    that happened to be noticed first.
-
-    THE SENTINEL IS THE POINT. Asserting `context is not None` would pass on a
-    site that built its own bare `ssl.create_default_context()` — which is the
-    unfixed behaviour wearing the right shape. Identity against the sentinel
-    is the only assertion that separates them.
+    THE SENTINEL IS THE POINT. A bare ``ssl.create_default_context()`` would be
+    the unfixed behaviour wearing the right shape, and only identity separates
+    the two.
     """
 
-    SENTINEL = object()
+    SENTINEL = ssl.create_default_context()
 
-    def _capture(self, monkeypatch):
-        """Record the kwargs of every urlopen this module makes."""
-        seen = []
+    def _capture(self, real, monkeypatch):
+        return pinned_session(monkeypatch, types.SimpleNamespace(
+            client_ssl_context=lambda: self.SENTINEL))
 
-        class _Resp:
-            headers = {}
-
-            def __enter__(self_inner):
-                return self_inner
-
-            def __exit__(self_inner, *a):
-                return False
-
-            def read(self_inner):
-                return b"{}"
-
-        def _fake_urlopen(req, **kwargs):
-            seen.append(kwargs)
-            return _Resp()
-
-        monkeypatch.setattr(oauth, "_pin_aware_ssl_context",
-                            lambda: self.SENTINEL)
-        monkeypatch.setattr(oauth.urllib.request, "urlopen", _fake_urlopen)
-        return seen
-
-    def test_the_usage_request_carries_it(self, monkeypatch):
-        """acct7's call. This is the one the failure was measured on."""
-        seen = self._capture(monkeypatch)
+    def test_the_usage_request_carries_it(
+            self, real_open_no_redirect, monkeypatch):
+        """This is the one the failure was measured on."""
+        sent = self._capture(real_open_no_redirect, monkeypatch)
         oauth.request_usage_data("tok")
-        assert seen, "request_usage_data made no request"
-        assert seen[0].get("context") is self.SENTINEL, (
-            "request_usage_data did not pass the pin-aware context — through "
-            "the pin this call cannot verify api.anthropic.com")
+        assert sent and sent[0][1] is self.SENTINEL
 
-    def test_the_profile_request_carries_it(self, monkeypatch):
-        seen = self._capture(monkeypatch)
+    def test_the_profile_request_carries_it(
+            self, real_open_no_redirect, monkeypatch):
+        sent = self._capture(real_open_no_redirect, monkeypatch)
         oauth.fetch_oauth_profile("tok")
-        assert seen, "fetch_oauth_profile made no request"
-        assert seen[0].get("context") is self.SENTINEL, (
-            "fetch_oauth_profile did not pass the pin-aware context")
+        assert sent and sent[0][1] is self.SENTINEL
 
-    def test_the_plan_profile_request_carries_it(self, monkeypatch):
+    def test_the_plan_profile_request_carries_it(
+            self, real_open_no_redirect, monkeypatch):
         from claude_swap import subscription
 
-        seen = self._capture(monkeypatch)
+        sent = self._capture(real_open_no_redirect, monkeypatch)
         subscription.fetch_plan("tok")
-        assert seen, "fetch_plan made no request"
-        assert seen[0].get("context") is self.SENTINEL, (
-            "fetch_plan did not pass the pin-aware context")
+        assert sent and sent[0][1] is self.SENTINEL
 
     @pytest.mark.no_probe_oauth_profile_live_fake
-    def test_the_liveness_probe_carries_it(self, monkeypatch):
-        seen = self._capture(monkeypatch)
+    def test_the_liveness_probe_carries_it(
+            self, real_open_no_redirect, monkeypatch):
+        sent = self._capture(real_open_no_redirect, monkeypatch)
         oauth.probe_oauth_profile_live("tok")
-        assert seen, "probe_oauth_profile_live made no request"
-        assert seen[0].get("context") is self.SENTINEL, (
-            "probe_oauth_profile_live did not pass the pin-aware context")
+        assert sent and sent[0][1] is self.SENTINEL
 
     @pytest.mark.no_policy_limits_fake
-    def test_the_policy_limits_request_carries_it(self, monkeypatch):
-        seen = self._capture(monkeypatch)
+    def test_the_policy_limits_request_carries_it(
+            self, real_open_no_redirect, monkeypatch):
+        sent = self._capture(real_open_no_redirect, monkeypatch)
         oauth.fetch_policy_limits("tok")
-        assert seen, "fetch_policy_limits made no request"
-        assert seen[0].get("context") is self.SENTINEL, (
-            "fetch_policy_limits did not pass the pin-aware context")
+        assert sent and sent[0][1] is self.SENTINEL
 
     @pytest.mark.no_policy_limits_fake
     @pytest.mark.no_probe_oauth_profile_live_fake
-    def test_all_five_send_the_context_the_package_answers(self, monkeypatch):
-        from claude_swap import pin, subscription
+    def test_all_five_send_the_context_the_package_answers(
+            self, real_open_no_redirect, monkeypatch):
+        from claude_swap import subscription
 
-        theirs, asked = ssl.create_default_context(), []
-        real = oauth._pin_aware_ssl_context
-        seen = self._capture(monkeypatch)
-        monkeypatch.setattr(oauth, "_pin_aware_ssl_context", real)
-        monkeypatch.setattr(pin, "_live_impl", lambda: types.SimpleNamespace(
-            client_ssl_context=lambda: asked.append(1) or theirs))
+        sent = self._capture(real_open_no_redirect, monkeypatch)
 
         oauth.request_usage_data("tok")
         oauth.fetch_oauth_profile("tok")
@@ -4045,8 +4038,15 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         oauth.fetch_policy_limits("tok")
         oauth.probe_oauth_profile_live("tok")
 
-        assert [sent.get("context") for sent in seen] == [theirs] * 5
-        assert len(asked) == 5
+        assert [context for _url, context in sent] == [self.SENTINEL] * 5
+
+    def test_the_usage_probe_stays_off_the_pin(
+            self, real_open_no_redirect, monkeypatch):
+        """Through the pin its POST reaches the pin's wall logic and moves live
+        sessions' state."""
+        sent = self._capture(real_open_no_redirect, monkeypatch)
+        oauth.request_usage_via_probe("tok")
+        assert sent[0] == (oauth.USAGE_PROBE_URL, None)
 
     def test_the_token_refresh_needs_no_pin_ca(self):
         """THE ONE SITE THAT DOES NOT NEED IT: the token refresh, which
@@ -4072,7 +4072,7 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
 
         assert urlparse(oauth.OAUTH_TOKEN_URL).hostname != mitm, (
             f"the token endpoint is on {mitm}, which the pin re-signs — that "
-            "call now needs `_pin_aware_ssl_context()` like the API calls, "
+            "call now needs the certificate rule of `open_no_redirect`, "
             "and without it every refresh dies CERTIFICATE_VERIFY_FAILED and "
             "is reported as a transient network blip")
         assert urlparse(oauth._POLICY_LIMITS_URL).hostname == mitm, (
@@ -4112,7 +4112,6 @@ class TestThePolicyFetchActuallyCarriesItsBudget:
             return _Resp()
 
         monkeypatch.setattr(oauth.urllib.request, "urlopen", _fake_urlopen)
-        monkeypatch.setattr(oauth, "_pin_aware_ssl_context", lambda: None)
         oauth.fetch_policy_limits("tok", timeout_s=timeout_s)
         return seen
 

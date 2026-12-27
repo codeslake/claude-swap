@@ -2062,9 +2062,7 @@ class TestDashboard:
         # Pinned to the no-pin shape: the pin row's own behaviour is
         # covered in test_tui_pin.py, and one extra row would only pad the
         # indices the presses below depend on.
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "_live_impl", lambda: None)
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:

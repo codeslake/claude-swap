@@ -6,11 +6,60 @@ from __future__ import annotations
 import json
 
 from claude_swap import pin
+from claude_swap.paths import get_global_config_path
 
 
-def wiring_present(_switcher) -> bool:
-    """Does either config still carry a pin wiring?"""
-    return bool(pin.wired_env_keys(_switcher))
+def wiring_present(switcher) -> bool:
+    """Does either config still carry a wiring that a receipt, or the marker
+    inside it, names as the pin's?"""
+    try:
+        return any(pin._wiring(switcher, path, pin._read(path) or {})
+                   for path in pin._configs())
+    except Exception:  # noqa: BLE001 (no home, no backup folder: none to see)
+        return False
+
+
+def pinned_name(switcher) -> dict | None:
+    """The ``oauthAccount`` a write of the live config names while a pin
+    stands, else None.
+
+    The package's own copy, else one built from the recorded pin's slot: an
+    upgrade can replace the package's files under a running engine, and writing
+    the target's own name then drops every open Remote Control session.
+    """
+    account = pin.pinned_account(switcher)
+    if account:
+        return account
+    record = pin.pinned_identity(switcher)
+    if not record:
+        return None
+    return pin.identity_for_config(
+        switcher, record[0], pin._slot_for(switcher, *record))
+
+
+def was_pinned_here(switcher, account: dict) -> bool:
+    """Whether an ``oauthAccount`` names an account once pinned here."""
+    return isinstance(account, dict) and any(
+        account.get("accountUuid") == uuid
+        and (not org or (account.get("organizationUuid") or org) == org)
+        for uuid, org in accounts_pinned_here(switcher))
+
+
+def names_once_pinned(switcher, account: dict) -> bool:
+    """Whether ``account``, what this terminal's config names, is an account
+    once pinned here that nothing on this machine shows the live login to be.
+
+    A clear made by an earlier build can have left such a name, with no record
+    and no wiring beside it to say so.
+    """
+    if not was_pinned_here(switcher, account):
+        return False
+    login = pin._proven_name(switcher, get_global_config_path())
+    uuid = account.get("accountUuid")
+    # One person's accounts share the uuid: the organization tells them apart.
+    return not (login and login.get("accountUuid") == uuid
+                and (login.get("organizationUuid") or "")
+                == (account.get("organizationUuid") or ""))
 
 
 def account_is_pinned(identity, email: str, org_uuid: str) -> bool:
@@ -103,7 +152,7 @@ def splice_live_tier(switcher, credentials: str) -> str:
     """
     try:
         if _tier_of(credentials).get("subscriptionType") in _SEAT_TIERS:
-            spliced = pin._ask("splice_live_tier", switcher, credentials)
+            spliced = pin.ask("splice_live_tier", switcher, credentials)
             if isinstance(spliced, str) and spliced:
                 return spliced
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
@@ -151,8 +200,8 @@ def accounts_pinned_here(
                 named = switcher._named_identity_triple()
                 uuid = named[2] if named and named[:2] == pinned else ""
                 if not uuid:
-                    kept = pin._ask("remembered_pin_identity",
-                                    pin._certdir(switcher)) or {}
+                    kept = pin.ask("remembered_pin_identity",
+                                   switcher.backup_dir / pin.PIN_DIRNAME) or {}
                     if (str(kept.get("emailAddress")).casefold(),
                             kept.get("organizationUuid") or "") == \
                             (pinned[0].casefold(), pinned[1]):
@@ -203,18 +252,18 @@ def carry_live_pointers(switcher):
     failure.
     """
     try:
-        login = pin._ask("_pointer_owner", pin._certdir(switcher))
+        login = pin.ask("_pointer_owner", switcher.backup_dir / pin.PIN_DIRNAME)
     except Exception:  # noqa: BLE001 (a switcher with no backup dir has nothing to carry)
         return None
     if not login:
         return None
-    return pin._ask("carry_live_pointers", login)
+    return pin.ask("carry_live_pointers", login)
 
 
 def pin_is_applying(switcher) -> bool | None:
     """Whether the daemon serving right now can actually mint the pinned token.
 
-    THE SECOND QUESTION, and the one nothing asked. `pinned_email` answers
+    THE SECOND QUESTION, and the one nothing asked. The pin record answers
     "which account is it SET to", and every indicator the owner sees was lit on
     that alone: the TUI badge, the statusline, and `pin-coherence`: settings,
     proxy.json, pid and port all agreeing. Measured: all three read healthy
@@ -232,11 +281,9 @@ def pin_is_applying(switcher) -> bool | None:
     "I could not look" is one people stop reading, which is the rule
     :func:`pin_is_broken` already follows.
     """
-    impl = pin._live_impl()
-    if impl is None:
-        return None
     try:
-        state = impl.read_daemon_state(pin._certdir(switcher))
+        state = pin.ask(
+            "read_daemon_state", switcher.backup_dir / pin.PIN_DIRNAME)
     except Exception:  # noqa: BLE001 (a badge must not take the view down)
         return None
     if not state:

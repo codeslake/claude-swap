@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 from types import SimpleNamespace
 from typing import Callable, NamedTuple
@@ -138,7 +139,7 @@ class World:
         self.row, self.monkeypatch, self.temp_home = row, monkeypatch, temp_home
         self.server = Server(monkeypatch, row.server)
         # The optional package is not asked: these are cswap's own answers.
-        monkeypatch.setattr(pin, "_impl", self._no_package)
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
 
         s = self._bare()
         s._setup_directories()
@@ -173,10 +174,6 @@ class World:
         if row.change:
             row.change(self, s)
         self.before = self.switcher()._read_credentials()
-
-    @staticmethod
-    def _no_package():
-        raise ImportError("no pin package")
 
     def _bare(self) -> ClaudeAccountSwitcher:
         s = ClaudeAccountSwitcher()

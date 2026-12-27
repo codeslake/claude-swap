@@ -1063,13 +1063,8 @@ class ClaudeAccountSwitcher:
         # so it writes the ACTIVE account's restrictions into a machine-wide
         # file, which is the measured outage the daemon's version exists to
         # prevent.
-        try:
-            from claude_swap import pin as _pin
-
-            if _pin.is_available() and _pin.pinned_email(self):
-                return
-        except Exception:  # noqa: BLE001 — a switch must not fail on this
-            pass
+        if pin.pinned_identity(self) and pin.installed():
+            return
         # `switcher` is passed because the seam cannot reach a keychain-aware
         # read without it: where the live credential is Keychain-only the
         # plaintext fallback finds nothing and the refresh returns before it
@@ -2141,10 +2136,10 @@ class ClaudeAccountSwitcher:
     def _write_account_config(
         self, account_num: str, email: str, config: str
     ) -> None:
-        """Write account config to backup."""
+        """Write account config to backup, without a pin's wiring."""
         config_file = self.configs_dir / f".claude-config-{account_num}-{email}.json"
         # Atomic: a torn backup config is a broken future restore.
-        atomic_write_text(config_file, config)
+        atomic_write_text(config_file, pin.without_wiring(self, config))
 
     # -- public accessors for session mode (claude_swap.session) ---------
 
@@ -6809,7 +6804,7 @@ class ClaudeAccountSwitcher:
         return self._live_identity_matches(email, org_uuid, strict=strict)
 
     def _is_default_login_from_another_profile(
-        self, account_num: str, email: str, org_uuid: str
+        self, email: str, org_uuid: str, account_num: str | None = None
     ) -> bool:
         """Whether this slot is the default profile's login while this process
         reads another profile (``CLAUDE_CONFIG_DIR``, a session shell).
@@ -6835,10 +6830,8 @@ class ClaudeAccountSwitcher:
                 account.get("emailAddress", ""),
                 account.get("organizationUuid", "") or "",
             )
-            from claude_swap import pin as _pin
-
             if not (self._config_names_the_pin(*named)
-                    or _pin.was_pinned_here(self, account)):
+                    or pin_host.was_pinned_here(self, account)):
                 return named == (email, org_uuid or "")
             from claude_swap.session import read_config_dir_credentials
 
@@ -6855,6 +6848,8 @@ class ClaudeAccountSwitcher:
                 login_file.read_text(encoding="utf-8")
                 if login_file.exists() else ""
             )
+            account_num = account_num or self._find_account_slot(
+                self._get_sequence_data() or {}, email, org_uuid or "")
             backup = self._read_account_credentials(account_num, email)
             own = _refresh_expiry(backup)
             for held in {item or "", text}:
@@ -8297,13 +8292,11 @@ class ClaudeAccountSwitcher:
 
     def _name_is_a_pins(self, named: tuple[str, str, str]) -> bool:
         """Whether ``named``, what this terminal's config names, is a pin's
-        name now or one a clear left (``pin.names_once_pinned``). No request
-        and no lock."""
-        from claude_swap import pin as _pin
-
+        name now or one a clear left (``pin_host.names_once_pinned``). No
+        request and no lock."""
         email, org_uuid, account_uuid = named
         return self._config_names_the_pin(email, org_uuid) or (
-            _pin.names_once_pinned(self, {
+            pin_host.names_once_pinned(self, {
                 "emailAddress": email,
                 "organizationUuid": org_uuid,
                 "accountUuid": account_uuid,
@@ -9321,50 +9314,30 @@ class ClaudeAccountSwitcher:
                 )
 
     def _clear_pin_if_removed(self, email: str, org_uuid: str) -> None:
-        """Clear the cloud pin when the account it names is the one going away.
+        """Clear the cloud pin when the account it names is the one an ``add``
+        just took out of its slot: a pin that outlives its account is silent.
 
-        A pin that outlives its account is silent: `ensure_proxy` resolves the
-        slot, finds nothing and starts no proxy, while `settings.json` still
-        says pinned and the TUI still draws the Cloud row. Removal is the one
-        moment cswap knows the pin's subject just ceased to exist.
-
-        MATCHED ON THE COMPOSITE. Two slots may share one address across
-        organizations, and `remove_account` already holds the org when it
-        calls this -- so address-only was not a safe direction, it was a
-        discarded fact that unpinned a live account whenever its same-email
-        sibling was removed.
-
-        NOT GATED ON THE PACKAGE: `clear_pin` works without it, which is where
-        a leftover record has nothing else to remove it.
+        Matched on address and organization, which two slots may differ in
+        alone. Never raises: the add already happened.
         """
         try:
-            from claude_swap import pin as _pin
-
-            pinned = _pin._pinned_email_now(self)
+            pinned = pin.pinned_identity(self)
             if not pinned:
                 return
-            if (pinned[0] or "") != email or (pinned[1] or "") != (org_uuid or ""):
-                # THE COLLISION SPEAKS, the rest stays quiet. Two slots sharing
-                # one address across organizations is the whole reason this
-                # matches on the composite, and it is also the one case where
-                # the silence reads as "the clear did not run": the user
-                # removed the account they can see and the pin still names that
-                # address. A different address needs no word.
-                if (pinned[0] or "") == email:
+            if pinned != (email, org_uuid or ""):
+                if pinned[0] == email:
                     warning(
                         f"Cloud pin: still on {email}, which is a different "
-                        f"organization from the slot just removed — that pin "
-                        f"is live, not a leftover"
+                        "organization from the slot just removed. That pin "
+                        "is live, not a leftover"
                     )
                 return
-            ok, msg = _pin.clear_pin(self)
-            warning(f"Cloud pin: {msg}")
-        except Exception as exc:  # noqa: BLE001 — removal already succeeded
-            # The account IS gone; failing here would report a removal that
-            # happened as an error. Say what was left behind instead.
+            pin_host.accounts_pinned_here(self, clearing=True)
+            warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+        except Exception as exc:  # noqa: BLE001
             warning(
                 f"the cloud pin still names {email}, which was just removed "
-                f"({exc}); run `cswap pin --clear`"
+                f"({pin._safe(exc)}); run `cswap pin --clear`"
             )
 
     #: Printed whenever a sign-in came back as an account other than the one
@@ -9875,17 +9848,12 @@ class ClaudeAccountSwitcher:
                 return
 
         with FileLock(self.lock_file):
-            left = self._remove_account_locked(account_num, data, desktop_dir, shown)
-        # AFTER the roster write, which the pin's own clear reads, and outside
-        # the lock: it can ask the server and waits on the config locks.
-        self._clear_pin_if_removed(*left)
+            self._remove_account_locked(account_num, data, desktop_dir, shown)
 
     def _remove_account_locked(
         self, account_num: str, asked: dict, desktop_dir: Path, shown: dict | None
-    ) -> tuple[str, str]:
-        """Names who left.
-
-        Rest of :meth:`remove_account`; the caller holds ``self.lock_file``.
+    ) -> None:
+        """Rest of :meth:`remove_account`; the caller holds ``self.lock_file``.
 
         ``asked`` is the account list the question was asked from, ``shown``
         the row a caller's own question showed. The slot must still hold that
@@ -9913,12 +9881,20 @@ class ClaudeAccountSwitcher:
             ) from e
 
         # A pinned account is listed by the uuid of its row, which goes here,
-        # and no login may have been read or written under the pin yet. The
-        # record of the pin can go next, so a row without a uuid is listed as
-        # a clear lists it.
-        from claude_swap import pin as _pin
-
+        # and no login may have been read or written under the pin yet.
         pin_host.accounts_pinned_here(self, clearing=True)
+
+        # The pin next, while the slot is there for a clear to name a config
+        # by. A clear that cannot finish does not stop the removal.
+        pinned = (email, account_info.get("organizationUuid", "") or "")
+        if pin.has_run(self) and pin.pinned_identity(self) == pinned:
+            # The deletion below refuses a live session, so ask before the clear.
+            self._ensure_no_live_session(account_num, email, "--remove-account")
+            try:
+                warning(f"Cloud pin: {pin._clear_pin_locked(self)[1]}")
+            except Exception as e:  # noqa: BLE001
+                warning(f"Cloud pin not cleared ({pin._safe(e)}); "
+                        "run `cswap pin --clear`")
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -9929,7 +9905,7 @@ class ClaudeAccountSwitcher:
         # Under a pin the record says who is logged in, and the next account
         # may take this number.
         if (str(data.get("activeAccountNumber")) == account_num
-                and _pin.pinned_identity(self)):
+                and pin.pinned_identity(self)):
             data["activeAccountNumber"] = None
         # Claude Code may stay signed in to it, and a login no slot owns is
         # otherwise given one. A slot with no uuid has nothing to record.
@@ -9956,7 +9932,6 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
-        return email, account_info.get("organizationUuid", "")
 
     def _desktop_dir(self, account: dict) -> Path:
         """The data folder of this account's Claude Desktop window
@@ -12200,9 +12175,7 @@ class ClaudeAccountSwitcher:
                         # field, and writing A's raw identity over it here would
                         # tear that bridge down the way a bare switch used to
                         # before that splice existed (Rule 0).
-                        from claude_swap import pin as _pin
-
-                        pin_oauth = _pin.identity_for_config(self)
+                        pin_oauth = pin_host.pinned_name(self)
                         config_path = self._get_claude_config_path()
                         rollback_config_text = (
                             config_path.read_text(encoding="utf-8")
@@ -12442,7 +12415,7 @@ class ClaudeAccountSwitcher:
             not renews
             or has_live_session
             or self._is_default_login_from_another_profile(
-                str(num), email, org_uuid
+                email, org_uuid, str(num)
             )
         ):
             # No profile credential to read (wiped under the session, or
@@ -17876,6 +17849,10 @@ class ClaudeAccountSwitcher:
                     original_config, current_account, current_email
                 )
 
+            # Asked before anything is written: a Ctrl+C during the package's
+            # first import must not leave the login switched and the config not.
+            pinned_oauth = pin_host.pinned_name(self)
+
             try:
                 # A torn target config is refused before the outgoing login is
                 # handled, or that login's stash row stays behind. A switch to
@@ -18248,13 +18225,8 @@ class ClaudeAccountSwitcher:
                 # assignment` with no salvage copy, losing the user's torn
                 # config for good. Absent/unreadable both fall to the same
                 # salvage-then-replace the direct-activation branch uses.
-                # The ordinary rotation path, and it splices on the same
-                # contract as the direct-activation branch above: the pin's
-                # identity when one resolves, unchanged when it does not.
-                from claude_swap import pin as _pin
-
-                pin_oauth_ord = _pin.identity_for_config(self)
-                identity_section = pin_oauth_ord or oauth_section
+                # A pinned account is the one the config names.
+                identity_section = pinned_oauth or oauth_section
                 current_config_data = self._read_json(config_path)
                 if current_config_data is not None:
                     current_config_data["oauthAccount"] = identity_section
@@ -18264,7 +18236,7 @@ class ClaudeAccountSwitcher:
                         self._salvage_unreadable(
                             config_path, emit_output, warnings_out
                         )
-                    if pin_oauth_ord:
+                    if pinned_oauth:
                         target_config_data = dict(target_config_data)
                         target_config_data["oauthAccount"] = identity_section
                     self._write_json(config_path, target_config_data)
@@ -18556,12 +18528,7 @@ class ClaudeAccountSwitcher:
         # ACTIVE account reads `activeAccountNumber` from
         # sequence.json, which no pin touches.
         #
-        # ASK THE SEAM, DO NOT COMPUTE IT: resolving the pinned slot
-        # and reading its stored identity is pin policy, and doing it
-        # here also meant reaching a PRIVATE of pin.py.
-        from claude_swap import pin as _pin
-
-        pin_oauth = _pin.identity_for_config(self)
+        pin_oauth = pin_host.pinned_name(self)
         identity_oauth = pin_oauth or target_oauth
 
         # Snapshot live state so a mid-operation failure can be
@@ -18922,58 +18889,13 @@ class ClaudeAccountSwitcher:
         with desktop.starts_held():
             desktop.ensure_none_open(self.backup_dir)
 
-            # TEAR THE PIN DOWN FIRST — both halves, before the rmtree.
-            #
-            # THE WIRING, because purge deletes backup_dir while `.claude.json`'s
-            # env block is not in there and Claude Code applies it at boot. Left
-            # behind it points every hand-launched `claude` at a port nothing
-            # serves, with nothing left that knows how to remove it.
-            #
-            # BEFORE THE RMTREE for the daemon too: it holds OAuth bearers, and
-            # the pin's record of it is inside `backup_dir`.
-            from claude_swap import pin as _pin
-
-            # CAPTURED BEFORE THE CLEAR, which removes the receipt: afterwards
-            # a config whose receipt went and whose env did not reads as unwired.
-            before = _pin.wired_env_keys(self)
-            says_pin = _pin._says_pin(self, _pin.pinned_identity(self))
-            with _pin._keeping_server_answers():
-                # While the backups, which prove a login, are still there, and
-                # before the clear drops the package's remembered copy, which
-                # alone can have the organization a right name carries. A token
-                # the server answers here is not asked again by the clear.
-                logins = _pin._config_logins(self, says_pin, {})
-                # GUARDED: `clear_pin` may raise, and a purge the user
-                # confirmed warns and continues.
-                try:
-                    _pin.clear_pin(self)
-                except Exception as exc:  # noqa: BLE001, purge continues, always
-                    warning(
-                        "Could not clear the cloud pin "
-                        f"({type(exc).__name__}: {exc}). Continuing the purge; "
-                        "the wiring check below still reports what survived."
-                    )
-            named = _pin._still_named(says_pin, logins)
-            # RE-READ, not the clear's verdict, and name each config and its
-            # keys: after the purge, editing by hand is the only cure.
-            survivors = _pin._left_wiring(_pin.env_keys_survive(before))
-            if before and not survivors:
-                removed_items.append("Cloud pin wiring in .claude.json")
-            for path, names in survivors.items():
-                # NAMES THE KEYS, not the marker. A config whose receipt is in
-                # the sidecar never carries `"_cswapPinWiredKeys"`, and that
-                # sidecar, which lists the real keys, is about to be
-                # rmtree'd, so after this nothing can reconstruct them.
-                warning(
-                    f"Could not remove the cloud pin wiring; edit {path} by hand "
-                    f"and delete these entries from its \"env\" block: "
-                    + ", ".join(names)
-                )
-            for path in named:
-                warning(
-                    f"{path} still names the pinned account as logged in; "
-                    "signing in again in Claude Code (`/login`) corrects it."
-                )
+            # The pin first: what undoes its wiring is in the backup
+            # directory, the config that carries it is not.
+            if pin.has_run(self):
+                cleared, message = pin.clear_pin(self)
+                if not cleared:
+                    raise ConfigError(
+                        f"Nothing was removed. The cloud pin: {message}")
 
             # Remove credentials. On macOS backups may be in the Keychain and/or .enc
             # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.

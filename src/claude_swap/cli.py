@@ -11,7 +11,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, paths, pin, pin_host, printer
 from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
@@ -121,212 +121,81 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-# The verbs of `cswap pin` that cswap answers itself, so that they work with the
-# pin package broken or absent. Every other command line is the package's.
-_PIN_ACTIONS = frozenset(
-    {"--clear", "--heal", "--ensure", "--state", "--get_certdir"})
+def _install_pin() -> str:
+    """The command that adds the ``pin`` extra to an install that is already
+    there, which uv and pipx leave alone without ``--force``. A damaged package
+    that satisfies the requirement is replaced only by a reinstall."""
+    from claude_swap.update_check import _detect_install_method
+
+    command = {
+        "uv": "uv tool install --force --reinstall",
+        "pipx": "pipx install --force",
+    }.get(_detect_install_method() or "", "pip install --force-reinstall")
+    return f"{command} 'claude-swap[pin]'"
 
 
-def _pin_own_parser(prog: str) -> argparse.ArgumentParser:
-    """The parser for cswap's own verbs: exact spellings only."""
-    parser = argparse.ArgumentParser(
-        prog=prog,
-        description=(
-            "Keep Remote Control and Artifacts on one account while inference "
-            "follows the account swap."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        allow_abbrev=False,
-    )
-    parser.add_argument("--clear", action="store_true", help="Remove the pin")
-    parser.add_argument(
-        "--everywhere",
-        action="store_true",
-        help=(
-            "With --clear: when settings.json is a symlink shared across "
-            "machines, also drop the shared pin record. Without it --clear "
-            "unpins this host only and leaves the record for the others"
-        ),
-    )
-    parser.add_argument(
-        "--heal",
-        action="store_true",
-        help=(
-            "Restart the pin proxy if it died; if it cannot be restarted, "
-            "remove the wiring so sessions fall back instead of failing"
-        ),
-    )
-    # A path the caller would otherwise search for: it differs by platform.
-    parser.add_argument(
-        "--get_certdir",
-        action="store_true",
-        help=(
-            "Print this host's pin state directory, and nothing else. For "
-            "scripts: D=$(cswap pin --get_certdir). Answers whether or not a "
-            "daemon is running; diagnosing a dead pin is when it is asked."
-        ),
-    )
-    # The launch hook: `--heal` prints its verdict for a human, while this is
-    # called by an rc hook before every hand-launched `claude`. Silent, always
-    # exit 0, free when nothing is wired.
-    parser.add_argument(
-        "--ensure",
-        action="store_true",
-        help=(
-            "Repair a stale pin wiring before a launch. Silent, never fails, "
-            "and does nothing when no pin is set. For rc hooks."
-        ),
-    )
-    # A monitor's `grep -c OK` collapses a broken pin and an unreachable host
-    # into one number, so this reads with a third word rather than a nonzero
-    # exit: UNKNOWN must stay distinguishable from NOT-OK. Exits 0 always.
-    parser.add_argument(
-        "--state",
-        action="store_true",
-        help=(
-            "Print the pin's health as one word (OK/NOT-OK/UNKNOWN) on "
-            "stdout, detail on stderr, and always exit 0."
-        ),
-    )
-    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
-    return parser
-
-
-def _pin_own_verb(switcher: ClaudeAccountSwitcher, args: argparse.Namespace) -> int:
-    """The call the package's `command` makes for the same verbs."""
-    from claude_swap.pin import run
-
-    return run(
-        switcher,
-        None,
-        clear=args.clear,
-        everywhere=args.everywhere,
-        heal_only=args.heal,
-        get_certdir=args.get_certdir,
-        ensure=args.ensure,
-        state=args.state,
-    )
-
-
-def _pin_package(argv: list[str], prog: str):
-    """The pin package's `command_args` and `command`.
-
-    Without them `--get_port` stays silent (a script reads it), help lists
-    cswap's own verbs, and everything else raises.
-    """
-    from claude_swap.pin import _impl, _install_hint, _safe
-
+def _load_pin_package():
+    """``(cswap_pin.proxy, None)``, or ``(None, why it cannot be used)``."""
     try:
-        impl = _impl()
-        pair = getattr(impl, "command_args", None), getattr(impl, "command", None)
-        if None in pair:
-            raise ClaudeSwitchError(_install_hint())
-    except KeyboardInterrupt:
-        raise
-    except BaseException as exc:  # noqa: BLE001 (a broken binding is not an Exception)
-        if set(argv) - {"--debug"} == {"--get_port"}:
-            sys.exit(1)
-        if "-h" in argv or "--help" in argv:
-            why = _safe(exc)
-            if not isinstance(exc, ClaudeSwitchError):
-                why = f"installed but not usable: {why}"
-            parser = _pin_own_parser(prog)
-            parser.epilog = f"The rest of `{prog}` needs the 'pin' extra.\n{why}"
-            parser.print_help()
-            sys.exit(0)
-        raise
-    return pair
+        from cswap_pin import proxy
 
-
-@contextlib.contextmanager
-def _pin_errors():
-    """Render what a `cswap pin` command raises."""
-    try:
-        yield
-    except ClaudeSwitchError as e:
-        error(f"Error: {e}")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        print(f"\n{dimmed('Operation cancelled')}")
-        sys.exit(130)
-    except SystemExit:
+        proxy.command_args, proxy.command  # an older package has neither
+        return proxy, None
+    except (KeyboardInterrupt, SystemExit):
         raise
-    except BaseException as e:  # noqa: BLE001 (a broken binding is not an Exception)
-        # A broken package root is not a ClaudeSwitchError: `_impl` re-raises
-        # the underlying ImportError so "installed but unusable" stays distinct
-        # from "not installed", and unrendered it reaches the user as a
-        # traceback. Through `_safe`, because the proxy's own URL carries
-        # userinfo and would otherwise print verbatim.
-        from claude_swap.pin import _safe
-
-        error(f"Error: the cloud pin is installed but not usable: {_safe(e)}")
-        # NOT an unconditional promise: `cswap pin --clear` works without the
-        # package, but a contended config lock can still make it skip a
-        # config it never got to try (see clear_wiring's budget), so the line
-        # below promises no outcome the code cannot guarantee.
-        error("  `cswap pin --clear` still works, and removes the wiring unless the config is locked.")
-        sys.exit(1)
+    except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
+        return None, (f"The cloud pin needs a working cswap-pin ({pin._safe(e)}). "
+                      f"Install it with: {_install_pin()}")
 
 
 def _pin_command(argv: list[str]) -> None:
-    """Handle `cswap pin ...`.
-
-    Pre-dispatched like `run`/`auto`: a positional subcommand cannot coexist
-    with main()'s mutually-exclusive flag group. One of cswap's own verbs,
-    spelled out, is parsed here, so that `--ensure` (run before every launch)
-    never imports the pin package to parse it. Anything else is the package's
-    to parse and run.
-    """
+    """Handle `cswap pin ...`: the ``cswap_pin`` package parses and runs it.
+    Without a usable package only the undo of its wiring is here."""
+    if sys.platform == "win32":
+        if "--ensure" in argv:
+            sys.exit(0)
+        error("The cloud pin is not available on Windows: it needs POSIX file "
+              "locks and FIFOs.")
+        sys.exit(1)
     prog = f"{_prog_name()} pin"
-    own = (
-        len(_PIN_ACTIONS.intersection(argv)) == 1
-        and set(argv) <= _PIN_ACTIONS | {"--everywhere", "--debug"}
-        and ("--everywhere" not in argv or "--clear" in argv)
-    )
-    with _pin_errors():
-        if own:
-            args = _pin_own_parser(prog).parse_args(argv)
-            command = _pin_own_verb
-        else:
-            command_args, command = _pin_package(argv, prog)
-            args = command_args(argv, prog=prog)
-
-    # `--ensure` promises silence and exit 0, and the promise has to cover
-    # everything it runs, not only the verb. Both lines below sit outside it:
-    # `_guard_root` raises SystemExit, which passes through every handler here,
-    # and a switcher that cannot be constructed raises ClaudeSwitchError into
-    # the printing handler. In a bare-metal root shell that meant an error line
-    # on every launch, and under `set -e` it aborted the rc file. The promise
-    # is about FAILURE, not output.
+    ensure = "--ensure" in argv
     try:
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
-        # And the print, not only the exit: `_guard_root` calls `error()`
-        # BEFORE `sys.exit(1)` and a handler can only catch the second half.
-        # Ask the same question instead of running the printing guard.
-        if args.ensure and _is_refused_root(switcher):
-            sys.exit(0)
-        _guard_root(switcher)
-    except (Exception, SystemExit) as exc:  # noqa: BLE001 (SystemExit is the point)
-        # NOT BaseException: a Ctrl-C during construction must still reach the
-        # user as one, even under a flag that promises never to fail.
-        if args.ensure:
-            sys.exit(0)
-        # Render what the siblings render: `_pin_errors` wraps only the
-        # package's two calls and the verb, so without this a fault here is a
-        # traceback while `cswap run` prints one line for the same cause.
-        # SystemExit passes through untouched -- it carries its own exit code
-        # and was raised by a guard that already printed.
-        if isinstance(exc, ClaudeSwitchError):
-            error(f"Error: {exc}")
-            sys.exit(1)
-        raise
-    from claude_swap import pin
+        package, why = _load_pin_package()
+        if package:
+            args = package.command_args(argv, prog=prog)
+            command = package.command
+        else:
+            parser = argparse.ArgumentParser(prog=prog, epilog=why)
+            for flag in ("--clear", "--everywhere", "--heal", "--ensure",
+                         "--state", "--debug"):
+                parser.add_argument(flag, action="store_true")
+            args, rest = parser.parse_known_args(argv)
+            if rest or not (args.clear or args.heal or args.ensure or args.state):
+                error(why)
+                sys.exit(1)
 
-    pins = getattr(args, "account", None) is not None
-    with _pin_errors(), (
-        pin.around_a_pin(switcher) if pins else contextlib.nullcontext()
-    ):
+            def command(switcher, args):
+                return pin.run(
+                    switcher, None, clear=args.clear, heal_only=args.heal,
+                    ensure=args.ensure, everywhere=args.everywhere, state=args.state)
+
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher, quiet=ensure)
+        # While the record still says which: a login can carry the ids of a
+        # pin that this command replaces or clears.
+        if getattr(args, "clear", False) or getattr(args, "account", None) is not None:
+            pin_host.accounts_pinned_here(switcher, clearing=True)
         sys.exit(command(switcher, args))
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+    except BaseException as e:  # noqa: BLE001 - a launch hook never fails
+        if ensure:
+            sys.exit(0)
+        if isinstance(e, SystemExit):
+            raise
+        error(f"Error: {pin._safe(e)}")
+        sys.exit(1)
 
 
 def _run_command(argv: list[str]) -> None:
@@ -599,23 +468,13 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         sys.exit(130)
 
 
-def _is_refused_root(switcher: ClaudeAccountSwitcher) -> bool:
-    """The state :func:`_guard_root` refuses, as a question rather than an act.
-
-    One rule, two reactions: `--ensure` also has to know about root and its
-    contract is to say nothing, so it cannot call the printing guard, and
-    re-deriving the rule at its call site would be a second copy of it.
-    """
-    if sys.platform == "win32":  # no euid; the guard does not apply
-        return False
-    return os.geteuid() == 0 and not switcher._is_running_in_container()
-
-
-def _guard_root(switcher: ClaudeAccountSwitcher) -> None:
+def _guard_root(switcher: ClaudeAccountSwitcher, *, quiet: bool = False) -> None:
     """Refuse to run as root outside a container (shared by run/map/unmap)."""
-    if _is_refused_root(switcher):
-        error("Error: Do not run this script as root (unless running in a container)")
-        sys.exit(1)
+    if sys.platform != "win32":
+        if os.geteuid() == 0 and not switcher._is_running_in_container():
+            if not quiet:
+                error("Error: Do not run this script as root (unless running in a container)")
+            sys.exit(1)
 
 
 def _person_at_terminal(args: argparse.Namespace) -> bool:
@@ -2383,6 +2242,11 @@ def main() -> None:
     from claude_swap.appearance import pin_invocation_is_script_consumed
 
     _use_native_tls(quiet=pin_invocation_is_script_consumed(argv))
+    # Ahead of the theme: loading a damaged settings file warns, and
+    # `pin --ensure` is silent.
+    if argv[:1] == ["pin"] and "--ensure" in argv:
+        _pin_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2397,7 +2261,7 @@ def main() -> None:
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
     if argv and argv[0] == "pin":
         _pin_command(argv[1:])
-        return
+        return  # only reachable in tests where sys.exit is mocked
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
@@ -2483,6 +2347,7 @@ Commands:
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
+  %(prog)s pin <num|email>            keep Remote Control on one account
   %(prog)s alias <num|email> <name>   set a short alias for an account
   %(prog)s alias <num|email> --unset  remove an account's alias
   %(prog)s alias                      list all aliases

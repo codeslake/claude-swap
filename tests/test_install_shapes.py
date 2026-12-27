@@ -119,9 +119,9 @@ def test_shared_paths_work_in_every_install_shape(
         assert sys.modules[mod] is stub
         assert stub is None or stub.mock_calls == []
     if with_pin:
-        # _impl() refuses on win32 before it looks for the package
-        assert (pin._live_impl() is None) is (sys.platform == "win32")
+        # the package needs POSIX to import
+        assert (pin.ask("wired_env_keys") is None) is (sys.platform == "win32")
         assert wire_calls == []
     else:
-        assert pin._live_impl() is None
+        assert pin.ask("wired_env_keys") is None
         assert not [m for m in sys.modules if m.startswith("cswap_pin")]

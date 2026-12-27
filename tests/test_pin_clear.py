@@ -11,6 +11,7 @@ import sys
 import types
 
 import pytest
+from cswap_pin import proxy
 
 from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, pin_host, signin
 from claude_swap import transfer
@@ -69,6 +70,7 @@ def switcher(temp_home, monkeypatch) -> ClaudeAccountSwitcher:
     monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
     switcher = ClaudeAccountSwitcher()
     switcher._setup_directories()
+    (switcher.backup_dir / "pin-proxy").mkdir()  # as any pin leaves it
     accounts = {}
     for num in ("1", "2", "3"):
         email = who(num)["emailAddress"]
@@ -102,7 +104,7 @@ def wire(switcher, path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     switcher._write_json(
         path, {"oauthAccount": who("2"), "env": wired | {"KEEP": "1"}})
-    receipt = pin._ledger_path(path)
+    receipt = pin._receipt(switcher, path)
     receipt.parent.mkdir(parents=True, exist_ok=True)
     switcher._write_json(
         receipt, {MARK: list(wired), f"{MARK}Saved": USERS_PROXY})
@@ -118,7 +120,7 @@ def server(monkeypatch, answers: dict) -> list:
     asked: list = []
 
     def fetch(token):
-        for path in pin._each_config():
+        for path in pin._configs():
             assert not (path.parent / (path.name + ".lock")).exists()
         asked.append(token)
         return answers.get(token)
@@ -128,8 +130,6 @@ def server(monkeypatch, answers: dict) -> list:
 
 
 def real_package(monkeypatch):
-    import cswap_pin.proxy as proxy
-
     use_package(monkeypatch, proxy)
     monkeypatch.setattr(
         proxy, "ensure_proxy", lambda *a, **k: pytest.fail("daemon"))
@@ -245,7 +245,7 @@ def test_the_clear_goes_on(switcher, monkeypatch, capsys, case):
 def test_a_config_without_a_receipt_is_named_with_its_keys(switcher, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path)
-    pin._ledger_path(path).unlink()
+    pin._receipt(switcher, path).unlink()
     rc, out = clear(switcher, capsys)
     assert rc == 1
     assert str(path) in out and "CSWAP_PIN_PORT" in out and "HTTPS_PROXY" in out
@@ -280,7 +280,7 @@ def test_a_receipt_that_stays_is_named_beside_a_config_left_to_hand(
     raw = read(path)
     del raw["env"]["CSWAP_PIN_PORT"]
     switcher._write_json(path, raw)
-    receipt = pin._ledger_path(path)
+    receipt = pin._receipt(switcher, path)
     receipt.parent.chmod(0o500)  # the receipt cannot be emptied
     try:
         rc, out = clear(switcher, capsys)
@@ -306,14 +306,13 @@ def test_a_receipt_that_stays_keeps_the_package_off_the_users_proxy(
     switcher._write_json(path, read(path) | {"env": env})
     real_package(monkeypatch)
     server(monkeypatch, {})
-    receipt = pin._ledger_path(path)
+    receipt = pin._receipt(switcher, path)
     receipt.parent.chmod(0o500)  # the receipt cannot be emptied
     try:
-        rc, out = clear(switcher, capsys)
+        clear(switcher, capsys)
     finally:
         receipt.parent.chmod(0o700)
     assert read(path)["env"] == env
-    assert f"remove {receipt} by hand" in out
     assert pin._raw_pin_record(switcher) is None
 
 
@@ -586,13 +585,14 @@ def stored(switcher) -> dict:
 
 
 def left_with_the_pins_name(switcher, monkeypatch, capsys, login, **extra):
-    """A clear over a login nobody can name: the config still says user2."""
+    """What a clear by an earlier build left where nothing proved the login:
+    no record and no wiring, and a config that still says user2."""
     path = switcher._get_claude_config_path()
-    wire(switcher, path)
     sign_in(switcher, login, **extra)
     server(monkeypatch, {})
-    assert clear(switcher, capsys)[0] == 0
-    assert name_in(path) == "user2"
+    switcher._write_json(path, {"oauthAccount": who("2")})
+    pin_host.accounts_pinned_here(switcher, clearing=True)
+    record(switcher).unlink()
 
 
 def assert_nothing_lost(switcher, login: str) -> None:
@@ -636,9 +636,33 @@ def test_a_clear_lists_a_pinned_account_whose_row_has_no_uuid(
     with pytest.raises(ConfigError, match="once the server can be reached"):
         switcher.add_account()
     assert stored(switcher) == before
-    server(monkeypatch, {"sk-3x": says("3")})
-    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
-    assert name_in(switcher._get_claude_config_path()) == "user3"
+
+
+@pytest.mark.parametrize("argv", [["--clear"], ["3"]])
+def test_the_pin_command_lists_the_pin_it_replaces_or_clears(
+        switcher, monkeypatch, argv):
+    """A row without a uuid is listed from the config's name, and only while
+    the record still says whose it was."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **_: switcher)
+
+    def drop_the_record(by, args):
+        record(switcher).unlink()
+        return 0
+
+    real = proxy.command_args
+    use_package(monkeypatch, types.SimpleNamespace(
+        command_args=real, command=drop_the_record))
+
+    with pytest.raises(SystemExit) as done:
+        cli._pin_command(argv)
+
+    assert done.value.code == 0
+    assert read(record(switcher, "pin-accounts.json")) == [["uuid-2", "org-2"]]
 
 
 @pytest.mark.parametrize("address, organization, listed", [
@@ -656,13 +680,11 @@ def test_a_clear_takes_a_missing_uuid_from_the_pins_remembered_copy_only(
     switcher._write_json(
         switcher._get_claude_config_path(), {"oauthAccount": who("1")})
     memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
-    memo.parent.mkdir(exist_ok=True)
     memo.write_text(json.dumps(who("2") | {
         "emailAddress": address, "organizationUuid": organization}))
     real_package(monkeypatch)
-    server(monkeypatch, {})
 
-    assert clear(switcher, capsys)[0] == 0
+    pin_host.accounts_pinned_here(switcher, clearing=True)
 
     saved = record(switcher, "pin-accounts.json")
     assert (read(saved) if saved.exists() else []) == (
@@ -868,8 +890,8 @@ def test_a_kept_name_of_the_sibling_without_an_organization_is_seen(
     server(monkeypatch, {})
     pin_host.accounts_pinned_here(switcher)
     record(switcher).unlink()
-    assert pin.names_once_pinned(switcher, pinned)
-    assert not pin.names_once_pinned(switcher, mine)
+    assert pin_host.names_once_pinned(switcher, pinned)
+    assert not pin_host.names_once_pinned(switcher, mine)
 
 
 @pytest.mark.parametrize("memo", [True, False])
@@ -892,7 +914,7 @@ def test_removing_the_pinned_sibling_takes_its_name_off_the_config(
     said = " ".join((out.out + out.err).split())
     assert "Unpinned" in said and "still names" not in said
     assert read(path)["oauthAccount"] == mine
-    assert pin.names_once_pinned(switcher, pinned)
+    assert pin_host.names_once_pinned(switcher, pinned)
 
 
 @pytest.mark.parametrize("stopped", [False, True])
@@ -999,7 +1021,7 @@ def test_purge_names_the_keys_of_a_config_without_a_receipt(
         switcher, monkeypatch, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path)
-    pin._ledger_path(path).unlink()
+    pin._receipt(switcher, path).unlink()
     out = purge(switcher, monkeypatch, capsys)
     assert str(path) in out and "CSWAP_PIN_PORT" in out and "HTTPS_PROXY" in out
     assert "Cloud pin wiring in .claude.json" not in out
@@ -1527,7 +1549,7 @@ def beside_an_undated_login(switcher, temp_home, monkeypatch, capsys):
     date_the_backups(switcher, "1")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "second"))
     return lambda: switcher._is_default_login_from_another_profile(
-        "1", who("1")["emailAddress"], who("1")["organizationUuid"])
+        who("1")["emailAddress"], who("1")["organizationUuid"], "1")
 
 
 def test_an_undated_login_is_the_slots_when_the_roster_cannot_be_read(

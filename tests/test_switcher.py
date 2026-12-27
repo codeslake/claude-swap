@@ -13463,7 +13463,7 @@ class TestASlotChangingHands:
         stored = json.loads(switcher._read_account_credentials("2", "me@x.com"))
         assert stored["claudeAiOauth"]["subscriptionType"] == "max"
 
-    @pytest.mark.parametrize("command", ["remove", "add", "add-token"])
+    @pytest.mark.parametrize("command", ["add", "add-token"])
     def test_the_pin_is_cleared_after_the_lock_is_dropped(self, temp_home, command):
         switcher = _managing(_TWO)
         _sign_in(temp_home, "c", "c@x.com")
@@ -13473,14 +13473,36 @@ class TestASlotChangingHands:
             seen.append((email, _lock_is_free(switcher)))
 
         with patch.object(switcher, "_clear_pin_if_removed", clear):
-            if command == "remove":
-                switcher.remove_account("2", assume_yes=True)
-            elif command == "add":
+            if command == "add":
                 switcher.add_account(slot=2, assume_yes=True)
             else:
                 switcher.add_account_from_token("tok-c", "c@x.com", slot=2, assume_yes=True)
 
         assert seen == [("b@x.com", True)]
+
+    def test_a_removal_clears_the_pin_under_the_lock_before_the_files_go(
+        self, temp_home, monkeypatch
+    ):
+        """The clear names a config by the slot's stored login, so the slot
+        is still there, and no switch comes between the two."""
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+        (switcher.backup_dir / "pin-proxy").mkdir()
+        org = switcher.account_identity("2")["organizationUuid"]
+        monkeypatch.setattr(
+            "claude_swap.pin.pinned_identity", lambda _s: ("b@x.com", org))
+        seen = []
+
+        def clear(by):
+            seen.append((_lock_is_free(by),
+                         bool(by._read_account_credentials("2", "b@x.com"))))
+            return True, "cleared"
+
+        monkeypatch.setattr("claude_swap.pin._clear_pin_locked", clear)
+
+        switcher.remove_account("2", assume_yes=True)
+
+        assert seen == [(False, True)]
 
     @pytest.mark.parametrize("command", ["add", "add-token", "import"])
     def test_the_dead_login_question_says_whether_the_slot_is_live(
@@ -36991,7 +37013,7 @@ class TestLoginRestore:
             "claude_swap.pin.pinned_identity",
             lambda sw: ("pin@example.com", "org-pin"),
         )
-        monkeypatch.setattr("claude_swap.pin.identity_for_config", lambda sw: None)
+        monkeypatch.setattr("claude_swap.pin_host.pinned_name", lambda sw: None)
         (temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": "pin@example.com",
                               "accountUuid": "u-pin",
@@ -37042,7 +37064,7 @@ class TestLoginRestore:
         # still pass here while the real method raises TypeError.
         monkeypatch.setattr(s, "_live_login_identity",
                              lambda *, ask_server=True: ("c@example.com", "o-1"))
-        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        monkeypatch.setattr(pin_host, "pinned_name", lambda sw: pin_oauth)
         with patch.object(s, "_replan_new_active"), \
              patch.object(s._store, "_log_detected_login"):
             outcome = s._settle_login_restore()
@@ -37086,7 +37108,7 @@ class TestLoginRestore:
                              lambda: ("pin@example.com", "org-pin"))
         monkeypatch.setattr(s, "_live_login_identity",
                              lambda *, ask_server=True: ("c@example.com", "o-1"))
-        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        monkeypatch.setattr(pin_host, "pinned_name", lambda sw: pin_oauth)
         with patch.object(s, "_replan_new_active"), \
              patch.object(s._store, "_log_detected_login"):
             outcome = s._settle_login_restore()
@@ -37113,7 +37135,7 @@ class TestLoginRestore:
                              lambda: ("pin@example.com", "org-pin"))
         monkeypatch.setattr(s, "_live_login_identity",
                              lambda *, ask_server=True: ("c@example.com", "o-1"))
-        monkeypatch.setattr(_pin, "identity_for_config", lambda sw: pin_oauth)
+        monkeypatch.setattr(pin_host, "pinned_name", lambda sw: pin_oauth)
         (temp_home / ".claude.json").unlink()
         with patch.object(s, "_replan_new_active"), \
              patch.object(s._store, "_log_detected_login"):
@@ -39342,7 +39364,7 @@ class TestTheLiveCredentialIsReadThroughTheStore:
         from claude_swap import switcher as switcher_mod
 
         s = self._switcher(temp_home)
-        monkeypatch.setattr(pin_mod, "is_available", lambda: False)
+        monkeypatch.setattr(pin_mod, "pinned_identity", lambda _s: None)
         seen: list[object] = []
 
         def _spy(*a, **kw):
@@ -39790,7 +39812,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
 
         config_path = _sw.get_global_config_path()
         self._wire_env(config_path)
-        ledger_path = _pin._ledger_path(config_path)
+        ledger_path = _pin._receipt(switcher, config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))
         assert pin_host.wiring_present(switcher) is True, "test premise"
@@ -39920,7 +39942,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         })
         config_path = _sw.get_global_config_path()
         self._wire_env(config_path)
-        ledger_path = _pin._ledger_path(config_path)
+        ledger_path = _pin._receipt(switcher, config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))
 
@@ -40199,8 +40221,9 @@ class TestTheDaemonOwnsThePolicyCacheWhenAPinIsSet:
         calls = []
         monkeypatch.setattr(sw, "fetch_policy_limits",
                             lambda *a, **k: calls.append(1) or {"restrictions": {}})
-        monkeypatch.setattr("claude_swap.pin.is_available", lambda: available)
-        monkeypatch.setattr("claude_swap.pin.pinned_email", lambda _s: pinned)
+        monkeypatch.setattr("claude_swap.pin.installed", lambda: available)
+        monkeypatch.setattr("claude_swap.pin.pinned_identity",
+                            lambda _s: (pinned, ""))
         monkeypatch.setattr(sw, "get_claude_config_home",
                             lambda: (_ for _ in ()).throw(
                                 AssertionError("a skipped refresh must not "
@@ -40225,8 +40248,8 @@ class TestTheDaemonOwnsThePolicyCacheWhenAPinIsSet:
         calls = []
         monkeypatch.setattr(sw, "fetch_policy_limits",
                             lambda *a, **k: calls.append(1) or None)
-        monkeypatch.setattr("claude_swap.pin.is_available", lambda: True)
-        monkeypatch.setattr("claude_swap.pin.pinned_email", lambda _s: None)
+        monkeypatch.setattr("claude_swap.pin.installed", lambda: True)
+        monkeypatch.setattr("claude_swap.pin.pinned_identity", lambda _s: None)
         self._switcher()._refresh_policy_cache()
         assert calls == [1]
 
@@ -40237,11 +40260,9 @@ class TestTheDaemonOwnsThePolicyCacheWhenAPinIsSet:
         calls = []
         monkeypatch.setattr(sw, "fetch_policy_limits",
                             lambda *a, **k: calls.append(1) or None)
-        monkeypatch.setattr("claude_swap.pin.is_available", lambda: False)
-        monkeypatch.setattr("claude_swap.pin.pinned_email",
-                            lambda _s: (_ for _ in ()).throw(
-                                AssertionError("asked the pin a question after "
-                                               "the availability guard said no")))
+        monkeypatch.setattr("claude_swap.pin.installed", lambda: False)
+        monkeypatch.setattr("claude_swap.pin.pinned_identity",
+                            lambda _s: ("pinned@example.com", ""))
         self._switcher()._refresh_policy_cache()
         assert calls == [1]
 class TestUsageRowsFollowTheRoster:

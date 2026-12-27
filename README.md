@@ -296,10 +296,12 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+## Optional features
+
+### Menu bar (macOS)
 
 <details>
-<summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
+<summary>See usage at a glance and switch accounts with a click</summary>
 
 Needs the `menubar` extra (macOS only):
 
@@ -323,17 +325,19 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 </details>
 
-## Cloud pin (Remote Control / Artifacts)
+### Pin Remote Control and Artifacts to one account
 
-<details>
-<summary>Keep Remote Control and Artifacts on one account while inference follows the swap</summary>
-
-Install the pin with the command in the [cswap-pin README's Install section](https://github.com/codeslake/cswap-pin#install), which pins the claude-swap commit and the cswap-pin version together. A plain `uv tool install --force 'claude-swap[pin]'` resolves from the index, and a release that predates the extra only warns and installs a cswap without `cswap pin`. Then point the pin at an account:
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. Available on macOS and Linux.
 
 ```bash
-cswap list                           # the numbers come from here
+uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
 cswap pin 2
 ```
+
+Use `cswap pin --clear` to remove the pin.
+
+<details>
+<summary>Commands, switches and what a clear does</summary>
 
 Add this line to `~/.bashrc` or `~/.zshrc` so every `claude` launch first repairs a dead pin daemon:
 
@@ -343,13 +347,13 @@ claude() { (cswap pin --ensure >/dev/null 2>&1 &); command claude "$@"; }
 
 Swapping accounts moves *everything*, including two things that are not inference:
 
-- **Remote Control** — a session's owner is fixed at creation by whichever bearer created it, so after a swap the phone/web loses the session and ghosts pile up on the old account.
-- **Artifacts** — owned by the publishing bearer, so a republish 403s and the artifact "disappears" from the account you are logged into.
+- **Remote Control**: a session's owner is fixed at creation by whichever bearer created it, so after a swap the phone/web loses the session and ghosts pile up on the old account.
+- **Artifacts**: owned by the publishing bearer, so a republish 403s and the artifact "disappears" from the account you are logged into.
 
 The pin keeps those on one account of your choosing while `cswap switch` / [`cswap auto`](#automatic-switching) keep steering inference. `/v1/messages` is never touched, so usage still bills the account you swapped onto.
 
 ```bash
-cswap pin 2          # Remote Control / artifacts → account 2
+cswap pin 2          # Remote Control / artifacts: account 2
 cswap pin            # show the current pin
 cswap pin --clear    # remove it (this host only, if settings.json is shared; see below)
 cswap pin --clear --everywhere  # ...and drop the shared pin record too
@@ -362,8 +366,8 @@ cswap pin --connectors on|off  # let claude.ai MCP connectors follow the pinned 
 cswap pin --ensure   # repair a stale wiring before a launch, for rc hooks
 ```
 
-`--clear`, `--heal`, `--ensure`, `--state` and `--get_certdir` also work without
-the cswap-pin package; the rest need it.
+`--clear`, `--heal`, `--ensure` and `--state` also work without the cswap-pin
+package; the rest need it.
 
 `--get_port` exists so scripts stop reading our files: a pinned session's
 `HTTPS_PROXY` names the pin's own dynamic port, and without a way to ask for it
@@ -376,11 +380,11 @@ probes the port first, so a stale record cannot report a dead daemon as live.
 
 `settings.json` may be a symlink into a repository shared across machines, so the pin record is one file for every host that links it. `cswap pin --clear` then unpins **this host only**: it unwires the host and writes a `pin-cleared` marker beside `settings.json`, leaving the shared record untouched for the other hosts (and for a commit of that repository). `cswap pin --clear --everywhere` drops the shared record and removes the marker; `cswap pin N` on a cleared host pins it again. The marker is per host: another host's `--clear --everywhere` followed by a re-pin leaves it standing here, and this host keeps reading as unpinned until `cswap pin N` runs on it. A `settings.json` that is not a symlink has no other hosts, so `--clear` drops its record as before.
 
-A clear removes the wiring and the record whatever it cannot read. A config that names the pinned account gets its own login's name back only when that login shows whose it is (its account ids, a stored backup of it, its sign-in stamp, or the server's answer). Otherwise the pinned name stays and the message says so: a switch, or `/login` in Claude Code, corrects it, as does a later `cswap pin --clear`. While a config carries such a name, `cswap add` stores the live login only under the account the server or the login itself shows it to be, and otherwise changes nothing. `cswap export` then writes the named account from its stored backup unless the live login is shown to be its own, and `cswap run` asks the server before it takes the live login for that account. A `cswap login` as that account replaces the live login only where the login or the server shows it to be the same account's, or where the live store holds no token. The command exits 1 when a config could not be rewritten or still points at the pin, and names the file and the `env` entries.
+A clear needs neither the package nor the server. A config that names the pinned account gets the name of the login its profile is shown to hold, by a stored backup of it or its sign-in stamp, and else no name, which Claude Code then writes. While a config still carries a pinned account's name, `cswap add` stores the live login only under the account the server or the login itself shows it to be, and otherwise changes nothing. The command exits 1 when a config could not be read or rewritten or still points at the pin, and names the file.
 
-The pinned account is re-read per request, so re-pinning takes effect without restarting anything. The one thing a re-pin cannot move is a Remote Control session that is **already open** — the server fixed its owner when the session was created, so reconnecting inside it (`/rc` → Disconnect → `/rc`) is what moves it.
+The pinned account is re-read per request, so re-pinning takes effect without restarting anything. The one thing a re-pin cannot move is a Remote Control session that is **already open**: the server fixed its owner when the session was created, so reconnecting inside it (`/rc`, Disconnect, `/rc`) is what moves it.
 
-If the pin's daemon dies, `.claude.json` keeps naming its dead port and every new session inherits it at boot — reach for `--heal` to restart the daemon, or, if it can't come back, remove the wiring so sessions fall back to what they had before the pin.
+If the pin's daemon dies, `.claude.json` keeps naming its dead port and every new session inherits it at boot. Reach for `--heal` to restart the daemon, or, if it can't come back, remove the wiring so sessions fall back to what they had before the pin.
 
 Implemented in [cswap-pin](https://github.com/codeslake/cswap-pin), which the extra pulls in.
 
@@ -427,7 +431,7 @@ cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
 
-The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
+The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything but a pin's proxy settings, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 

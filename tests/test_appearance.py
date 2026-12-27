@@ -298,6 +298,9 @@ class TestCliShouldProbe:
         # Both spellings exec claude, which takes over the terminal.
         assert appearance.cli_should_probe([verb, "2"], colors_enabled=True) is False
 
+    def test_pin_never_probes(self):
+        assert appearance.cli_should_probe(["pin", "2"], colors_enabled=True) is False
+
     def test_json_flag_never_probes(self):
         # --json must stay machine-readable; the OSC query can't precede it.
         assert appearance.cli_should_probe(["list", "--json"], colors_enabled=True) is False
@@ -330,15 +333,17 @@ class TestCliShouldProbe:
         from claude_swap import pin
 
         asked = []
-        for name in ("_impl", "_live_impl"):
-            monkeypatch.setattr(pin, name, lambda name=name: asked.append(name))
+        for name in ("ask", "installed"):
+            monkeypatch.setattr(
+                pin, name, lambda *_a, name=name: asked.append(name))
         assert not appearance.pin_invocation_is_script_consumed(["pin", "2"])
         assert asked == []
 
-    def test_an_interactive_pin_still_probes(self):
-        """The control, and the reason the rule keys on the FLAG not on `pin`:
-        `cswap pin 2` renders to a human and must keep its theme."""
-        assert appearance.cli_should_probe(["pin", "2"], colors_enabled=True) is True
+    def test_a_pin_set_by_hand_reads_no_script_flag(self):
+        """No `pin` verb waits on the terminal, so none probes it, and the
+        flag rule still keeps warnings for the ones a person reads."""
+        assert appearance.cli_should_probe(["pin", "2"], colors_enabled=True) is False
+        assert not appearance.pin_invocation_is_script_consumed(["pin", "2"])
 
 
 def test_query_short_circuits_under_tmux(monkeypatch):

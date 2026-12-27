@@ -169,9 +169,8 @@ def resolve_theme(setting: str, detect=detect_terminal_background) -> str:
 
 
 # The `cswap pin` invocations read by a script or an rc hook rather than by a
-# person. One set, two consumers: this module refuses to probe the terminal for
-# them, and `cli.main` keeps the native-TLS fallback warning off their stderr.
-# The pin package's own flag is named here too: both consumers run before
+# person: `cli.main` keeps the native-TLS fallback warning off their stderr.
+# The pin package's own flag is named here too, since this is read before
 # dispatch, where nothing may import the package.
 _PIN_SCRIPT_FLAGS = frozenset(
     {"--ensure", "--get_port", "--get_certdir", "--print-shell-prefix-path"})
@@ -180,8 +179,8 @@ _PIN_SCRIPT_FLAGS = frozenset(
 def pin_invocation_is_script_consumed(argv) -> bool:
     """Is this `cswap pin ...` answering a script rather than a human?
 
-    ON THE FLAG, NOT ON `pin`: `cswap pin 2` renders to a human and keeps its
-    theme, and is entitled to a warning on stderr.
+    ON THE FLAG, NOT ON `pin`: `cswap pin 2` renders to a human, who is
+    entitled to a warning on stderr.
     """
     return argv[:1] == ["pin"] and bool(_PIN_SCRIPT_FLAGS.intersection(argv))
 
@@ -191,23 +190,16 @@ def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
 
     False when colors are off (nothing will render the theme anyway), when
     the first token is ``run``, ``rc`` or ``remote-control`` (each execs a
-    child that takes over the terminal),
+    child that takes over the terminal) or ``pin`` (no verb of it waits on
+    the terminal),
     or when ``--json`` is present (the OSC query must never precede
     machine-readable output on stdout).
     """
     if not colors_enabled:
         return False
-    if argv and argv[0] in ("run", "rc", "remote-control"):
+    if argv and argv[0] in ("run", "rc", "remote-control", "pin"):
         return False
     if "--json" in argv:
-        return False
-    # The pin's launch flags. `--ensure` promises silence and is budgeted in
-    # fractions of a second, while the probe below puts the terminal into
-    # cbreak, writes OSC 11 to stdout and select-waits 1.0s -- larger on its
-    # own than the whole budget that launch path exists to protect.
-    # `--get_port` and `--get_certdir` print a bare value for a script to read,
-    # which is the `--json` reason under a different spelling.
-    if pin_invocation_is_script_consumed(argv):
         return False
     return True
 
