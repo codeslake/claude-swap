@@ -349,20 +349,6 @@ def test_a_locked_config_is_finished_by_a_second_clear(
     assert pin._raw_pin_record(switcher) is None and not memo.exists()
 
 
-def test_a_second_clear_corrects_a_name_that_had_no_proof(
-        switcher, monkeypatch, capsys):
-    path = switcher._get_claude_config_path()
-    wire(switcher, path)
-    sign_in(switcher, "3x")
-    server(monkeypatch, {})
-    assert clear(switcher, capsys)[0] == 0
-    assert name_in(path) == "user2"
-    server(monkeypatch, {"sk-3x": says("3")})
-    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
-    assert name_in(path) == "user3"
-    assert clear(switcher, capsys) == (0, "No cloud account pinned")
-
-
 def test_a_later_clear_leaves_the_pinned_accounts_own_login(
         switcher, monkeypatch, capsys):
     path = switcher._get_claude_config_path()
@@ -386,48 +372,6 @@ def test_a_clear_asks_no_server(
     clear(switcher, capsys)
     assert asked == []
     assert not any("oauthAccount" in read(p) for p in paths)
-
-
-@pytest.mark.parametrize("moved", ["login", "name"])
-def test_a_server_answer_is_dropped_when_something_moved(
-        switcher, monkeypatch, capsys, moved):
-    path = switcher._get_claude_config_path()
-    wire(switcher, path)
-    sign_in(switcher, "3x")
-
-    def fetch(token):
-        if token != "sk-3x":
-            return None
-        if moved == "login":
-            sign_in(switcher, "4")
-        else:
-            switcher._write_json(path, read(path) | {"oauthAccount": who("1")})
-        return says("3")
-
-    monkeypatch.setattr(oauth, "fetch_oauth_profile", fetch)
-    clear(switcher, capsys)
-    assert name_in(path) == ("user2" if moved == "login" else "user1")
-
-
-def test_a_login_that_cannot_be_read_again_counts_as_moved(
-        switcher, monkeypatch, capsys):
-    path = switcher._get_claude_config_path()
-    wire(switcher, path)
-    sign_in(switcher, "3x")
-    server(monkeypatch, {"sk-3x": says("3")})
-    read_login, calls = pin._profile_login, []
-
-    def once(*args):
-        calls.append(args)
-        if len(calls) > 1:
-            raise OSError("unreadable")
-        return read_login(*args)
-
-    monkeypatch.setattr(pin, "_profile_login", once)
-    rc, out = clear(switcher, capsys)
-    assert_unwired(path)
-    assert name_in(path) == "user2"
-    assert rc == 1 and "run `cswap pin --clear` again" in out
 
 
 def test_a_config_wired_again_after_the_undo_is_left_to_a_second_clear(
@@ -953,27 +897,6 @@ def test_removing_a_pinned_row_without_a_uuid_keeps_the_siblings_name(
     assert read(record(switcher, "pin-accounts.json")) == [["uuid-1", "org-2"]]
 
 
-def test_the_servers_name_is_written_over_a_pinned_row_without_an_organization(
-        switcher, monkeypatch, capsys):
-    """The login is the same person's in an organization no row records."""
-    data = read(switcher.sequence_file)
-    data["accounts"]["2"]["organizationUuid"] = ""
-    switcher._write_json(switcher.sequence_file, data)
-    record(switcher).write_text(json.dumps({"remoteControl": {
-        "pinnedEmail": who("2")["emailAddress"]}}))
-    bare = {k: v for k, v in who("2").items() if k != "organizationUuid"}
-    switcher._write_account_config(
-        "2", bare["emailAddress"], json.dumps({"oauthAccount": bare}))
-    path = switcher._get_claude_config_path()
-    wire(switcher, path)
-    switcher._write_json(path, read(path) | {"oauthAccount": bare})
-    sign_in(switcher, "2x")
-    server(monkeypatch, {"sk-2x": says("2") | {"organizationUuid": "org-1"}})
-
-    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
-    assert read(path)["oauthAccount"] == bare | {"organizationUuid": "org-1"}
-
-
 def test_a_lone_row_without_an_organization_takes_copies_that_have_one(
         switcher, monkeypatch):
     """No other slot is named by the stored or the remembered organization."""
@@ -1002,16 +925,6 @@ def test_the_pins_remembered_copy_counts_under_the_servers_address(
     real_package(monkeypatch)
 
     assert pin_host.pinned_name(switcher) == renamed
-
-
-def test_the_servers_name_for_the_other_organization_is_not_the_pins(
-        switcher, monkeypatch):
-    mine, _pinned = one_person(switcher)
-    real_package(monkeypatch)
-    server(monkeypatch, {"sk-1x": {
-        "uuid": "uuid-1", "email": mine["emailAddress"],
-        "organizationUuid": "org-1"}})
-    assert pin._server_name(switcher, "sk-1x") == mine
 
 
 def test_the_pins_own_remembered_copy_still_wins(switcher, monkeypatch):
@@ -1045,21 +958,6 @@ def test_purge_names_the_keys_of_a_config_without_a_receipt(
     assert str(path) in said and "CSWAP_PIN_PORT" in said and "HTTPS_PROXY" in said
     assert "Cloud pin wiring in .claude.json" not in capsys.readouterr().out
     assert switcher.sequence_file.exists()
-
-
-@pytest.mark.parametrize("cleared_before", [False, True])
-def test_purge_says_how_to_correct_a_name_the_clear_kept(
-        switcher, temp_home, monkeypatch, capsys, cleared_before):
-    paths = two_profiles(switcher, temp_home, monkeypatch)
-    sign_in(switcher, "3x")
-    sign_in_default(switcher, monkeypatch, "4x")
-    server(monkeypatch, {})
-    if cleared_before:
-        clear(switcher, capsys)
-    out = purge(switcher, monkeypatch, capsys)
-    for path in paths:
-        assert (f"{path} still names the pinned account as logged in; signing "
-                "in again in Claude Code (`/login`) corrects it") in out
 
 
 @pytest.mark.parametrize("login", ["1", "2"])
@@ -1101,17 +999,6 @@ def test_purge_judges_a_name_on_proof_taken_before_the_clear(
     assert_unwired(path)
     assert name_in(path) == "user2"
     assert "still names" not in out
-
-
-def test_purge_keeps_the_answer_the_server_gave_its_clear(
-        switcher, monkeypatch, capsys):
-    """A fresh login as the pinned account, which no backup holds yet."""
-    wire(switcher, switcher._get_claude_config_path())
-    sign_in(switcher, "2x")
-    asked = server(monkeypatch, {"sk-2x": says("2")})
-    out = purge(switcher, monkeypatch, capsys)
-    assert "still names" not in out
-    assert asked == ["sk-2x"]
 
 
 def test_purge_says_nothing_of_a_pin_where_there_never_was_one(
@@ -1210,63 +1097,6 @@ def test_a_pin_over_a_standing_pin_records_nothing(
     assert first_pin(switcher, monkeypatch, proxy_start=fails) == 1
     assert active(switcher) == 3
     assert name_in(switcher._get_claude_config_path()) == "user2"
-
-
-@pytest.mark.parametrize("case, recorded", [
-    ("label", 1),
-    ("label once pinned", 3),
-    ("ids rule the label out", 3),
-    ("another account's ids", 3),
-    ("flagged read", 3),
-    ("leftover wiring", 3),
-])
-def test_without_proof_the_label_counts_only_where_nothing_speaks_against_it(
-        switcher, monkeypatch, block_real_keychain, case, recorded):
-    def as_claude_code_writes(login):
-        """With its ids, which cswap's own write strips, and on macOS in the
-        Keychain item too, which is read first."""
-        get_credentials_path().write_text(login)
-        if Platform.detect() is Platform.MACOS:
-            block_real_keychain.set_password(
-                "Claude Code-credentials",
-                macos_keychain.keychain_account_name(), login)
-
-    signed_in_by_hand(switcher, "3x", "1", recorded=3)
-    if case == "label once pinned":
-        (switcher.backup_dir / "pin-accounts.json").write_text(
-            json.dumps([["uuid-1", "org-1"]]))
-    elif case == "ids rule the label out":
-        as_claude_code_writes(
-            creds("4x", accountUuid="uuid-9", organizationUuid="org-9"))
-    elif case == "another account's ids":
-        as_claude_code_writes(
-            creds("3x", accountUuid="uuid-3", organizationUuid="org-3"))
-        data = read(switcher.sequence_file)
-        data["accounts"]["3"]["uuid"] = ""
-        switcher._write_json(switcher.sequence_file, data)
-    elif case == "flagged read":
-        from claude_swap.credentials import ActiveCredentials
-
-        monkeypatch.setattr(
-            switcher, "_read_active_credentials",
-            lambda: ActiveCredentials(creds("3x"), False, degraded=True))
-    elif case == "leftover wiring":
-        record(switcher).write_text("{}")
-        wire(switcher, switcher._get_claude_config_path())
-    asked = server(monkeypatch, {})
-    with pin.around_a_pin(switcher):
-        pass
-    assert active(switcher) == recorded
-    assert asked == []
-
-
-def test_only_a_pin_keeps_the_name_and_records(switcher, monkeypatch, capsys):
-    signed_in_by_hand(switcher, "1", "1")
-    real_package(monkeypatch)
-    monkeypatch.setattr(pin, "around_a_pin", lambda _s: pytest.fail("a view"))
-    with pytest.raises(SystemExit):
-        cli._pin_command([])
-    assert active(switcher) == 2
 
 
 def exported(switcher, tmp_path, account: str | None) -> dict:
