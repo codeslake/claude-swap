@@ -9677,7 +9677,10 @@ class ClaudeAccountSwitcher:
         )
         proven = None
         if pinned or (live is not None and pin.stands(self)):
-            proven, _ = self._active_slot(data, ("", ""), cached=False, proof=True)
+            # Another slot's unreadable backup does not unname the login in use.
+            proven, _ = self._active_slot(
+                data, ("", ""), cached=False, proof=True, unreadable_collides=False
+            )
         if proven is None and left:
             for num in (str(data.get("activeAccountNumber")), slot):
                 mine = accounts.get(num) or {}

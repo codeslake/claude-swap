@@ -12925,3 +12925,19 @@ class TestAPinnedHostWritesNoMixedUpLogin:
             world.switcher().add_account()
 
         assert world.backup("3") == "rt-3-1"
+
+
+class TestASignInBesideAnUnreadableBackup:
+    """Another slot's unreadable backup does not stop the renewed login from
+    being the account in use, whose login a sign-in without a slot keeps."""
+
+    def test_the_login_in_use_is_kept(self, temp_home, monkeypatch):
+        from tests.test_pin_states import (
+            DAILY, World, backup_7_unreadable, login, sign_in_as_5)
+
+        row = DAILY._replace(
+            state="proof", server="silent", change=backup_7_unreadable,
+            live=login("5", 2, stamp="5"), backups={"5": login("5", stamp="5")})
+        world = World(row, monkeypatch, temp_home)
+
+        assert sign_in_as_5(world)["slot_5"] == "rt-5-1"
