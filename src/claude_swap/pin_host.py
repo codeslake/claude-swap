@@ -6,7 +6,13 @@ from __future__ import annotations
 import json
 
 from claude_swap import pin
-from claude_swap.paths import get_global_config_path
+from claude_swap.credentials import (
+    CLAUDE_CODE_KEYCHAIN_SERVICE,
+    ActiveCredentials,
+    _blank_item,
+)
+from claude_swap.paths import get_default_claude_config_home, get_global_config_path
+from claude_swap.session import read_config_dir_credentials
 
 
 def wiring_present(switcher) -> bool:
@@ -35,6 +41,26 @@ def pinned_name(switcher) -> dict | None:
         return None
     return pin.identity_for_config(
         switcher, record[0], pin._slot_for(switcher, *record))
+
+
+def default_profile_login(switcher) -> ActiveCredentials:
+    """The default profile's OAuth login, "" for none. Read by path and service
+    name: every thread reads the Claude config variables of this process."""
+    home = get_default_claude_config_home()
+    login = read_config_dir_credentials(
+        str(home), strict_keychain=True,
+        keychain_service=CLAUDE_CODE_KEYCHAIN_SERVICE)
+    if login:
+        # That read takes the Keychain item, and Claude Code may have written
+        # the file since: then the file's login is the profile's.
+        store = switcher._store
+        login = store._fresher_plaintext_login(
+            login, path=home / ".credentials.json",
+            kc_mdat=lambda: store._active_oauth_keychain_mdat(
+                CLAUDE_CODE_KEYCHAIN_SERVICE)) or login
+    if not login or _blank_item(login) is not None:
+        login = ""
+    return ActiveCredentials(login, False)
 
 
 def was_pinned_here(switcher, account: dict) -> bool:

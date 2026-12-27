@@ -10,6 +10,7 @@ it may be broken or gone.
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import json
@@ -256,20 +257,20 @@ def _proven_name(switcher, path) -> dict | None:
     if (path != get_default_global_config_path()
             and os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") is not None):
         return None
-    preset = None
-    if path != get_global_config_path():
-        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    read = None
+    if path != get_global_config_path():  # the default profile's
+        from claude_swap import pin_host
+
+        read = functools.partial(pin_host.default_profile_login, switcher)
     try:
         data = switcher._get_sequence_data() or {}
-        slot, _ = switcher._active_slot(data, ("", ""), cached=False, proof=True)
+        slot, _ = switcher._active_slot(
+            data, ("", ""), cached=False, read=read, proof=True)
         if slot is None:
             return None
         return identity_for_config(switcher, data["accounts"][slot]["email"], slot)
     except Exception:  # noqa: BLE001 - unproven
         return None
-    finally:
-        if preset is not None:
-            os.environ["CLAUDE_CONFIG_DIR"] = preset
 
 
 def _live_login_for_config(switcher) -> dict | None:
