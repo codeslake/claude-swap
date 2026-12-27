@@ -7397,6 +7397,22 @@ class TestAnArchivedConfigNamesItsOwnSlot:
         )
         assert out["other"] == "kept", "the rest of the config must survive"
 
+    def test_a_stored_config_that_cannot_be_opened_costs_no_correction(
+            self, monkeypatch):
+        import json as _json
+
+        sw = self._sw(monkeypatch, {})
+
+        def refused(self, num, email):
+            raise OSError("permission denied")
+
+        monkeypatch.setattr(type(sw), "_read_account_config", refused)
+        live = _json.dumps({"oauthAccount": self.PIN_ID})
+
+        out = _json.loads(sw._config_naming_slot(live, "5", "serving@example.com"))
+
+        assert out["oauthAccount"] == self.OWN_ID
+
     def test_the_replacement_is_the_slots_full_identity_not_two_keys(
             self, monkeypatch):
         """A pinned config IS replaced — with what the slot really is.

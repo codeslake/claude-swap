@@ -2107,18 +2107,16 @@ class ClaudeAccountSwitcher:
             own = None
             # The stored backup is the only place a full identity for this
             # slot exists; the roster is the fallback.
-            stored = self._read_account_config(account_num, email)
-            if stored:
-                # An unreadable backup costs the full identity, not the
-                # correction.
-                try:
-                    _parsed = json.loads(stored)
-                except (ValueError, TypeError):
-                    _parsed = None
-                kept = (_parsed.get("oauthAccount")
-                        if isinstance(_parsed, dict) else None)
-                if is_slots(kept):
-                    own = kept
+            # An unreadable backup costs the full identity, not the correction.
+            try:
+                stored = self._read_account_config(account_num, email)
+                _parsed = json.loads(stored) if stored else None
+            except (OSError, ValueError, TypeError):
+                _parsed = None
+            kept = (_parsed.get("oauthAccount")
+                    if isinstance(_parsed, dict) else None)
+            if is_slots(kept):
+                own = kept
             if own is None:
                 # Claude Code identifies an account by `accountUuid`, so carry
                 # it when the roster has it.
