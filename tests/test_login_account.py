@@ -21,6 +21,7 @@ from claude_swap.exceptions import (
     ValidationError,
 )
 from claude_swap.oauth import credential_fingerprint
+from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import FetchRecord
 
@@ -955,3 +956,24 @@ def test_the_relogin_note_names_the_account_when_it_is_known():
     assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"
+
+
+@pytest.mark.parametrize("way", ["login", "add"])
+def test_a_new_login_ends_a_no_plan_accounts_day_long_wait(
+    temp_home: Path, monkeypatch, way
+):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    ident = {"1": A[:2], "2": B[:2]}
+    num = "2" if way == "login" else "1"
+    s._usage_store.record({num: FetchRecord(error=NO_PLAN_ERROR)}, ident)
+    assert s._usage_store.entries(ident)[num].backoff_until  # premise
+
+    if way == "login":
+        _login(s, _sign_in(*B), "2")
+    else:
+        monkeypatch.setattr(
+            "claude_swap.oauth.fetch_oauth_profile", lambda _token: None)
+        s._write_credentials(_creds("new"))
+        s.add_account()
+
+    assert s._usage_store.entries(ident)[num].backoff_until is None

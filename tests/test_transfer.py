@@ -2085,6 +2085,23 @@ class TestImportClearsDeadTokenQuarantine:
         assert entry.struck_fingerprint is None
         assert not entry.token_dead(stored_fp=fp)
 
+    def test_a_forced_import_ends_a_no_plan_accounts_day_long_wait(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 2, "bob@example.com")
+        ident = {"2": ("bob@example.com", "")}
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s._usage_store.record(
+            {"2": FetchRecord(error="oauth_not_allowed_for_organization")}, ident
+        )
+        assert s._usage_store.entries(ident)["2"].backoff_until  # premise
+
+        import_accounts(s, str(out), force=True)
+
+        assert s._usage_store.entries(ident)["2"].backoff_until is None
+
     def test_reimport_after_removal_lifts_orphan_quarantine(
         self, temp_home: Path, capsys
     ):

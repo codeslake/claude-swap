@@ -1168,7 +1168,7 @@ class TestAccountRowFailure:
         assert row["usageError"] == "http-429"
         assert row["usageRetryAt"] == "2027-01-15T08:00:00Z"
 
-    def test_a_no_plan_row_reports_the_end_of_its_day_long_plan(
+    def test_a_no_plan_row_reports_the_end_of_its_day_long_backoff(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
@@ -1180,8 +1180,8 @@ class TestAccountRowFailure:
         switcher = ClaudeAccountSwitcher()
         switcher._setup_directories()
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
-        # The backoff has lapsed; the plan is what holds the next ask.
-        entry = UsageEntry(last_error=NO_PLAN_ERROR, next_poll_at=4_000_000_000.0)
+        entry = UsageEntry(
+            last_error=NO_PLAN_ERROR, backoff_until=4_000_000_000.0)
 
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(active_creds, False)), \

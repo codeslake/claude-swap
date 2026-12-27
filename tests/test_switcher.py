@@ -7624,16 +7624,12 @@ class TestActiveAccountRefresh:
             **({} if ends_at is None else {"refreshTokenExpiresAt": ends_at}),
         }})
 
-    def _no_plan_row_behind_a_429(self, switcher):
-        """Slot 1's row as a no-plan 403 then a 429 leave it: a day-long plan
-        and a live backoff. Returns a reader of (lastError, backoffUntil,
-        nextPollAt) for it."""
+    def _no_plan_row(self, switcher):
+        """Slot 1's row as a no-plan 403 leaves it: a day-long backoff.
+        Returns a reader of (lastError, backoffUntil, nextPollAt) for it."""
         store = switcher._usage_store
         identity = {"1": ("test@example.com", "")}
         store.record({"1": FetchRecord(error=poll_policy.NO_PLAN_ERROR)}, identity)
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, identity
-        )
 
         def state():
             e = store.entries(identity)["1"]
@@ -7658,12 +7654,12 @@ class TestActiveAccountRefresh:
         """The clear ran ahead of the write, so a write that raised left the
         old lineage in the backup AND an erased row: every later pass saw a
         newer login again, wiped the row again, and the next fetch re-asked
-        a no-plan token inside its own Retry-After."""
+        a no-plan token inside its own backoff."""
         switcher = self._switcher(sample_sequence_data)
         switcher._write_account_credentials(
             "1", "test@example.com", self._login_blob("rt-old", 1_000_000)
         )
-        state = self._no_plan_row_behind_a_429(switcher)
+        state = self._no_plan_row(switcher)
         before = state()
         live = self._login_blob("rt-new", 1_010_000)
 
@@ -7706,7 +7702,7 @@ class TestActiveAccountRefresh:
         backup that merely could not be read is not an absent one: it may
         hold a newer login, so nothing is written over it."""
         switcher = self._switcher(sample_sequence_data)
-        state = self._no_plan_row_behind_a_429(switcher)
+        state = self._no_plan_row(switcher)
         before = state()
         assert not switcher._read_account_credentials("1", "test@example.com")
 
@@ -7741,7 +7737,7 @@ class TestActiveAccountRefresh:
         switcher._write_account_credentials(
             "1", "test@example.com", self._login_blob("rt-old", backup_at)
         )
-        state = self._no_plan_row_behind_a_429(switcher)
+        state = self._no_plan_row(switcher)
         before = state()
 
         self._resync(switcher, self._login_blob("rt-new", live_at))
@@ -7784,27 +7780,18 @@ class TestActiveAccountRefresh:
         sample_sequence_data: dict, login: bool,
     ):
         """Every other login adoption clears the row's failure state; this
-        one left a no-plan kind and its 429 backoff standing after a real
-        `/login`. A same-lineage rotation is not a login: clearing there
-        would re-ask a token that is still inside its own block."""
+        one left the row's no-plan backoff standing after a real `/login`. A
+        same-lineage rotation is not a login: clearing there would re-ask a
+        token that is still inside its own block."""
         switcher = self._switcher(sample_sequence_data)
         store = switcher._usage_store
         identity = {"1": ("test@example.com", "")}
         switcher._write_account_credentials(
             "1", "test@example.com", self._login_blob("rt-old", 1_000_000)
         )
-        store.record({"1": FetchRecord(error=poll_policy.NO_PLAN_ERROR)}, identity)
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, identity
-        )
-
-        def state():
-            e = store.entries(identity)["1"]
-            return (e.last_error, e.backoff_until, e.next_poll_at)
+        state = self._no_plan_row(switcher)
 
         before = state()
-        assert before[0] == poll_policy.NO_PLAN_ERROR  # premise
-        assert before[1] > store.clock()  # premise: the backoff is live
         # A refresh lifetime ending later than the jitter band is a login.
         live = self._login_blob("rt-new", 1_000_000 + (10_000 if login else 1_000))
         with patch.object(
@@ -7822,6 +7809,30 @@ class TestActiveAccountRefresh:
             assert set(store.reserve(["1"], identity, respect_plans=True)) == {"1"}
         else:
             assert state() == before
+
+    def test_a_login_the_usage_pass_sees_ends_the_day_long_wait(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The backoff keeps the pass from fetching the row, so the pass adopts
+        the `/login` itself."""
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials(
+            "1", "test@example.com", self._login_blob("rt-old", 1_000_000)
+        )
+        state = self._no_plan_row(switcher)
+        live = self._login_blob("rt-new", 1_010_000)
+        info = [(1, "test@example.com", "", "", True, live, "")]
+
+        with patch.object(
+            switcher, "_read_credentials", return_value=live
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=self._PROFILE_SELF,
+        ), patch.object(switcher, "_run_usage_fetches") as run_fetches:
+            switcher._collect_usage_entries(info)
+
+        run_fetches.assert_not_called()
+        assert state() == (None, None, None)
 
     def test_the_fetch_that_served_an_adopted_login_still_records_its_reading(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict

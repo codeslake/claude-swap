@@ -11817,8 +11817,8 @@ class ClaudeAccountSwitcher:
                     account_num, email, live
                 )
                 if is_login:
-                    # A /login, not a rotation: the strike, backoff and no-plan
-                    # plan describe the credential it replaced. A rotation keeps
+                    # A /login, not a rotation: the strike and the backoff
+                    # describe the credential it replaced. A rotation keeps
                     # them (its token may still be inside its own block). After
                     # the write, as `_adopt_login_into_slot` does: a write that
                     # raised leaves the old lineage in the backup, and a clear
@@ -12861,7 +12861,8 @@ class ClaudeAccountSwitcher:
             )
             # A no-plan row's day is too long to idle-hold: it reads like any
             # failing one, so the engine can leave the account.
-            if expired and not held and entries[num].no_plan_until(now) is None:
+            no_plan = entries[num].last_error == poll_policy.NO_PLAN_ERROR
+            if expired and not held and not no_plan:
                 sentinels[num] = USAGE_TOKEN_EXPIRED
                 if self._active_read_degraded and not read_only:
                     self._log_ignored_degraded_login(num, info[1], info[5])
@@ -13859,14 +13860,10 @@ class ClaudeAccountSwitcher:
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
             plans[num] = poll_policy.plan_after_fetch(
-                # A no-plan row's day-long interval is not a cadence to halve
-                # or grow from: its first success starts from the default. So
-                # is the 600s a header reading seeds on a never-fetched row:
-                # a deadline for an outside reader, not a cadence.
+                # The 600s a header reading seeds on a never-fetched row is a
+                # deadline for an outside reader, not a cadence to start from.
                 prev_interval_s=None
-                if before is None
-                or before.last_error == poll_policy.NO_PLAN_ERROR
-                or before.last_attempt_at is None
+                if before is None or before.last_attempt_at is None
                 else before.poll_interval_s,
                 prev_usage=before.last_good if before else None,
                 new_usage=rec.usage,
@@ -14331,7 +14328,9 @@ class ClaudeAccountSwitcher:
                     usage_age_s=entry.age_s,
                     last_good_usage=entry.last_good,
                     last_error=entry.last_error,
-                    backoff_until=entry.retry_at(now),
+                    backoff_until=(
+                        entry.backoff_until if entry.in_backoff(now) else None
+                    ),
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, str(num)),
                     policy=self._policy_from_data(seq_data, str(num)),
@@ -14654,7 +14653,8 @@ class ClaudeAccountSwitcher:
             )
             now = self._usage_store.clock()
             active.update(usage_failure_fields(
-                status, entry.last_error, entry.retry_at(now),
+                status, entry.last_error,
+                entry.backoff_until if entry.in_backoff(now) else None,
             ))
         return {
             "schemaVersion": SCHEMA_VERSION,
