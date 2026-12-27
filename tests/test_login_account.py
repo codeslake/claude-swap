@@ -151,9 +151,9 @@ def test_a_new_account_with_no_live_login_says_how_to_start_using_it(
     (None, "Claude Code is not signed in."),
     ('{"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}',
      "Claude Code is not signed in."),
-    (_creds("old1"),
+    (_creds("stray"),
      "Claude Code is still signed in; whose account that is could not be told."),
-    ('{"claudeAiOauth": {"accessToken": "sk-x", "accountUuid": "u-9", '
+    ('{"claudeAiOauth": {"accessToken": "sk-x","accountUuid": "u-9", '
      '"organizationUuid": "o-9"}}',
      "Claude Code is still signed in, to an account that is not managed."),
     ('{"claudeAiOauth": {', "Claude Code's live login could not be read."),

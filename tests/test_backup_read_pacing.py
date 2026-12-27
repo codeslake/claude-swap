@@ -415,7 +415,7 @@ class TestDisplaySitesUseTheCache:
             "a repaint within the TTL must spawn for the live item only")
 
         keychain.calls.clear()
-        assert s.current_account_number() == "1"
+        assert s.current_account_number() == ("2" if under_a_pin else "1")
         assert keychain.calls == [live]
 
     def test_a_locked_keychain_is_probed_once_per_cooldown(
