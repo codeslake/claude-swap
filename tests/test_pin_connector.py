@@ -1028,6 +1028,51 @@ def test_a_switch_back_after_a_clear_brings_no_wiring_back(
     assert named() == identity("a")
 
 
+@pytest.mark.parametrize("damage, lost, marked", [
+    (None, "before the switch", False),
+    (None, "during the switch", False),
+    ("{", "before the switch", False),
+    ("{", "during the switch", False),
+    (None, "before the switch", True),
+])
+def test_a_config_stored_with_a_wiring_is_written_without_it(
+        machine, port, monkeypatch, damage, lost, marked):
+    """An older build stored it wired, and where ``marked`` with the receipt in
+    the config itself. A config lost before the switch is written by the direct
+    activation, one lost during it by the locked switch.
+    """
+    path = wire(machine, port())
+    wired = read(path) | {"oauthAccount": identity("a")}
+    if marked:
+        wired |= read(pin._receipt(machine.s, path))
+    machine.s.switch_to("3", json_output=True)
+    (machine.s.configs_dir / ".claude-config-1-a@example.com.json").write_text(
+        json.dumps(wired))
+    assert pin_command("--clear") == 0
+
+    def lose():
+        if damage is None:
+            path.unlink()
+        else:
+            path.write_text(damage)
+
+    if lost == "before the switch":
+        lose()
+    else:
+        # A writer that takes no lock, after the switch read who is logged in.
+        write = machine.s._write_credentials
+        monkeypatch.setattr(machine.s, "_write_credentials",
+                            lambda text, **kw: (write(text, **kw), lose()))
+
+    machine.s.switch_to("1", json_output=True)
+
+    # The clear emptied the receipt: only a config's own mark still says which
+    # proxy the pin displaced.
+    assert read(path)["env"] == (RESTORED if marked else {"KEEP": "1"})
+    assert MARK not in path.read_text()
+    assert named() == identity("a")
+
+
 @pytest.mark.parametrize("receipt", ["emptied", "gone"])
 def test_without_its_receipt_only_the_pins_entries_leave_a_config(
         machine, port, receipt):

@@ -158,10 +158,11 @@ def without_ids(switcher, credentials: str) -> str:
 
 
 def without_wiring(switcher, config: str) -> str:
-    """``config`` as stored or exported: with its env from before the pin, so
-    that writing it whole cannot bring back a wiring cleared since. Only now is
-    the receipt with the displaced values sure to be there. Anything without a
-    wiring is returned as it came."""
+    """``config`` as stored or exported, or a stored one about to be written
+    whole: with its env from before the pin, so that writing it whole cannot
+    bring back a wiring cleared since. A displaced value comes back only while a
+    receipt or the text holds it. Anything without a wiring is returned as it
+    came."""
     if not has_run(switcher):
         return config
     # Text that is no JSON object with a port in its env raises here and holds

@@ -17074,11 +17074,16 @@ class ClaudeAccountSwitcher:
         })
 
     def _parsed_target_config(
-        self, data: dict, account_num: str, email: str
+        self, data: dict, account_num: str, email: str, *,
+        to_write: bool = False,
     ) -> tuple[dict, dict]:
-        """``_target_config`` parsed, and its ``oauthAccount``."""
+        """``_target_config`` parsed, and its ``oauthAccount``. ``to_write``
+        where it may be written whole: without a pin's wiring."""
         try:
-            config = json.loads(self._target_config(data, account_num, email))
+            text = self._target_config(data, account_num, email)
+            if to_write:
+                text = pin.without_wiring(self, text)
+            config = json.loads(text)
         except ValueError as exc:
             raise TargetSlotError(f"Invalid backup config: {exc}")
         oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
@@ -18279,7 +18284,7 @@ class ClaudeAccountSwitcher:
                 # Parsed before the live login is written: a torn one costs no
                 # write and no rollback.
                 target_config_data, oauth_section = self._parsed_target_config(
-                    data, target_account, target_email
+                    data, target_account, target_email, to_write=True
                 )
 
                 # Step 3: Activate target account - credentials
@@ -18588,7 +18593,7 @@ class ClaudeAccountSwitcher:
                 emit_output, warnings_out,
             )
         target_config_data, target_oauth = self._parsed_target_config(
-            data, target_account, target_email
+            data, target_account, target_email, to_write=True
         )
         # THE IDENTITY FILE NAMES THE PIN WHILE ONE IS SET, and that
         # is what keeps Remote Control alive across this switch.
