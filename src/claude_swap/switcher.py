@@ -17944,9 +17944,13 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, original_creds,
                     provenance, data,
                     # Once a pin has run the config's name proves nothing, so
-                    # a key that no slot stores is kept aside.
-                    disputed=pin.has_run(self)
-                    or candidate_slot != str(active_account),
+                    # over a slot that stores no key an unstored one is kept
+                    # aside.
+                    disputed=candidate_slot != str(active_account) or (
+                        pin.has_run(self)
+                        and data["accounts"].get(current_account, {}).get(
+                            "kind") != "api_key"
+                    ),
                 )
                 # The lookup names the owner only of the bytes it looked up, and
                 # the stash reader takes the row's tag as ownership.
