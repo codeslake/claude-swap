@@ -409,6 +409,21 @@ class TestDashboardFit:
         assert all(line.endswith(" · re-login in 5d 12h") for line in minis)
         assert lines[0].endswith("re-login in 5d 12h")
 
+    @pytest.mark.asyncio
+    async def test_an_over_wide_row_leaves_the_others_their_note(self, tmp_path):
+        # Spend beside healthy windows overflows 100 columns even with its name at the floor and no note.
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD", "resets_at": _iso_in(7200)}
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            make_account(2, email="developer-with-spend@example.com", entry=make_entry(spend=spend)),
+            _replace_login(make_account(3, email="developer-due@example.com"), time.time() + DUE),
+        ]
+        lines, size, _shown = await _dashboard(tmp_path, accounts, (100, 40))
+        wide, due = (next(line for line in lines if line.split()[:1] == [n]) for n in ("2", "3"))
+        assert wide.rstrip().endswith("…") and cell_len(wide) <= size.width  # cut to the panel, it alone
+        assert "developer-due@example.com" in due and due.endswith(" · re-login in 5d")  # nor is its name cut
+        assert size.height == len(lines)
+
 
 # ---------------------------------------------------------------------------
 # TUI auto view: Next-best rows

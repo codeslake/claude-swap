@@ -798,29 +798,44 @@ class AccountsPanel(Static):
             return pin_host.account_is_pinned(self._pinned_identity, acc.email, acc.org_uuid)
 
         inactive = [a for a in snap.accounts if not a.is_active and self._show_minis]
-        widths = mini_widths(inactive, now, app.tag_shown, self._pinned_identity)
-        # One login-note form for all the minis, so the rows that carry one read alike (#392); the card's header also carries the plan and age, so it fits its own.
+
+        def mini(acc, widths, name, login, width=None):
+            return mini_account_text(
+                acc, now, palette=palette, widths=widths._replace(name=name), width=width,
+                cloud_pinned=is_pinned(acc), show_tag=app.tag_shown(acc), login=login,
+            )
+
+        every = mini_widths(inactive, now, app.tag_shown, self._pinned_identity)
+        floor = min(every.name, NAME_FLOOR)
+
+        # A row too wide by itself, name at the floor and no note, has no say in the others' columns or login form: it alone gets the panel's width.
+        def too_wide(acc):
+            own = mini_widths([acc], now, app.tag_shown, self._pinned_identity)
+            return cell_len(mini(acc, own, floor, None).plain) > panel_width
+
+        alone = {acc.number for acc in inactive if too_wide(acc)}
+        if not any(login_segment(a, "short", now) for a in inactive if a.number not in alone):
+            alone = set()  # no note to keep: one set of columns for every row
+        fitted = [a for a in inactive if a.number not in alone]
+        widths = mini_widths(fitted, now, app.tag_shown, self._pinned_identity)
+
+        # One login-note form for those minis, so the rows that carry one read alike (#392); the card's header also carries the plan and age, so it fits its own.
         # The probe rows are built uncut: `width=` ellipsizes a row, so every probe would fit and the login would never step down. A form that
         # does not fit is built again with `cut` columns off the name column, one width for every row, down to NAME_FLOOR: the pcts, the countdown
-        # chips and the marker field are never cut. Only a row still too wide with the name there (and no login) gets the panel's width, where cutting
+        # chips and the marker field are never cut. Only rows still too wide with the name there (and no login) get the panel's width, where cutting
         # the usage is all that is left. A def, not a lambda in the assignment below:
         # tests/test_tui_pin reads an assignment whose value names `self._pinned_identity` as a pin value and refuses to index it (`mini_rows[number]`).
         def minis_in(login, cut=0):
             name = max(min(widths.name, NAME_FLOOR), widths.name - cut)
-            return [
-                mini_account_text(
-                    acc, now, palette=palette, widths=widths._replace(name=name),
-                    width=width if login is None and cut > widths.name - name else None,
-                    cloud_pinned=is_pinned(acc),
-                    show_tag=app.tag_shown(acc),
-                    login=login,
-                )
-                for acc in inactive
-            ]
+            over = login is None and cut > widths.name - name
+            return [mini(acc, widths, name, login, width if over else None) for acc in fitted]
 
         mini_rows = dict(zip(
-            (acc.number for acc in inactive), fit_login(minis_in, panel_width, squeeze=True)
+            (acc.number for acc in fitted), fit_login(minis_in, panel_width, squeeze=True)
         ))
+        mini_rows.update(
+            (acc.number, mini(acc, every, floor, None, width)) for acc in inactive if acc.number in alone
+        )
         blocks: list[Text] = []
         by_number = {acc.number: acc for acc in snap.accounts}
         plan: dict = {}
