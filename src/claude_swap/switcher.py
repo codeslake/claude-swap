@@ -15780,7 +15780,8 @@ class ClaudeAccountSwitcher:
                         left = str(data.get("activeAccountNumber"))
                     # Once a pin has run the config's name may not be the
                     # login's. A store read for certain with no refresh token
-                    # has no login to lose, so the switch runs.
+                    # has no login to lose, so the switch runs, unless it
+                    # holds the target's own setup token.
                     if (
                         action == "noop-diverged"
                         and pin.has_run(self)
@@ -15791,6 +15792,12 @@ class ClaudeAccountSwitcher:
                         and not _half_written(active.value)
                         and not (oauth.extract_oauth_data(active.value) or {}).get(
                             "refreshToken"
+                        )
+                        and not (
+                            (token := oauth.extract_access_token(active.value))
+                            and token == oauth.extract_access_token(
+                                self._read_account_credentials(target_account, email)
+                            )
                         )
                     ):
                         action = "reconcile"

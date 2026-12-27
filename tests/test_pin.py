@@ -10320,6 +10320,28 @@ def test_a_setup_token_beside_mcp_sign_ins_keeps_its_slot(
     assert machine.s._read_account_credentials("1", "a@example.com") == live
 
 
+@pytest.mark.parametrize("holder", ["a", "c"], ids=["its own", "another's"])
+def test_a_switch_by_number_places_a_setup_token_beside_mcp_sign_ins(
+    machine, monkeypatch, holder
+):
+    """Slot 1's own token is no switch; another slot's is a switch from it."""
+    monkeypatch.setattr(LOOKUP, silent)
+    token = {"claudeAiOauth": {"accessToken": f"at-{holder}-1"}}
+    machine.store(holder, json.dumps(token))
+    live = json.dumps(token | {"mcpOAuth": {"server": {}}})
+    machine.s._write_credentials(live)
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    own = holder == "a"
+    assert result["switched"] is not own
+    assert result["from"]["number"] == (1 if own else 3)
+    assert result["to"]["number"] == 1
+    if own:
+        assert result["reason"] == "already-active"
+        assert machine.s._read_credentials() == live
+
+
 @pytest.mark.parametrize("case", [
     "silent", "server names another", "cleared", "no pin folder",
 ])
