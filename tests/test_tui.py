@@ -10675,9 +10675,11 @@ def test_dynamic_panel_passes_over_a_dead_login_as_the_tick_does(temp_home, days
     assert (h.active_number(), "".join(ordered)) == (4, "43")
 
 
-def test_dynamic_panel_keeps_the_account_just_left_that_the_walk_skips(temp_home):
+@pytest.mark.parametrize("spent", [False, True])
+def test_dynamic_panel_keeps_the_account_just_left_that_the_walk_skips(temp_home, spent):
     """2 resets next but its login is dead. 3, just left, has no known 7d reset, so
-    the walk never names it: the list still has it, behind 4, where the tick goes."""
+    the walk never names it: the list still has it, behind 4, where the tick goes.
+    With its week ``spent`` it is off the list, and still says why."""
     from tests.test_autoswitch import _xw, _xw_harness, _xw_state
 
     h = _xw_harness(temp_home)
@@ -10692,13 +10694,17 @@ def test_dynamic_panel_keeps_the_account_just_left_that_the_walk_skips(temp_home
         "3": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 96.0}},
         "4": _xw(h, 10.0, 10.0, 5 * 86400),
     }
+    if spent:
+        fleet["3"] = _xw(h, 10.0, 99.0, 3 * 86400)
     entries = _entries(h, fleet)
     entries["2"] = _dead_login(h, fleet["2"])
     reasons: dict = {}
     ordered, *_ = _panel_of(h, entries, reasons=reasons)
     fleet["1"]["seven_day"]["pct"] = 99.0
     h.tick_with_entries(entries)
-    assert (h.active_number(), "".join(ordered), reasons.get("3")) == (4, "43", None)
+    assert (h.active_number(), "".join(ordered), reasons.get("3")) == (
+        (4, "4", "no headroom left") if spent else (4, "43", None)
+    )
 
 
 def test_dynamic_panel_keeps_the_peers_the_walk_skips_where_the_model_binds(temp_home):

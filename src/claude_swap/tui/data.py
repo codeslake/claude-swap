@@ -759,6 +759,8 @@ def rank_switch_candidates(
                 if spent:
                     ordered = [*spent, *([left] if left in ordered else [])]
                     rank_axis = spent_axis
+                    if left in notes:   # out of this pass's pool, so it wrote no cause
+                        reasons.setdefault(left, notes[left])
                 else:
                     reasons.clear()
                     reasons.update(notes)
