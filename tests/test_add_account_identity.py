@@ -1721,7 +1721,7 @@ def test_a_pin_swing_before_the_stored_text_leaves_the_logins_own_ids(
     with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
          patch("claude_swap.oauth.fetch_oauth_profile",
                side_effect=the_pin_swings_in), \
-         patch("claude_swap.pin.identity_move_is_not_a_login",
+         patch("claude_swap.pin_host.identity_move_is_not_a_login",
                return_value=True):
         s.add_account(slot=7, assume_yes=True)
 

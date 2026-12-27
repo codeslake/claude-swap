@@ -26,7 +26,7 @@ from textual.binding import Binding
 from textual.screen import Screen
 from textual.widgets import Footer, ListView, Static
 
-from claude_swap import pin
+from claude_swap import pin, pin_host
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui import data
@@ -155,7 +155,7 @@ class DashboardScreen(Screen):
         # Either half: every unwire but a clear keeps the record, and a partial
         # clear can keep the wiring.
         if (
-            pin._wiring_present(self.app.switcher)
+            pin_host.wiring_present(self.app.switcher)
             or pin._pinned_email_now(self.app.switcher) is not None
         ):
             return [("Remove the leftover pin wiring", "pin:clear")]
@@ -447,7 +447,7 @@ class AccountListScreen(Screen):
         pinned_identity = pin.pinned_identity(self.app.switcher)
 
         def _pinned(acc) -> bool:
-            return pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
+            return pin_host.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
 
         # Read before the clock: a tick that lands after it reads as no burn.
         state = data.read_engine_state(self.app.switcher.backup_dir)

@@ -37,6 +37,8 @@ menubar = ["rumps>=0.4.0"]
 # outright -- and every caller reads None as the behaviour it had before the
 # seam existed, so no command fails or answers wrong without them.
 #
+# Below 0.1.448 a team or enterprise tier goes live unchanged under a pin: the
+# package asks `claude_swap.pin` for tier rules it no longer has.
 # Below 0.1.444 `cswap pin --heal` and `--ensure` restart no dead daemon: they
 # only undo a wiring whose port is dead, and `--clear` removes the record and
 # the wiring without telling the pin.
@@ -53,7 +55,7 @@ menubar = ["rumps>=0.4.0"]
 # NO `; sys_platform != 'win32'` MARKER (proposed twice): the dev group
 # installs this so the seam test runs on Windows too, and a marker makes that
 # test decorative instead of red.
-pin = ["cswap-pin>=0.1.444"]
+pin = ["cswap-pin>=0.1.448"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"

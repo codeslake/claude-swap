@@ -18,6 +18,7 @@ import pytest
 # modules it loads) inside its own timing; the import-safety case below runs
 # the TUI seam modules in this process.
 import claude_swap.tui.app  # noqa: F401
+from claude_swap import pin_host
 from claude_swap.exceptions import ClaudeSwitchError
 from tests.conftest import source_text, source_tree
 
@@ -671,14 +672,14 @@ class TestLaunchIsNeverBlocked:
         healed = []
         monkeypatch.setattr(pin, "_ask", lambda name, *a, **k: healed.append(name))
         monkeypatch.setattr(pin, "_undo_dead", lambda *a: healed.append("undo"))
-        monkeypatch.setattr(pin, "_wiring_present", lambda s: False)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda s: False)
         monkeypatch.setattr(pin, "_pinned_email_now", lambda s: None)
         assert pin.run(sw, None, ensure=True) == 0
         assert healed == [], "ensure healed a machine that was never pinned"
 
         # Wired: it must actually repair, or the assertion above is satisfied
         # by an ensure that never heals anything.
-        monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda s: True)
         assert pin.run(sw, None, ensure=True) == 0
         assert healed == ["heal_pin", "undo"], "a wired config was not healed"
 
@@ -713,7 +714,7 @@ class TestLaunchIsNeverBlocked:
             heal_pin=lambda s, **_k: (True, "Restored the cloud pin")))
 
         assert pin.run(sw, None, ensure=True) == 0
-        assert not pin._wiring_present(sw), (
+        assert not pin_host.wiring_present(sw), (
             "ensure believed a heal that changed nothing — the config still "
             "names a dead port and every session started after this launch "
             "inherits it, which is disaster path D"
@@ -928,7 +929,7 @@ class TestLaunchIsNeverBlocked:
         from claude_swap import pin
 
         sw = types.SimpleNamespace(backup_dir=tmp_path)
-        monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda s: True)
 
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
         monkeypatch.setattr(pin, "_undo_dead", lambda *a: {})
@@ -957,7 +958,7 @@ class TestLaunchIsNeverBlocked:
         def _dead(*_a):
             raise raised()
 
-        monkeypatch.setattr(pin, "_wiring_present", lambda s: True)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda s: True)
         monkeypatch.setattr(pin, "_live_impl", lambda: None)
         monkeypatch.setattr(pin, "_undo_dead", _dead)
         sw = types.SimpleNamespace(backup_dir=tmp_path)
@@ -1319,7 +1320,7 @@ class TestTheWiringCanAlwaysBeRemoved:
         An older `cswap-pin` writes the receipt into the config key, and the
         reader keeps reading it there. `--clear` writes an EMPTY sidecar. Read
         as the final answer, that sidecar would hide a wiring the older package
-        writes afterwards from every recovery path: `_wiring_present`,
+        writes afterwards from every recovery path: `wiring_present`,
         `clear_wiring` and `heal` would all report nothing while
         `.claude.json` names a proxy port.
 
@@ -2253,7 +2254,7 @@ class TestSafeRedaction:
 class TestTheTwoWiringPredicatesAgree:
     """"Is it wired" is asked in two places, and they must not disagree.
 
-    ``_wiring_present`` gates the launch path and the TUI row; the undo
+    ``wiring_present`` gates the launch path and the TUI row; the undo
     decides whether there is anything to remove. One accepted any truthy
     marker, the other required a non-empty list, so a
     malformed marker satisfied the first and not the second, and `--clear`
@@ -2288,7 +2289,7 @@ class TestTheTwoWiringPredicatesAgree:
         cfg = self._cfg(tmp_path, monkeypatch, mark)
         before = cfg.read_bytes()
         sw = types.SimpleNamespace(backup_dir=tmp_path)
-        assert pin._wiring_present(sw) is False, (
+        assert pin_host.wiring_present(sw) is False, (
             f"{mark!r} reads as wired, but clear_wiring cannot remove it — "
             "the clear never converges"
         )
@@ -2310,9 +2311,9 @@ class TestTheTwoWiringPredicatesAgree:
                 __import__("json").dumps(data), encoding="utf-8"
             ),
         )
-        assert pin._wiring_present(sw) is True
+        assert pin_host.wiring_present(sw) is True
         assert pin.clear_wiring(sw) == {}
-        assert pin._wiring_present(sw) is False, "the clear did not converge"
+        assert pin_host.wiring_present(sw) is False, "the clear did not converge"
 
 
 class TestPurgeDoesNotStrandTheWiring:
@@ -2469,7 +2470,7 @@ class TestPurgeDoesNotStrandTheWiring:
     ):
         """It named ONE file; the check that produced it reads TWO.
 
-        `_wiring_present` answers about EITHER config, so the survivor can be
+        `wiring_present` answers about EITHER config, so the survivor can be
         the default global config while the message points at the session one
         — sending the user to a file that is already clean, and leaving the
         wiring that strands them in a file they were never told about. After
@@ -4739,7 +4740,7 @@ class TestHealADeadPin:
         )
         # THE STATE, not the call's own return value — exactly what clear_pin
         # already does and heal did not.
-        assert pin._wiring_present(sw) is True, (
+        assert pin_host.wiring_present(sw) is True, (
             "fixture invalid: no wiring survives to disagree with the verdict"
         )
         assert not changed, (
@@ -5286,7 +5287,7 @@ class TestANoteMustNotFailTheAction:
 
 
 class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
-    """`_wiring_present` keys on the MARKER; the port probe reads only
+    """`wiring_present` keys on the MARKER; the port probe reads only
     `CSWAP_PIN_PORT`. A config carrying the marker and no port is therefore
     "wired" with nothing to probe. Unwiring on that pair would
     remove the wiring against a live proxy, so the dead check leaves it.
@@ -5330,7 +5331,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
 
-        assert pin._wiring_present(sw) is True, "fixture is not wired"
+        assert pin_host.wiring_present(sw) is True, "fixture is not wired"
         assert pin._undo_dead(sw, 2.0, None) is None, (
             "a wiring whose port cannot be read was called stale — the next "
             "launch would tear down a pin that may be perfectly live"
@@ -5394,7 +5395,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
     ):
         """The dead check refuses to call this shape stale (the test above),
         and `heal` unwires only what it calls dead. Unwiring on
-        `_wiring_present` alone would tear down the very config the guard
+        `wiring_present` alone would tear down the very config the guard
         declares must not be touched, and `heal` must not get that wrong:
         `cswap pin --ensure` runs it unattended before a hand-launched
         `claude`, and `cswap pin --heal` is the command a stranded user runs
@@ -5415,7 +5416,7 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
 
         changed, message = pin.heal(sw)
 
-        assert pin._wiring_present(sw) is True, (
+        assert pin_host.wiring_present(sw) is True, (
             "heal tore down a wiring whose port could not be read — the "
             "same inference the dead check exists to forbid"
         )
@@ -5526,7 +5527,7 @@ class TestTheGuardIsPerConfigNotPerMachine:
         The marker list must be NON-EMPTY: an empty list is no wiring
         BY DESIGN, so `"_cswapPinWiredKeys": []` is not wired
         at all: this config would not even satisfy
-        `_wiring_present`, which makes it a config the caller
+        `wiring_present`, which makes it a config the caller
         would never look at twice, not the "carries the
         marker, no readable port" shape this fixture claims to
         build.
@@ -5619,7 +5620,7 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
         return cfg
 
     def test_a_dead_port_with_no_marker_is_not_stale(self, tmp_path, monkeypatch):
-        """`_wiring_present` is False (no marker anywhere) — there is nothing
+        """`wiring_present` is False (no marker anywhere): there is nothing
         of cswap's to condemn, so the dead check must say so too, even though
         a dead port sits in that file."""
         from claude_swap import pin
@@ -5631,7 +5632,7 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
         monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg_own)
         monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg_other)
 
-        assert pin._wiring_present(None) is False, (
+        assert pin_host.wiring_present(None) is False, (
             "fixture invalid: a marker exists somewhere"
         )
         # THE PORT IS FILTERED AT THE SOURCE: the reader answers nothing for
@@ -5925,12 +5926,10 @@ class TestTheSiblingGettersGuardTheirPathGettersToo:
         )
 
     def test_wiring_present_does_not_raise_with_no_home(self, monkeypatch):
-        from claude_swap import pin
-
         self._no_home(monkeypatch)
         # Must not raise: an unresolvable default-config path is "no opinion",
         # as every other walk treats it.
-        assert pin._wiring_present(None) is False
+        assert pin_host.wiring_present(None) is False
 
     def test_clear_wiring_does_not_raise_with_no_home(self, tmp_path, monkeypatch):
         from claude_swap import pin
@@ -6026,7 +6025,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         "name, call",
         [
             ("clear_wiring", lambda pin, sw: pin.clear_wiring(sw, timeout=0.1) == {}),
-            ("_wiring_present", lambda pin, sw: pin._wiring_present(None) is False),
+            ("wiring_present", lambda pin, sw: pin_host.wiring_present(None) is False),
             ("_undo_dead",
              lambda pin, sw: pin._undo_dead(None, 0.1, None) is None),
         ],
@@ -6918,7 +6917,7 @@ class TestAnUnreadableSidecarIsNotAnAbsentOne:
     is only half the story. Current cswap-pin writes the receipt ONLY to the
     sidecar, so an unreadable one (root-owned parent, read-only mount, a
     truncated file, all reachable) makes a live wiring invisible to every recovery path at once:
-    `_wiring_present` False, `heal` "Nothing to heal", `--ensure` a no-op, and
+    `wiring_present` False, `heal` "Nothing to heal", `--ensure` a no-op, and
     `purge` printing "Removed: Cloud pin wiring" — while `.claude.json` still
     names a dead HTTPS_PROXY that every hand-launched `claude` dials.
 
@@ -6931,8 +6930,6 @@ class TestAnUnreadableSidecarIsNotAnAbsentOne:
         self, tmp_path, monkeypatch, caplog
     ):
         import logging
-
-        from claude_swap import pin
 
         cfg = tmp_path / "claude.json"
         cfg.write_text("{}")
@@ -7693,7 +7690,7 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             "switcher.py:_file_login_may_replace_blank",
             # Wants the uuid the file holds, and takes it only while the file
             # names the pinned account. No slot is derived from it.
-            "pin.py:_pinned_accounts",
+            "pin_host.py:accounts_pinned_here",
             # Quotes what the file says in a sentence about the file. Whose
             # login is live comes from `_live_login_identity`.
             "switcher.py:status",
@@ -7794,7 +7791,7 @@ class TestRenewingAnAccountOnAPinnedHost:
         monkeypatch.setattr(
             "claude_swap.pin._pinned_email_now", lambda sw: (B[0], B[1]))
         carried = []
-        monkeypatch.setattr("claude_swap.pin.carry_live_pointers", carried.append)
+        monkeypatch.setattr("claude_swap.pin_host.carry_live_pointers", carried.append)
         return s, carried
 
     def test_the_live_config_names_the_pin_and_the_pointers_are_carried(
@@ -7865,7 +7862,7 @@ class TestRenewingWhenTheLiveLoginIsNotAttributed:
         monkeypatch.setattr(
             "claude_swap.pin._pinned_email_now",
             lambda sw: pinned and (pinned[0], pinned[1]))
-        monkeypatch.setattr("claude_swap.pin._wiring_present", lambda sw: True)
+        monkeypatch.setattr("claude_swap.pin_host.wiring_present", lambda sw: True)
         who = {"sk-ant-oat01-new": signed, "sk-ant-oat01-live": oracle}
         monkeypatch.setattr(
             "claude_swap.oauth.fetch_oauth_profile",
@@ -7873,7 +7870,7 @@ class TestRenewingWhenTheLiveLoginIsNotAttributed:
                 "email": who[token][0], "organizationUuid": who[token][1],
                 "uuid": who[token][2]})
         carried = []
-        monkeypatch.setattr("claude_swap.pin.carry_live_pointers", carried.append)
+        monkeypatch.setattr("claude_swap.pin_host.carry_live_pointers", carried.append)
         return s, carried
 
     @pytest.mark.parametrize("shape", [
@@ -8152,7 +8149,7 @@ class TestIdentityForConfigCanBeAskedAboutAnySlot:
                 return 3
 
         monkeypatch.setattr("claude_swap.pin._live_impl", lambda: _Impl())
-        assert pin.carry_live_pointers(sw) == 3
+        assert pin_host.carry_live_pointers(sw) == 3
         assert seen == {"certdir": pin._certdir(sw), "login": ("uuid-1", "org-1")}, seen
 
         # No login to carry (no pin, no live account): the carry itself must
@@ -8166,15 +8163,13 @@ class TestIdentityForConfigCanBeAskedAboutAnySlot:
                 return 3
 
         monkeypatch.setattr("claude_swap.pin._live_impl", lambda: _NoLogin())
-        assert pin.carry_live_pointers(sw) is None
+        assert pin_host.carry_live_pointers(sw) is None
         assert "called" not in seen, "carried with nothing to carry"
 
     def test_a_carry_that_raises_does_not_reach_the_caller(self, monkeypatch):
         """THE CONTROL, and the reason this goes through `_ask`: the call sits
         after a switch has already written both files, so anything it raises
         would turn a completed switch into a reported failure."""
-        from claude_swap import pin
-
         class _SW:
             backup_dir = "/backup"
 
@@ -8188,10 +8183,10 @@ class TestIdentityForConfigCanBeAskedAboutAnySlot:
                 raise RuntimeError("no daemon state")
 
         monkeypatch.setattr("claude_swap.pin._live_impl", lambda: _Boom())
-        assert pin.carry_live_pointers(sw) is None
+        assert pin_host.carry_live_pointers(sw) is None
 
         monkeypatch.setattr("claude_swap.pin._live_impl", lambda: None)
-        assert pin.carry_live_pointers(sw) is None
+        assert pin_host.carry_live_pointers(sw) is None
 
     def test_no_pin_and_no_email_is_still_None(self, monkeypatch):
         from claude_swap import pin
@@ -9072,7 +9067,7 @@ class TestTheUndo:
 
         assert pin.heal(self._switcher())[0]
         assert (len(tries), pauses) == (6, [1.0, 1.0])
-        assert not pin._wiring_present(None)
+        assert not pin_host.wiring_present(None)
 
     def test_a_live_recorded_pid_does_not_spare_a_dead_port(
             self, temp_home, monkeypatch):
@@ -9443,7 +9438,7 @@ class TestClearAsksThePackageOnce:
     def _pinned(self, monkeypatch):
         """A recorded pin, wired over a dead port and spliced into the config.
         Returns (switcher, config, record file)."""
-        from claude_swap import paths, pin
+        from claude_swap import paths
         from claude_swap.models import Platform
         from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -9877,13 +9872,11 @@ class TestTheSwingIsNotADriftEvent:
 
     @staticmethod
     def _moved(switcher, before, now):
-        """THE SEAM FUNCTION, not a switcher method. It lives in `pin.py`
+        """THE SEAM FUNCTION, not a switcher method. It lives in `pin_host.py`
         because a second `def` of the same name in `ClaudeAccountSwitcher` is
         a redefinition rather than an overlay, and which body survives depends
         on the order two branches merge."""
-        from claude_swap import pin as _pin_mod
-
-        return _pin_mod.identity_move_is_not_a_login(switcher, before, now)
+        return pin_host.identity_move_is_not_a_login(switcher, before, now)
 
     def _switcher(self, tmp_path, monkeypatch, *, live_tokens, stored_tokens):
         import logging
@@ -9982,13 +9975,11 @@ class TestTheSeamIsSubstitutableForAnUpstreamStub:
 
     @staticmethod
     def _moved(switcher, before, now):
-        """THE SEAM FUNCTION, not a switcher method. It lives in `pin.py`
+        """THE SEAM FUNCTION, not a switcher method. It lives in `pin_host.py`
         because a second `def` of the same name in `ClaudeAccountSwitcher` is
         a redefinition rather than an overlay, and which body survives depends
         on the order two branches merge."""
-        from claude_swap import pin as _pin_mod
-
-        return _pin_mod.identity_move_is_not_a_login(switcher, before, now)
+        return pin_host.identity_move_is_not_a_login(switcher, before, now)
 
     def _switcher(self, monkeypatch, *, pinned=("pinned@example.com", "org-pin")):
         import logging
@@ -10021,12 +10012,10 @@ class TestTheSeamIsSubstitutableForAnUpstreamStub:
         moment upstream's stub names them differently."""
         import inspect
 
-        from claude_swap import pin as _pin_mod
-
         s = self._switcher(monkeypatch)
         assert self._moved(s, None, None) is False
         params = list(inspect.signature(
-            _pin_mod.identity_move_is_not_a_login).parameters.values())
+            pin_host.identity_move_is_not_a_login).parameters.values())
         assert [p.name for p in params] == ["switcher", "before", "now"], params
         assert all(p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
                    for p in params), [str(p) for p in params]
@@ -10867,7 +10856,7 @@ class TestAddAccountUnderAWitnessGapRegistersTheLogin:
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(_json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))
         assert _pin.pinned_identity(sw) is None, "test premise: record silent"
-        assert _pin._wiring_present(sw) is True, "test premise: wiring present"
+        assert pin_host.wiring_present(sw) is True, "test premise: wiring present"
 
         live = _json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
@@ -10916,7 +10905,7 @@ class TestAPinSwingIsNotALoginInFlight:
     its advice -- re-run when no other login is in flight -- has the same odds
     the next time, because nothing is in flight.
 
-    `pin.identity_move_is_not_a_login` exists to answer exactly
+    `pin_host.identity_move_is_not_a_login` exists to answer exactly
     this, and `_reject_identity_drift_since_verify` consults
     it.
     """
@@ -10942,7 +10931,7 @@ class TestAPinSwingIsNotALoginInFlight:
         s = self._switcher([pinned])
         # The pin package can tell, so the guard must ask it.
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: pinned[:2])
-        monkeypatch.setattr(_pin, "identity_move_is_not_a_login",
+        monkeypatch.setattr(pin_host, "identity_move_is_not_a_login",
                             lambda *_a, **_k: True)
         try:
             s._reject_identity_drift_since_verify(verified)
@@ -10986,7 +10975,7 @@ class TestAPinSwingIsNotALoginInFlight:
                     callers.append(f"{path.name}:{node.lineno}")
         assert len(list(root.rglob("*.py"))) > 5, "the walk found no modules"
         assert callers, (
-            "pin.identity_move_is_not_a_login has no caller under src/. Its "
+            "pin_host.identity_move_is_not_a_login has no caller under src/. Its "
             "docstring says a guard in cswap core consults it; the guard it "
             "softens refuses on every pin swing without it"
         )
@@ -11857,7 +11846,6 @@ class TestTheLiveLoginsTierIsThePinsAnswer:
         import types
         from unittest.mock import patch
 
-        from claude_swap import pin
         from tests.test_login_account import C
         from tests.test_tui_pin import use_package
 
@@ -11865,7 +11853,7 @@ class TestTheLiveLoginsTierIsThePinsAnswer:
         s._write_account_credentials(
             "3", C[0], self.T._blob("old3", self.T.TEAM))
         stamping = types.SimpleNamespace(
-            splice_live_tier=lambda sw, c: pin._with_tier(c, self.T.MAX))
+            splice_live_tier=lambda sw, c: pin_host._with_tier(c, self.T.MAX))
         use_package(monkeypatch, stamping)
         real, stored = s._write_account_credentials, []
 
@@ -12809,7 +12797,7 @@ class TestWhatTheUserSetSinceTheWiringIsTheirs:
         s, cfg, receipt = self._wired(monkeypatch, {"HTTPS_PROXY": self.MINE})
         before = cfg.read_bytes()
 
-        assert not pin._wiring_present(s)
+        assert not pin_host.wiring_present(s)
         ok, msg = pin.clear_pin(s)
 
         assert ok, msg

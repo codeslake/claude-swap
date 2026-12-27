@@ -25,6 +25,7 @@ from textual.widgets import ListView, Static
 # Textual and the package load here, at collection, so whichever case runs
 # first on a worker does not pay for them inside its own timing.
 import claude_swap.tui.app  # noqa: F401
+from claude_swap import pin_host
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS
 from tests.conftest import source_tree
@@ -147,8 +148,6 @@ class TestThePinTuiSurface:
         needs no injection: a plain FILE where <backup>/pin-proxy should be a
         directory makes ensure_proxy's mkdir raise FileExistsError.
         """
-        from claude_swap import pin
-
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         # The verdict is the package's `set_pin`, which turns a raise out of
         # `apply_pin` into `(False, message)`; the fault is injected at
@@ -372,7 +371,7 @@ class TestThePinBadgeDoesNotOverstate:
             (certdir / "proxy.json").write_text(
                 json.dumps({"port": 53749, "pid": 41798, "unpinnable": True})
             )
-            assert pin.pin_is_applying(sw) is False, (
+            assert pin_host.pin_is_applying(sw) is False, (
                 "a daemon that marked itself unable to mint the pinned token "
                 "read as a healthy pin — this is the state the badge lit green on"
             )
@@ -382,7 +381,7 @@ class TestThePinBadgeDoesNotOverstate:
             (certdir / "proxy.json").write_text(
                 json.dumps({"port": 53749, "pid": 41798})
             )
-            assert pin.pin_is_applying(sw) is not False, (
+            assert pin_host.pin_is_applying(sw) is not False, (
                 "a healthy daemon read as broken — a warning that fires on the "
                 "normal case is one people stop reading"
             )
@@ -394,7 +393,7 @@ class TestThePinBadgeDoesNotOverstate:
             # survived the two assertions above — they both supply a record, so
             # neither reached it.
             (certdir / "proxy.json").unlink()
-            assert pin.pin_is_applying(sw) is not False, (
+            assert pin_host.pin_is_applying(sw) is not False, (
                 "no daemon record read as BROKEN — that lights the alarm on "
                 "every machine that has not started one yet"
             )
@@ -669,7 +668,7 @@ class TestAnOrphanedRecordDoesNotHideItsOwnRemoval:
         from claude_swap import pin
 
         use_package(monkeypatch, None)
-        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: False)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda _sw: False)
         monkeypatch.setattr(pin, "_pinned_email_now", lambda _sw: ("c@e.com", ""))
 
     async def test_the_broken_package_submenu_still_offers_the_clear(
@@ -723,11 +722,9 @@ class TestTheCloudBadgeNeedsTheOrganizationToo:
     """
 
     def test_a_same_email_sibling_is_not_the_pinned_account(self):
-        from claude_swap import pin
-
         pinned = ("shared@example.com", "org-PIN")
-        assert pin.account_is_pinned(pinned, "shared@example.com", "org-PIN") is True
-        assert pin.account_is_pinned(pinned, "shared@example.com", "org-OTHER") is False, (
+        assert pin_host.account_is_pinned(pinned, "shared@example.com", "org-PIN") is True
+        assert pin_host.account_is_pinned(pinned, "shared@example.com", "org-OTHER") is False, (
             "an email-only comparison badges the sibling slot too, and the pin "
             "health beside it is then read from the wrong account"
         )
@@ -735,24 +732,18 @@ class TestTheCloudBadgeNeedsTheOrganizationToo:
     def test_a_different_address_is_never_the_pinned_account(self):
         """The control: without it a predicate that returned True whenever an
         identity exists would pass the case above."""
-        from claude_swap import pin
-
-        assert pin.account_is_pinned(
+        assert pin_host.account_is_pinned(
             ("a@example.com", "org-1"), "b@example.com", "org-1") is False
 
     def test_no_pin_badges_nothing(self):
-        from claude_swap import pin
-
-        assert pin.account_is_pinned(None, "a@example.com", "org-1") is False
+        assert pin_host.account_is_pinned(None, "a@example.com", "org-1") is False
 
     def test_a_missing_org_is_compared_as_empty_not_dropped(self):
         """A roster row imported before the org fields existed carries "". It
         must still match a pin whose org is also "" -- and must NOT match one
         that has an org, which is what dropping the field would do."""
-        from claude_swap import pin
-
-        assert pin.account_is_pinned(("a@example.com", ""), "a@example.com", "") is True
-        assert pin.account_is_pinned(("a@example.com", "org-1"), "a@example.com", "") is False
+        assert pin_host.account_is_pinned(("a@example.com", ""), "a@example.com", "") is True
+        assert pin_host.account_is_pinned(("a@example.com", "org-1"), "a@example.com", "") is False
 
 
 class TestTwoSlotsAtOneAddressLightOneBadge:
@@ -926,7 +917,7 @@ class TestEveryBadgeSiteAsksTheSameQuestion:
         )
         assert offenders == [], (
             "a TUI site takes a pin apart instead of calling "
-            "`pin.account_is_pinned`, so two slots sharing one address both "
+            "`pin_host.account_is_pinned`, so two slots sharing one address both "
             f"render as pinned: {offenders}"
         )
 
@@ -1191,7 +1182,7 @@ class TestWithoutThePackagesSurface:
         from claude_swap import pin
 
         use_package(monkeypatch, package())
-        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: wired)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda _sw: wired)
         monkeypatch.setattr(
             pin, "_pinned_email_now",
             lambda _sw: ("c@e.com", "") if recorded else None)
@@ -1258,7 +1249,7 @@ class TestWithoutThePackagesSurface:
             raise _Panic("the binding panicked")
 
         monkeypatch.setattr(pin, "_impl", _impl)
-        monkeypatch.setattr(pin, "_wiring_present", lambda _sw: True)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda _sw: True)
         app = self._app(tmp_path)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)

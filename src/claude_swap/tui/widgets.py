@@ -14,7 +14,7 @@ from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import ListItem, Static
 
-from claude_swap import oauth, pace, pin, subscription
+from claude_swap import oauth, pace, pin, pin_host, subscription
 from claude_swap.json_output import (
     USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
@@ -657,7 +657,7 @@ def mini_widths(
         if show_tag(acc):
             tag = max(tag, _mini_tag(acc, palette).cell_len)
         row_cells, row_note, ahead = _mini_body(acc, now, palette)
-        cloud = pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
+        cloud = pin_host.account_is_pinned(pinned_identity, acc.email, acc.org_uuid)
         marker = max(marker, _mini_marks(acc, ahead, cloud, palette).cell_len)
         for label, cell in row_cells.items():
             at = _chip_len(cell)
@@ -795,7 +795,7 @@ class AccountsPanel(Static):
         panel_width = self.size.width or 80
         width = panel_width - 2
         def is_pinned(acc: AccountSnapshot) -> bool:
-            return pin.account_is_pinned(self._pinned_identity, acc.email, acc.org_uuid)
+            return pin_host.account_is_pinned(self._pinned_identity, acc.email, acc.org_uuid)
 
         inactive = [a for a in snap.accounts if not a.is_active and self._show_minis]
         widths = mini_widths(inactive, now, app.tag_shown, self._pinned_identity)

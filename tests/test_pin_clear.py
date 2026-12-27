@@ -12,7 +12,7 @@ import types
 
 import pytest
 
-from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, signin
+from claude_swap import claude_locks, cli, macos_keychain, oauth, pin, pin_host, signin
 from claude_swap import transfer
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.autoswitch import AutoSwitchEngine
@@ -747,7 +747,7 @@ def test_an_add_is_not_told_its_login_is_the_pin_by_a_stored_config(
         switcher._get_claude_config_path(), {"oauthAccount": who("2")})
     switcher._write_account_config(
         "1", who("1")["emailAddress"], json.dumps({"oauthAccount": who("2")}))
-    pin._pinned_accounts(switcher)
+    pin_host.accounts_pinned_here(switcher)
     record(switcher).unlink()
     server(monkeypatch, {})
     before = stored(switcher)
@@ -866,7 +866,7 @@ def test_a_kept_name_of_the_sibling_without_an_organization_is_seen(
     mine, pinned = one_person(switcher, blank=blank)
     real_package(monkeypatch)
     server(monkeypatch, {})
-    pin._pinned_accounts(switcher)
+    pin_host.accounts_pinned_here(switcher)
     record(switcher).unlink()
     assert pin.names_once_pinned(switcher, pinned)
     assert not pin.names_once_pinned(switcher, mine)
@@ -1141,7 +1141,7 @@ def test_a_failed_pin_puts_no_old_pins_name_over_a_proven_login(
         switcher, monkeypatch, capsys, login, named):
     """The config still names a once-pinned account after a clear without
     proof, and the login is slot 3's, or one nobody can name."""
-    pin._pinned_accounts(switcher)
+    pin_host.accounts_pinned_here(switcher)
     signed_in_by_hand(switcher, login, "2")
     asked = server(monkeypatch, {})
     assert first_pin(switcher, monkeypatch, proxy_start=fails, account="1") == 1

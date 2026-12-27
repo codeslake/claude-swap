@@ -37,7 +37,7 @@ from claude_swap.exceptions import (
     TargetSlotError,
     ValidationError,
 )
-from claude_swap import oauth, pin, subscription
+from claude_swap import oauth, pin, pin_host, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -1525,15 +1525,13 @@ class ClaudeAccountSwitcher:
         write goes ahead.
         """
         # The one live writer: a team/enterprise tier would seat every session.
-        from claude_swap import pin as _pin
-
         try:
             self._keep_item_login(credentials, kept)
         except CredentialWriteError as e:
             if on_unkept is None:
                 raise
             on_unkept(e.__cause__ or e)
-        self._store._write_credentials(_pin.splice_live_tier(self, credentials))
+        self._store._write_credentials(pin_host.splice_live_tier(self, credentials))
 
     def _read_item_login(self, *, or_filed: bool = False) -> str | None:
         """The login in Claude Code's Keychain item, read from the item itself:
@@ -1815,9 +1813,7 @@ class ClaudeAccountSwitcher:
         """``credentials`` keeping the team or enterprise tier of ``previous``,
         the slot's stored backup. The roster is asked only when that changes the
         bytes, and a slot it does not list keeps nothing."""
-        from claude_swap import pin as _pin
-
-        carried = _pin.keep_slot_tier(previous, credentials)
+        carried = pin_host.keep_slot_tier(previous, credentials)
         if carried != credentials and self._roster_lists(account_num):
             return carried
         return credentials
@@ -7855,9 +7851,7 @@ class ClaudeAccountSwitcher:
         # machine without the extra keeps the strict guard, which is the right
         # default when there is no second writer to explain the move.
         try:
-            from claude_swap import pin as _pin
-
-            if _pin.identity_move_is_not_a_login(self, verified, now):
+            if pin_host.identity_move_is_not_a_login(self, verified, now):
                 return
         except Exception:  # noqa: BLE001 — an optional extra cannot add a refusal
             pass
@@ -8296,7 +8290,7 @@ class ClaudeAccountSwitcher:
             from claude_swap import pin as _pin
             pinned = _pin.pinned_identity(self)
             if pinned is None:
-                return _pin._wiring_present(self)
+                return pin_host.wiring_present(self)
             return (email, org_uuid or "") == pinned
         except Exception:  # noqa: BLE001 -- an optional extra cannot decide this
             return False
@@ -9924,7 +9918,7 @@ class ClaudeAccountSwitcher:
         # a clear lists it.
         from claude_swap import pin as _pin
 
-        _pin._pinned_accounts(self, clearing=True)
+        pin_host.accounts_pinned_here(self, clearing=True)
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -12267,7 +12261,7 @@ class ClaudeAccountSwitcher:
                             raise
                         # CARRIES AFTER THE ROLLBACK BLOCK, reached only on
                         # a successful write -- exactly as switch() does.
-                        _pin.carry_live_pointers(self)
+                        pin_host.carry_live_pointers(self)
                 finally:
                     consume_lock.release()
         except LockError:
@@ -18310,7 +18304,7 @@ class ClaudeAccountSwitcher:
             # plain switch and every auto rotation), so leaving it out here
             # left every live session vetoed until the daemon noticed the
             # config move on its own.
-            _pin.carry_live_pointers(self)
+            pin_host.carry_live_pointers(self)
 
         if kind in ("own-family", "own-rotated", "own-bytes", "unresolved"):
             self._fill_login_tier(current_account, current_email, original_creds)
@@ -18728,7 +18722,7 @@ class ClaudeAccountSwitcher:
         # session whose persisted bridge owner no longer matches the
         # config just written; the package's daemon carries those
         # pointers on noticing the move, but only while it is running.
-        _pin.carry_live_pointers(self)
+        pin_host.carry_live_pointers(self)
 
         if force_activate and current_identity is not None:
             self._logger.info(

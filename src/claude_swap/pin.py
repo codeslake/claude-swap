@@ -266,11 +266,6 @@ def wired_env_keys(_switcher=None) -> dict:
     return {path: found[0] for path in _each_config() if (found := _wiring(path))}
 
 
-def _wiring_present(_switcher) -> bool:
-    """Does either config still carry a pin wiring?"""
-    return bool(wired_env_keys(_switcher))
-
-
 def env_keys_survive(before: dict) -> dict:
     """``{config path: the keys still in its env}`` for what `wired_env_keys`
     read, empty when nothing is left.
@@ -449,7 +444,7 @@ def _config_names_the_pin(switcher, current: dict, pinned) -> bool:
 
     THE RECORD AND THE CONFIG CAN SPEAK DIFFERENT VOCABULARIES for the org
     uuid. The record's ``pinnedOrganizationUuid`` is the ROSTER row's --
-    `account_is_pinned` reads it that way -- while the splice writes the
+    `pin_host.account_is_pinned` reads it that way -- while the splice writes the
     account's OWN ``oauthAccount``, which is what Claude Code compares a bridge
     owner against, with the row's organization added only where that one has
     none.
@@ -684,22 +679,6 @@ def pinned_email(switcher) -> str | None:
     return pin[0] if pin else None
 
 
-def account_is_pinned(identity, email: str, org_uuid: str) -> bool:
-    """Is ``(email, org_uuid)`` the pinned account?
-
-    THE COMPOSITE, and it is the badge's whole correctness. Two managed slots
-    may share one address across organizations, so an email-only test lights
-    BOTH rows -- and `pin_is_broken`/`pin_is_applying` are then read against
-    whichever row matched first, rendering a healthy pin as broken on the
-    sibling or a dead one as clean.
-
-    ``org_uuid`` is normalised, never dropped: a roster row imported before the
-    org fields existed carries "", which must still match a pin whose org is
-    also "" and must not match one that has an org.
-    """
-    return identity is not None and (email, org_uuid or "") == identity
-
-
 def pinned_identity(switcher) -> "tuple[str, str] | None":
     """The pinned account as `(email, organizationUuid)`, or None.
 
@@ -868,7 +847,9 @@ def _names_pin(switcher, pinned):
     if pinned:
         return lambda account: isinstance(account, dict) and \
             _config_names_the_pin(switcher, account, pinned)
-    listed = _pinned_accounts(switcher)
+    from claude_swap import pin_host
+
+    listed = pin_host.accounts_pinned_here(switcher)
     if not listed:
         return None
     return lambda account: isinstance(account, dict) and any(
@@ -944,11 +925,13 @@ def around_a_pin(switcher):
     name for the package to put back should the pin fail. Where that name is an
     old pin's and the login is proven another's, the login's is kept instead.
     It refuses nothing."""
+    from claude_swap import pin_host
     from claude_swap.paths import get_global_config_path
 
     before = None
     try:
-        if pinned_identity(switcher) is None and not _wiring_present(switcher):
+        if pinned_identity(switcher) is None \
+                and not pin_host.wiring_present(switcher):
             before = (_read_config(get_global_config_path()) or {}).get(
                 "oauthAccount")
             # Raises in a session shell, whose login is not the one the list
@@ -987,46 +970,6 @@ def names_once_pinned(switcher, account: dict) -> bool:
     here = get_global_config_path()
     login = _config_logins(switcher, None, {}, [here])[here]
     return not (login and _same_account(login, account))
-
-
-def identity_move_is_not_a_login(switcher, before, now) -> bool:
-    """Did `oauthAccount` move for a PIN reason rather than a `/login`?
-
-    In the seam, not on the switcher: a second `def` of this name on
-    `ClaudeAccountSwitcher` is a redefinition, not an overlay, and which body
-    survives depends on the order two branches merge: a `return False` stub
-    defined later silently wins over the real body, while each branch passes
-    its own tests.
-
-    Under a pin the field has a second writer: the switch splices the pinned
-    identity in, and the daemon's carry writes the account now signed in, so it
-    swings between the two with nobody logging in. A guard that samples it
-    twice and refuses on a difference refuses on the swing.
-
-    The carry moves the CONFIG and nothing else, while a `/login` replaces the
-    credential too. So the move is benign only when one of the two samples is
-    the pinned identity AND the live credential is still the active slot's.
-
-    FALSE when it cannot tell -- the safe direction here, because this answer
-    only ever SUPPRESSES a refusal and a refusal writes nothing.
-    """
-    try:
-        pinned = pinned_identity(switcher)
-    except Exception:  # noqa: BLE001 — a tidy question must not raise here
-        return False
-    if not pinned:
-        return False
-    pair = tuple(pinned)[:2]
-    if pair not in {tuple(t or ())[:2] for t in (before, now) if t}:
-        return False        # neither sample is the pin — not our doing
-    data = switcher._get_sequence_data() or {}
-    recorded = data.get("activeAccountNumber")
-    if recorded is None:
-        return False
-    slot = (data.get("accounts") or {}).get(str(recorded))
-    if not isinstance(slot, dict) or not slot.get("email"):
-        return False
-    return switcher._live_credential_is(str(recorded), slot["email"]) is True
 
 
 def _slot_for(switcher, email: "str | None", org_uuid: "str | None"):
@@ -1075,6 +1018,8 @@ def identity_for_config(switcher, email: str | None = None,
     None on every doubt -- no pin, no stored config for it, an unreadable
     record. An optional feature must never be able to block a switch.
     """
+    from claude_swap import pin_host
+
     try:
         ident = pinned_identity(switcher)
         asked = email                    # an address the CALLER named
@@ -1119,7 +1064,7 @@ def identity_for_config(switcher, email: str | None = None,
                 and len({theirs, own} - {None, ""}) < 2 \
                 and (bool(own) or not theirs
                      or (said.get("accountUuid"), theirs)
-                     not in _pinned_accounts(switcher))
+                     not in pin_host.accounts_pinned_here(switcher))
 
         if not is_rows(oauth):
             oauth = None
@@ -1184,105 +1129,6 @@ def _fresher_remembered(switcher, oauth: dict) -> "dict | None":
     return kept if stamp(kept) > stamp(oauth) else None
 
 
-# Claude Code seats a built-in plugin for a process's lifetime when the live
-# credential's tier reads one of these. It reads the four tier keys together.
-# The pin package reads `_SEAT_TIERS`, `_tier_of` and `_with_tier` by name.
-_SEAT_TIERS = ("team", "enterprise")
-_TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
-              "subscriptionTypeVerifiedAt")
-
-
-def _tier_of(credentials: str) -> dict:
-    from claude_swap import oauth
-
-    login = oauth.extract_oauth_data(credentials) or {}
-    return {k: login[k] for k in _TIER_KEYS if k in login}
-
-
-def _with_tier(credentials: str, tier: dict) -> str:
-    """``credentials`` with its tier fields replaced by ``tier``; a key ``tier``
-    lacks is removed, not left from the old tier."""
-    data = json.loads(credentials)
-    login = data["claudeAiOauth"]
-    data["claudeAiOauth"] = {
-        **{k: v for k, v in login.items() if k not in _TIER_KEYS}, **tier}
-    return json.dumps(data)
-
-
-def splice_live_tier(switcher, credentials: str) -> str:
-    """``credentials`` for the live store, as the package would write them.
-
-    Only a team or enterprise login is handed over: a live one seats a plugin
-    in every session for its lifetime, and under a pin the package puts the
-    pinned account's tier there instead. Unchanged on every other login and
-    when the package has no answer: a write is never blocked.
-    """
-    try:
-        if _tier_of(credentials).get("subscriptionType") in _SEAT_TIERS:
-            spliced = _ask("splice_live_tier", switcher, credentials)
-            if isinstance(spliced, str) and spliced:
-                return spliced
-    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
-        _logger.warning("Pin tier splice skipped: %r", e)
-    return credentials
-
-
-def _pinned_accounts(
-    switcher, *, clearing: bool = False,
-) -> "list[tuple[str, str]]":
-    """``(accountUuid, organizationUuid)`` of every account pinned on this host,
-    the present one added. Never raises.
-
-    Claude Code copies a login's ids on at each refresh, so an old pin's stay
-    after the pin moved or was cleared. A file of its own, beside
-    ``pin-cleared``: ``sequence.json`` is copied whole between hosts.
-    """
-    from claude_swap import settings as _s
-
-    listed: list = []
-    path = None
-    unread = False
-    try:
-        path = switcher.backup_dir / "pin-accounts.json"
-        listed = [(u, o) for u, o in json.loads(path.read_text("utf-8"))]
-    except FileNotFoundError:
-        pass
-    except Exception as e:  # noqa: BLE001, the present pin is still added
-        # A read that failed may have left a whole list: not to be written over.
-        unread = isinstance(e, OSError)
-        _logger.warning("The list of accounts pinned here is unreadable: %r", e)
-    try:
-        pinned = pinned_identity(switcher)
-        if pinned:
-            key = _slot_for(switcher, *pinned)
-            uuid = ((switcher._get_sequence_data() or {}).get("accounts", {})
-                    .get(key, {}).get("uuid"))
-            save = bool(uuid)
-            if not uuid:
-                # The config still says it while it names that account, else
-                # the package's remembered copy if it is of that account. Not
-                # certain enough to be saved, except by a clear or a removal:
-                # the record goes there, and the name can stay.
-                # Read literally: the proven name is found through this list.
-                named = switcher._named_identity_triple()
-                uuid = named[2] if named and named[:2] == pinned else ""
-                if not uuid:
-                    kept = _ask("remembered_pin_identity",
-                                _certdir(switcher)) or {}
-                    if (str(kept.get("emailAddress")).casefold(),
-                            kept.get("organizationUuid") or "") == \
-                            (pinned[0].casefold(), pinned[1]):
-                        uuid = kept.get("accountUuid")
-                save = clearing
-            if uuid and (uuid, pinned[1]) not in listed:
-                listed.append((uuid, pinned[1]))
-                if save and not unread:
-                    _s.atomic_write_json(path, listed)
-    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
-        _logger.warning("The accounts pinned here could not be listed: %r", e)
-    return listed
-
-
 def login_ids(switcher, credentials: str) -> "tuple[str, str] | None":
     """``oauth.login_account_ids`` of :func:`without_ids`'s answer.
 
@@ -1298,12 +1144,14 @@ def without_ids(switcher, credentials: str) -> str:
 
     Under a pin Claude Code stamps the pinned account's ids on whatever login
     is live; a backup that keeps them names the wrong account for its slot.
-    Only the ids of accounts pinned here (:func:`_pinned_accounts`), not every
-    id: the others still say whose a login is. Unchanged where none was and on
-    any failure.
+    Only the ids of accounts pinned here
+    (:func:`pin_host.accounts_pinned_here`), not every id: the others still say
+    whose a login is. Unchanged where none was and on any failure.
     """
     try:
-        pinned = _pinned_accounts(switcher)
+        from claude_swap import pin_host
+
+        pinned = pin_host.accounts_pinned_here(switcher)
         if not pinned:
             return credentials
         from claude_swap.credentials import IDENTITY_ID_KEYS, _credential_object
@@ -1323,25 +1171,6 @@ def without_ids(switcher, credentials: str) -> str:
         return json.dumps(data)
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("Pin backup-ids strip skipped: %r", e)
-        return credentials
-
-
-def keep_slot_tier(previous: str, credentials: str) -> str:
-    """``credentials`` for a slot's backup, keeping the team or enterprise tier
-    of ``previous`` (its stored backup) against an incoming non-seat one.
-
-    Live bytes may carry a pin's tier, and a slot is not the pinned account.
-    Claude Code's profile writer refuses the same downgrade, so no pin is read.
-    """
-    try:
-        stored = _tier_of(previous)
-        incoming = _tier_of(credentials).get("subscriptionType")
-        if stored.get("subscriptionType") not in _SEAT_TIERS \
-                or incoming in (None, *_SEAT_TIERS):
-            return credentials
-        return _with_tier(credentials, stored)
-    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
-        _logger.warning("Slot tier keep skipped: %r", e)
         return credentials
 
 
@@ -1367,64 +1196,6 @@ def client_ssl_context():
     """The package's TLS context for a call to the API host, or None when it
     cannot be asked."""
     return _ask("client_ssl_context")
-
-
-def carry_live_pointers(switcher):
-    """Point every live session's bridge record at the pin's account when one
-    is set, else the account signed in.
-
-    Called right after a switch writes `~/.claude.json`. The package's daemon
-    does this too, on noticing that file move -- but only while it is running,
-    so a switch made with the daemon down left every live session vetoed until
-    it came back. The process that wrote the file can do it without waiting,
-    asking the package for the SAME login its own daemon beat carries
-    (`_pointer_owner`) rather than recomputing one here.
-
-    None when the extra is absent, the call raised, or there is no login to
-    carry: the switch has already written both files by then, and an
-    optional feature must not turn a completed switch into a reported
-    failure.
-    """
-    try:
-        login = _ask("_pointer_owner", _certdir(switcher))
-    except Exception:  # noqa: BLE001 — a switcher with no backup dir: nothing to carry
-        return None
-    if not login:
-        return None
-    return _ask("carry_live_pointers", login)
-
-
-def pin_is_applying(switcher) -> bool | None:
-    """Whether the daemon serving right now can actually mint the pinned token.
-
-    THE SECOND QUESTION, and the one nothing asked. `pinned_email` answers
-    "which account is it SET to", and every indicator the owner sees was lit on
-    that alone: the TUI badge, the statusline, and `pin-coherence` — settings,
-    proxy.json, pid and port all agreeing. Measured: all three read healthy
-    while every request went out UNPINNED, because the daemon
-    could not reach the macOS keychain and had marked its own record
-    `unpinnable`. Nothing in this package had ever read that flag.
-
-    The proxy's own comment says where that ends: reusing such a daemon "makes
-    `cswap pin` report success forever while Remote Control sessions keep
-    landing on the wrong account."
-
-    ``False`` means SET BUT NOT APPLYING — the state worth shouting about.
-    ``None`` is "cannot tell" (no extra, no daemon record, an unreadable one)
-    and must read the same as healthy at the call sites: a badge that fires on
-    "I could not look" is one people stop reading, which is the rule
-    :func:`pin_is_broken` already follows.
-    """
-    impl = _live_impl()
-    if impl is None:
-        return None
-    try:
-        state = impl.read_daemon_state(_certdir(switcher))
-    except Exception:  # noqa: BLE001 — a badge must not take the view down
-        return None
-    if not state:
-        return None
-    return not state.get("unpinnable")
 
 
 def _pin_cleared_path(backup_root):
@@ -1641,13 +1412,15 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     :func:`_clear_pin_record`). ``everywhere`` drops the shared record, and
     reads it marker-blind: a host that already cleared must still be able to.
     """
+    from claude_swap import pin_host
+
     record = _raw_pin_record if everywhere else _pinned_email_now
     # All read before anything unwires: afterwards no receipt says which keys
     # were wired, and no record says whom a config may name.
     pinned = record(switcher)
     before = wired_env_keys(switcher)
     # While the record still says which.
-    _pinned_accounts(switcher, clearing=True)
+    pin_host.accounts_pinned_here(switcher, clearing=True)
     names_pin = _names_pin(switcher, pinned)
     says_pin = _says_pin(switcher, pinned)
     # Imported before anything is removed: an exit raised while the package
@@ -1799,6 +1572,7 @@ def run(
     absent. cswap's CLI and the package's ``command`` make the same call;
     ``account`` is unused, pinning being the package's.
     """
+    from claude_swap import pin_host
     from claude_swap.printer import accent, dimmed, warning
 
     # NOTHING HERE MAY NEED THE PACKAGE: these are the commands a user reaches
@@ -1809,7 +1583,8 @@ def run(
         # exit 0 on every path, and no package import when nothing is wired or
         # recorded.
         try:
-            if not _wiring_present(switcher) and _pinned_email_now(switcher) is None:
+            if not pin_host.wiring_present(switcher) \
+                    and _pinned_email_now(switcher) is None:
                 return 0
             answer = _ask("heal_pin", switcher,
                           connect_timeout=_LAUNCH_PROBE_S,
@@ -1848,7 +1623,8 @@ def run(
             ask = getattr(_live_impl(), "pin_state", None)
             if ask is not None:
                 verdict, detail = ask(switcher)
-            elif _wiring_present(switcher) or _pinned_email_now(switcher) is not None:
+            elif pin_host.wiring_present(switcher) \
+                    or _pinned_email_now(switcher) is not None:
                 verdict, detail = "NOT-OK", (
                     "a pin wiring or record is left, and no usable cswap-pin "
                     "can check it"

@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from rich.cells import cell_len
 
+from claude_swap import pin_host
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import (
     USAGE_API_KEY,
@@ -104,7 +105,7 @@ def make_account(
     access_token_fp: str | None = None,
     # THE ORG AXIS. Without it no snapshot could express two slots sharing one
     # address across organizations -- the entire subject of
-    # `pin.account_is_pinned` -- so nothing rendered that pair.
+    # `pin_host.account_is_pinned` -- so nothing rendered that pair.
     org_uuid: str = "",
     policy: AccountPolicy = AccountPolicy(),
 ) -> AccountSnapshot:
@@ -5639,7 +5640,7 @@ class TestAutoScreen:
         from claude_swap import pin
 
         monkeypatch.setattr(pin, "pinned_identity", lambda _sw: ("cloud@example.com", ""))
-        monkeypatch.setattr(pin, "pin_is_applying", lambda _sw: applying)
+        monkeypatch.setattr(pin_host, "pin_is_applying", lambda _sw: applying)
         active = next(a.number for a in accounts if a.is_active)
         snap = AccountsSnapshot(active_number=active, accounts=tuple(accounts), taken_at=0.0)
         settings = AutoSwitchSettings(threshold=90, strategy=strategy, model=model)

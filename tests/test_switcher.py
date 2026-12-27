@@ -25,6 +25,7 @@ import pytest
 from claude_swap import list_view
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap import pin_host
 from claude_swap import poll_policy
 from claude_swap import printer
 from claude_swap import switcher as switcher_module
@@ -10465,7 +10466,7 @@ class TestPerformSwitchPostDisplay:
         mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """RED: ``pin.carry_live_pointers()``'s own docstring says it runs
+        """RED: ``pin_host.carry_live_pointers()``'s own docstring says it runs
         "right after a switch writes ``~/.claude.json``" -- no carve-out for
         which branch wrote it. The direct-activation branch calls it; the
         ordinary rotation branch (every plain ``cswap switch`` and every auto
@@ -10495,7 +10496,7 @@ class TestPerformSwitchPostDisplay:
                     "organizationUuid": "",
                 },
             ), patch(
-                "claude_swap.pin.carry_live_pointers",
+                "claude_swap.pin_host.carry_live_pointers",
                 side_effect=lambda sw: carried.append(sw),
             ):
                 switcher._perform_switch("2")
@@ -14616,7 +14617,7 @@ class TestSwitchSkipsBrokenSlots:
         # The activation branch is the OTHER call site for the pointer
         # carry too (:8256), and nothing else in this suite drives it.
         carried = []
-        monkeypatch.setattr("claude_swap.pin.carry_live_pointers",
+        monkeypatch.setattr("claude_swap.pin_host.carry_live_pointers",
                             lambda sw: carried.append(sw))
 
         s.switch()
@@ -37140,11 +37141,9 @@ class TestLoginRestore:
         pointers(switcher)` signature (bbabfb68) does not accept
         (it requires the switcher).
         """
-        from claude_swap import pin as _pin
-
         carried = []
         monkeypatch.setattr(
-            _pin, "carry_live_pointers", lambda sw: carried.append(sw)
+            pin_host, "carry_live_pointers", lambda sw: carried.append(sw)
         )
         s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
         self._make_settled_candidate(s, login)
@@ -39548,7 +39547,7 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
         s = self._switcher(temp_home)
         monkeypatch.setattr(s, "_named_account", lambda: self.PIN)
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
-        monkeypatch.setattr(_pin, "_wiring_present", lambda _s: True)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda _s: True)
         monkeypatch.setattr(
             s, "_login_identity_from_the_oracle",
             lambda **kw: ("other@example.com", "org-other", "u-other"))
@@ -39571,7 +39570,7 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
         monkeypatch.setattr(s, "_named_account",
                              lambda: ("plain@example.com", ""))
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
-        monkeypatch.setattr(_pin, "_wiring_present", lambda _s: False)
+        monkeypatch.setattr(pin_host, "wiring_present", lambda _s: False)
         monkeypatch.setattr(
             s, "_login_identity_from_the_oracle",
             lambda **kw: pytest.fail("no pin and no wiring asked the oracle"))
@@ -39604,7 +39603,7 @@ class TestALeftoverWiringWithADeadPortAndAForgedConfigIsStillASplice:
     """A rejected fix for the R11 "leftover wiring, no serving pin" refusal
     proposed `_config_names_the_pin`'s `pinned is None` branch fall back to
     "wired and its port serving" instead of
-    ``_wiring_present(self)`` alone. That reopens R11's own
+    ``wiring_present(self)`` alone. That reopens R11's own
     never-answer-the-forged-pin guarantee on a state none of R11's existing
     fixtures reach: those write the wiring marker only via the sidecar
     ledger with no ``CSWAP_PIN_PORT`` in the config's own ``env`` block, so
@@ -39676,11 +39675,11 @@ class TestALeftoverWiringWithADeadPortAndAForgedConfigIsStillASplice:
 
 class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
     """`_config_names_the_pin`'s `pinned is None` branch is load-bearing:
-    `_wiring_present` must never run while the record already names an
+    `wiring_present` must never run while the record already names an
     account (a wired-but-mismatched host would then answer True from
-    `_wiring_present` alone, independent of whether `pinned` actually
+    `wiring_present` alone, independent of whether `pinned` actually
     matches -- exactly the forged-identity leak this predicate exists to
-    close), and a raising `_wiring_present` must never surface past
+    close), and a raising `wiring_present` must never surface past
     `_live_login_identity`'s own guarantee never to answer the raw config
     identity under a splice.
 
@@ -39700,9 +39699,9 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
 
         def _boom(_s):
-            raise AssertionError("_wiring_present was asked with pinned known")
+            raise AssertionError("wiring_present was asked with pinned known")
 
-        monkeypatch.setattr(_pin, "_wiring_present", _boom)
+        monkeypatch.setattr(pin_host, "wiring_present", _boom)
         assert s._config_names_the_pin(*self.PIN) is True
         assert s._config_names_the_pin("other@example.com", "org-x") is False
 
@@ -39710,7 +39709,7 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         self, temp_home: Path, monkeypatch
     ):
         """NOT a passing guarantee -- a known gap. `pinned is None`
-        plus a raising `_wiring_present` (the config/backup dir is present
+        plus a raising `wiring_present` (the config/backup dir is present
         but unreadable, say) is caught by `_config_names_the_pin`'s own
         `except Exception: return False`, so `_live_login_identity` reads
         "not spliced" and takes its `if not spliced: return identity`
@@ -39735,7 +39734,7 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         def _boom(_s):
             raise RuntimeError("ledger unreadable")
 
-        monkeypatch.setattr(_pin, "_wiring_present", _boom)
+        monkeypatch.setattr(pin_host, "wiring_present", _boom)
         assert s._live_login_identity() == self.PIN, (
             "if this ever answers None or something else, the known gap "
             "above is closed -- update the docstring rather than deleting "
@@ -39755,7 +39754,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
     This case reuses the mechanism for a genuine splice:
     the recorded slot plus a local byte/lineage compare, oracle only as a
     tie-breaker, and the recorded slot standing when the oracle cannot say.
-    No pin, no `_wiring_present` stub -- the REAL sidecar receipt on disk,
+    No pin, no `wiring_present` stub -- the REAL sidecar receipt on disk,
     the same file `pin.py` itself reads and writes."""
 
     @staticmethod
@@ -39768,7 +39767,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
     def _witness_gap_switch_harness(self, temp_home: Path, monkeypatch):
         """A real, on-disk witness gap: settings.json absent (never
         written), the sidecar wiring receipt present (the exact file
-        `pin.py`'s own writer/reader use -- no `_wiring_present` stub),
+        `pin.py`'s own writer/reader use -- no `wiring_present` stub),
         slot 2 recorded active with a stored backup slot 2's live
         credential has rotated PAST (both tokens differ, no shared
         lineage stamp -- `_live_credential_is` answers False), slot 3 the
@@ -39794,7 +39793,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         ledger_path = _pin._ledger_path(config_path)
         ledger_path.parent.mkdir(parents=True, exist_ok=True)
         ledger_path.write_text(json.dumps({_pin._WIRE_MARK: ["HTTPS_PROXY"]}))
-        assert _pin._wiring_present(switcher) is True, "test premise"
+        assert pin_host.wiring_present(switcher) is True, "test premise"
 
         slot2_backup = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-slot2-old", "refreshToken": "rt-slot2-old",

@@ -38,7 +38,7 @@ from claude_swap.autoswitch import (
     pct_label,
     proactive_switch_bar_pct,
 )
-from claude_swap import pin
+from claude_swap import pin, pin_host
 from claude_swap.json_output import (
     USAGE_API_KEY,
     USAGE_NO_CREDENTIALS,
@@ -810,7 +810,7 @@ class AutoScreen(Screen):
         # disk, and the badge below is drawn inside the account loop. The same
         # mistake was fixed for the pin lookup itself — see the test that pins
         # its call count.
-        pin_applying = pin.pin_is_applying(self.app.switcher) if pinned_identity else None
+        pin_applying = pin_host.pin_is_applying(self.app.switcher) if pinned_identity else None
         now = time.time()
         # THE engine's own admission and order -- `ordered_accounts` (data.py)
         # reads off this exact same call for every other listing screen.
@@ -1183,7 +1183,7 @@ class AutoScreen(Screen):
             # unknown still owns the claude.ai side, so the badge must not hang
             # off whichever branch happened to run.
             where = Text()
-            if pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid):
+            if pin_host.account_is_pinned(pinned_identity, acc.email, acc.org_uuid):
                 # SET IS NOT APPLYING. The pin's presence does not say
                 # whether the daemon can mint the pinned token; while it
                 # cannot, requests go out unpinned. So the badge also asks
