@@ -15753,6 +15753,7 @@ class ClaudeAccountSwitcher:
         provenance: dict | None = None
         relist = False
         left = None  # the recorded slot, where an older login is replaced
+        no_login = False  # the live store held none that could be lost
         if not force and data:
             identity = self._live_login_identity()
             if identity is not None:
@@ -15777,6 +15778,23 @@ class ClaudeAccountSwitcher:
                     ):
                         action = "reconcile"
                         left = str(data.get("activeAccountNumber"))
+                    # Once a pin has run the config's name may not be the
+                    # login's. A store read for certain with no refresh token
+                    # has no login to lose, so the switch runs.
+                    if (
+                        action == "noop-diverged"
+                        and pin.has_run(self)
+                        and active is not None
+                        and active.value is not None
+                        and not active.keychain_unavailable
+                        and not active.degraded
+                        and not _half_written(active.value)
+                        and not (oauth.extract_oauth_data(active.value) or {}).get(
+                            "refreshToken"
+                        )
+                    ):
+                        action = "reconcile"
+                        no_login = True
                 # Not recorded, where the config named the target above: the
                 # live login changed under the check, so go on into the switch.
                 if (
@@ -15858,6 +15876,9 @@ class ClaudeAccountSwitcher:
         if left is not None and op["from"] == op["to"]:
             held = data["accounts"].get(left)
             op["from"] = held and account_ref(int(left), held.get("email", ""))
+        if no_login and op["from"] == op["to"]:
+            # Likewise a switch, from no account of the list.
+            op["from"] = account_ref(None, identity[0])
         if not (force and op["from"] == op["to"]):  # a forced rewrite is no "already-active"
             self._record_manual_switch(manual_source, op["from"], op["to"])
         # Warn, never refuse: the engine moves off a capped account next tick.
@@ -17922,7 +17943,10 @@ class ClaudeAccountSwitcher:
                 kind, foreign_slot = self._classify_outgoing_credential(
                     current_account, current_email, original_creds,
                     provenance, data,
-                    disputed=candidate_slot != str(active_account),
+                    # Once a pin has run the config's name proves nothing, so
+                    # a key that no slot stores is kept aside.
+                    disputed=pin.has_run(self)
+                    or candidate_slot != str(active_account),
                 )
                 # The lookup names the owner only of the bytes it looked up, and
                 # the stash reader takes the row's tag as ownership.

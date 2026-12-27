@@ -10051,6 +10051,71 @@ def test_add_asks_under_the_logins_own_organization(machine, monkeypatch):
     assert "Add a@example.com [Org A] to slot 4?" in ask.call_args.args[0]
 
 
+@pytest.mark.parametrize(
+    "case", ["mcp only", "api key", "emptied after a clear", "setup token"])
+def test_a_switch_to_the_recorded_slot_restores_it_over_nothing_to_lose(
+    machine, monkeypatch, case
+):
+    """The live store holds no refresh token that a stored login could cost."""
+    monkeypatch.setattr(LOOKUP, silent)
+    mcp = {"mcpOAuth": {"server": {}}}
+    ids = {"accountUuid": "uuid-b", "organizationUuid": "org-b"}
+    live = {
+        "mcp only": json.dumps(mcp),
+        "api key": API_KEY,
+        "emptied after a clear": json.dumps(
+            {"claudeAiOauth": json.loads(emptied())["claudeAiOauth"] | ids}),
+        "setup token": json.dumps({"claudeAiOauth": {"accessToken": "at-x-1"}}),
+    }[case]
+    if case == "emptied after a clear":
+        machine.name_in_config("a")
+        (machine.s.backup_dir / "pin-proxy" / "pin-identity.json").unlink()
+        (machine.s.backup_dir / "pin-cleared").touch()
+    if case == "api key":
+        machine.s._write_credentials(live)
+    else:
+        machine.leave_in_store(live)
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    now = json.loads(machine.s._read_credentials())
+    assert now["claudeAiOauth"]["refreshToken"] == "rt-a-1"
+    # With the pin cleared, the config's own name still answers who was left.
+    assert result["switched"] is (case != "emptied after a clear")
+    if case == "mcp only":
+        assert now["mcpOAuth"] == mcp["mcpOAuth"]
+    if case == "api key":
+        assert API_KEY in machine.set_aside()
+    if case == "setup token":
+        assert "at-x-1" in machine.set_aside()
+
+
+@pytest.mark.parametrize(
+    "read", ["degraded", "keychain unavailable", "failed", "half written"])
+def test_a_switch_to_the_recorded_slot_writes_nothing_on_an_uncertain_read(
+    machine, monkeypatch, read
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    live = json.dumps({"mcpOAuth": {}})
+    machine.leave_in_store(live)
+    uncertain = {
+        "degraded": ActiveCredentials(live, False, True),
+        "keychain unavailable": ActiveCredentials(live, True, True),
+        "failed": ActiveCredentials(None, False),
+        "half written": ActiveCredentials('{"claudeAiOauth": {', False),
+    }[read]
+    monkeypatch.setattr(
+        machine.s, "_read_active_credentials", lambda: uncertain)
+    before = machine.stored()
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    assert result["reason"] == "already-active"
+    assert get_credentials_path().read_text() == live
+    assert machine.stored() == before
+    assert machine.set_aside() == ""
+
+
 def test_a_launch_gets_the_packages_env(machine, monkeypatch):
     package(
         monkeypatch,
