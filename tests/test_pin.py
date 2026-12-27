@@ -13425,3 +13425,39 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
     assert env == {"A": "1"}
     assert not imported
     assert not read.mock_calls
+
+
+@pytest.mark.parametrize("argv, recorded, rc, said", [
+    (["--ensure"], True, 0, ""),
+    (["--state"], True, 0, "NOT-OK"),
+    (["--state"], False, 0, "OK"),
+    (["--heal"], True, 0, "Nothing to heal"),
+    (["--clear"], True, 0, "Unpinned the cloud account"),
+    (["--clear", "--everywhere"], True, 0, "Unpinned the cloud account"),
+    (["--get_certdir"], False, 0, "pin-proxy"),
+])
+def test_the_host_scripts_verbs_answer_through_the_real_package(
+        temp_home, monkeypatch, capsys, argv, recorded, rc, said):
+    from cswap_pin import proxy
+
+    from claude_swap import cli
+
+    # No daemon is started: the package's repair answers that it did nothing.
+    monkeypatch.setattr(proxy, "heal", lambda *a, **k: False)
+    monkeypatch.setattr(proxy, "ensure_proxy", lambda *a, **k: None)
+    s = ClaudeAccountSwitcher()
+    s._setup_directories()
+    s._init_sequence_file()
+    if recorded:
+        (s.backup_dir / "pin-proxy").mkdir()
+        (s.backup_dir / "settings.json").write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "a@example.com"}}))
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as done:
+        cli._pin_command(argv)
+
+    out = capsys.readouterr().out.strip()
+    assert done.value.code == rc
+    assert out.endswith(said) if said else not out
+
