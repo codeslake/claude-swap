@@ -315,7 +315,7 @@ def test_a_429_on_a_scoped_window_reads_7d_full_for_every_reader(store, dropped)
     usage["scoped"] = [{"name": "Fable", "pct": 90.0, "resets_at": _iso(2 * 86400)}]
     store.record({"1": FetchRecord(usage=usage)}, IDENT)
     store.mark_at_limit("1", IDENT, ("all",))
-    for _ in range(2 if dropped else 0):  # a vanished window is held for one fetch
+    if dropped:
         store.record({"1": FetchRecord(usage={**usage, "scoped": []})}, IDENT)
 
     entry = store.entries(IDENT)["1"]

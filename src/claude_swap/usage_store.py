@@ -718,13 +718,6 @@ def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> flo
     return min(resets) if resets else None
 
 
-# A success whose window reads this many points below the prior reading while
-# that window's own reset is still ahead contradicts it (`record`).
-SUSPECT_DROP_PCT = 25.0
-# A 7d fall under this many points is header rounding or jitter, not a reset.
-SEVEN_FALL_PCT = 1.0
-
-
 def _drop_rolled_windows(
     last_good: dict, now: float, models: tuple[str, ...] = ()
 ) -> dict | None:
@@ -763,77 +756,6 @@ def _drop_rolled_windows(
         if len(kept) != len(scoped):
             result["scoped"] = kept
     return result if oauth.relevant_windows(result, models) else None
-
-
-def _seven_pct(reading: dict) -> float | None:
-    window = reading.get("seven_day")
-    return _num_or_none(window.get("pct")) if isinstance(window, dict) else None
-
-
-def _hold_suspect_drops(
-    prior: object, new: object, now: float, header_drop: bool = False
-) -> tuple[object, list[tuple]]:
-    """``new`` with each window that contradicts ``prior`` replaced by its prior
-    entry, and the ``(label, prior_entry, new_entry)`` replaced.
-
-    A drop (a window now absent or non-numeric reads as 0%) with the prior window's
-    reset still ahead cannot be a reset, so it is held once as a bad answer
-    (one numeric 0% from the endpoint read as an idle account for two minutes);
-    once the reset has passed it is a genuine one and never held.
-    A scoped drop beside a 7d that fell unheld, or that a header reading lowered
-    first (``header_drop``, a mixed-vintage baseline), is a real reset: not held,
-    but only for a scoped window the reading carries (an omitted one is held).
-    """
-    if not isinstance(prior, dict) or not isinstance(new, dict):
-        return new, []
-    held: list[tuple] = []
-
-    def check(label: object, old: object, cur: object, corroborated: bool = False) -> object:
-        if not isinstance(old, dict):
-            return cur
-        was = old.get("pct")
-        now_pct = cur.get("pct") if isinstance(cur, dict) else None
-        ts = parse_reset_ts(old.get("resets_at"))
-        # A window the reading omits or leaves non-numeric counts as 0%.
-        if (
-            not (corroborated and isinstance(now_pct, (int, float)))
-            and isinstance(was, (int, float))
-            and ts is not None
-            and now < ts
-            and was - (now_pct if isinstance(now_pct, (int, float)) else 0.0)
-            >= SUSPECT_DROP_PCT
-        ):
-            held.append((label, old, cur if isinstance(cur, dict) else {}))
-            return old
-        return cur
-
-    out = dict(new)
-    for key in ("five_hour", "seven_day"):
-        if (cur := check(key, prior.get(key), new.get(key))) is not None:
-            out[key] = cur
-    old7, new7 = _seven_pct(prior), _seven_pct(new)
-    seven_fell = (
-        old7 is not None and new7 is not None and old7 - new7 >= SEVEN_FALL_PCT
-    )
-    exempt = (header_drop or seven_fell) and not any(h[0] == "seven_day" for h in held)
-    old_scoped, new_scoped = prior.get("scoped"), new.get("scoped")
-    old_scoped = old_scoped if isinstance(old_scoped, list) else []
-    new_scoped = new_scoped if isinstance(new_scoped, list) else []
-    # Only a string name can be matched, as in `oauth.relevant_windows`.
-    def named(s: object) -> bool:
-        return isinstance(s, dict) and isinstance(s.get("name"), str)
-
-    by_name = {s["name"]: s for s in old_scoped if named(s)}
-    kept = [
-        check(s["name"], by_name.get(s["name"]), s, exempt) if named(s) else s
-        for s in new_scoped
-    ]
-    seen = {s["name"] for s in new_scoped if named(s)}
-    # A prior window the new list omits comes back (`check` returns it only if held).
-    kept += [o for n, o in by_name.items() if n not in seen and check(n, o, None) is o]
-    if kept:
-        out["scoped"] = kept
-    return out, held
 
 
 def _reset_ts_to_resets_at(ts: float) -> str:
@@ -1696,37 +1618,12 @@ class UsageStore:
             if rec.plan:
                 row["plan"] = rec.plan
             if rec.error is None:
-                usage, held = rec.usage, []
-                # Hold once: a stamped row's next success is believed as is,
-                # so a vendor's early reset never reads full for days.
-                if not row.get("suspectDrop"):
-                    usage, held = _hold_suspect_drops(
-                        row.get("lastGood"),
-                        rec.usage,
-                        now,
-                        bool(row.get("headerSevenDayDrop")),
-                    )
-                row["suspectDrop"] = bool(held)
-                row.pop("headerSevenDayDrop", None)
-                if held:
-                    _logger.info(
-                        "Account %s: this reading contradicts the prior one "
-                        "with the prior reset still ahead, so the prior is "
-                        "kept for one fetch: %s",
-                        num,
-                        "; ".join(
-                            f"{label} {old.get('pct')}% (resets "
-                            f"{old.get('resets_at')}) -> {cur.get('pct')}% "
-                            f"(resets {cur.get('resets_at')})"
-                            for label, old, cur in held
-                        ),
-                    )
-                row["lastGood"] = usage
+                row["lastGood"] = rec.usage
                 row["fetchedAt"] = now
                 marked_at = _num_or_none(row.get("walledAt"))
                 # A marked per-model window the reading does not list is not
                 # answered by it; nor is any window a claim named.
-                answered = [w[0] for w in oauth.relevant_windows(usage, ("all",))]
+                answered = [w[0] for w in oauth.relevant_windows(rec.usage, ("all",))]
                 if not row.get("walledClaim"):
                     answered += [
                         None, oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL,
@@ -1737,9 +1634,9 @@ class UsageStore:
                     # ``switch()`` marks then collects in one call, and the
                     # usage endpoint may trail the refusal.
                     and started > marked_at + CLAIM_TTL_S
-                    and _wall_is_contradicted(usage, 0, WALL_LIFT_PCT)
+                    and _wall_is_contradicted(rec.usage, 0, WALL_LIFT_PCT)
                     # The spend cap is no relevant window, but can be the wall.
-                    and (usage.get("spend") or {}).get("pct", 0) < WALL_LIFT_PCT
+                    and (rec.usage.get("spend") or {}).get("pct", 0) < WALL_LIFT_PCT
                     and row.get("walledWindow") in answered
                 ):
                     for key in (
@@ -2101,9 +1998,6 @@ class UsageStore:
             else:
                 last_good.pop("five_hour", None)
             if seven_pct is not None:
-                old7 = _seven_pct(last_good)
-                if old7 is not None and old7 - seven_pct >= SEVEN_FALL_PCT:
-                    row["headerSevenDayDrop"] = True  # read by `record`
                 seven_entry: dict = {"pct": seven_pct}
                 if seven_reset is not None:
                     seven_entry["resets_at"] = seven_reset
@@ -2173,7 +2067,6 @@ class UsageStore:
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
                 row["lastGood"] = usage
-                row.pop("headerSevenDayDrop", None)  # the baseline is replaced whole
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
                 adopted.add(num)
