@@ -10237,6 +10237,58 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
     assert not read.mock_calls
 
 
+@pytest.mark.parametrize("command", [
+    "list", "list a login no slot holds", "switch from an unmanaged name",
+    "switch", "add", "login"])
+def test_without_a_pin_folder_a_command_costs_what_it_did(
+    temp_home, monkeypatch, usage, command
+):
+    """A record from a shared settings file, and no pin ever run here: nothing
+    the pin brought reads a login or asks the server."""
+    monkeypatch.setattr(LOOKUP, profile_of)
+    machine = Machine()
+    machine.pin()
+    shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.name_in_config("a")
+    config = machine.s._get_claude_config_path()
+    if command == "switch from an unmanaged name":
+        config.write_text(json.dumps({"oauthAccount": identity("d")}))
+    # Indented, so that a config written again instead of stored shows.
+    config.write_text(json.dumps(json.loads(config.read_text()), indent=2))
+    ids = "" if command == "list a login no slot holds" else "a"
+    machine.s._write_credentials(login("a", 2, ids=ids))
+    s = machine.s
+    ours = Mock()
+    monkeypatch.setattr(s, "_login_identity_from_the_oracle", ours)
+    stamps = s._login_stamp_slot
+
+    def pins_stamps(*args, strict=False, **kwargs):
+        # The strict question is asked with or without a pin.
+        if not strict:
+            ours()
+        return stamps(*args, strict=strict, **kwargs)
+
+    monkeypatch.setattr(s, "_login_stamp_slot", pins_stamps)
+
+    with patch("claude_swap.signin.run", return_value=sign_in("c")):
+        {
+            "list": lambda: s.list_accounts(json_output=True),
+            "list a login no slot holds": lambda: s.list_accounts(
+                json_output=True),
+            "switch": lambda: s.switch_to("3", json_output=True),
+            "switch from an unmanaged name": lambda: s.switch_to(
+                "3", json_output=True),
+            "add": s.add_account,
+            "login": lambda: s.login_account("3", open_browser=True),
+        }[command]()
+
+    ours.assert_not_called()
+    if command == "switch":
+        assert machine.backup("1")["refreshToken"] == "rt-a-2"
+    if command == "add":
+        assert s._read_account_config("1", "a@example.com") == config.read_text()
+
+
 @pytest.mark.parametrize("argv, recorded, rc, said", [
     (["--ensure"], True, 0, ""),
     (["--state"], True, 0, "NOT-OK"),
