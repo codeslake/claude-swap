@@ -547,8 +547,10 @@ def rank_switch_candidates(
         ):
             named: list[str] = []
             rest = {n: value for n, value in usage.items() if n != active_number}
-            for values in (usage, rest):
-                room = _headroom_by_account(values, models)
+            # With the active spent, the peers alone say whether the models black out.
+            after = () if _model_blackout(usage, None, healthy_peers, models, bars) else models
+            for values, windows in ((usage, models), (rest, after)):
+                room = _headroom_by_account(values, windows)
                 # Asked again without those named, until it names the active or nobody.
                 while rows := _walk([n for n in healthy_peers if n not in named], values, room):
                     if rows[0][0] == active_number:

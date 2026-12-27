@@ -393,25 +393,31 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
         # line of its own: open, so the engine's model-gated pass ranks on Fable and
         # account 2 beats account 3 (Fable 98% over the bar, blocked). Judged on the
         # bar instead, both read model-blocked, the panel drops Fable and orders on
-        # 5h (account 3's 95 points beat account 2's 50). Account 3 has two points
-        # on the model, so the walk names it for when the active is spent: no note.
+        # 5h (account 3's 95 points beat account 2's 50). Account 3 is left out for
+        # having no headroom; its window is not full, so it is not called that.
         (tmp_path / "settings.json").write_text(json.dumps({
             "schemaVersion": 1,
             "autoswitch": {
                 "threshold": 90, "model": "Fable", "strategy": "dynamic",
             },
         }))
+
+        def undated(*pcts, **kw):  # no 7d reset known, so the walk names no successor
+            entry = make_entry(*pcts, **kw)
+            del entry.last_good["seven_day"]["resets_at"]
+            return entry
+
         fake = FakeSwitcher(
             [
-                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(1, active=True, entry=undated(91.0, 20.0)),
                 with_policy(
                     make_account(
-                        2, entry=make_entry(50.0, 5.0, scoped=[("Fable", 98.0)])
+                        2, entry=undated(50.0, 5.0, scoped=[("Fable", 98.0)])
                     ),
                     threshold=99.0,
                 ),
                 make_account(
-                    3, entry=make_entry(5.0, 5.0, scoped=[("Fable", 98.0)])
+                    3, entry=undated(5.0, 5.0, scoped=[("Fable", 98.0)])
                 ),
             ],
             tmp_path,
@@ -432,7 +438,7 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             plain = str(v._candidates_text(snap, active_number=snap.active_number))
         assert plain.index("user2@example.com") < plain.index("user3@example.com")
         assert "no headroom" not in self._row(plain, "user2@example.com")
-        assert "no headroom" not in self._row(plain, "user3@example.com")
+        assert self._row(plain, "user3@example.com").endswith("no headroom left"), plain
 
 
 @pytest.mark.asyncio

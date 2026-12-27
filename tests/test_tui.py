@@ -4050,17 +4050,19 @@ class TestPanelOrderIsTheEnginesOrder:
         """Every account is full on Fable, so 1, with 80 points on 5h/7d, is a
         healthy active like any other: no escape, and no rotation before the
         step. The list is the rotation's, most room first: 3 (90, back in 5h)
-        goes ahead of 2 (60, back in 1h), which the escape would list first."""
-        def u(seven, fable_secs):
+        goes ahead of 2 (60, back in 1h), which the escape would list first.
+        Neither has a known 7d reset, so the walk names no successor."""
+        def u(seven, fable_secs, reset=None):
             return {
                 "five_hour": {"pct": 20.0},
-                "seven_day": {"pct": seven, "resets_at": _iso_in(3 * 86400)},
+                "seven_day": {"pct": seven, **({"resets_at": reset} if reset else {})},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(fable_secs)}],
             }
 
         now = time.time()
         engine_pick, ordered, rendered = self._tick_and_panel(
-            temp_home, {"1": u(20.0, 4 * 3600), "2": u(40.0, 3600), "3": u(10.0, 5 * 3600)},
+            temp_home,
+            {"1": u(20.0, 4 * 3600, _iso_in(3 * 86400)), "2": u(40.0, 3600), "3": u(10.0, 5 * 3600)},
             strategy="dynamic", threshold=90.0, model="Fable", cooldown_seconds=0.0, now=now,
             state={
                 "lastActiveAt": {"1": now - 700},
@@ -10551,6 +10553,26 @@ def test_dynamic_panel_lists_first_the_account_a_healthy_primary_is_left_for(tem
             break
         h.clock.advance(900.0)
         fleet["1"]["seven_day"]["pct"] += 1.5
+    assert str(h.active_number()) == ordered[0], ordered
+
+
+def test_dynamic_panel_reads_the_models_after_a_spent_active_as_the_tick_does(temp_home):
+    """1 has no Fable window, 2 and 3 are nearly full on theirs: once 1 is spent
+    nobody can work on Fable, so the tick reads 5h/7d and leaves for 2, not for 3
+    with the most room on Fable."""
+    from tests.test_autoswitch import _xw, _xw_fable, _xw_harness, _xw_spent
+
+    h = _xw_harness(temp_home, model="Fable", threshold=90.0)
+    h.clock.now = time.time()
+    fleet = {
+        "1": _xw(h, 91.0, 20.0, 3 * 86400),
+        "2": _xw_fable(h, 20.0, 5.0, 3 * 86400, fable=99.0),
+        "3": _xw_fable(h, 60.0, 5.0, 3 * 86400, fable=98.0),
+        "4": _xw_spent(h),
+    }
+    ordered, *_ = _panel_of(h, _entries(h, fleet))
+    fleet["1"]["five_hour"]["pct"] = 99.5
+    h.tick_with_usage(fleet)
     assert str(h.active_number()) == ordered[0], ordered
 
 
