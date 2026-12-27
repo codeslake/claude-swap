@@ -37169,6 +37169,34 @@ class TestLoginRestore:
             "N's own backup must still hold its login"
         )
 
+    def test_a_restore_that_loses_the_live_config_writes_no_pin_wiring(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """The stored config is then written whole."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        folder = s.backup_dir / "pin-proxy"
+        folder.mkdir()
+        wiring = {
+            "CSWAP_PIN_PORT": "1234",
+            "HTTPS_PROXY": "http://127.0.0.1:1234",
+            "NODE_EXTRA_CA_CERTS": str(folder / "ca.pem"),
+        }
+        stored = s.configs_dir / ".claude-config-2-b@example.com.json"
+        config = json.loads(stored.read_text()) | {"env": wiring | {"KEEP": "1"}}
+        stored.write_text(json.dumps(config))
+        live_config = temp_home / ".claude.json"
+        write = s._write_credentials
+
+        def write_then_lose_the_config(credentials, **kwargs):
+            write(credentials, **kwargs)
+            live_config.unlink()
+
+        monkeypatch.setattr(s, "_write_credentials", write_then_lose_the_config)
+
+        assert s._settle_login_restore() is LoginRestoreOutcome.RESTORED
+        assert json.loads(live_config.read_text())["env"] == {"KEEP": "1"}
+
     @pytest.mark.parametrize("held", ["running", "newer"])
     def test_a_session_that_holds_the_account_stops_the_restore(
         self, temp_home: Path, sample_sequence_data: dict, held,

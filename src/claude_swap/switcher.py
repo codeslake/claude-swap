@@ -12209,12 +12209,14 @@ class ClaudeAccountSwitcher:
                             or oauth.credential_fingerprint(live_now) != live_fp
                         ):
                             return LoginRestoreOutcome.NONE
-                        target_config_data = json.loads(
-                            self._target_config(data, a_num, a_email)
-                        )
-                        target_oauth = target_config_data.get("oauthAccount")
-                        if not target_oauth:
-                            return _left("no oauthAccount in the stored config")
+                        try:
+                            target_config_data, target_oauth = (
+                                self._parsed_target_config(
+                                    data, a_num, a_email, to_write=True
+                                )
+                            )
+                        except TargetSlotError as exc:
+                            return _left(str(exc))
                         # THE IDENTITY FILE NAMES THE PIN WHILE ONE IS SET, the
                         # same reason switch()'s own splice keeps it there: a
                         # pinned host's Remote Control bridge is keyed on this
