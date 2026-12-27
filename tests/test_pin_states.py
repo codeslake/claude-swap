@@ -235,9 +235,23 @@ def outcome(result: dict) -> str:
     return f"{(result['from'] or {}).get('number')} to {result['to']['number']}"
 
 
-def switch_to_5(world):
-    result = world.switcher().switch_to("5", json_output=True)
-    return world.after(switch=outcome(result), slot_5=world.backup("5"))
+def switch_to(n):
+    def ask(world):
+        result = world.switcher().switch_to(n, json_output=True)
+        return world.after(
+            switch=outcome(result), **{f"slot_{n}": world.backup(n)})
+
+    return ask
+
+
+def and_recorded(ask):
+    """``ask``'s answer, with the slot the list records after it."""
+    def then(world):
+        answer = ask(world)
+        data = world.switcher()._get_sequence_data()
+        return answer | {"recorded": data["activeAccountNumber"]}
+
+    return then
 
 
 def tick_then_switch(world):
@@ -319,15 +333,20 @@ def seen_export_clear(world):
     )
 
 
-def sign_in_as_5(world):
-    result = signin.SignIn(
-        email=email("5"), organization_uuid="org-5", organization_name="Org 5",
-        account_uuid="uuid-5", credentials=login("5", 9),
-        config=json.dumps({"oauthAccount": identity("5")}))
-    world.monkeypatch.setattr(signin, "run", lambda *a, **k: result)
-    # With a browser no code is pasted, so a test's closed input does not matter.
-    world.switcher().login_account(open_browser=True)
-    return world.after(slot_5=world.backup("5"))
+def sign_in_as(n):
+    def ask(world):
+        result = signin.SignIn(
+            email=email(n), organization_uuid=f"org-{n}",
+            organization_name=f"Org {n}", account_uuid=f"uuid-{n}",
+            credentials=login(n, 9),
+            config=json.dumps({"oauthAccount": identity(n)}))
+        world.monkeypatch.setattr(signin, "run", lambda *a, **k: result)
+        # With a browser no code is pasted, so a test's closed input does not
+        # matter.
+        world.switcher().login_account(open_browser=True)
+        return world.after(**{f"slot_{n}": world.backup(n)})
+
+    return ask
 
 
 def export_all(world):
@@ -511,7 +530,7 @@ ROWS = [
     DAILY,
     Row("01 switch to the slot in use",
         "pin", RENEWED, OLDER_5, "silent", "5", "none",
-        switch_to_5,
+        switch_to("5"),
         {"switch": "already-active on 5", "slot_5": "rt-5-1",
          "live": "untouched", "aside": []},
         identity="5", active="5", shown=""),
@@ -556,7 +575,7 @@ ROWS = [
         identity="5", active="5", shown=""),
     Row("09 both tokens empty, sign in as the recorded slot",
         "pin", EMPTIED, {}, "silent", "5", "all",
-        sign_in_as_5,
+        sign_in_as("5"),
         {"slot_5": "rt-5-9", "live": "untouched", "aside": []},
         identity="5", active="5", shown=""),
     Row("10 no login at all, export",
@@ -644,6 +663,35 @@ ROWS = [
         {"3": login("3", stamp="3")}, "silent", "5", "none",
         list_active, 3,
         identity="3", active="3", shown="3"),
+    Row("d2 switch to the slot of that older login",
+        "pin", login("3", 2, expires=PAST, stamp="3"),
+        {"3": login("3", stamp="3")}, "silent", "5", "none",
+        and_recorded(switch_to("3")),
+        {"switch": "5 to 3", "slot_3": "rt-3-1", "recorded": 3,
+         "live": login("3", stamp="3"),
+         "aside": [login("3", 2, expires=PAST, stamp="3")]},
+        identity="3", active="3", shown="3"),
+    Row("d2 switch to a slot whose stored login is not later",
+        "pin", login("3", 2, stamp="3"), {"3": login("3", stamp="3")},
+        "silent", "5", "none",
+        switch_to("3"),
+        {"switch": "already-active on 3", "slot_3": "rt-3-1",
+         "live": "untouched", "aside": []},
+        identity="3", active="3", shown="3"),
+    Row("d2 switch to the recorded slot over an older login",
+        "pin", login("5", 2, expires=PAST, stamp="5"),
+        {"5": login("5", stamp="5")}, "silent", "5", "none",
+        switch_to("5"),
+        {"switch": "already-active on 5", "slot_5": "rt-5-1",
+         "live": "untouched", "aside": []},
+        identity="5", active="5", shown="5"),
+    Row("d5 renewed and dated beside an unreadable backup, not recorded",
+        "pin", login("3", 2, stamp="3"), {"3": login("3", stamp="3")},
+        "silent", "5", "all",
+        sign_in_as("3"),
+        {"slot_3": "rt-3-1", "live": "untouched", "aside": []},
+        identity="3", active="3", shown="3",
+        change=backup_7_unreadable),
     Row("d3 the config names a slot, the login is proven another's",
         "3", login("5"), {}, "silent", "5", "none",
         identity_only, False,

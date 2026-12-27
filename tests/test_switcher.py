@@ -22118,7 +22118,7 @@ class TestProvenanceGuard:
     # login, or else the config, already says the target is in use.
     _ANSWERED_AS_ALREADY_ON = {
         ("own-bytes", "1"), ("own-family", "1"), ("own-rotated", "1"),
-        ("foreign", "3"), ("foreign-synced", "3"), ("oauth-absent", "2"),
+        ("foreign-synced", "3"), ("oauth-absent", "2"),
     }
 
     @pytest.mark.parametrize("target", ["1", "2", "3"])
@@ -33261,13 +33261,11 @@ class TestActiveSlotStrikeParity:
             s, "_read_active_credentials",
             lambda: ActiveCredentials(old_gen, False, True),
         )
-        # _build_accounts_info derives active_num from the live IDENTITY
-        # (_get_current_account), not current_account_number. `*a, **k`:
-        # this double stands in for the real method, which itself takes an
-        # optional `strict` kwarg -- a bare no-arg lambda works today only
-        # because nothing on this path passes it yet.
+        # _build_accounts_info derives active_num from the live IDENTITY,
+        # which with no pin is what _named_account reads, not from
+        # current_account_number.
         monkeypatch.setattr(s, "_named_account",
-                             lambda *a, **k: ("b@example.com", ""))
+                             lambda: ("b@example.com", ""))
         with patch.object(s, "current_account_number", return_value="2"):
             info = s._build_accounts_info()
             entries = s._collect_usage_entries(info, fetch=set())
@@ -37018,7 +37016,7 @@ class TestLoginRestore:
         branch has no pin module). A pinned host's config names the pin,
         not N -- so the settle's own candidate derivation must ask
         `_live_login_identity` (the pin-aware witness), never the raw
-        `_get_current_account` read, or D never resolves to N on any
+        `_named_account` read, or D never resolves to N on any
         pinned host at all. And once restored, `oauthAccount` must stay
         the pin's identity, or a live Remote Control bridge tears down
         (Rule 0) -- exactly the contract `switch()`'s own splice keeps.
@@ -37062,7 +37060,7 @@ class TestLoginRestore:
     ):
         """A pin
         is ITSELF a managed slot's own login, so the raw
-        `_get_current_account` read a rotation leaves behind resolves to
+        `_named_account` read a rotation leaves behind resolves to
         a REAL slot (never `None`) here -- just the wrong one. The fixed
         path never reaches that read at all, so this must stay RESTORED
         whether or not the pin's own address happens to alias a slot.
@@ -39524,13 +39522,6 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
     - No recorded active slot, or a recorded slot with no stored email:
       neither witness can attribute the login, so this asks the oracle and
       answers ``None`` when it too cannot say -- never the pin.
-
-    `pinned_identity` itself never raises (`pin.py`'s `_pinned_email_now`
-    degrades every read failure to ``None``, and `pinned_identity` wraps it
-    in its own ``except Exception: return None``), so there is no case
-    where `_live_login_identity`'s ``except Exception`` around the call is
-    reachable; that arm keeps its original `return identity` untested, the
-    same as any other unreachable defensive branch.
     """
 
     PIN = ("pinned@example.com", "org-pin")

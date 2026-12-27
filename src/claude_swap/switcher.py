@@ -7703,6 +7703,9 @@ class ClaudeAccountSwitcher:
             # about it reads every other backup afresh on each display pass.
             owner = self._slot_the_stamps_name(
                 data, live, skip=label_slot, cached=cached, pinned=pinned,
+                # A proof names whose login is live, whatever else cannot be
+                # read. The checks before a write still count it.
+                unreadable_collides=not proof,
             )
             if owner is not None:
                 return owner, active
@@ -8470,11 +8473,14 @@ class ClaudeAccountSwitcher:
             else self._live_login_identity()
         if live_login is not None and live_login != (current_email, current_org_uuid):
             self._refuse_degraded_capture()
+            # A pin's names are settled above: this config names one account
+            # while the live login is proven another slot's.
+            num = self._find_account_slot(self._get_sequence_data(), *live_login)
             raise ConfigError(
-                "The cloud pin is rewriting this machine's account identity, "
-                "so the account you are adding cannot be read correctly "
-                "(its accountUuid is not recoverable while the pin is set). "
-                "Run `cswap pin --clear`, add the account, then re-pin."
+                f"The config names {current_email}, but the live login is "
+                f"Account-{num}'s ({live_login[0]}), so nothing was changed. "
+                "Sign in as the account to add with `cswap login`, or with "
+                "`/login` in Claude Code and then `cswap add`."
             )
 
         # Ask before anything is written. The locked part reads the list again
@@ -15733,10 +15739,11 @@ class ClaudeAccountSwitcher:
         # out of the target's backup.
         provenance: dict | None = None
         relist = False
+        left = None  # the recorded slot, where an older login is replaced
         if not force and data:
             identity = self._live_login_identity()
             if identity is not None:
-                cur_slot = self._active_slot(data, identity, cached=False)[0]
+                cur_slot, active = self._active_slot(data, identity, cached=False)
                 email = (
                     data.get("accounts", {}).get(target_account, {}).get("email", "")
                 )
@@ -15744,6 +15751,19 @@ class ClaudeAccountSwitcher:
                     action, provenance = self._self_switch_action(
                         target_account, email
                     )
+                    # The list records another slot and this one's stored login
+                    # is later than the live one: switch, which activates it and
+                    # keeps the older login aside.
+                    if (
+                        action == "noop-diverged"
+                        and target_account != str(data.get("activeAccountNumber"))
+                        and active is not None
+                        and self._backup_is_ahead(
+                            target_account, email, active.value or ""
+                        )
+                    ):
+                        action = "reconcile"
+                        left = str(data.get("activeAccountNumber"))
                 # Not recorded, where the config named the target above: the
                 # live login changed under the check, so go on into the switch.
                 if (
@@ -15820,6 +15840,11 @@ class ClaudeAccountSwitcher:
                 to_ref=cur_ref,
                 message=message,
             )
+        # The locked switch traces the older login to the target, which would
+        # report a rewritten login as no switch.
+        if left is not None and op["from"] == op["to"]:
+            held = data["accounts"].get(left)
+            op["from"] = held and account_ref(int(left), held.get("email", ""))
         if not (force and op["from"] == op["to"]):  # a forced rewrite is no "already-active"
             self._record_manual_switch(manual_source, op["from"], op["to"])
         # Warn, never refuse: the engine moves off a capped account next tick.
@@ -15938,6 +15963,8 @@ class ClaudeAccountSwitcher:
           either. Leaving everything untouched is also the safe write:
           activating the stored backup over an unverified live credential
           could replace a freshly rotated token with its consumed ancestor.
+          ``switch_to`` switches all the same to a slot the list does not
+          record whose stored login is the later one (``_backup_is_ahead``).
         """
         if self._live_matches_slot_backup(slot, email):
             return "noop", None

@@ -7120,7 +7120,7 @@ class TestAddAccountWillNotRecordASplicedIdentity:
         cap = src.find('oauth_data.get("organizationName"')
         assert cap != -1, "the identity capture moved; this guard is blind"
         guard = src[:cap]
-        assert "pin --clear" in guard, (
+        assert "`cswap login`" in guard, (
             "the refusal does not say how to proceed — a stop with no way "
             "forward is worse than the wrong row it prevents")
 
@@ -10501,6 +10501,8 @@ class TestAddAccountRefusesASplicedIdentity:
         sw._backfill_org_fields = lambda: None
         sw._named_identity_triple = lambda: triple
         sw._live_login_identity = lambda: live
+        sw._get_sequence_data = lambda: {}
+        sw._find_account_slot = lambda data, *login: "2"  # the live login's slot
         return sw
 
     def _reached_the_guard(self, sw):
@@ -10523,7 +10525,7 @@ class TestAddAccountRefusesASplicedIdentity:
         sw = self._sw(("pinned@example.com", "org-PIN", "uuid-PIN"),
                       ("serving@example.com", "org-LIVE"))
         self._reached_the_guard(sw)
-        with pytest.raises(ConfigError, match="cloud pin is rewriting"):
+        with pytest.raises(ConfigError, match="the live login is Account-2's"):
             sw.add_account()
 
     def test_the_refusal_covers_the_refresh_in_place_path_too(self):
@@ -10539,7 +10541,7 @@ class TestAddAccountRefusesASplicedIdentity:
         try:
             sw.add_account()
         except ConfigError as exc:
-            assert "cloud pin is rewriting" in str(exc)
+            assert "the live login is Account-2's" in str(exc)
         except past:
             pytest.fail(
                 "add_account walked onto the refresh-in-place path with a "
@@ -11209,17 +11211,14 @@ class TestRemovingThePinnedAccountClearsThePin:
         )
 
 
-class TestTheDegradedCauseOutranksThePinOne:
-    """`add_account`'s pin refusal prescribes `cswap pin --clear`.
+class TestTheDegradedCauseOutranksTheNameOne:
+    """`add_account` refuses a config that names another account than the live
+    login's, and names the slot whose login it is.
 
-    `_live_login_identity` hands back the roster's slot whenever it cannot
-    PROVE the live credential is that slot's -- and its own docstring records
-    why a locked Keychain must read as "cannot tell" rather than "different
+    A locked Keychain must read as "cannot tell" rather than "different
     account": on a Mac the daemon above this process reads the same slot fine.
-    So the un-splice fires on an unreadable read, the identities differ, and
-    the user is told to clear the pin. Clearing it does not unblock: the next
-    attempt meets the same Keychain and stops for the same reason, with the
-    pin now gone as well.
+    Signing in again does not unblock it: the next attempt meets the same
+    Keychain and stops for the same reason.
 
     `_refuse_degraded_capture` already owns the sentence that names the real
     cause. This path always raises, so asking it first costs no second read
@@ -11245,6 +11244,7 @@ class TestTheDegradedCauseOutranksThePinOne:
         # `_live_login_identity`'s own tests; what is under test here is which
         # of the two refusals a caller in this state is given.
         sw._live_login_identity = lambda: ("roster@example.com", "org-ROSTER")
+        sw._find_account_slot = lambda data, *login: "2"  # the live login's slot
         # `keychain_unavailable` FALSE and `degraded` TRUE: the arm where a
         # failed Keychain read was COVERED by the plaintext file, so bytes are
         # served and they may be a stale generation. That is the shape the
@@ -11271,16 +11271,16 @@ class TestTheDegradedCauseOutranksThePinOne:
             "command further from the fix"
         )
 
-    def test_a_readable_credential_still_refuses_over_the_pin(self, temp_home):
+    def test_a_readable_credential_still_refuses_over_the_name(self, temp_home):
         """THE CONTROL, or the case above passes on a refusal that fires for
-        everybody. With the live credential readable the un-splice really is
-        evidence, and clearing the pin really is the remedy."""
+        everybody. With the live credential readable the other login really is
+        evidence."""
         from claude_swap.exceptions import ConfigError
 
         sw = self._sw(temp_home, degraded=False)
         with pytest.raises(ConfigError) as exc:
             sw.add_account()
-        assert "pin --clear" in str(exc.value), exc.value
+        assert "Account-2's (roster@example.com)" in str(exc.value), exc.value
 
 
 class TestTheSwitchSplicesTheDaemonsFresherIdentity:
@@ -12915,16 +12915,22 @@ class TestAPinnedHostWritesNoMixedUpLogin:
         """The config names slot 3 and slot 5's stored login is live: stored
         under that name, slot 3 would lose its own."""
         from claude_swap.exceptions import ConfigError
-        from tests.test_pin_states import DAILY, World, login
+        from tests.test_pin_states import DAILY, World, email, login
 
         row = DAILY._replace(
             state="proof", server="silent", config="3",
             live=login("5"), backups={})
         world = World(row, monkeypatch, temp_home)
 
-        with pytest.raises(ConfigError, match="cloud pin"):
+        with pytest.raises(ConfigError) as refused:
             world.switcher().add_account()
 
+        said = str(refused.value)
+        assert f"names {email(3)}" in said
+        assert f"Account-5's ({email(5)})" in said
+        assert "`cswap login`" in said
+        assert "`/login` in Claude Code and then `cswap add`" in said
+        assert "pin" not in said  # no `pin --clear`: it would not rename this
         assert world.backup("3") == "rt-3-1"
 
 
@@ -12934,11 +12940,11 @@ class TestASignInBesideAnUnreadableBackup:
 
     def test_the_login_in_use_is_kept(self, temp_home, monkeypatch):
         from tests.test_pin_states import (
-            DAILY, World, backup_7_unreadable, login, sign_in_as_5)
+            DAILY, World, backup_7_unreadable, login, sign_in_as)
 
         row = DAILY._replace(
             state="proof", server="silent", change=backup_7_unreadable,
             live=login("5", 2, stamp="5"), backups={"5": login("5", stamp="5")})
         world = World(row, monkeypatch, temp_home)
 
-        assert sign_in_as_5(world)["slot_5"] == "rt-5-1"
+        assert sign_in_as("5")(world)["slot_5"] == "rt-5-1"

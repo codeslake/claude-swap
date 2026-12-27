@@ -59,10 +59,10 @@ def test_degraded_active_read_must_not_condemn_a_healed_slot(
     served = OLD if degraded else NEW
     monkeypatch.setattr(s, "_read_active_credentials",
                         lambda: ActiveCredentials(served, False, degraded))
-    # `_build_accounts_info` derives active_num from _get_current_account()
-    # (the live IDENTITY), NOT from current_account_number(). Patching the
-    # latter left every row is_active=False, so the branch under test never
-    # ran and both rows "passed" for the wrong reason.
+    # `_build_accounts_info` derives active_num from _named_account()
+    # (with no pin, the live identity), NOT from current_account_number().
+    # Patching the latter left every row is_active=False, so the branch under
+    # test never ran and both rows "passed" for the wrong reason.
     monkeypatch.setattr(s, "_named_account",
                         lambda: ("b@example.com", ""))
     with patch.object(s, "current_account_number", return_value="2"):

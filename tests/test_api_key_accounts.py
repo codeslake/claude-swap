@@ -1032,7 +1032,7 @@ class TestATornConfigSurvivesAnOrdinarySwitch:
         pre-existing torn-at-the-start case above.
 
         A config that is ALREADY torn when the switch starts makes
-        ``_get_current_account()`` return None, which routes the whole
+        ``_named_account()`` return None, which routes the whole
         switch through the direct-activation branch (:6148-6165) — which
         already carries the ``is not None`` guard, the salvage copy, and the
         warning (see the class above). The branch this test targets is only
@@ -1099,7 +1099,7 @@ class TestATornConfigSurvivesAnOrdinarySwitch:
         # Reset back to account 1's identity directly (bypassing another
         # switch, whose own reads would consume the patched call count
         # below), then reproduce the race: the config reads fine when
-        # `_get_current_account()` resolves identity, and only tears by the
+        # `_named_account()` resolves identity, and only tears by the
         # time step 4 re-reads it.
         real["oauthAccount"] = {"emailAddress": "a@example.com",
                                  "accountUuid": "uuid-1"}
