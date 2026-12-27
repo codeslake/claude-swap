@@ -200,49 +200,42 @@ class TestThePinTuiSurface:
             with pytest.raises(KeyError):
                 await app.screen._dispatch("no-such-action-id")
 
-    async def test_the_tui_clear_also_removes_the_wiring(self, tmp_path):
-        """The TUI never got the CLI's both-configs clear.
-
-        The package unwires through its own single-path resolver, so from a
-        `cswap run` terminal it cleared the session config and left
-        ~/.claude.json naming a dead port. The CLI in the identical state
-        clears both.
-        """
+    async def test_the_tui_clear_also_removes_the_wiring(
+            self, tmp_path, monkeypatch):
+        """From a `cswap run` terminal there are two configs, and a clear from the
+        TUI leaves neither naming the proxy."""
         from claude_swap import pin
 
+        configs = []
+        for name in ("session", "default"):
+            cfg = tmp_path / name / ".claude.json"
+            cfg.parent.mkdir()
+            cfg.write_text(json.dumps({
+                "env": {"HTTPS_PROXY": "http://127.0.0.1:1", "CSWAP_PIN_PORT": "1"},
+                "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}))
+            configs.append(cfg)
+        monkeypatch.setattr(pin, "get_global_config_path", lambda: configs[0])
+        monkeypatch.setattr(
+            pin, "get_default_global_config_path", lambda: configs[1])
+        use_package(monkeypatch, types.SimpleNamespace(
+            clear_pin=lambda *a, **k: None,
+            live_remote_control_sessions=lambda: []))
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        fake.lock_file = tmp_path / ".lock"
+        fake._get_sequence_data = lambda: {"accounts": {}}
+        fake._write_json = lambda path, data: path.write_text(json.dumps(data))
         app = make_app(fake)
-        called = []
 
-        class _Impl:
-            def clear_pin(self, *_a, **_k):
-                return None
-
-            def live_remote_control_sessions(self):
-                return []
-
-        real = (pin._impl, pin.clear_wiring, pin.pinned_email)
-        pin._impl = lambda: _Impl()
-        pin.clear_wiring = lambda *a, **k: called.append("clear_wiring") or {}
-        pin.pinned_email = lambda _sw: None
-        try:
-            async with app.run_test(size=(100, 32)) as pilot:
-                await app.workers.wait_for_complete()
-                await app.screen._dispatch("pin:clear")
-                # `workers_done` WAITS FOR THE WORKER; one pause only yields the
-                # loop. `pin:clear` is dispatched through `_start_action`
-                # (clear_wiring takes a 9s lock and would freeze the
-                # dashboard inline), so this asserted a thread's side effect
-                # without waiting for the thread. Green on linux, and on
-                # Windows CI it failed with `assert 'clear_wiring' in []` —
-                # the scheduler, not the product.
-                await workers_done(pilot)
-                assert "clear_wiring" in called, (
-                    "the TUI cleared the pin but left the wiring behind"
-                )
-                assert app.is_running
-        finally:
-            pin._impl, pin.clear_wiring, pin.pinned_email = real
+        async with app.run_test(size=(100, 32)) as pilot:
+            await app.workers.wait_for_complete()
+            await app.screen._dispatch("pin:clear")
+            # `workers_done` waits for the worker: `pin:clear` goes through
+            # `_start_action`, and one pause only yields the loop.
+            await workers_done(pilot)
+            for cfg in configs:
+                assert json.loads(cfg.read_text()) == {}, (
+                    f"the TUI cleared the pin but left {cfg.parent.name} wired")
+            assert app.is_running
 
     async def test_a_failed_pin_op_is_raised_and_a_good_one_is_a_toast(self, tmp_path):
         """Asserted on `_run_pin_op`, the seam between pin.py's verdict and the

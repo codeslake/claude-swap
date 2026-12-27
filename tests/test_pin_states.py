@@ -323,10 +323,11 @@ def seen_export_clear(world):
     s = world.switcher()
     pin.clear_pin(s)
     config = json.loads(s._get_claude_config_path().read_text())
+    account = config.get("oauthAccount")
     return world.after(
         seen_live=seen,
         exported_5=exported[5],
-        named_after_clear=slot_of((config["oauthAccount"]["emailAddress"],)),
+        named_after_clear=slot_of(account and (account["emailAddress"],)),
     )
 
 
@@ -567,7 +568,7 @@ ROWS = [
     Row("08 both tokens empty: seen live, export, clear",
         "pin", EMPTIED, {}, "silent", "5", "none",
         seen_export_clear,
-        {"seen_live": False, "exported_5": "rt-5-1", "named_after_clear": "1",
+        {"seen_live": False, "exported_5": "rt-5-1", "named_after_clear": None,
          "live": "untouched", "aside": []},
         identity="5", active="5", shown=""),
     Row("09 both tokens empty, sign in as the recorded slot",
