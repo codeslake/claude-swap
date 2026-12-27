@@ -3516,9 +3516,10 @@ def left_account_recovered(
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
-    ``on_event`` receives every :class:`AutoSwitchEvent`; exceptions it raises
-    are not caught (a broken frontend should fail loudly in tests). ``clock``
-    is wall time (persisted cooldown timestamps must survive processes).
+    ``on_event`` receives every :class:`AutoSwitchEvent`. An ``Exception`` it
+    raises is logged and dropped, so a broken frontend cannot fail a tick, and
+    a ``BrokenPipeError`` also ends ``run_loop``. ``clock`` is wall time
+    (persisted cooldown timestamps must survive processes).
     """
 
     def __init__(
@@ -8614,28 +8615,17 @@ class AutoSwitchEngine:
             self.on_event(event)
         except Exception as exc:  # noqa: BLE001 — see below
             # A BROKEN PIPE IS THE CONSUMER BEING GONE, and it is RECORDED
-            # rather than raised: `--once` must keep its 0/1/2/3 exit contract
-            # through a closed pipe, and this method cannot tell that mode from
-            # the loop. `run_loop` reads the flag and stops; nothing reads it on
-            # the `--once` path, so that contract is untouched.
+            # rather than raised: `--once` must keep its 0/1/2/3 exit contract,
+            # and this method cannot tell that mode from the loop.
             if isinstance(exc, BrokenPipeError):
                 self._consumer_gone = True
-                # AND WAKE THE SLEEP THIS WAS SET IN. `run_loop` reads the
-                # flag at the TOP, so without this the inter-tick sleep the
-                # emit happened inside runs to completion first -- up to
-                # MAX_SLEEP_S holding `.auto-live.lock`, which demotes every
-                # engine started in that window. Measured: 58s. `set()` on an
-                # Event is safe from any thread and `--once` never waits on
-                # it, so the exit contract is untouched.
+                # Wake the sleep this emit was made in: `run_loop` reads the
+                # flag at the top, after the wait.
                 self._wake.set()
-            # A CONSUMER EXCEPTION IS NOT THE ENGINE'S FAILURE. `tick()`
-            # documents "Never raises" but its `try` covers only
-            # `_tick_inner`, so an emit from `_announce_demotion` /
-            # `_retry_live_promotion` or from the except handlers escapes it —
-            # `cswap auto --once --json | head -1` turned the documented
-            # 0/1/2/3 exit contract into a BrokenPipeError traceback.
-            # BaseException is deliberately NOT caught: a KeyboardInterrupt
-            # inside a callback is the user asking to stop.
+            # A CONSUMER EXCEPTION IS NOT THE ENGINE'S FAILURE, and `tick()`
+            # documents "Never raises". BaseException is deliberately NOT
+            # caught: a KeyboardInterrupt inside a callback is the user asking
+            # to stop.
             _logger.warning(f"auto-switch event consumer raised: {exc}")
         finally:
             self._emit_in_flight.clear()

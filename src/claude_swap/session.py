@@ -2163,14 +2163,14 @@ class SessionManager:
         existing: dict = {}
         if config_path.exists():
             # A file that cannot be read, or is not a JSON object, is
-            # replaced: signing in again must get a launch past it. It is
-            # kept beside its replacement, never over an earlier copy.
+            # replaced, so that the launch can go on. It is kept beside its
+            # replacement, never over an earlier copy.
             kept = config_path.with_name(".claude.json.unreadable")
             n = 0
             while kept.exists():
                 n += 1
                 kept = config_path.with_name(f".claude.json.unreadable.{n}")
-            keeping = f"{config_path} could not be read and is kept as {kept}"
+            keeping = f"{config_path} could not be used and is kept as {kept}"
             try:
                 raw = config_path.read_bytes()
             except OSError:
@@ -2186,7 +2186,7 @@ class SessionManager:
             else:
                 try:
                     existing = json.loads(raw.decode("utf-8"))
-                except ValueError:
+                except ValueError:  # also undecodable bytes
                     existing = None
                 if not isinstance(existing, dict):
                     try:
@@ -2200,7 +2200,7 @@ class SessionManager:
                     self._logger.warning(keeping)
                     existing = {}
 
-        # Claude reads the keychain before the plaintext file — a stale hashed
+        # Claude reads the keychain before the plaintext file, so a stale hashed
         # entry from an earlier profile at this path would shadow the seed.
         delete_macos_keychain_entry(session_dir)
         creds_path = session_dir / ".credentials.json"

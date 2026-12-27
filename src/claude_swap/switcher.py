@@ -1727,7 +1727,8 @@ class ClaudeAccountSwitcher:
         (history is preserved). A LIVE session keeps its own copy untouched — claude
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
-        re-bootstraps it once it is no longer live. A login nothing else may
+        re-bootstraps it once it is no longer live. A profile with a session
+        record that cannot be read is treated as live. A login nothing else may
         hold is set aside before it is dropped.
 
         Returns whether the profile was invalidated or marked stale.

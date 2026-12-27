@@ -459,18 +459,6 @@ class TestListAccounts:
 
 
 class TestStatus:
-    def test_status_marks_the_accounts_own_threshold(
-        self, seeded, capsys, monkeypatch
-    ):
-        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
-        printer._colors_enabled = False
-        seeded.set_account_threshold("1", 50.0)
-        entry = UsageEntry(last_good=_measured(), fetched_at=time.time())
-        with patch.object(seeded, "_active_account_usage", return_value=(entry, None)):
-            seeded.status()
-        (five,) = _bars(capsys.readouterr().out, "5h")
-        assert five == bar_cells(34.0, len(five), threshold=50.0).plain
-
     def test_status_on_a_terminal_draws_bars(self, seeded, capsys, monkeypatch):
         monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
         printer._colors_enabled = False
@@ -483,6 +471,18 @@ class TestStatus:
             line.startswith("  ├ 5h:") and BAR_FILLED in line
             for line in out.splitlines()
         )
+
+    def test_status_marks_the_accounts_own_threshold(
+        self, seeded, capsys, monkeypatch
+    ):
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+        printer._colors_enabled = False
+        seeded.set_account_threshold("1", 50.0)
+        entry = UsageEntry(last_good=_measured(), fetched_at=time.time())
+        with patch.object(seeded, "_active_account_usage", return_value=(entry, None)):
+            seeded.status()
+        (five,) = _bars(capsys.readouterr().out, "5h")
+        assert five == bar_cells(34.0, len(five), threshold=50.0).plain
 
 
 # ---------------------------------------------------------------------------
