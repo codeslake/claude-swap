@@ -77,7 +77,8 @@ def ask(name: str, *args, **kwargs):
     except BaseException as e:
         # A panic in a Rust binding is not an Exception, and must not break a
         # command.
-        _logger.debug("cswap_pin.%s failed: %r", name, e)
+        with contextlib.suppress(Exception):  # its repr can raise too
+            _logger.debug("cswap_pin.%s failed: %s", name, _safe(repr(e)))
         return None
 
 

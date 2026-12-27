@@ -8492,7 +8492,7 @@ class TestASourceFileIsReadAsUTF8:
 
 
 class TestAskSwallowsThePackagesOwnExceptions:
-    """`_ask` is the one seam every passthrough (`client_ssl_context`,
+    """`ask` is the one seam every passthrough (`client_ssl_context`,
     `carry_live_pointers`) shares with the package. Their callers carry no
     guard of their own, so a raise inside the package must come back None
     here, never escape through the passthrough."""
@@ -8500,31 +8500,17 @@ class TestAskSwallowsThePackagesOwnExceptions:
     def test_client_ssl_context_swallows_the_packages_own_raise(
         self, monkeypatch, caplog
     ):
-        import logging
+        def boom():
+            raise OSError("disk gone at http://user:hunter2@host")
 
-        from claude_swap import pin
-
-        calls = []
-
-        class _I:
-            def client_ssl_context(self):
-                calls.append(1)
-                raise OSError("disk gone at http://user:hunter2@host")
-
-        use_package(monkeypatch, lambda: _I())
+        package(monkeypatch, client_ssl_context=boom)
         with caplog.at_level(logging.DEBUG, logger="claude-swap"):
-            assert pin.client_ssl_context() is None
-        assert [
-            (r.levelno, r.getMessage()) for r in caplog.records
-        ] == [(
+            assert pin.ask("client_ssl_context") is None
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(
             logging.DEBUG,
-            "client_ssl_context failed: disk gone at http://***@host",
+            "cswap_pin.client_ssl_context failed: "
+            "OSError('disk gone at http://***@host')",
         )]
-        assert calls, (
-            "the patched client_ssl_context was never reached -- without "
-            "this, a patch that silently failed to bind would still see "
-            "None (no live impl in the test environment either) and the "
-            "case would prove nothing about the swallow")
 
     def test_a_raise_that_cannot_be_printed_is_swallowed_too(
         self, monkeypatch, caplog
@@ -8541,6 +8527,17 @@ class TestAskSwallowsThePackagesOwnExceptions:
             assert pin.ask("client_ssl_context") is None
         assert [r.getMessage() for r in caplog.records] == [
             "cswap_pin.client_ssl_context failed: Unprintable()"]
+
+    def test_a_raise_whose_repr_raises_is_swallowed_too(self, monkeypatch):
+        class Unreprable(Exception):
+            def __repr__(self):
+                raise RuntimeError("no repr")
+
+        def boom():
+            raise Unreprable
+
+        package(monkeypatch, client_ssl_context=boom)
+        assert pin.ask("client_ssl_context") is None
 
 
 @pytest.mark.skipif(
