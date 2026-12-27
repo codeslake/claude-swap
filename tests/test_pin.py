@@ -9755,6 +9755,7 @@ class TestALoginAsThePinnedAccountIsNotASplice:
         s._store = types.SimpleNamespace(_without_stripped_ids=lambda v: v)
         s._read_active_credentials = lambda: _sw.ActiveCredentials(live, False)
         s._read_account_credentials = lambda num, email, cached=False: stored
+        s._probe_verdicts = {}
         # The server is the only witness left once the credential is not the
         # recorded slot's; each test says what it answers.
         s._login_identity_from_the_oracle = lambda **kw: None

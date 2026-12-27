@@ -495,6 +495,7 @@ def no_pin_folder(world, s):
 # -- the states ---------------------------------------------------------------
 
 RENEWED = login("5", 2)                       # undated: nothing places it
+RENEWED_DATED = login("5", 2, stamp="5")      # the stamp places it
 OLDER_5 = {"5": login("5")}
 EXPIRED = login("5", 2, expires=PAST + 1000)
 
@@ -666,7 +667,26 @@ def test_the_answers_in_each_state(row, temp_home, monkeypatch):
     )
 
 
-# -- what the daily state costs -----------------------------------------------
+# -- two slots that hold one login, or one sign-in stamp ----------------------
+
+
+@pytest.mark.parametrize("live, backups", [
+    (login("3"), {"5": login("3")}),
+    (RENEWED_DATED, {"3": login("3", stamp="5"), "5": login("5", stamp="5")}),
+], ids=["one login", "one stamp"])
+def test_the_recorded_slot_is_named_of_two_that_hold_the_login(
+    live, backups, temp_home, monkeypatch,
+):
+    world = World(
+        DAILY._replace(live=live, backups=backups), monkeypatch, temp_home)
+    assert asked_for_identity(world) == {"identity": "5", "requests": 0}
+
+
+# -- what the daily states cost -----------------------------------------------
+
+
+def status(world):
+    world.switcher().status(json_output=True)
 
 
 def tick(world):
@@ -674,32 +694,65 @@ def tick(world):
         world.switcher(), AutoSwitchSettings(), lambda event: None).tick()
 
 
-@pytest.mark.parametrize("command, requests, reads", [
-    (list_active,
-     {"fetch_plan": 4, "try_fetch_usage_for_account": 4}, 2),
-    (lambda w: w.switcher().status(json_output=True),
-     {"try_fetch_usage_for_account": 1}, 2),
-    (tick,
-     {"fetch_oauth_profile": 1, "try_fetch_usage_for_account": 4}, 13),
-    (lambda w: w.switcher().switch(json_output=True),
+def switch(world):
+    world.switcher().switch(json_output=True)
+
+
+HELD = DAILY._replace(live=login("5", stamp="5"))
+UNSTORED = DAILY._replace(live=login("9", stamp="9"))
+
+
+# ``backups`` is (fresh, display cache): on macOS a fresh one is a process.
+@pytest.mark.parametrize("row, command, requests, reads, backups", [
+    (DAILY, list_active,
+     {"fetch_plan": 4, "try_fetch_usage_for_account": 4}, 2, (0, 12)),
+    (DAILY, status, {"try_fetch_usage_for_account": 1}, 2, (1, 7)),
+    (DAILY, tick,
+     {"fetch_oauth_profile": 1, "try_fetch_usage_for_account": 4}, 13, (16, 74)),
+    (DAILY, switch,
      {"fetch_oauth_profile": 1, "fetch_policy_limits": 1,
-      "probe_oauth_profile_live": 1}, 9),
-], ids=["list", "status", "tick", "switch"])
+      "probe_oauth_profile_live": 1}, 9, (20, 3)),
+    (HELD, list_active,
+     {"fetch_plan": 4, "try_fetch_usage_for_account": 4}, 2, (0, 6)),
+    (HELD, status, {"try_fetch_usage_for_account": 1}, 2, (1, 1)),
+    (HELD, tick, {"try_fetch_usage_for_account": 4}, 12, (2, 62)),
+    (HELD, switch,
+     {"fetch_policy_limits": 1, "probe_oauth_profile_live": 1}, 9, (11, 3)),
+    (UNSTORED, list_active,
+     {"fetch_oauth_profile": 1, "fetch_plan": 4,
+      "try_fetch_usage_for_account": 4}, 2, (0, 21)),
+    (UNSTORED, status, {"fetch_oauth_profile": 1}, 2, (1, 16)),
+    (UNSTORED, tick, {"fetch_oauth_profile": 1}, 3, (1, 33)),
+    (UNSTORED, switch, {"fetch_oauth_profile": 1}, 3, (2, 16)),
+], ids=[
+    f"{state}-{command}"
+    for state in ("renewed", "held", "unstored")
+    for command in ("list", "status", "tick", "switch")
+])
 def test_what_a_command_costs_in_the_daily_state(
-    command, requests, reads, temp_home, monkeypatch,
+    row, command, requests, reads, backups, temp_home, monkeypatch,
 ):
-    world = World(DAILY, monkeypatch, temp_home)
+    world = World(row, monkeypatch, temp_home)
     counted: list[int] = []
+    asked: list[bool] = []
     real = CredentialStore._read_active_credentials
+    real_backup = CredentialStore._read_account_credentials_direct
 
     def read(store):
         counted.append(1)
         return real(store)
 
+    def read_backup(store, *args, cached=False, **kwargs):
+        asked.append(cached)
+        return real_backup(store, *args, cached=cached, **kwargs)
+
     monkeypatch.setattr(CredentialStore, "_read_active_credentials", read)
+    monkeypatch.setattr(
+        CredentialStore, "_read_account_credentials_direct", read_backup)
     del world.server.requests[:]
     command(world)
     sent = world.server.requests
     assert (
         {name: sent.count(name) for name in sorted(set(sent))}, len(counted),
-    ) == (requests, reads)
+        (asked.count(False), asked.count(True)),
+    ) == (requests, reads, backups)

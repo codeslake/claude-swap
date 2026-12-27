@@ -6567,7 +6567,8 @@ class ClaudeAccountSwitcher:
 
         With no pin, the config's name. Under one, in this order:
 
-        1. the slot the live login proves to be (``_active_slot``, ``proof``);
+        1. the slot the live login proves to be (``_active_slot``, ``proof``:
+           the slot its ids name, else the recorded one, else another);
         2. the config's name, if it is not the pin's (Claude Code writes it at
            a ``/login``);
         3. the server's answer, for a login read for certain;
@@ -6577,8 +6578,8 @@ class ClaudeAccountSwitcher:
         from memory alone.
 
         ``read`` is a view pass's shared live read, held by the pass and never
-        by the switcher, which threads share. With it the backups are read from
-        the display cache.
+        by the switcher, which threads share. With it the recorded slot's backup
+        is read from the display cache, as the other slots' always are.
         """
         identity = self._named_account()
         if identity is None:
@@ -6621,6 +6622,7 @@ class ClaudeAccountSwitcher:
     def _live_credential_is(
         self, num: str, email: str, *,
         read: Callable[[], ActiveCredentials] | None = None,
+        cached: bool = False,
     ) -> "bool | None":
         """Whether the credential in the live store is this slot's stored one.
 
@@ -6636,6 +6638,9 @@ class ClaudeAccountSwitcher:
         different account. Measured against a seven-slot roster: the live pair
         matched the roster's active slot on both tokens, and no other slot on
         either.
+
+        ``read`` stands in for the read of the live store. ``cached`` takes the
+        slot's backup from the display cache.
 
         NEVER RAISES: it runs on the path that answers "who is logged in".
         """
@@ -6677,8 +6682,8 @@ class ClaudeAccountSwitcher:
             return None
         try:
             mine = _oauth(
-                self.read_account_credentials(num, email) if read is None
-                else self._read_account_credentials(num, email, cached=True)
+                self._read_account_credentials(num, email, cached=True) if cached
+                else self.read_account_credentials(num, email)
             )
         except Exception:  # noqa: BLE001 — unreadable is not a mismatch
             return None
@@ -7588,7 +7593,7 @@ class ClaudeAccountSwitcher:
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True,
         read: Callable[[], ActiveCredentials] | None = None,
-        proof: bool = False, unreadable_collides: bool = True,
+        proof: bool = False,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -7633,6 +7638,12 @@ class ClaudeAccountSwitcher:
         and a setup token by its access token. ``proof`` asks for 1 to 3 alone,
         that way, pin or not: the label answers nothing.
 
+        With ``proof``, after 1 the recorded slot is asked first, by one of its
+        tokens or its sign-in stamp (``_live_credential_is``). Only on a no are
+        the backups of 2 and 3 asked, from the display cache whatever
+        ``cached`` says: an old copy still names the account whose login it
+        was, and one that misses a newer write leaves the caller its fallback.
+
         ``read`` is a caller's own fresh read, of this profile or another, and
         stands in for the read of the live store.
         """
@@ -7663,6 +7674,17 @@ class ClaudeAccountSwitcher:
                 num for num, account in accounts.items()
                 if self._login_ids_fit_slot(account, *ids) is False
             }
+        recorded = str(data.get("activeAccountNumber"))
+        if proof and recorded in accounts and recorded not in ruled_out:
+            email = accounts[recorded].get("email", "")
+            if self._live_credential_is(
+                recorded, email, read=lambda: active, cached=cached
+            ) and not self._confirmed_foreign(
+                recorded, email, oauth.credential_fingerprint(live) or ""
+            ):
+                return recorded, active
+            # An old copy of another slot's backup still names its account.
+            cached = True
         if (
             label_slot is not None
             and label_slot not in ruled_out
@@ -7681,7 +7703,6 @@ class ClaudeAccountSwitcher:
             # about it reads every other backup afresh on each display pass.
             owner = self._slot_the_stamps_name(
                 data, live, skip=label_slot, cached=cached, pinned=pinned,
-                unreadable_collides=unreadable_collides,
             )
             if owner is not None:
                 return owner, active
@@ -7714,10 +7735,8 @@ class ClaudeAccountSwitcher:
         ids = pin.login_ids(self, self._store._without_stripped_ids(live))
         if ids and self._slot_for_login_ids(data, *ids) == num:
             return True
-        # Another slot's unreadable backup does not unname this one here.
         if self._active_slot(
-            data, ("", ""), cached=read is not None, read=read, proof=True,
-            unreadable_collides=False,
+            data, ("", ""), cached=read is not None, read=read, proof=True
         )[0] == num:
             return True
         shared = {} if read is None else {"read": read}
@@ -9677,10 +9696,7 @@ class ClaudeAccountSwitcher:
         )
         proven = None
         if pinned or (live is not None and pin.stands(self)):
-            # Another slot's unreadable backup does not unname the login in use.
-            proven, _ = self._active_slot(
-                data, ("", ""), cached=False, proof=True, unreadable_collides=False
-            )
+            proven, _ = self._active_slot(data, ("", ""), cached=False, proof=True)
         if proven is None and left:
             for num in (str(data.get("activeAccountNumber")), slot):
                 mine = accounts.get(num) or {}
