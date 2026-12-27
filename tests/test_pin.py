@@ -10270,3 +10270,27 @@ def test_the_host_scripts_verbs_answer_through_the_real_package(
     out = capsys.readouterr().out.strip()
     assert done.value.code == rc
     assert out.endswith(said) if said else not out
+
+
+@pytest.mark.parametrize("expires, filed", [(FAR, "3"), (1_000, "")],
+                         ids=["newer", "older"])
+def test_after_a_clear_the_stamp_outranks_the_pinned_ids_at_a_switch(
+    temp_home, monkeypatch, expires, filed
+):
+    """C's renewed login still carries A's ids, and the config names A. Only
+    the sign-in's stamp says whose it is, and only a newer one is stored."""
+    monkeypatch.setattr(LOOKUP, silent)
+    machine = Machine()
+    machine.pin(file=False, record=False)
+    machine.stamp_backups()
+    machine.name_in_config("a")
+    live = login("c", 2, expires=expires, ids="a", stamp="c")
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("2")
+
+    assert machine.holders(live) == filed
+    # A copy is set aside for either, and the one a slot now stores is swept.
+    assert (token_of(live) in machine.set_aside()) is (filed == "")
+    assert machine.backup("1")["refreshToken"] == "rt-a-1"
+    assert "accountUuid" not in machine.backup("3")
