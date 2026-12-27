@@ -4750,6 +4750,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # the literal reader, and derive no slot from it.
             "switcher.py:_get_current_identity_triple",
             "switcher.py:_named_account",
+            # The ``add --slot`` question's text: the proven reader, under a
+            # pin only, to name the login where the config names the pin.
+            "switcher.py:_read_config_for_add",
             # THE TRIPLE'S OWN THREE, one reason each.
             #
             # It IS the file reader the un-splicer is built on.
@@ -10037,6 +10040,15 @@ def launched_env(machine, monkeypatch, slot: str = "") -> dict:
         else:
             sessions._exec("claude", [], {"A": "1"})
     return seen["env"]
+
+
+def test_add_asks_under_the_logins_own_organization(machine, monkeypatch):
+    ask = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", ask)
+
+    machine.s.add_account(slot=4)
+
+    assert "Add a@example.com [Org A] to slot 4?" in ask.call_args.args[0]
 
 
 def test_a_launch_gets_the_packages_env(machine, monkeypatch):

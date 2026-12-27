@@ -217,6 +217,9 @@ def proper_lockfile(
     start = time.monotonic()
     while True:
         try:
+            # Wall time, since a suspend counts; taken before the `mkdir`, so
+            # that a freeze right after it counts too.
+            last_ok = time.time()
             os.mkdir(lock_dir)
             # The stamp says the directory is still ours: a takeover needs one
             # older than `staleness`, so a new directory cannot carry it by
@@ -228,7 +231,7 @@ def proper_lockfile(
                 pass  # removed under us, so nothing is held: try again
             except OSError as exc:
                 if not _delete_pending(exc):  # delete-pending: removed, too
-                    ours = None  # matches nothing, so the directory goes stale
+                    ours = None  # unknown until the first refresh sets one
                     break
         except FileExistsError:
             pass
@@ -280,14 +283,20 @@ def proper_lockfile(
 
     stop_touching = threading.Event()
     warned = False
-    last_ok = time.time()
+
+    def _still_ours() -> bool:
+        mtime = os.stat(lock_dir).st_mtime_ns
+        if ours is None:
+            # Nobody may take the lock over before it is `staleness` old.
+            return time.time() - last_ok < staleness
+        return mtime == ours
 
     def _touch() -> None:
         nonlocal ours, warned, last_ok
         while not stop_touching.wait(TOUCH_INTERVAL_S):
             try:
-                if os.stat(lock_dir).st_mtime_ns != ours:
-                    return  # taken over; the new holder keeps its own fresh
+                if not _still_ours():
+                    return  # taken over, or old enough to have been
                 # Our own value, not a read-back that could be a new holder's;
                 # even, so a filesystem with 2 s steps keeps it unchanged.
                 stamp = int(time.time()) // 2 * 2_000_000_000
@@ -327,7 +336,7 @@ def proper_lockfile(
         if toucher.is_alive():  # joining one that never started raises
             toucher.join(timeout=1.0)
         try:
-            if os.stat(lock_dir).st_mtime_ns == ours:
+            if _still_ours():
                 os.rmdir(lock_dir)
             else:
                 _logger.warning(

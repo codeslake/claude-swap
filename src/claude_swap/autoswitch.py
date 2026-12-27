@@ -2738,16 +2738,25 @@ def _parked_exhausted(
     entry: UsageEntry | None, value: dict | str | None, models: Sequence[str],
     now: float,
 ) -> bool:
-    """Whether a spent account is parked on its exhausted-cadence plan: a
-    decision-trusted reading with no headroom and a poll plan at or beyond
-    that cadence not yet due. Such an account cannot be a target, so a read
-    that ignores plans (escalation, the ``active-stale`` landing) leaves it
-    alone: ``plan_after_fetch`` polls it again when the plan falls due. A plan
-    due within ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of
-    a spent fleet reads a plan that jitter put just after it."""
-    headroom = oauth.account_headroom(
-        value if isinstance(value, dict) else None, models
-    )
+    """Whether a spent account is parked on its exhausted-cadence plan. Until
+    its reset it cannot be a target, so a read that ignores plans (escalation,
+    the ``active-stale`` landing) would only spend its request budget. A wider
+    plan (a recent 429) is kept past the reset too. A plan due within
+    ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
+    fleet reads a plan that jitter put just after it."""
+    usage = value if isinstance(value, dict) else None
+    # ``decision_value`` drops a window past its reset. A wide plan holds past
+    # it, so such a row is judged on its trusted stored reading.
+    if (
+        entry is not None
+        and (entry.poll_interval_s or 0.0) > poll_policy.EXHAUSTED_INTERVAL_S
+        and entry.trust_extended
+        and not entry.walled
+        and not isinstance(value, str)
+    ):
+        usage = entry.last_good
+    headroom = oauth.account_headroom(usage, models)
+    reset_ts = _limiting_reset_ts(usage, models)
     return (
         entry is not None
         and entry.next_poll_at is not None
@@ -2755,6 +2764,11 @@ def _parked_exhausted(
         and (entry.poll_interval_s or 0.0) >= poll_policy.EXHAUSTED_INTERVAL_S
         and headroom is not None
         and headroom <= 0
+        and (
+            reset_ts is None
+            or now < reset_ts
+            or entry.poll_interval_s > poll_policy.EXHAUSTED_INTERVAL_S
+        )
     )
 
 
@@ -3867,15 +3881,8 @@ class AutoSwitchEngine:
             # Past the identity test, so the slot still holds the account
             # the record names and the two spellings are the same string.
             email_now = barred_email
-            # THE READ THAT SEPARATES FAILED FROM ABSENT. The plain reader
-            # answers "" for both, so one locked Keychain or one EACCES
-            # fingerprints as None, differs from the recorded value, and
-            # releases a quarantine on nothing -- permanently, and with a
-            # `credentials-replaced` reason that is false. An
-            # identity-conflict quarantine released that way does not
-            # re-arm: the next tick's `_freshen_target` returns "ok"
-            # without consuming a grant, so nothing re-checks the identity
-            # before the switch.
+            # A failed read gives "", which is not a new login: judge nothing
+            # from it.
             creds, unreadable = self.switcher._read_account_credentials_ex(
                 number, email_now
             )
@@ -3954,7 +3961,7 @@ class AutoSwitchEngine:
         shown, judged again at a later tick.
         """
         if not creds:
-            return None
+            return None  # no login stored
         data = oauth.extract_oauth_data(creds)
         if data is None:
             # An API-key slot holds a bare key. Anything else is not a login.
@@ -4079,8 +4086,8 @@ class AutoSwitchEngine:
         # via fingerprint CAS — so a freshen racing the collector (or a
         # sibling surface) can no longer double-consume one grant.
         outcome = self.switcher.consume_backup_grant(number, email, creds)
-        # For the record of a refusal: the login the gate returned, or without
-        # one the login it POSTed.
+        # Noted now, as the slot may be unreadable when a refusal is recorded:
+        # the login the gate returned, or without one the login it POSTed.
         self._refused_fp = (
             _refresh_fingerprint(outcome.credentials or "") or outcome.consumed_fp
         )
@@ -6487,11 +6494,10 @@ class AutoSwitchEngine:
                     switch_detail=detail, logged_trigger=label,
                     decided_on=current,
                 )
-            except TargetSlotError as e:
-                # An error, so the menu bar tells the user too.
+            except TargetSlotError as exc:
                 self._emit(
                     ErrorEvent(
-                        message=f"Account-{num} ({email}) cannot be switched to: {e}"
+                        message=f"Account-{num} ({email}) cannot be switched to: {exc}"
                     )
                 )
             except _CandidateDead as exc:
@@ -7706,7 +7712,8 @@ class AutoSwitchEngine:
         near the band) plus every due candidate (stalest data first —
         never-fetched, then oldest fetch; a due row has no decision value, so
         one left queued would drop out of the ranking); everyone else is
-        served from the usage store. Phase B refetches ALL candidates and recomputes
+        served from the usage store. Phase B refetches the active account and
+        ALL candidates, less those parked at their limit, and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
         switch line (under ``dynamic`` a weekly or model window:
@@ -7954,10 +7961,10 @@ class AutoSwitchEngine:
         if escalate:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
-            # switch decision, but a decision-trusted exhausted row cannot be
-            # a target. Preserve any plan at or beyond the all-exhausted wake
-            # cadence (plan_after_fetch plans an exhausted row at exactly
-            # that) instead of refetching that token.
+            # switch decision, but a decision-trusted exhausted row short of
+            # its reset cannot be a target. Preserve any plan at or beyond the
+            # all-exhausted wake cadence (``plan_after_fetch`` plans an
+            # exhausted row at that or wider) instead of refetching that token.
             for num in tuple(escalation_fetch):
                 if _parked_exhausted(
                     entries.get(num), usage.get(num), self._models, now

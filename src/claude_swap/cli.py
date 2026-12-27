@@ -1406,6 +1406,7 @@ Exit codes with --once:
   1  error (network trouble, lock contention, ...)
   2  no action needed
   3  blocked: wanted to switch but no viable target / all exhausted
+  130/143  the check was stopped by Ctrl-C/SIGTERM
 
 Examples:
   cswap auto                       # switch at 90% used, or earlier to a sooner weekly reset
@@ -1582,12 +1583,11 @@ Defaults live in settings.json in the backup root; flags override them.
         # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
         # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
         # promises) must be handled wherever `_perform` can run, and `--once`
-        # runs it. KeyboardInterrupt is a BaseException — neither `except
-        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it — so
+        # runs it. KeyboardInterrupt is a BaseException: neither `except
+        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it, so
         # it propagates out of `_perform` between `switch_to` and the state
-        # write: the account switched, `lastSwitchAt` never recorded, the LIVE
-        # lock still held. The next engine then sees no cooldown and can
-        # switch again immediately.
+        # write: the account switched, `lastSwitchAt` never recorded. The next
+        # engine then sees no cooldown and can switch again immediately.
         stopped_by = []
 
         def _stop(signum):
@@ -1600,13 +1600,27 @@ Defaults live in settings.json in the backup root; flags override them.
             signal.signal(signal.SIGINT, signal.default_int_handler)
             _stop(signal.SIGINT)
 
-        signal.signal(signal.SIGTERM, lambda *_: _stop(signal.SIGTERM))
+        sigterm_at = None
+
+        def _terminate(*_):
+            # `timeout` sends its SIGTERM twice at once, so only one 1 s or more
+            # after the last is a second request, which aborts the check.
+            nonlocal sigterm_at
+            now = _time.monotonic()
+            if sigterm_at is None:
+                sigterm_at = now
+                _stop(signal.SIGTERM)
+            elif now - sigterm_at >= 1:
+                sigterm_at = now
+                raise KeyboardInterrupt(signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _terminate)
         signal.signal(signal.SIGINT, _interrupt)
 
         if args.once:
             outcome = engine.tick()
             if outcome is TickOutcome.NO_ACTION and stopped_by:
-                # A stopped check decided nothing, so report the signal as a
+                # The check may have been cut short, so report the signal as a
                 # shell does and not "no action needed".
                 exit_auto(128 + stopped_by[0])
             exit_auto(outcome.value)
@@ -1671,9 +1685,10 @@ Defaults live in settings.json in the backup root; flags override them.
             else:
                 error(f"Error: {e}")
         exit_auto(1)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
         _say_stopped()
-        exit_auto(130)
+        # A SIGTERM abort carries its number; Python's Ctrl-C carries none.
+        exit_auto(128 + (e.args[0] if e.args else signal.SIGINT))
 
 
 def _config_command(argv: list[str]) -> None:
@@ -2746,8 +2761,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.usable_first and not args.list:
         parser.error("--usable-first can only be used with 'list'")
 
-    # Only the tui branch consults it, so anywhere else it parsed cleanly and
-    # did nothing — `cswap watch --auto` opened the watch page in silence.
+    # Only the tui branch consults it, so anywhere else it is refused rather
+    # than parsed and dropped.
     if args.tui_auto and not args.tui:
         parser.error("--auto can only be used with 'tui'")
 

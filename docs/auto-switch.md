@@ -94,7 +94,7 @@ A dry run (`cswap auto --dry-run`, or a second engine while another is live) nev
 
 ## Cron and systemd timers
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1

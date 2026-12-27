@@ -164,11 +164,6 @@ class TestProperLockfile:
         # No exception; nothing left behind.
         assert not lock_dir.exists()
 
-    def test_release_leaves_a_lock_that_was_taken_over(self, lock_dir):
-        with proper_lockfile(lock_dir):
-            _take_over(lock_dir)
-        assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
-
     def test_the_release_does_not_remove_a_successors_lock(
         self, lock_dir, monkeypatch
     ):
@@ -217,31 +212,6 @@ class TestProperLockfile:
         assert attempts, "premise: the swept arm was never entered"
         assert len(attempts) <= 8, f"{len(attempts)} attempts in a 0.04s budget"
 
-    def test_the_heartbeat_ends_on_a_lock_that_was_taken_over(
-        self, lock_dir, monkeypatch
-    ):
-        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.05)
-        before = set(threading.enumerate())
-        with proper_lockfile(lock_dir):
-            (toucher,) = {t for t in threading.enumerate()
-                          if t.name.endswith("(_touch)")} - before
-            _take_over(lock_dir)
-            toucher.join(2.0)
-            assert lock_dir.stat().st_mtime == 1, (
-                "the old holder refreshed the new holder's lock"
-            )
-            assert not toucher.is_alive()
-
-    def test_a_hold_across_heartbeats_is_still_removed(
-        self, lock_dir, monkeypatch
-    ):
-        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
-        touches, _ = self._count_touches(monkeypatch, lock_dir)
-        with proper_lockfile(lock_dir):
-            # A third touch: the second one found the stamp the first one set.
-            assert _wait_until(lambda: touches["n"] > 2)
-        assert not lock_dir.exists()
-
     def test_release_removes_a_slowly_touched_lock(self, lock_dir, monkeypatch):
         """A release can begin after a tick has written its stamp and before it
         has recorded it: it waits for the tick before comparing."""
@@ -285,16 +255,6 @@ class TestProperLockfile:
         release_tick.set()
         assert elapsed < 3.0, f"the release waited {elapsed:.2f}s on a stalled tick"
 
-    def test_a_failed_stat_after_the_mkdir_raises_nothing(
-        self, lock_dir, monkeypatch
-    ):
-        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
-        monkeypatch.setattr(claude_locks, "os", fake)
-        with proper_lockfile(lock_dir):
-            pass
-        assert fake.refused == 1
-        assert lock_dir.is_dir()  # not known to be ours: left to go stale
-
     def test_a_delete_pending_stat_after_the_mkdir_is_retried(
         self, lock_dir, monkeypatch
     ):
@@ -315,6 +275,116 @@ class TestProperLockfile:
         with proper_lockfile(lock_dir, timeout=1.0):
             assert lock_dir.is_dir(), "the body ran with no lock on disk"
         assert fake.refused == 1
+
+    def test_release_leaves_a_lock_that_was_taken_over(self, lock_dir):
+        with proper_lockfile(lock_dir):
+            _take_over(lock_dir)
+        assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
+
+    def test_the_heartbeat_ends_on_a_lock_that_was_taken_over(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.05)
+        before = set(threading.enumerate())
+        with proper_lockfile(lock_dir):
+            (toucher,) = {t for t in threading.enumerate()
+                          if t.name.endswith("(_touch)")} - before
+            _take_over(lock_dir)
+            toucher.join(2.0)
+            assert lock_dir.stat().st_mtime == 1, (
+                "the old holder refreshed the new holder's lock"
+            )
+            assert not toucher.is_alive()
+
+    def test_a_hold_across_heartbeats_is_still_removed(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        touches, _ = self._count_touches(monkeypatch, lock_dir)
+        with proper_lockfile(lock_dir):
+            # A third touch: the second one found the stamp the first one set.
+            assert _wait_until(lambda: touches["n"] > 2)
+        assert not lock_dir.exists()
+
+    def test_a_failed_stat_after_the_mkdir_still_releases(
+        self, lock_dir, monkeypatch
+    ):
+        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with proper_lockfile(lock_dir):
+            pass  # shorter than a refresh, so no stamp is ever known
+        assert fake.refused == 1
+        assert not lock_dir.exists()
+
+    def test_a_failed_stat_after_the_mkdir_keeps_the_heartbeat(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        _made_old(monkeypatch, lock_dir)  # only a refresh can make it fresh
+        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with proper_lockfile(lock_dir):
+            assert _wait_until(
+                lambda: time.time() - lock_dir.stat().st_mtime < 10.0)
+        assert fake.refused == 1
+        assert not lock_dir.exists()
+
+    def test_an_unstamped_lock_past_staleness_is_left_to_its_new_holder(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        wall = [1000.0]
+        monkeypatch.setattr(claude_locks, "time", SimpleNamespace(
+            time=lambda: wall[0], monotonic=time.monotonic, sleep=time.sleep))
+        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
+        refusing_stat = fake.stat
+
+        def frozen_then_refused(path, *a, **k):
+            # The holder sleeps through its first stat, and is taken over.
+            if not fake.refused and str(path) == str(lock_dir):
+                wall[0] += claude_locks.CONFIG_STALENESS_S + 1
+                _take_over(lock_dir)
+            return refusing_stat(path, *a, **k)
+
+        fake.stat = frozen_then_refused
+        monkeypatch.setattr(claude_locks, "os", fake)
+        before = set(threading.enumerate())
+        with proper_lockfile(lock_dir):
+            ended = _wait_until(lambda: not any(
+                t.name.endswith("(_touch)")
+                for t in set(threading.enumerate()) - before))
+            assert lock_dir.stat().st_mtime == 1, (
+                "the old holder refreshed the new holder's lock"
+            )
+            assert ended
+        assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
+        assert fake.refused == 1
+
+    def test_a_lock_gone_at_the_first_stat_is_left_to_its_new_holder(
+        self, lock_dir, monkeypatch
+    ):
+        """The `mkdir` is tried again, so a peer that retook the name is waited
+        for, and the body does not run beside it."""
+        fake = _RefusingOs(lock_dir, "posix", "stat", 0)
+        gone = []
+
+        def gone_then_retaken(path, *a, **k):
+            if not gone and str(path) == str(lock_dir):
+                gone.append(True)
+                os.rmdir(lock_dir)
+                try:
+                    return os.stat(path, *a, **k)
+                finally:  # a peer's `mkdir`, right after the answer
+                    os.mkdir(lock_dir)
+            return os.stat(path, *a, **k)
+
+        fake.stat = gone_then_retaken
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.04):
+                pass
+        assert lock_dir.is_dir(), "the new holder's lock was removed"
+        assert gone
 
     def test_toucher_keeps_mtime_fresh(self, lock_dir, monkeypatch):
         monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)

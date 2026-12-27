@@ -134,7 +134,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - An account whose refresh token has died is quarantined and reported until you [re-add it](#refresh-expired-tokens).
 - API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
@@ -201,7 +201,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
-`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Only the flag does this: without it a restarted TUI is on the dashboard with no engine running, and reaching the auto view from the menu watches without switching, so opening a view never starts moving accounts on its own. Leaving the view stops the engine. One live engine runs per machine, since two engines decide independently and undo each other's switches: a second TUI still shows its dashboard, stays in dry-run and says so, and goes live by itself when the first one exits.
+`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. One live engine runs per machine, since two engines decide independently and undo each other's switches: a second TUI still shows its dashboard, stays in dry-run and says so, and goes live by itself when the first one exits.
 
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
@@ -227,7 +227,7 @@ cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
-cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+cswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
@@ -300,15 +300,15 @@ If several machines share your home directory, run cswap on only one of them at 
 
 ### Menu bar (macOS)
 
-<details>
-<summary>See usage at a glance and switch accounts with a click</summary>
-
-Needs the `menubar` extra (macOS only):
+See usage at a glance and switch accounts with a click.
 
 ```bash
 uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar]'
 cswap menubar
 ```
+
+<details>
+<summary>How it runs, auto-switch & service commands</summary>
 
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
@@ -327,7 +327,7 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 ### Pin Remote Control and Artifacts to one account
 
-With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. Available on macOS and Linux.
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. It works through a local proxy on your machine. Available on macOS and Linux.
 
 ```bash
 uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'

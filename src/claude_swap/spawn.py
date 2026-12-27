@@ -20,12 +20,11 @@ descriptor above 2 in the child, while ``posix_spawn`` only drops those marked
 close-on-exec; Python marks its own that way (PEP 446), a C library or the
 launching process need not. So the switch happens only when no inheritable
 descriptor above 2 exists when the call is made. Every other call shape, a
-descriptor state that cannot be told, and every other platform hand
-``subprocess.run`` the arguments as given. A directory-qualified executable is
-never looked up on PATH, so ``/usr/bin/security`` stays pinned; a bare name is
-searched on the PATH the child would get, as ``subprocess`` does, and made
-absolute, because a relative hit would send CPython back to ``fork``. On every
-path a helper that SIGINT or SIGTERM ended is run a second time.
+descriptor state that cannot be told, and every other platform run
+``subprocess.run`` unchanged. A directory-qualified executable is never looked
+up on PATH, so ``/usr/bin/security`` stays pinned; a bare name is searched on
+the PATH the child would get, as ``subprocess`` does, and made absolute,
+because a relative hit would send CPython back to ``fork``.
 
 The descriptor check is a snapshot, not the fork path's guarantee: a
 descriptor another thread makes inheritable between the check and the launch
@@ -74,9 +73,13 @@ _PASS_THROUGH = frozenset(
 _fallback_logged = False
 
 
-def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-    """``subprocess.run`` for an argv list, run once more when SIGINT or SIGTERM
-    ended it; see the module docstring."""
+def run(
+    cmd: Sequence[str], *, rerun_if_signalled: bool = False, **kwargs: Any
+) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` for an argv list; see the module docstring.
+
+    ``rerun_if_signalled`` is set by the Keychain and ``ps`` calls a switch needs.
+    """
     if _spawn_path_applies(cmd, kwargs):
         executable = _resolve(cmd[0], kwargs.get("env"))
         if executable is not None and not _inheritable_fds_above_stdio():
@@ -84,9 +87,8 @@ def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
             kwargs["close_fds"] = False
     result = subprocess.run(cmd, **kwargs)
     # A terminal's Ctrl-C (SIGINT), or a `timeout` or service stop (SIGTERM), hits
-    # the helper too, and `cswap auto` outlives it. A tick's helpers can rerun.
-    # Any other signal is the helper's own failure and stands.
-    if result.returncode in (-signal.SIGINT, -signal.SIGTERM):
+    # the helper too, and `cswap auto` outlives it.
+    if rerun_if_signalled and result.returncode in (-signal.SIGINT, -signal.SIGTERM):
         result = subprocess.run(cmd, **kwargs)
     return result
 

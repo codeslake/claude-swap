@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1027,6 +1028,15 @@ def real_open_no_redirect(monkeypatch):
 def _no_fetch_stagger(monkeypatch):
     """A real 0.25 s per-account sleep in the fetch pool that no test needs."""
     monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``cswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
 
 
 @pytest.fixture(autouse=True)

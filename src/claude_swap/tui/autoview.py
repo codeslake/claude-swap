@@ -1,10 +1,11 @@
 """Live auto-switch screen: the real engine, visualized.
 
 Runs :class:`AutoSwitchEngine` in a thread worker and renders its typed
-events. Opens in **dry-run** — opening a view must never start switching
-accounts on its own; going live is an explicit, confirmed action. The
-engine's own state file semantics (shared cooldown, quarantine list, state
-lock) make it safe to run alongside an external ``cswap auto``.
+events. Opens in **dry-run**, since opening a view must never start switching
+accounts on its own: going live is an explicit, confirmed action, or the
+``cswap tui --auto`` flag. The engine's own state file semantics (shared
+cooldown, quarantine list, state lock) make it safe to run alongside an
+external ``cswap auto``.
 
 The active account's full card sits on top (same widget as the dashboard's
 panel, with the threshold tick); this screen adds the engine badge, the
@@ -447,12 +448,9 @@ class AutoScreen(Screen):
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
-        # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
-        # menu always starts dry-run, because opening a view must never
-        # begin switching accounts — and a persisted "yes" is not consent
-        # for a launch nobody asked to be live. A setting read
-        # here would let one confirmed "Go live" make every later menu visit
-        # switch accounts unasked, on every machine sharing settings.json.
+        # LIVE only for `cswap tui --auto`: the flag is the consent, for that
+        # launch alone. No saved setting does this, since one confirmed "Go
+        # live" would then make every later menu visit switch accounts unasked.
         self._start_engine(dry_run=not self._start_live)
 
     def on_unmount(self) -> None:

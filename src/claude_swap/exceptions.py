@@ -67,8 +67,8 @@ class TargetCredentialUnconfirmed(TargetCredentialDead):
 
 
 class TargetSlotError(SwitchError):
-    """A fact about the target slot alone, found before anything was written to
-    the live login: auto-switch passes over the slot and tries the next."""
+    """A fault of the target slot alone, found before anything reaches the live
+    login: auto-switch passes over the slot and tries the next."""
 
 
 class TargetLoginGone(TargetSlotError):

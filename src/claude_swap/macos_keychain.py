@@ -280,6 +280,7 @@ def get_password(
             capture_output=True,
             text=True,
             timeout=limit,
+            rerun_if_signalled=True,
         )
     except subprocess.TimeoutExpired as e:
         _invalidate()
@@ -322,6 +323,7 @@ def item_exists(service: str, account: str) -> bool:
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
+            rerun_if_signalled=True,
         )
     except (subprocess.TimeoutExpired, OSError):
         _invalidate()
@@ -352,6 +354,7 @@ def item_modified_at(service: str, account: str) -> float | None:
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
+            rerun_if_signalled=True,
         )
     except (subprocess.TimeoutExpired, OSError):
         _invalidate()
@@ -410,6 +413,7 @@ def set_password(service: str, account: str, password: str) -> None:
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
+                rerun_if_signalled=True,
             )
         else:
             # Overflows the stdin line buffer; fall back to argv. Hex in argv is
@@ -424,6 +428,7 @@ def set_password(service: str, account: str, password: str) -> None:
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
+                rerun_if_signalled=True,
             )
     except subprocess.TimeoutExpired:
         _invalidate()
@@ -458,6 +463,7 @@ def delete_password(service: str, account: str) -> None:
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
+            rerun_if_signalled=True,
         )
     except subprocess.TimeoutExpired as e:
         _invalidate()

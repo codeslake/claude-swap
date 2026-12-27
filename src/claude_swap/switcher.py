@@ -8353,6 +8353,38 @@ class ClaudeAccountSwitcher:
             answers[key] = answer
         return answer
 
+    def _read_config_for_add(
+        self, identity: tuple[str, str, str], asked: str | None
+    ) -> str:
+        """``.claude.json``'s text, naming the login where a pin stands: the
+        ``--slot`` question takes its organization from it."""
+        try:
+            text = self._get_claude_config_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raise ConfigError("Claude config file not found")
+        except PermissionError:
+            raise ConfigError("Permission denied reading Claude config")
+        if not pin.stands(self):
+            return text
+        try:
+            data = json.loads(text)
+            named = self._identity_triple_of(data)
+        except ValueError:
+            named = None
+        if named is None:
+            return text  # the drift check refuses it
+        # ``named``: logged out meanwhile, so the drift check refuses the text.
+        login = identity if asked else self._get_current_identity_triple() or named
+        email, org_uuid, account_uuid = login
+        if named[:2] != (email, org_uuid):
+            data["oauthAccount"] = {}  # nothing of the pinned account
+            slot = self._find_account_slot(self._get_sequence_data(), email, org_uuid)
+            data = json.loads(self._config_naming_slot(json.dumps(data), slot, email))
+        data["oauthAccount"].update(
+            emailAddress=email, organizationUuid=org_uuid, accountUuid=account_uuid
+        )
+        return json.dumps(data)
+
     def add_account(
         self,
         slot: int | None = None,
@@ -8511,19 +8543,35 @@ class ClaudeAccountSwitcher:
             # in mind, and a move out of another slot is as destructive as an
             # overwrite.
             if (occupant or migrate_from) and not assume_yes:
-                oauth_account = (
-                    self._read_json(self._get_claude_config_path()) or {}
-                ).get("oauthAccount") or {}
+                # Not the raw config: under a pin it names the pinned account.
+                text = self._read_config_for_add(identity, looked_up)
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = None
+                if not isinstance(parsed, dict):
+                    raise ConfigError(
+                        "The Claude config could not be read while "
+                        f"{current_email} was being verified. Nothing was "
+                        "changed. Run the command again."
+                    )
+                if not spliced:
+                    self._reject_identity_drift_since_verify(identity, parsed)
                 incoming_tag = self._get_display_tag(
                     current_email,
-                    oauth_account.get("organizationName", "") or "",
+                    (parsed.get("oauthAccount") or {}).get("organizationName", ""),
                     current_org_uuid,
                 )
                 notes = []
                 if migrate_from:
+                    profile = (
+                        " and its `cswap run` profile removed"
+                        if self._session_dir(migrate_from, current_email).exists()
+                        else ""
+                    )
                     notes.append(
                         f"It lives in slot {migrate_from} now; "
-                        f"slot {migrate_from} will be emptied."
+                        f"slot {migrate_from} will be emptied{profile}."
                     )
                 if occupant:
                     notes.append(f"Slot {slot} holds {occupant}; it will be removed.")
@@ -9110,7 +9158,7 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             leaving.append((migrate_from, data["accounts"][migrate_from]["email"]))
         for old_num, old_email in leaving:
-            self._ensure_no_live_session(old_num, old_email, "the operation")
+            self._ensure_no_live_session(old_num, old_email, "the add")
         # Backups are keyed by (slot, email): an occupant with the same email
         # in another organization has the new login's key.
         shared_key = displaced is not None and displaced[1] == email
@@ -17610,8 +17658,10 @@ class ClaudeAccountSwitcher:
         # activating these bytes directly.
         probed_fp: str | None = None
         if provenance is None:
+            # An empty slot is judged under the lock: its own live login may
+            # refill it.
             target_creds_probe = self._read_target_credentials(
-                target_account, pre_email, allow_empty=land_on_empty
+                target_account, pre_email, allow_empty=True
             )
             if target_creds_probe:
                 live, probed_creds, proven_401, stash_state = (
