@@ -10294,3 +10294,65 @@ def test_after_a_clear_the_stamp_outranks_the_pinned_ids_at_a_switch(
     assert (token_of(live) in machine.set_aside()) is (filed == "")
     assert machine.backup("1")["refreshToken"] == "rt-a-1"
     assert "accountUuid" not in machine.backup("3")
+
+
+@pytest.mark.parametrize("case", ["one slot", "two slots", "no pin folder"])
+def test_a_setup_token_beside_mcp_sign_ins_keeps_its_slot(
+    machine, monkeypatch, case
+):
+    """It has no sign-in stamp and the server cannot name it, and a switch adds
+    the MCP sign-ins to the live store."""
+    monkeypatch.setattr(LOOKUP, silent)
+    token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
+    machine.store("a", json.dumps(token))
+    if case == "two slots":
+        machine.store("c", json.dumps(token))
+    if case == "no pin folder":
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    live = json.dumps(token | {"mcpOAuth": {"server": {}}})
+    machine.s._write_credentials(live)
+
+    # The backup holding the token answers: the recorded one of two, and
+    # without a pin over the config's name (B).
+    assert machine.s.current_account_number() == "1"
+    result = machine.s.switch(json_output=True)
+    assert (result["from"]["number"], result["to"]["number"]) == (1, 2)
+    assert machine.s._read_account_credentials("1", "a@example.com") == live
+
+
+@pytest.mark.parametrize("case", [
+    "silent", "server names another", "cleared", "no pin folder",
+])
+def test_a_switch_to_the_recorded_slot_does_not_lose_an_unplaced_login(
+    machine, monkeypatch, case
+):
+    """No stored login places the live one. ``cleared``: the pin's ids are on
+    it, and cswap drops the ids stamped on a live login."""
+    answers = case == "server names another"
+    monkeypatch.setattr(LOOKUP, profile_of if answers else silent)
+    ids = {"cleared": "b", "no pin folder": "d"}.get(case, "")
+    live = login("c" if answers else "a", 2, ids=ids)
+    if case in ("cleared", "no pin folder"):
+        machine.name_in_config("a")
+    if case == "cleared":
+        (machine.s.backup_dir / "pin-proxy" / "pin-identity.json").unlink()
+        (machine.s.backup_dir / "pin-cleared").touch()
+    if case == "no pin folder":
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.s._write_credentials(live)
+    before = machine.stored()
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    now = machine.s._read_credentials()
+    if answers:
+        # The switch runs, and the login is filed in its own slot.
+        assert token_of(now) == "rt-a-1"
+        assert machine.holders(live) == "3"
+    else:
+        # Left live: without a pin the config's name (A) answers.
+        assert result["reason"] == "already-active"
+        assert now == login("a", 2)
+        assert machine.stored() == before
+        assert machine.set_aside() == ""
+        assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
