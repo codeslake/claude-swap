@@ -48,6 +48,7 @@ from claude_swap.poll_policy import (
     JITTER_FRAC,
     NO_PLAN_BACKOFF_S,
     NO_PLAN_ERROR,
+    POST_429_MAX_INTERVAL_S,
     POST_429_MIN_INTERVAL_S,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
@@ -1260,7 +1261,9 @@ class UsageStore:
             return {}
         now = self.clock()
         return {
-            num: _without_future_stamps(row, now) if isinstance(row, dict) else row
+            num: _without_older_interval(_without_future_stamps(row, now))
+            if isinstance(row, dict)
+            else row
             for num, row in rows.items()
         }
 
@@ -2185,6 +2188,10 @@ class UsageStore:
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
             if not strike_only:
+                if row.get("pollIntervalS") is None:
+                    # A deadline with no interval behind it is no plan to wait
+                    # out (see `_without_older_interval`).
+                    row["nextPollAt"] = None
                 # A strike heal is evidence the FINGERPRINT no longer matches,
                 # not evidence the server's own 429 throttle lifted:
                 # `backoffUntil`/`lastError` are the server's word, and erasing
@@ -2226,6 +2233,15 @@ def _without_future_stamps(row: dict, now: float) -> dict:
     if not gone:
         return row
     return {**{k: v for k, v in row.items() if k not in gone}, **late}
+
+
+def _without_older_interval(row: dict) -> dict:
+    """``row`` less a poll interval longer than any this build plans. It is
+    an older cswap's day-long plan: nothing to pace from, and its deadline then
+    reads as overslept (``_plan_oversleeps_interval``)."""
+    if (_num_or_none(row.get("pollIntervalS")) or 0.0) <= POST_429_MAX_INTERVAL_S:
+        return row
+    return {k: v for k, v in row.items() if k != "pollIntervalS"}
 
 
 def _pruned_attempts(row: dict, now: float) -> list[float]:

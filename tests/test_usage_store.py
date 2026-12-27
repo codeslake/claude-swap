@@ -1394,18 +1394,62 @@ class TestNoPlanSlot:
         clock.advance(1)
         assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
 
-    def test_a_row_an_older_cswap_planned_a_day_out_is_asked_early_at_most_once(
-        self, store, clock
-    ):
-        # As that one left it: the kind, a day-long plan, a short backoff.
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+    @staticmethod
+    def _plan_as_an_older_cswap(store, clock, due_in=NO_PLAN_BACKOFF_S):
+        """Give the failed row what that one left: the kind, a day-long plan,
+        a short backoff."""
         raw = json.loads(store.path.read_text(encoding="utf-8"))
         raw["accounts"]["1"].update(
             backoffUntil=clock.now + 60.0,
-            nextPollAt=clock.now + NO_PLAN_BACKOFF_S,
+            nextPollAt=clock.now + due_in,
             pollIntervalS=NO_PLAN_BACKOFF_S,
         )
         store.path.write_text(json.dumps(raw), encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "due_in", [NO_PLAN_BACKOFF_S, 300.0], ids=["a-day-ahead", "nearly-over"]
+    )
+    def test_a_new_login_makes_an_older_cswaps_row_due_at_once(
+        self, store, clock, due_in
+    ):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        self._plan_as_an_older_cswap(store, clock, due_in)
+        clock.advance(1)
+        store.clear_dead_token(["1"], IDENT)
+        assert due_candidates(["1"], store.entries(IDENT), clock.now) == ["1"]
+        # How list, status and switch reserve.
+        assert set(
+            store.reserve(["1"], IDENT, respect_plans=True, repair_overslept=True)
+        ) == {"1"}
+
+    def test_an_older_cswaps_interval_does_not_pace_the_first_success(
+        self, store, clock
+    ):
+        claims = store.claim(["1"], IDENT)
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT, claims)
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        self._plan_as_an_older_cswap(store, clock)
+        clock.advance(BACKOFF_CAP_S + 1)
+        pre = store.entries(IDENT)
+        assert pre["1"].last_attempt_at is not None  # premise
+        assert pre["1"].last_good == USAGE  # premise: there is movement
+        moved = {"five_hour": {"pct": 40.0}, "seven_day": {"pct": 10.0}}
+        stub = SimpleNamespace(
+            _usage_store=store, _poll_policy_inputs=lambda: (90.0, None, ())
+        )
+        plans = ClaudeAccountSwitcher._plans_after_fetch(
+            stub,
+            {"1": FetchRecord(usage=moved)},
+            pre,
+            {"1": (None, None, None, None, False)},
+        )
+        assert plans["1"][1] <= CANDIDATE_MAX_INTERVAL_S
+
+    def test_a_row_an_older_cswap_planned_a_day_out_is_asked_early_at_most_once(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        self._plan_as_an_older_cswap(store, clock)
         clock.advance(BACKOFF_CAP_S + 1)
 
         assert store.reserve(["1"], IDENT, respect_plans=True) == {}
