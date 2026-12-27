@@ -9,6 +9,8 @@ import os
 import socket
 import sys
 import types
+from contextlib import nullcontext
+from unittest.mock import Mock
 
 import pytest
 from cswap_pin import proxy
@@ -881,7 +883,8 @@ def test_removing_a_pinned_row_without_a_uuid_keeps_the_siblings_name(
     run is ``stopped`` before the clear."""
     mine, _pinned = one_person(switcher, blank="1")
     if stopped:
-        monkeypatch.setattr(switcher, "_clear_pin_if_removed", lambda *_: None)
+        monkeypatch.setattr(
+            pin, "_clear_pin_locked", Mock(side_effect=KeyboardInterrupt))
     data = read(switcher.sequence_file)
     data["accounts"]["2"]["uuid"] = ""
     switcher._write_json(switcher.sequence_file, data)
@@ -891,7 +894,8 @@ def test_removing_a_pinned_row_without_a_uuid_keeps_the_siblings_name(
     real_package(monkeypatch)
     server(monkeypatch, {})
 
-    switcher.remove_account("2", assume_yes=True)
+    with pytest.raises(KeyboardInterrupt) if stopped else nullcontext():
+        switcher.remove_account("2", assume_yes=True)
 
     assert read(path)["oauthAccount"] == mine
     assert read(record(switcher, "pin-accounts.json")) == [["uuid-1", "org-2"]]
