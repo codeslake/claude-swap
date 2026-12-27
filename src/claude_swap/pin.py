@@ -38,7 +38,14 @@ from claude_swap.exceptions import ClaudeSwitchError
 
 _logger = logging.getLogger("claude-swap")
 
-_CERTDIR_NAME = "pin-proxy"
+# In the backup folder. The pin makes it, and only `cswap purge` removes it.
+PIN_DIRNAME = "pin-proxy"
+PIN_IDENTITY_FILENAME = "pin-identity.json"
+# Beside settings.json: one host's opt-out of a record shared between machines.
+PIN_CLEARED_FILENAME = "pin-cleared"
+
+# The live login fits no slot that can be proven.
+UNKNOWN = ("an unknown account", "", "")
 
 
 def _certdir(switcher):
@@ -49,7 +56,32 @@ def _certdir(switcher):
     one twice while other call sites still built the path themselves."""
     from pathlib import Path
 
-    return Path(switcher.backup_dir) / _CERTDIR_NAME
+    return Path(switcher.backup_dir) / PIN_DIRNAME
+
+
+def has_run(switcher) -> bool:
+    """Whether a pin was ever set on this machine. One ``stat``."""
+    return os.path.isdir(_certdir(switcher))
+
+
+def stands(switcher) -> bool:
+    """Whether the config's account name may be the pin's. Never raises. Either
+    source alone counts: a failed re-pin drops the identity file, another
+    machine drops the record."""
+    if not has_run(switcher):
+        return False
+    from claude_swap import settings
+
+    try:
+        root = switcher.backup_dir
+        if (root / PIN_DIRNAME / PIN_IDENTITY_FILENAME).exists():
+            return True
+        if (root / PIN_CLEARED_FILENAME).exists():
+            return False
+        section = settings._read_raw(settings.settings_path(root))["remoteControl"]
+        return bool(section["pinnedEmail"])
+    except Exception:  # noqa: BLE001 - a hand-edited file must not break a command
+        return False
 
 
 # -- the wiring, and its undo -------------------------------------------------
@@ -165,7 +197,7 @@ def _pins_ca(env: dict) -> bool:
     """Whether the env block's CA file is one in the pin's folder."""
     from pathlib import Path
 
-    return _CERTDIR_NAME in Path(str(env.get("NODE_EXTRA_CA_CERTS", ""))).parts
+    return PIN_DIRNAME in Path(str(env.get("NODE_EXTRA_CA_CERTS", ""))).parts
 
 
 def _theirs(env: dict, port: int) -> set:
@@ -887,7 +919,7 @@ def _record_login_slot(switcher) -> None:
         data = switcher._get_sequence_data() or {}
         slot, login = _profile_login(switcher, data, get_global_config_path())
         if login and not slot:
-            identity = switcher._get_current_account()
+            identity = switcher._named_account()
             label = identity and switcher._find_account_slot(data, *identity)
             if label:
                 row = data["accounts"][label]
@@ -971,14 +1003,12 @@ def identity_move_is_not_a_login(switcher, before, now) -> bool:
     swings between the two with nobody logging in. A guard that samples it
     twice and refuses on a difference refuses on the swing.
 
-    Same discriminator as `ClaudeAccountSwitcher._live_login_identity`: the
-    carry moves the CONFIG and nothing else, while a `/login` replaces the
+    The carry moves the CONFIG and nothing else, while a `/login` replaces the
     credential too. So the move is benign only when one of the two samples is
     the pinned identity AND the live credential is still the active slot's.
 
-    FALSE when it cannot tell -- the safe direction here, and the opposite of
-    `_live_login_identity`'s, because this answer only ever SUPPRESSES a
-    refusal and a refusal writes nothing.
+    FALSE when it cannot tell -- the safe direction here, because this answer
+    only ever SUPPRESSES a refusal and a refusal writes nothing.
     """
     try:
         pinned = pinned_identity(switcher)
@@ -1233,7 +1263,8 @@ def _pinned_accounts(
                 # the package's remembered copy if it is of that account. Not
                 # certain enough to be saved, except by a clear or a removal:
                 # the record goes there, and the name can stay.
-                named = switcher._get_current_identity_triple()
+                # Read literally: the proven name is found through this list.
+                named = switcher._named_identity_triple()
                 uuid = named[2] if named and named[:2] == pinned else ""
                 if not uuid:
                     kept = _ask("remembered_pin_identity",
@@ -1252,13 +1283,24 @@ def _pinned_accounts(
     return listed
 
 
-def without_pinned_ids(switcher, credentials: str) -> str:
+def login_ids(switcher, credentials: str) -> "tuple[str, str] | None":
+    """``oauth.login_account_ids`` of :func:`without_ids`'s answer.
+
+    Not none once a pin has run: an account never pinned here keeps its own.
+    """
+    from claude_swap import oauth
+
+    return oauth.login_account_ids(without_ids(switcher, credentials))
+
+
+def without_ids(switcher, credentials: str) -> str:
     """``credentials`` for a slot backup, without a PINNED account's ids.
 
     Under a pin Claude Code stamps the pinned account's ids on whatever login
     is live; a backup that keeps them names the wrong account for its slot.
-    Only ids of an account pinned here (:func:`_pinned_accounts`) are dropped.
-    Unchanged where none was and on any failure.
+    Only the ids of accounts pinned here (:func:`_pinned_accounts`), not every
+    id: the others still say whose a login is. Unchanged where none was and on
+    any failure.
     """
     try:
         pinned = _pinned_accounts(switcher)
@@ -1387,7 +1429,7 @@ def pin_is_applying(switcher) -> bool | None:
 
 def _pin_cleared_path(backup_root):
     """This host's "cleared the pin" marker, beside settings.json."""
-    return backup_root / "pin-cleared"
+    return backup_root / PIN_CLEARED_FILENAME
 
 
 def _pinned_email_now(switcher) -> tuple[str, str] | None:
@@ -1515,7 +1557,7 @@ def _forget_pinned_name(switcher) -> None:
     """Remove the package's memo of the pinned account, which its clear keeps
     over a wiring it could not undo: with the record gone, its heal would write
     the record again from it."""
-    for name in ("pin-identity.json", "pin-profile.json"):
+    for name in (PIN_IDENTITY_FILENAME, "pin-profile.json"):
         try:
             (_certdir(switcher) / name).unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001 (the clear is done already)

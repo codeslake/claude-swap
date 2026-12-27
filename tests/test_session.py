@@ -4555,7 +4555,7 @@ class TestRun:
     ):
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4572,7 +4572,7 @@ class TestRun:
     ):
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         # SessionError, not _ExecCalled: nothing may launch.
@@ -4615,7 +4615,7 @@ class TestRun:
         # be a second copy of that login.
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: ("account1@example.com", "org-uuid-1"),
         )
         self._default_login_of(manager, "uuid-2", ORG_UUID)
@@ -4637,7 +4637,7 @@ class TestRun:
         # would run as account 1, whose login the default profile holds.
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         self._default_login_of(manager, "uuid-1", "org-uuid-1")
@@ -4658,7 +4658,7 @@ class TestRun:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: ("account1@example.com", "org-uuid-1"),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4681,7 +4681,7 @@ class TestRun:
         # The default login is a different account: no fast path.
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: ("other@example.com", ""),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4701,7 +4701,7 @@ class TestRun:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4716,7 +4716,7 @@ class TestRun:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(SessionError, match="active default"):
@@ -4775,7 +4775,7 @@ class TestRun:
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled):
@@ -4823,7 +4823,7 @@ class TestRun:
             monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4848,7 +4848,7 @@ class TestRun:
     ):
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -4870,7 +4870,7 @@ class TestRun:
         (temp_home / ".claude" / ".credentials.json").write_text(CREDS)
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -5162,7 +5162,7 @@ class TestRun:
         monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -5178,7 +5178,7 @@ class TestRun:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-key")
         monkeypatch.setattr(
             manager.switcher,
-            "_get_current_account",
+            "_named_account",
             lambda: (ACCOUNT_EMAIL, ORG_UUID),
         )
         with pytest.raises(_ExecCalled) as exc:
@@ -5701,7 +5701,7 @@ class TestGuards:
         )
         make_live(session_dir)
         # Direct-activation path (no live default identity) keeps this focused.
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
         monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
 
         seeded_switcher._perform_switch(ACCOUNT_NUM)
@@ -5723,7 +5723,7 @@ class TestGuards:
         (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
         (session_dir / ".claude.json").write_text(CONFIG)
         make_live(session_dir)
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
 
         with pytest.raises(SwitchError, match="rotated past the stored backup"):
             seeded_switcher._perform_switch(ACCOUNT_NUM)
@@ -5744,7 +5744,7 @@ class TestGuards:
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         make_live(session_dir, name="Fix the login page", cwd="/srv/app")
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
         monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
 
         if action == "switch":
@@ -5793,7 +5793,7 @@ class TestGuards:
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
         make_live(session_dir, name="Fix the login page", cwd="/srv/app")
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
 
         result = seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
 
@@ -5811,7 +5811,7 @@ class TestGuards:
         session_dir.mkdir(parents=True)
         (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
         (session_dir / ".claude.json").write_text(CONFIG)
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
         monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
 
         seeded_switcher._perform_switch(ACCOUNT_NUM)
@@ -5836,7 +5836,7 @@ class TestGuards:
         session_dir.mkdir(parents=True)
         (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
         (session_dir / ".claude.json").write_text("not json{{{")
-        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "_named_account", lambda: None)
 
         with pytest.raises(SwitchError, match="could not be adopted"):
             seeded_switcher._perform_switch(ACCOUNT_NUM)
@@ -8223,7 +8223,7 @@ def _turn_sharing(mgr: SessionManager, value: str) -> None:
 def _active_default_login(monkeypatch, mgr: SessionManager) -> None:
     """Make account 2 the default login, so ``run`` takes its fast path."""
     monkeypatch.setattr(
-        mgr.switcher, "_get_current_account", lambda: (ACCOUNT_EMAIL, ORG_UUID)
+        mgr.switcher, "_named_account", lambda: (ACCOUNT_EMAIL, ORG_UUID)
     )
 
 
@@ -8609,7 +8609,7 @@ class TestShareHistoryIsTheDefault:
             manager.run("2", [])
         assert self._is_linked(session_dir, temp_home / ".claude")
 
-        monkeypatch.setattr(manager.switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(manager.switcher, "_named_account", lambda: None)
         assert launch(share_history=False) == session_dir
         assert not (session_dir / "projects").exists()
         assert not (session_dir / "history.jsonl").exists()

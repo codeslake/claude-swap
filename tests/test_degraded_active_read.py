@@ -63,7 +63,7 @@ def test_degraded_active_read_must_not_condemn_a_healed_slot(
     # (the live IDENTITY), NOT from current_account_number(). Patching the
     # latter left every row is_active=False, so the branch under test never
     # ran and both rows "passed" for the wrong reason.
-    monkeypatch.setattr(s, "_get_current_account",
+    monkeypatch.setattr(s, "_named_account",
                         lambda: ("b@example.com", ""))
     with patch.object(s, "current_account_number", return_value="2"):
         info = s._build_accounts_info()
@@ -239,7 +239,7 @@ class TestTheDegradedFlagIsPerPassNotPerObject:
             return ActiveCredentials(OLD, False, True)
 
         monkeypatch.setattr(s, "_read_active_credentials", slow_degraded_read)
-        monkeypatch.setattr(s, "_get_current_account", lambda: ("b@example.com", ""))
+        monkeypatch.setattr(s, "_named_account", lambda: ("b@example.com", ""))
 
         seen: list[bool] = []
 
@@ -288,7 +288,7 @@ class TestTheDegradedFlagIsPerPassNotPerObject:
             s, "_read_active_credentials",
             lambda: ActiveCredentials(NEW, False, False),  # Keychain answered
         )
-        monkeypatch.setattr(s, "_get_current_account", lambda: ("b@example.com", ""))
+        monkeypatch.setattr(s, "_named_account", lambda: ("b@example.com", ""))
         with patch("claude_swap.switcher.ClaudeAccountSwitcher.current_account_number",
                    return_value="2"):
             s._build_accounts_info()
@@ -427,7 +427,7 @@ class TestTheCollectorHoldsTheStrikeOnADivergentBackup:
         # A degraded read serving the struck (live) generation.
         monkeypatch.setattr(s, "_read_active_credentials",
                             lambda: ActiveCredentials(OLD, False, True))
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                             lambda: ("b@example.com", ""))
         with patch.object(s, "current_account_number", return_value="2"):
             info = s._build_accounts_info()
@@ -466,7 +466,7 @@ class TestTheCollectorHoldsTheStrikeOnADivergentBackup:
             idents,
         )
         s._write_account_credentials("2", "b@example.com", NEW)  # divergent
-        monkeypatch.setattr(s, "_get_current_account", lambda: ("b@example.com", ""))
+        monkeypatch.setattr(s, "_named_account", lambda: ("b@example.com", ""))
 
         # Pass 1: DEGRADED. No verdict is honest, so no sentinel — and no
         # warning. That is the accepted cost of not guessing.

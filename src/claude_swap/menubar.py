@@ -1471,7 +1471,8 @@ def run(switcher) -> int:
             subprocess.run(["open", "-R", str(target)], check=False)
 
         def on_refresh_creds(self, _sender):
-            if self.switcher._get_current_account() is None:
+            # Literally: the proven name reads the Keychain, on the UI thread.
+            if self.switcher._named_account() is None:
                 rumps.alert(title="claude-swap",
                             message="No active Claude Code login detected. Log in first.")
                 return

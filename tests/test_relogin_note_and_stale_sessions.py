@@ -40,7 +40,7 @@ def test_the_relogin_note_does_not_condemn_a_live_credential_that_moved_on(
     # The LIVE credential rotated past it — a healthy, non-degraded read.
     monkeypatch.setattr(s, "_read_active_credentials",
                         lambda: ActiveCredentials(NEW, False, False))
-    monkeypatch.setattr(s, "_get_current_account", lambda: ("b@example.com", ""))
+    monkeypatch.setattr(s, "_named_account", lambda: ("b@example.com", ""))
 
     entries = s._collect_usage_entries(s._build_accounts_info(), fetch=set())
 

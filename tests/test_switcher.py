@@ -17,6 +17,7 @@ import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
@@ -6306,7 +6307,7 @@ class TestActiveAccountRefresh:
                  switcher, "_read_account_credentials", return_value=self._EXPIRED
              ), \
              patch.object(
-                 switcher, "_get_current_account",
+                 switcher, "_named_account",
                  return_value=("console-api@token.local", ""),
              ), \
              patch.object(switcher, "_write_credentials") as write_live, \
@@ -6877,7 +6878,7 @@ class TestActiveAccountRefresh:
                  switcher, "_read_account_credentials", return_value=self._EXPIRED
              ), \
              patch.object(
-                 switcher, "_get_current_account",
+                 switcher, "_named_account",
                  return_value=("test@example.com", "org-OTHER"),
              ), \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
@@ -8513,7 +8514,7 @@ class TestActiveAccountRefresh:
              patch.object(
                  switcher, "_read_account_credentials", return_value=self._EXPIRED
              ), \
-             patch.object(switcher, "_get_current_account",
+             patch.object(switcher, "_named_account",
                           return_value=("test@example.com", "")), \
              patch.object(switcher, "_write_credentials") as write_live, \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
@@ -33265,7 +33266,7 @@ class TestActiveSlotStrikeParity:
         # this double stands in for the real method, which itself takes an
         # optional `strict` kwarg -- a bare no-arg lambda works today only
         # because nothing on this path passes it yet.
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                              lambda *a, **k: ("b@example.com", ""))
         with patch.object(s, "current_account_number", return_value="2"):
             info = s._build_accounts_info()
@@ -37032,7 +37033,7 @@ class TestLoginRestore:
         }
         # The raw config read, exactly what a rotation leaves on a pinned
         # host -- must NOT be what the settle derives D from.
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                              lambda: ("pin@example.com", "org-pin"))
         # The correct witness: N's own identity, as `_live_login_identity`
         # resolves it once it sees the config names the pin. The exact
@@ -37082,7 +37083,7 @@ class TestLoginRestore:
             "emailAddress": "pin@example.com",
             "accountUuid": "u-pin", "organizationUuid": "org-pin",
         }
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                              lambda: ("pin@example.com", "org-pin"))
         monkeypatch.setattr(s, "_live_login_identity",
                              lambda *, ask_server=True: ("c@example.com", "o-1"))
@@ -37109,7 +37110,7 @@ class TestLoginRestore:
             "emailAddress": "pin@example.com",
             "accountUuid": "u-pin", "organizationUuid": "org-pin",
         }
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                              lambda: ("pin@example.com", "org-pin"))
         monkeypatch.setattr(s, "_live_login_identity",
                              lambda *, ask_server=True: ("c@example.com", "o-1"))
@@ -39491,7 +39492,7 @@ class TestTheLiveCredentialIsReadThroughTheStore:
         from claude_swap import pin as _pin
         s = self._switcher(temp_home)
         pinned = ("pin@example.com", "org-pin")
-        monkeypatch.setattr(s, "_get_current_account", lambda: pinned)
+        monkeypatch.setattr(s, "_named_account", lambda: pinned)
         monkeypatch.setattr(_pin, "pinned_identity", lambda sw: pinned)
         monkeypatch.setattr(s, "_get_sequence_data", lambda: {
             "activeAccountNumber": 2,
@@ -39554,7 +39555,7 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
         from claude_swap import pin as _pin
 
         s = self._switcher(temp_home)
-        monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
+        monkeypatch.setattr(s, "_named_account", lambda: self.PIN)
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
         monkeypatch.setattr(_pin, "_wiring_present", lambda _s: True)
         monkeypatch.setattr(
@@ -39566,40 +39567,6 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
             "just-cleared pin's forged value"
         )
 
-    def test_a_repeated_witness_gap_logs_once_per_reason(
-        self, temp_home: Path, monkeypatch, caplog
-    ):
-        """The gap is a persistent state, not an event: a scheduled caller
-        (`_tick_inner`, the sleep shortener, a per-slot token check) asks on
-        every poll for as long as it stays there, and must not re-log it
-        every time. TWO different reasons, not one: a dedupe keyed on
-        nothing ("log once, ever, no matter why") would pass a same-reason
-        repeat too, and only a second, DIFFERENT reason tells them apart."""
-        import logging as _logging
-
-        from claude_swap import pin as _pin
-
-        s = self._switcher(temp_home)
-        monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
-        monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
-        monkeypatch.setattr(
-            s, "_login_identity_from_the_oracle", lambda **kw: None)
-        no_recorded_slot = {"accounts": {}}
-        no_stored_email = {"activeAccountNumber": 2, "accounts": {"2": {}}}
-        with caplog.at_level(_logging.WARNING):
-            monkeypatch.setattr(s, "_get_sequence_data", lambda: no_recorded_slot)
-            s._live_login_identity()
-            s._live_login_identity()               # repeat: no new line
-            monkeypatch.setattr(s, "_get_sequence_data", lambda: no_stored_email)
-            s._live_login_identity()                # different reason: a new line
-        warnings = [r.message for r in caplog.records
-                    if r.levelno == _logging.WARNING and "unattributed" in r.message]
-        assert len(warnings) == 2, (
-            f"expected one line per distinct reason (no recorded slot, "
-            f"no stored email), got {len(warnings)}: {warnings}"
-        )
-        assert warnings[0] != warnings[1], warnings
-
     def test_CONTROL_no_pin_and_no_wiring_still_answers_the_config(
         self, temp_home: Path, monkeypatch
     ):
@@ -39610,7 +39577,7 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
         from claude_swap import pin as _pin
 
         s = self._switcher(temp_home)
-        monkeypatch.setattr(s, "_get_current_account",
+        monkeypatch.setattr(s, "_named_account",
                              lambda: ("plain@example.com", ""))
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
         monkeypatch.setattr(_pin, "_wiring_present", lambda _s: False)
@@ -39631,7 +39598,7 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
         from claude_swap import pin as _pin
 
         s = self._switcher(temp_home)
-        monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
+        monkeypatch.setattr(s, "_named_account", lambda: self.PIN)
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
         monkeypatch.setattr(s, "_get_sequence_data", lambda: sequence_data)
         monkeypatch.setattr(
@@ -39771,7 +39738,7 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         s.platform = Platform.MACOS
         s._setup_directories()
         s._init_sequence_file()
-        monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
+        monkeypatch.setattr(s, "_named_account", lambda: self.PIN)
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
 
         def _boom(_s):
@@ -39785,77 +39752,9 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         )
 
 
-class TestForgetLiveLoginWarningsResetsTheDedupe:
-    """`_forget_live_login_warnings` exists so the NEXT gap logs again --
-    without it the dedupe key set on the first gap would stay set forever,
-    and a mutant whose body is bare `return` (never discarding) would pass
-    every other test in this file, since none of them cross a
-    gap -> clean resolution -> gap boundary in one process."""
-
-    PIN = ("pinned@example.com", "org-pin")
-
-    def _switcher(self, temp_home: Path) -> ClaudeAccountSwitcher:
-        s = ClaudeAccountSwitcher()
-        s.platform = Platform.MACOS
-        s._setup_directories()
-        s._init_sequence_file()
-        return s
-
-    def test_a_clean_resolution_between_two_gaps_lets_the_second_log(
-        self, temp_home: Path, monkeypatch, caplog
-    ):
-        import logging as _logging
-
-        from claude_swap import pin as _pin
-
-        s = self._switcher(temp_home)
-        no_recorded_slot = {"accounts": {}}
-        monkeypatch.setattr(s, "_get_sequence_data", lambda: no_recorded_slot)
-        monkeypatch.setattr(
-            s, "_login_identity_from_the_oracle", lambda **kw: None)
-
-        with caplog.at_level(_logging.WARNING):
-            monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
-            monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
-            s._live_login_identity()                       # gap 1: logs
-
-            monkeypatch.setattr(
-                s, "_get_current_account", lambda: ("plain@example.com", ""))
-            monkeypatch.setattr(_pin, "pinned_identity", lambda _s: None)
-            monkeypatch.setattr(_pin, "_wiring_present", lambda _s: False)
-            s._live_login_identity()                       # clean: forgets
-
-            monkeypatch.setattr(s, "_get_current_account", lambda: self.PIN)
-            monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
-            s._live_login_identity()                       # gap 2: logs again
-
-        warnings = [r.message for r in caplog.records
-                    if r.levelno == _logging.WARNING and "unattributed" in r.message]
-        assert len(warnings) == 2, (
-            f"the dedupe was not reset by the clean resolution in between: "
-            f"{warnings}"
-        )
-
-
-class TestUnattributedLiveLoginSurvivesADoubleWithNoProvenanceWarned:
-    """`_unattributed_live_login` read `self._provenance_warned` bare --
-    unlike its sibling `_forget_live_login_warnings`, which already uses
-    `getattr(self, "_provenance_warned", None)` for exactly this reason: many
-    tests reach these resolvers through a bare `ClaudeAccountSwitcher.__new__`
-    double that skips `__init__` and so never sets the attribute."""
-
-    def test_no_provenance_warned_attribute_does_not_raise(self):
-        s = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
-        s._login_identity_from_the_oracle = lambda **kw: (
-            "o@example.com", "org-o", "u-o")
-        assert s._unattributed_live_login(
-            ask_server=False, reason="no recorded active slot"
-        ) == ("o@example.com", "org-o")
-
-
 class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
-    """Routing "not pinned but wiring present" through the oracle-or-None
-    fallback (`_unattributed_live_login`) leaves `current_identity=None`
+    """Answering "not pinned but wiring present" with the server's answer or
+    nobody leaves `current_identity=None`
     whenever the oracle cannot answer (offline, an expired token, a
     timeout -- failures are never memoized). `None` sends the switch down
     the no-backup direct-activation path, which SKIPS the back-up-current
@@ -40099,7 +39998,10 @@ class TestTheResolverAsksTheServerOnlyOutsideTheLocks:
         from claude_swap import switcher as _sw
 
         s = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
-        s._get_current_account = lambda: self.PIN
+        s._logger = logging.getLogger("test-under-lock")
+        s.backup_dir = Path("/nonexistent")
+        s._store = SimpleNamespace(_without_stripped_ids=lambda v: v)
+        s._named_account = lambda: self.PIN
         s._get_sequence_data = lambda: {
             "activeAccountNumber": 2,
             "accounts": {"2": {"email": "login@example.com",
@@ -40108,10 +40010,10 @@ class TestTheResolverAsksTheServerOnlyOutsideTheLocks:
         live = json.dumps({"claudeAiOauth": {
             "accessToken": "at-live", "refreshToken": "rt-live"}})
         s._read_active_credentials = lambda: ActiveCredentials(live, False)
-        s.read_account_credentials = lambda num, email: json.dumps(
+        s._read_account_credentials = lambda num, email, cached=False: json.dumps(
             {"claudeAiOauth": {"accessToken": "at-slot2",
                                "refreshToken": "rt-slot2"}})
-        s._read_capture_credentials = lambda: live
+        s._read_capture_credentials = lambda **kw: live
         monkeypatch.setattr(_sw.oauth, "fetch_oauth_profile", lambda tok: (
             asked.append(tok) or {"email": "other@example.com", "uuid": "u-o",
                                   "organizationUuid": "org-other"}))
@@ -40154,12 +40056,7 @@ class TestTheResolverAsksTheServerOnlyOutsideTheLocks:
     ):
         """The `no recorded active slot` exit reaches the oracle through the
         same seam and must honour the same rule: `_live_identity_matches`
-        (``ask_server=False``) must not touch the network for it either.
-        Without this a mutant dropping ``ask_server=ask_server`` in
-        `_unattributed_live_login`'s oracle call (a bare
-        `self._login_identity_from_the_oracle()`) survives every other test
-        here, because none of them stub the oracle with `lambda **kw` in a
-        way that can see the keyword go missing."""
+        (``ask_server=False``) must not touch the network for it either."""
         import logging
 
         from claude_swap import pin as _pin
@@ -40168,13 +40065,14 @@ class TestTheResolverAsksTheServerOnlyOutsideTheLocks:
         asked = []
         s = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
         s._logger = logging.getLogger("test-witness-gap")
-        s._provenance_warned = set()
-        s._get_current_account = lambda: self.PIN
+        s.backup_dir = Path("/nonexistent")
+        s._named_account = lambda: self.PIN
         s._get_sequence_data = lambda: {"accounts": {}}   # no activeAccountNumber
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: self.PIN)
         live = json.dumps({"claudeAiOauth": {
             "accessToken": "at-live", "refreshToken": "rt-live"}})
-        s._read_capture_credentials = lambda: live
+        s._read_active_credentials = lambda: ActiveCredentials(live, False)
+        s._read_capture_credentials = lambda **kw: live
         monkeypatch.setattr(_sw.oauth, "fetch_oauth_profile", lambda tok: (
             asked.append(tok) or {"email": "other@example.com", "uuid": "u-o",
                                   "organizationUuid": "org-other"}))

@@ -196,7 +196,7 @@ def test_the_sentinel_tracks_the_window(
     s._write_account_credentials("2", "b@example.com", creds)
     monkeypatch.setattr(s, "_read_active_credentials",
                         lambda: ActiveCredentials(creds, False, False))
-    monkeypatch.setattr(s, "_get_current_account", lambda: ("b@example.com", ""))
+    monkeypatch.setattr(s, "_named_account", lambda: ("b@example.com", ""))
     with patch.object(s, "current_account_number", return_value="2"):
         entries = s._collect_usage_entries(s._build_accounts_info(), fetch=set())
 

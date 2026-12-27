@@ -22,6 +22,14 @@ from claude_swap.exceptions import ClaudeSwitchError
 from tests.conftest import source_text, source_tree
 
 
+def _empty_host(sw) -> None:
+    """For a bare switcher double: an empty live store and no backup folder."""
+    from claude_swap.switcher import ActiveCredentials
+
+    sw.backup_dir = pathlib.Path("/nonexistent")
+    sw._read_active_credentials = lambda: ActiveCredentials("", False)
+
+
 @pytest.fixture(autouse=True)
 def _fast_default_lock_timeout(monkeypatch):
     """No case in this module depends on the real 9.0s `DEFAULT_TIMEOUT_S` —
@@ -7019,6 +7027,7 @@ class TestTheSpliceMustNotCostTheEngineItsActiveAccount:
         from claude_swap import switcher as _sw
 
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        sw.backup_dir = tmp_path
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_read_active_credentials",
             lambda self: _sw.ActiveCredentials("", False), raising=False)
@@ -7027,7 +7036,7 @@ class TestTheSpliceMustNotCostTheEngineItsActiveAccount:
             "emailAddress": config_email, "organizationUuid": "org-1"}}))
         monkeypatch.setattr(sw, "config_file", cfg, raising=False)
         monkeypatch.setattr(
-            _sw.ClaudeAccountSwitcher, "_get_current_account",
+            _sw.ClaudeAccountSwitcher, "_named_account",
             lambda self: (config_email, "org-1"), raising=False)
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_get_sequence_data",
@@ -7168,8 +7177,9 @@ class TestAddAccountWillNotRecordASplicedIdentity:
 
         def _sw_with(config_id, pin_id, roster_id):
             sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+            _empty_host(sw)
             monkeypatch.setattr(
-                _sw.ClaudeAccountSwitcher, "_get_current_account",
+                _sw.ClaudeAccountSwitcher, "_named_account",
                 lambda self, _c=config_id: _c)
             monkeypatch.setattr(
                 _sw.ClaudeAccountSwitcher, "_get_sequence_data",
@@ -7474,8 +7484,9 @@ class TestTheIdentityRecheckMustSeeTheLiveLogin:
         from claude_swap import switcher as _sw
 
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        _empty_host(sw)
         monkeypatch.setattr(
-            _sw.ClaudeAccountSwitcher, "_get_current_account",
+            _sw.ClaudeAccountSwitcher, "_named_account",
             lambda self: (config_email, "org-1"), raising=False)
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_get_sequence_data",
@@ -7534,11 +7545,12 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             "5": {"email": "serving@example.com", "organizationUuid": "org-1"},
         }}
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        sw.backup_dir = tmp_path
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_read_active_credentials",
             lambda self: _sw.ActiveCredentials("", False), raising=False)
         monkeypatch.setattr(
-            _sw.ClaudeAccountSwitcher, "_get_current_account",
+            _sw.ClaudeAccountSwitcher, "_named_account",
             lambda self: ("pinned@example.com", "org-1"), raising=False)
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_get_sequence_data",
@@ -7579,8 +7591,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
         found = []
         for path in sorted(root.rglob("*.py")):
             text = source_text(path)
-            if ("_get_current_account" not in text
-                    and "_get_current_identity_triple" not in text):
+            if not any(reader in text for reader in (
+                    "_get_current_account", "_get_current_identity_triple",
+                    "_named_account", "_named_identity_triple")):
                 continue
             tree = source_tree(path)
             for fn in ast.walk(tree):
@@ -7603,7 +7616,8 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
                 # by merging that change in: `add_account` swapped onto it and
                 # nothing here noticed.
                 if calls & {"_get_current_account",
-                            "_get_current_identity_triple"}:
+                            "_get_current_identity_triple",
+                            "_named_account", "_named_identity_triple"}:
                     found.append(f"{path.name}:{fn.name}")
         # THE CONTROL: without it an empty walk passes vacuously.
         assert len(list(root.rglob("*.py"))) > 5, "the walk found no modules"
@@ -7637,6 +7651,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # Before a first pin, over no pin and no wiring: the label is the
             # fallback for a login that nothing else places.
             "pin.py:_record_login_slot",
+            # The proven reader and the literal pair read the name through
+            # the literal reader, and derive no slot from it.
+            "switcher.py:_get_current_identity_triple",
+            "switcher.py:_named_account",
             # THE TRIPLE'S OWN THREE, one reason each.
             #
             # It IS the file reader the un-splicer is built on.
@@ -7907,7 +7925,12 @@ class TestRenewingWhenTheLiveLoginIsNotAttributed:
 
         s, carried = TestRenewingAnAccountOnAPinnedHost._pinned_host(
             temp_home, monkeypatch)
-        monkeypatch.setattr(s, "_live_credential_is", lambda num, email: None)
+        from claude_swap.switcher import ActiveCredentials
+
+        live = s._read_active_credentials().value
+        monkeypatch.setattr(
+            s, "_read_active_credentials",
+            lambda: ActiveCredentials(live, False, degraded=True))
 
         _login(s, _sign_in(*A), "1")
 
@@ -9715,7 +9738,7 @@ class TestALoginAsThePinnedAccountIsNotASplice:
         s = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
         s._logger = logging.getLogger("test-login-vs-splice")
         # the config names the PIN -- identical under both stories
-        s._get_current_account = lambda: self.PIN
+        s._named_account = lambda: self.PIN
         s._get_sequence_data = lambda: {
             "activeAccountNumber": 2,
             "accounts": {"2": {"email": "login@example.com",
@@ -9725,13 +9748,13 @@ class TestALoginAsThePinnedAccountIsNotASplice:
         creds = tmp_path / ".credentials.json"
         creds.write_text(json.dumps({"claudeAiOauth": live_tokens}))
         monkeypatch.setattr(_sw, "get_credentials_path", lambda: creds)
-        if stored_tokens is None:
-            def _read(num, email):
-                raise RuntimeError("the keychain declined this process")
-        else:
-            def _read(num, email):
-                return json.dumps({"claudeAiOauth": stored_tokens})
-        s.read_account_credentials = _read
+        live = json.dumps({"claudeAiOauth": live_tokens})
+        stored = "" if stored_tokens is None else json.dumps(
+            {"claudeAiOauth": stored_tokens})  # "": the keychain declined
+        s.backup_dir = tmp_path
+        s._store = types.SimpleNamespace(_without_stripped_ids=lambda v: v)
+        s._read_active_credentials = lambda: _sw.ActiveCredentials(live, False)
+        s._read_account_credentials = lambda num, email, cached=False: stored
         # The server is the only witness left once the credential is not the
         # recorded slot's; each test says what it answers.
         s._login_identity_from_the_oracle = lambda **kw: None
@@ -9784,7 +9807,7 @@ class TestALoginAsThePinnedAccountIsNotASplice:
         del s._login_identity_from_the_oracle          # the real one
         creds = json.dumps({"claudeAiOauth": {
             "accessToken": "other-a", "refreshToken": "other-r"}})
-        s._read_capture_credentials = lambda: creds
+        s._read_capture_credentials = lambda **kw: creds
         asked = []
         monkeypatch.setattr(_sw.oauth, "fetch_oauth_profile", lambda tok: (
             asked.append(tok) or {"email": "other@example.com", "uuid": "u-o",
@@ -10475,7 +10498,7 @@ class TestAddAccountRefusesASplicedIdentity:
         sw._setup_directories = lambda: None
         sw._init_sequence_file = lambda: None
         sw._backfill_org_fields = lambda: None
-        sw._get_current_identity_triple = lambda: triple
+        sw._named_identity_triple = lambda: triple
         sw._live_login_identity = lambda: live
         return sw
 
@@ -10573,7 +10596,7 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         sw._setup_directories = lambda: None
         sw._init_sequence_file = lambda: None
         sw._backfill_org_fields = lambda: None
-        sw._get_current_identity_triple = lambda: (
+        sw._named_identity_triple = lambda: (
             "pinned@example.com", "org-PIN", "uuid-PIN")
         sw._config_names_the_pin = lambda e, o: (e, o) == (
             "pinned@example.com", "org-PIN")
@@ -10901,7 +10924,7 @@ class TestAPinSwingIsNotALoginInFlight:
 
         s = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
         it = iter(samples)
-        s._get_current_identity_triple = lambda: next(it)
+        s._named_identity_triple = lambda: next(it)
         return s
 
     def test_the_guard_refuses_a_swing_nobody_caused(self, monkeypatch):
@@ -12096,9 +12119,9 @@ class TestPinStampDoesNotNameTheActiveSlot:
         s, _live = self._build(temp_home, None)
         sibling = self._creds("at", "rt", (self.PIN[2], "org-other"))
         stamp = self._creds("at", "rt", (self.PIN[2], self.PIN[1]))
-        assert pin.without_pinned_ids(s, sibling) == sibling
+        assert pin.without_ids(s, sibling) == sibling
         assert "accountUuid" not in json.loads(
-            pin.without_pinned_ids(s, stamp))["claudeAiOauth"]
+            pin.without_ids(s, stamp))["claudeAiOauth"]
 
 
 # What the package's `command` sends `run`, for the verbs cswap keeps.
@@ -12585,7 +12608,7 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
             login = json.dumps({"claudeAiOauth": {
                 "accessToken": "a", "refreshToken": "r",
                 "accountUuid": f"uuid-{num}"}})
-            return oauth.login_account_ids(pin.without_pinned_ids(s, login))
+            return oauth.login_account_ids(pin.without_ids(s, login))
 
         pin_on("1")
         assert ids_of("1") is None
@@ -12626,7 +12649,7 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
             login = json.dumps({"claudeAiOauth": {
                 "accessToken": "a", "refreshToken": "r",
                 "accountUuid": f"uuid-{num}"}})
-            return oauth.login_account_ids(pin.without_pinned_ids(s, login))
+            return oauth.login_account_ids(pin.without_ids(s, login))
 
         assert ids_of("1") is None
         # A config that names another account says nothing about the pin's.
@@ -12655,7 +12678,7 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
 
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
-        assert "uuid-1" not in pin.without_pinned_ids(s, login)
+        assert "uuid-1" not in pin.without_ids(s, login)
 
     def test_a_removed_pinned_account_is_listed(self, temp_home, monkeypatch):
         """No login was read or written under this pin, so nothing has listed
@@ -12681,7 +12704,7 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
 
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
-        assert "uuid-1" not in pin.without_pinned_ids(s, login)
+        assert "uuid-1" not in pin.without_ids(s, login)
 
     @pytest.mark.parametrize("unread", [False, True], ids=["damaged", "unread"])
     def test_a_list_that_gives_nothing_still_drops_the_present_pins_ids(
@@ -12715,7 +12738,7 @@ class TestTheIdsOfAnyAccountPinnedHereSayNothing:
 
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "a", "refreshToken": "r", "accountUuid": "uuid-1"}})
-        assert "uuid-1" not in pin.without_pinned_ids(s, login)
+        assert "uuid-1" not in pin.without_ids(s, login)
         assert (listed.read_bytes() == before) is unread, (
             "a list that was not read may be whole, and only one that was "
             "read and is damaged is written again")
@@ -12791,3 +12814,114 @@ class TestWhatTheUserSetSinceTheWiringIsTheirs:
         assert ok, msg
         assert cfg.read_bytes() == before
         assert json.loads(receipt.read_text())["_cswapPinWiredKeys"] == []
+
+
+class TestProvingTheAccountDoesNotReadItselfAgain:
+    """The proof reads the live store and drops pinned ids, and two things on
+    that way ask what the config names. Asked for the proven name instead,
+    either starts the proof again, without end."""
+
+    def _proven_once(self, temp_home, monkeypatch, **changes):
+        from tests.test_pin_states import DAILY, World
+
+        row = DAILY._replace(state="proof", server="silent", **changes)
+        s = World(row, monkeypatch, temp_home).switcher()
+        real, asked = s._active_slot, []
+
+        def counted(*args, **kwargs):
+            asked.append(1)
+            assert len(asked) == 1, "the proof started itself again"
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(s, "_active_slot", counted)
+        assert s._get_current_account() == ("s5@example.com", "org-5")
+        assert len(asked) == 1
+
+    def test_beside_a_blank_keychain_item(self, temp_home, monkeypatch):
+        from tests.test_pin_states import EMPTIED, login
+
+        def file_login(world, s):
+            from claude_swap.paths import get_credentials_path
+
+            get_credentials_path().write_text(login("5"))
+
+        self._proven_once(
+            temp_home, monkeypatch, live=EMPTIED, backups={}, mac=True,
+            change=file_login)
+
+    def test_with_a_pinned_row_that_records_no_uuid(
+        self, temp_home, monkeypatch,
+    ):
+        from tests.test_pin_states import login, slot_1_has_no_uuid
+
+        self._proven_once(
+            temp_home, monkeypatch, live=login("5"), backups={},
+            change=slot_1_has_no_uuid)
+
+
+class TestASwitchUnderAPinLeavesTheProvenSlot:
+    """A renewal that only its sign-in stamp proves is backed up into its own
+    slot, not set aside as a stranger's beside the recorded one."""
+
+    def test_the_renewed_login_goes_to_its_own_slot(
+        self, temp_home, monkeypatch,
+    ):
+        from tests.test_pin_states import DAILY, World, login, outcome
+
+        row = DAILY._replace(
+            state="proof", server="silent",
+            live=login("3", 2, stamp="3"), backups={"3": login("3", stamp="3")})
+        world = World(row, monkeypatch, temp_home)
+
+        result = world.switcher().switch_to("7", json_output=True)
+
+        assert outcome(result) == "3 to 7"
+        assert world.backup("3") == "rt-3-2"
+        assert world.backup("5") == "rt-5-1"
+        assert world.aside() == []
+
+
+class TestAPinnedHostWritesNoMixedUpLogin:
+    def test_an_export_drops_a_pinned_accounts_ids(
+        self, temp_home, monkeypatch,
+    ):
+        """The live login carries the pin's ids, which are not its account's."""
+        from claude_swap import transfer
+        from claude_swap.paths import get_credentials_path
+        from tests.test_pin_states import DAILY, World, login
+
+        def signed_in_with_the_pins_ids(world, s):
+            # Written as Claude Code writes it: cswap's own write strips them.
+            get_credentials_path().write_text(login("5", ids="1"))
+
+        row = DAILY._replace(
+            state="proof", server="silent", live=None, backups={},
+            change=signed_in_with_the_pins_ids)
+        world = World(row, monkeypatch, temp_home)
+        path = temp_home / "export.json"
+
+        transfer.export_accounts(world.switcher(), str(path))
+
+        exported = {
+            a["number"]: a["credentials"]["claudeAiOauth"]
+            for a in json.loads(path.read_text())["accounts"]}
+        assert exported[5]["refreshToken"] == "rt-5-1"
+        assert "accountUuid" not in exported[5]
+
+    def test_add_refuses_a_name_another_slots_login_contradicts(
+        self, temp_home, monkeypatch,
+    ):
+        """The config names slot 3 and slot 5's stored login is live: stored
+        under that name, slot 3 would lose its own."""
+        from claude_swap.exceptions import ConfigError
+        from tests.test_pin_states import DAILY, World, login
+
+        row = DAILY._replace(
+            state="proof", server="silent", config="3",
+            live=login("5"), backups={})
+        world = World(row, monkeypatch, temp_home)
+
+        with pytest.raises(ConfigError, match="cloud pin"):
+            world.switcher().add_account()
+
+        assert world.backup("3") == "rt-3-1"

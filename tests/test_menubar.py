@@ -712,7 +712,7 @@ def _menubar_app(tmp_path, monkeypatch, source):
     switcher = MagicMock()
     switcher.backup_dir = tmp_path
     switcher._get_claude_config_path.return_value = config
-    switcher._get_current_account.return_value = ("b@example.com", "")
+    switcher._named_account.return_value = ("b@example.com", "")
 
     menubar.run(switcher)
     return apps[0]
