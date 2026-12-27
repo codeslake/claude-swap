@@ -15,6 +15,7 @@ import sys
 import types
 import urllib.error
 from datetime import datetime, timezone
+from importlib.machinery import ModuleSpec
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -4078,6 +4079,44 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         assert urlparse(oauth._POLICY_LIMITS_URL).hostname == mitm, (
             "the scan is broken: if the policy-limits endpoint is not on the MITM'd "
             "host either, this case proves nothing about the split")
+
+
+@pytest.mark.no_oauth_profile_fake
+class TestThePinDaemonAsksWithoutThePortVariable:
+    """The pin daemon runs this code in its own process, whose environment
+    need not name the pin's port, and leaves through a proxy that signs the
+    API host anew. Its main module's spec name says which process it is."""
+
+    @pytest.mark.parametrize("main, asks", [
+        ("cswap_pin.proxy", True),
+        ("claude_swap.__main__", False),
+        ("a module with no spec", False),
+        (None, False),
+    ])
+    def test_the_main_module_decides(
+            self, real_open_no_redirect, monkeypatch, main, asks):
+        context = ssl.create_default_context()
+        asked = []
+
+        def client_ssl_context():
+            asked.append(True)
+            return context
+
+        sent = pinned_session(monkeypatch, types.SimpleNamespace(
+            client_ssl_context=client_ssl_context))
+        monkeypatch.delenv("CSWAP_PIN_PORT")
+        module = None
+        if main is not None:
+            module = types.ModuleType("__main__")
+            if main != "a module with no spec":
+                module.__spec__ = ModuleSpec(main, None)
+        monkeypatch.setitem(sys.modules, "__main__", module)
+
+        oauth.fetch_oauth_profile("tok")
+
+        assert sent[0][1] is (
+            context if asks else oauth._default_ssl_context())
+        assert len(asked) == int(asks)
 
 
 @pytest.mark.no_policy_limits_fake

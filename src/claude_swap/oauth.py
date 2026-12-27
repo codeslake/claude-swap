@@ -148,12 +148,16 @@ def open_no_redirect(
     """
     # A pinned session's environment sends the call through the pin's proxy,
     # which re-signs the API host, and only its package knows what to trust
-    # there. Any other environment goes past the proxy. The token refresh goes
-    # to another host. Not the usage probe: through the pin its POST reaches
-    # the pin's wall logic and moves live sessions' state.
+    # there. The pin daemon also runs this code, need not have that
+    # environment, and leaves through a proxy that re-signs the host too. Any
+    # other process gets the default context. The token refresh goes to
+    # another host. Not the usage probe: through the pin its POST reaches the
+    # pin's wall logic and moves live sessions' state.
     if (context is None and req.host == "api.anthropic.com"
             and req.full_url != USAGE_PROBE_URL):
-        if "CSWAP_PIN_PORT" in os.environ:
+        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        daemon = getattr(spec, "name", "").startswith("cswap_pin")
+        if daemon or "CSWAP_PIN_PORT" in os.environ:
             # It imports this module.
             from claude_swap import pin
 
