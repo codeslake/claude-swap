@@ -1,6 +1,6 @@
-"""What ``cswap pin --clear`` leaves: each config's own login's name, or the old
-one with words that say so, and no pin. Then what follows such a clear, and
-what a first pin records and puts back."""
+"""What ``cswap pin --clear`` leaves: each config's own login's name, or none
+where nothing proves it, and no pin. Then what follows such a clear, and what a
+first pin puts back."""
 
 from __future__ import annotations
 
@@ -181,7 +181,8 @@ def test_each_config_takes_only_a_proven_name(
         switcher, temp_home, monkeypatch, capsys, state, config, package):
     """The config under test holds slot 3's login: in its backup, as a later
     one only the server knows, or one nobody can name. The other holds slot
-    1's. The recorded slot is 1 and the config's label is the pin's."""
+    1's. The recorded slot is 1 and the config's label is the pin's. A name
+    that nothing here proves is removed, and no server is asked."""
     paths = two_profiles(switcher, temp_home, monkeypatch)
     token = "3" if state == "here" else "3x"
     mine = config == "terminal"
@@ -193,18 +194,16 @@ def test_each_config_takes_only_a_proven_name(
     rc, out = clear(switcher, capsys)
 
     tested, other = paths if mine else paths[::-1]
-    assert name_in(tested) == ("user2" if state == "unknown" else "user3")
+    if state == "here":
+        assert name_in(tested) == "user3"
+    else:
+        assert "oauthAccount" not in read(tested)
     assert name_in(other) == "user1"
     for path in paths:
         assert_unwired(path)
     assert pin._raw_pin_record(switcher) is None
-    assert rc == 0
-    assert asked == ([] if state == "here" else ["sk-3x"])
-    if state == "unknown":
-        assert str(tested) in out and str(other) not in out
-        assert "still names" in out and "/login" in out
-    else:
-        assert out == "Unpinned the cloud account"
+    assert (rc, out) == (0, "Unpinned the cloud account")
+    assert asked == []
 
 
 def test_signed_in_as_the_pinned_account_keeps_its_name(switcher, monkeypatch, capsys):
@@ -250,30 +249,25 @@ def test_a_config_without_a_receipt_is_named_with_its_keys(switcher, capsys):
     assert rc == 1
     assert str(path) in out and "CSWAP_PIN_PORT" in out and "HTTPS_PROXY" in out
     assert "delete" in out
-    assert pin._raw_pin_record(switcher) is None
+    assert pin._raw_pin_record(switcher) is not None
 
 
-def test_the_port_line_deleted_by_hand_still_leads_to_the_pin(switcher, capsys):
+def test_a_config_with_the_port_line_deleted_by_hand_is_not_wired(
+        switcher, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path)
     raw = read(path)
     del raw["env"]["CSWAP_PIN_PORT"]
     switcher._write_json(path, raw)
-    rc, out = clear(switcher, capsys)
-    assert rc == 1
-    for key in [*PROXY_KEYS, "NODE_EXTRA_CA_CERTS"]:
-        assert key in out
-    assert "KEEP" not in out and "CSWAP_PIN_PORT" not in out
-    assert out.startswith("Removed the pin record, but")
-    # No record is left for a second clear to remove.
-    rc, out = clear(switcher, capsys)
-    assert rc == 1 and out.startswith("No cloud account pinned, but")
+    assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
+    assert read(path)["env"] == raw["env"]
+    assert clear(switcher, capsys) == (0, "No cloud account pinned")
 
 
 @pytest.mark.skipif(
     sys.platform == "win32" or os.geteuid() == 0,
     reason="needs a folder its owner cannot write")
-def test_a_receipt_that_stays_is_named_beside_a_config_left_to_hand(
+def test_a_receipt_that_stays_says_nothing_of_a_config_without_a_port_line(
         switcher, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path)
@@ -281,16 +275,14 @@ def test_a_receipt_that_stays_is_named_beside_a_config_left_to_hand(
     del raw["env"]["CSWAP_PIN_PORT"]
     switcher._write_json(path, raw)
     receipt = pin._receipt(switcher, path)
+    stored = receipt.read_bytes()
     receipt.parent.chmod(0o500)  # the receipt cannot be emptied
     try:
-        rc, out = clear(switcher, capsys)
+        assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
     finally:
         receipt.parent.chmod(0o700)
-    assert rc == 1
-    assert f"remove {receipt} by hand" in out
-    assert "delete those entries" in out
-    # Nothing came out of that config.
-    assert "Removed the cloud pin wiring" not in out
+    assert read(path)["env"] == raw["env"]
+    assert receipt.read_bytes() == stored
 
 
 @pytest.mark.skipif(
@@ -340,20 +332,21 @@ def test_a_locked_config_is_finished_by_a_second_clear(
     package_there(monkeypatch, package)
     lock = path.parent / (path.name + ".lock")
     lock.mkdir()
+    before = path.read_bytes()
 
     rc, out = clear(switcher, capsys)
 
     assert rc == 1
+    assert "Could not read or lock" in out
     assert str(path) in out and "cswap pin --clear" in out
-    assert "CSWAP_PIN_PORT" in out
-    assert pin._raw_pin_record(switcher) is None
-    # Left there, the package's heal would write the record again.
-    assert not memo.exists()
+    assert path.read_bytes() == before and memo.exists()
+    assert pin._raw_pin_record(switcher) is not None
 
     lock.rmdir()
     assert clear(switcher, capsys) == (0, "Unpinned the cloud account")
     assert_unwired(path)
     assert name_in(path) == "user3"
+    assert pin._raw_pin_record(switcher) is None and not memo.exists()
 
 
 def test_a_second_clear_corrects_a_name_that_had_no_proof(
@@ -383,7 +376,7 @@ def test_a_later_clear_leaves_the_pinned_accounts_own_login(
 
 
 @pytest.mark.parametrize("package", ["there", "absent"])
-def test_one_token_is_asked_about_once(
+def test_a_clear_asks_no_server(
         switcher, temp_home, monkeypatch, capsys, package):
     paths = two_profiles(switcher, temp_home, monkeypatch)
     sign_in(switcher, "3x")
@@ -391,8 +384,8 @@ def test_one_token_is_asked_about_once(
     asked = server(monkeypatch, {})
     package_there(monkeypatch, package)
     clear(switcher, capsys)
-    assert asked == ["sk-3x"]
-    assert [name_in(p) for p in paths] == ["user2", "user2"]
+    assert asked == []
+    assert not any("oauthAccount" in read(p) for p in paths)
 
 
 @pytest.mark.parametrize("moved", ["login", "name"])
@@ -460,7 +453,7 @@ def test_a_login_in_another_secure_store_proves_nothing(
     monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(other))
     asked = server(monkeypatch, {"sk-3": says("3")})
     assert clear(switcher, capsys)[0] == 0
-    assert name_in(path) == "user2" and asked == []
+    assert "oauthAccount" not in read(path) and asked == []
 
 
 @pytest.mark.parametrize("answers", [False, True])
@@ -468,8 +461,9 @@ def test_the_package_is_told_only_a_proven_login(switcher, monkeypatch, answers)
     path = switcher._get_claude_config_path()
     wire(switcher, path)
     sign_in(switcher, "3x")
-    server(monkeypatch, {"sk-3x": says("3")} if answers else {})
-    assert pin._live_login_for_config(switcher) == (who("3") if answers else None)
+    asked = server(monkeypatch, {"sk-3x": says("3")} if answers else {})
+    assert pin._live_login_for_config(switcher) is None
+    assert asked == []
 
 
 def test_a_clear_on_a_second_profile_leaves_the_environment_alone(
@@ -534,7 +528,7 @@ def test_what_the_user_set_stays_with_the_real_package(
 
 
 @pytest.mark.parametrize("package", ["there", "absent"])
-def test_a_local_record_behind_a_linked_file_is_cleared(
+def test_a_local_record_behind_a_linked_file_is_hidden_on_this_host(
         switcher, temp_home, monkeypatch, capsys, package):
     shared = temp_home / "shared.json"
     shared.write_text("{}")
@@ -544,7 +538,8 @@ def test_a_local_record_behind_a_linked_file_is_cleared(
     wire(switcher, path)
     package_there(monkeypatch, package)
     assert clear(switcher, capsys)[0] == 0
-    assert pin._raw_pin_record(switcher) is None
+    assert pin._pinned_email_now(switcher) is None
+    assert (switcher.backup_dir / pin.PIN_CLEARED_FILENAME).exists()
     assert shared.read_text() == "{}"
 
 
@@ -792,7 +787,8 @@ def test_an_add_is_not_told_its_login_is_the_pin_by_a_stored_config(
 
 @pytest.mark.parametrize("lacks", [
     "row organization", "row uuid", "stored organization"])
-def test_a_stored_config_counts_where_one_side_lacks_an_id(switcher, lacks):
+def test_a_stored_config_counts_only_with_the_rows_address_and_organization(
+        switcher, lacks):
     identity = who("1") | {"displayName": "One"}
     data = read(switcher.sequence_file)
     if lacks == "row organization":
@@ -805,14 +801,17 @@ def test_a_stored_config_counts_where_one_side_lacks_an_id(switcher, lacks):
     email = who("1")["emailAddress"]
     switcher._write_account_config(
         "1", email, json.dumps({"oauthAccount": identity}))
-    # The row's organization is carried where the stored config has none.
-    expected = identity | (
-        {"organizationUuid": "org-1"} if lacks == "stored organization" else {})
+    # Else the roster row names the slot.
+    expected = {
+        "row uuid": identity,
+        "row organization": who("1") | {"organizationUuid": ""},
+        "stored organization": who("1"),
+    }[lacks]
     assert pin.identity_for_config(switcher, email, "1") == expected
 
 
 @pytest.mark.parametrize("foreign", ["address", "organization"])
-def test_a_foreign_stored_config_without_a_row_uuid_names_nobody(
+def test_a_foreign_stored_config_without_a_row_uuid_yields_to_the_roster(
         switcher, foreign):
     identity = who("1") | (
         {"emailAddress": who("3")["emailAddress"]} if foreign == "address"
@@ -823,7 +822,8 @@ def test_a_foreign_stored_config_without_a_row_uuid_names_nobody(
     email = who("1")["emailAddress"]
     switcher._write_account_config(
         "1", email, json.dumps({"oauthAccount": identity}))
-    assert pin.identity_for_config(switcher, email, "1") is None
+    assert pin.identity_for_config(switcher, email, "1") == {
+        "emailAddress": email, "organizationUuid": "org-1"}
 
 
 def one_person(switcher, stored: str = "whole",
@@ -1163,13 +1163,13 @@ def signed_in_by_hand(switcher, login: str, label: str, recorded=2) -> None:
 
 
 @pytest.mark.parametrize("proxy_start", [starts, fails, raises])
-def test_a_first_pin_records_the_login_and_a_failed_one_puts_the_name_back(
+def test_a_first_pin_records_no_slot_and_a_failed_one_puts_the_name_back(
         switcher, monkeypatch, capsys, proxy_start):
     signed_in_by_hand(switcher, "1", "1")
     asked = server(monkeypatch, {})
     rc = first_pin(switcher, monkeypatch, proxy_start=proxy_start)
     path = switcher._get_claude_config_path()
-    assert active(switcher) == 1
+    assert active(switcher) == 2
     assert rc == (0 if proxy_start is starts else 1)
     assert name_in(path) == ("user3" if proxy_start is starts else "user1")
     assert bool(pin._raw_pin_record(switcher)) is (proxy_start is starts)
@@ -1183,7 +1183,7 @@ def test_a_failed_pin_puts_back_a_name_that_no_login_proves(
     server(monkeypatch, {})
     assert first_pin(switcher, monkeypatch, proxy_start=fails, account="2") == 1
     assert name_in(switcher._get_claude_config_path()) == "user1"
-    assert active(switcher) == 1
+    assert active(switcher) == 2
 
 
 @pytest.mark.parametrize("login, named", [("3", "user3"), ("3x", "user2")])
