@@ -10145,7 +10145,7 @@ def _blackout_fleet(h, **over) -> dict:
     }
 
 
-def _panel_of(h, entries, active="1"):
+def _panel_of(h, entries, active="1", reasons=None):
     """The "Next best" ranking of ``entries`` on the state file and the account
     settings as they stand."""
     policies = h.switcher.account_policies()
@@ -10161,7 +10161,9 @@ def _panel_of(h, entries, active="1"):
         active_number=active, taken_at=0.0,
     )
     state = tui_data.read_engine_state(h.switcher.backup_dir)
-    return tui_data.rank_switch_candidates(snap, h.settings, h.clock.now, active, state=state)
+    return tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, active, state=state, reasons_out=reasons,
+    )
 
 
 def _entries(h, fleet) -> dict:
@@ -10574,6 +10576,118 @@ def test_dynamic_panel_reads_the_models_after_a_spent_active_as_the_tick_does(te
     fleet["1"]["five_hour"]["pct"] = 99.5
     h.tick_with_usage(fleet)
     assert str(h.active_number()) == ordered[0], ordered
+
+
+@pytest.mark.parametrize(
+    ("burn", "drain", "left_at", "order"),
+    [
+        (0.0, None, 99.0, "432"),
+        (1.0, {}, 99.0, "432"),
+        (2.5, {"1": 86400.0}, 99.0, "432"),
+        (2.5, {}, 98.0, "234"),
+    ],
+    ids=["no-drain", "too-slow-to-drain", "taken-back", "drains"],
+)
+def test_dynamic_panel_reads_past_the_account_just_left_as_the_tick_does(
+    temp_home, monkeypatch, burn, drain, left_at, order
+):
+    """1 is the primary and was just back from 2, which resets next. At 99% the tick
+    may not return to 2 and goes by room, to 4 before 3; an active that drains is
+    left earlier, by the walk, which takes 2."""
+    from tests.test_autoswitch import _xw, _xw_burn, _xw_harness, _xw_pin, _xw_state
+
+    _xw_pin(monkeypatch)  # draining is armed only under a pin
+    h = _xw_harness(temp_home, threshold=90.0)
+    h.clock.now = time.time()
+    _xw_burn(h, burn)
+    if drain is not None:
+        _xw_state(h, drain={n: h.clock.now + left for n, left in drain.items()})
+    _xw_state(
+        h, lastSwitchFrom=2, lastSwitchTo="1", leftTrigger="alternation",
+        leftHeadroom=4.0, leftRecoveryAt=h.clock.now + 2 * 86400,
+    )
+    fleet = {
+        "1": _xw(h, 10.0, 40.0, 86400),
+        "2": _xw(h, 10.0, 96.0, 2 * 86400),
+        "3": _xw(h, 10.0, 50.0, 3 * 86400),
+        "4": _xw(h, 10.0, 10.0, 5 * 86400),
+    }
+    ordered, key, *_ = _panel_of(h, _entries(h, fleet))
+    fleet["1"]["seven_day"]["pct"] = left_at
+    h.tick_with_usage(fleet)
+    assert (h.active_number(), "".join(ordered)) == (int(order[0]), order)
+    assert (key == WALK_KEY) is (order == "234"), key
+
+
+def test_dynamic_panel_keeps_the_walks_order_where_the_wall_leaves_nobody(temp_home):
+    """Only 2, just left, has room: at 99% the tick holds for it to recover, and
+    the list still names it, under the walk's header."""
+    from tests.test_autoswitch import _xw, _xw_harness, _xw_spent, _xw_state
+
+    h = _xw_harness(temp_home, threshold=90.0)
+    h.clock.now = time.time()
+    _xw_state(
+        h, lastSwitchFrom=2, lastSwitchTo="1", leftTrigger="alternation",
+        leftHeadroom=4.0, leftRecoveryAt=h.clock.now + 2 * 86400,
+    )
+    fleet = {
+        "1": _xw(h, 10.0, 40.0, 86400),
+        "2": _xw(h, 10.0, 96.0, 2 * 86400),
+        "3": _xw_spent(h),
+        "4": _xw_spent(h),
+    }
+    ordered, key, *_ = _panel_of(h, _entries(h, fleet))
+    fleet["1"]["seven_day"]["pct"] = 99.0
+    h.tick_with_usage(fleet)
+    assert (h.active_number(), "".join(ordered), key) == (1, "2", WALK_KEY)
+
+
+def test_dynamic_panel_passes_over_a_dead_login_as_the_tick_does(temp_home):
+    """2 resets next but its login is dead. At 99% the tick passes over it to the
+    next by room, 4, not to 3, the walk's second."""
+    from tests.test_autoswitch import _xw, _xw_harness
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    fleet = {
+        "1": _xw(h, 10.0, 40.0, 86400),
+        "2": _xw(h, 10.0, 50.0, 2 * 86400),
+        "3": _xw(h, 10.0, 60.0, 3 * 86400),
+        "4": _xw(h, 10.0, 10.0, 5 * 86400),
+    }
+    entries = _entries(h, fleet)
+    entries["2"] = UsageEntry(
+        last_good=fleet["2"], fetched_at=h.clock.now, age_s=0.0,
+        auth_dead_strikes=2, held_until=h.clock.now + 600,
+    )
+    ordered, *_ = _panel_of(h, entries)
+    fleet["1"]["seven_day"]["pct"] = 99.0
+    h.tick_with_entries(entries)
+    assert (h.active_number(), "".join(ordered)) == (4, "43")
+
+
+def test_dynamic_panel_keeps_the_peers_the_walk_skips_where_the_model_binds(temp_home):
+    """Fable is nearly full everywhere and 3, cold, has no 5h room to land in now:
+    the list still has it behind 2, on 5h and 7d, with no refusal."""
+    from tests.test_autoswitch import _xw_fable, _xw_harness, _xw_spent
+
+    h = _xw_harness(temp_home, model="Fable", threshold=90.0)
+    h.clock.now = time.time()
+    fleet = {
+        "1": _xw_fable(h, 10.0, 50.0, 3 * 86400, fable=95.0),
+        "2": _xw_fable(h, 10.0, 40.0, 4 * 86400, fable=99.0),
+        "3": _xw_fable(h, 85.0, 40.0, 5 * 86400, fable=99.0),
+        "4": _xw_spent(h),
+    }
+    reasons: dict = {}
+    ordered, *_ = _panel_of(h, _entries(h, fleet), reasons=reasons)
+    fleet["1"]["five_hour"]["pct"] = 99.5
+    h.tick_with_usage(fleet)
+    assert (h.active_number(), "".join(ordered), reasons.get("3")) == (2, "23", None)
+    h.clock.advance(3600.0)
+    fleet["2"]["five_hour"]["pct"] = 99.5
+    h.tick_with_usage(fleet)
+    assert h.active_number() == 3
 
 
 def _next_best_entry(five, seven, days=5, five_h=3, scoped=None, **kw):

@@ -26,6 +26,7 @@ from claude_swap import oauth, printer, usage_store
 from claude_swap.autoswitch import (
     AutoSwitchEngine,
     CONSUME_FIRST_STRATEGIES,
+    DRAIN_S,
     STATE_FILENAME,
     _ESCAPE_TRIGGERS,
     ThresholdMap,
@@ -45,6 +46,7 @@ from claude_swap.autoswitch import (
     _newest_switch,
     _overload_bar_releases,
     _overload_left,
+    _plan_weight,
     _read_state_file,
     _seven_day_reset_ts,
     dynamic_candidate_order,
@@ -524,10 +526,8 @@ def rank_switch_candidates(
         here). The active's own never-widened reading, or the widened one for an
         account the user switched to, picks the healthy arm's walled
         escape, over the candidates the tick's escape admits; where it admits nobody
-        the list is the rotation's. A healthy active short of its wall is left by the
-        walk, so the accounts it names lead, in the order it takes them: who takes
-        over now (the tick's ``ahead`` arm), then who follows once the active is
-        spent; the rest keep the rotation's. Whether a switch happens now (the step,
+        the list is the rotation's. For a healthy active short of its wall the caller
+        puts the walk's accounts in front. Whether a switch happens now (the step,
         the dwell, the landing floor) is a tick-only decision.
         """
         headroom = _headroom_by_account(usage, axis)
@@ -542,23 +542,6 @@ def rank_switch_candidates(
             trigger=trigger, model_window_dropped=dropped, reasons=reasons,
             raw_active_headroom=walled_reading, models=models,
         )
-        if trigger == "dynamic-healthy" and not _about_to_wall(
-            walled_reading, _departure_wall(active_number, expiring, bars)
-        ):
-            named: list[str] = []
-            rest = {n: value for n, value in usage.items() if n != active_number}
-            # With the active spent, the peers alone say whether the models black out.
-            after = () if _model_blackout(usage, None, healthy_peers, models, bars) else models
-            for values, windows in ((usage, models), (rest, after)):
-                room = _headroom_by_account(values, windows)
-                # Asked again without those named, until it names the active or nobody.
-                while rows := _walk([n for n in healthy_peers if n not in named], values, room):
-                    if rows[0][0] == active_number:
-                        break
-                    named.append(rows[0][0])
-            if named:
-                ordered = [*named, *(n for n in ordered if n not in named)]
-                rank_axis = "soonest 7d reset"
         return ordered, (rank_axis if ordered else None)
 
     last_pass: dict = {}   # the readings of the last pass-ranked call, which the hold's refusal is worded from
@@ -689,7 +672,10 @@ def rank_switch_candidates(
     # in where that leaves nobody and the tick lets it back; each on the models, then on
     # 5h/7d. `dynamic`'s `proactive` (`_dynamic_rank`) asks its bar anew on each of the
     # two and releases it there before it drops the models.
-    def _left(headroom: dict, active_room: float | None) -> tuple[bool, str | None]:
+    def _left(
+        headroom: dict, active_room: float | None,
+        trigger: str = trigger, models: tuple[str, ...] = models,
+    ) -> tuple[bool, str | None]:
         if settings.strategy == "priority-consume-first" or active_number is None:
             return False, None
         recovered = left_account_recovered(
@@ -731,6 +717,51 @@ def rank_switch_candidates(
         ordered, rank_axis = _rank_on(axis, trigger, dropped, left_out, bars_up)
         if ordered:
             break
+    # A healthy active short of its wall is left by the walk, so the accounts it names
+    # lead, in its order: who takes over now (the tick's ``ahead`` arm), then who
+    # follows once the active is spent.
+    wall = _departure_wall(active_number, expiring, bars)
+    if (
+        settings.strategy == "dynamic"
+        and trigger == "dynamic-healthy"
+        and not _about_to_wall(walled_reading, wall)
+    ):
+        named: list[str] = []
+        rest = {n: value for n, value in usage.items() if n != active_number}
+        # With the active spent, the peers alone say whether the models black out.
+        after = () if _model_blackout(usage, None, healthy_peers, models, bars) else models
+        for values, windows in ((usage, models), (rest, after)):
+            taking_over = len(named)
+            room = _headroom_by_account(values, windows)
+            # Asked again without those named, until it names the active or nobody.
+            while rows := _walk([n for n in healthy_peers if n not in named], values, room):
+                if rows[0][0] == active_number:
+                    break
+                named.append(rows[0][0])
+        if named:
+            ordered = [*named, *(n for n in ordered if n not in named)]
+            rank_axis = "soonest 7d reset"
+        # With nobody taking over now, the active is left at its wall, where the tick is
+        # `proactive`: past an account it cannot enter it goes by that order, not the
+        # walk's. Readings are whole percents, so an active that drains leaves earlier,
+        # by the walk.
+        drains = (
+            "drain" in state and not by_hand
+            and _drain_latch(state["drain"]).get(active_number, 0.0) <= now  # not taken back
+            and _plan_weight(getattr(entries.get(active_number), "plan", None))
+            <= DRAIN_S * _burn_rate(state.get("burn"), now)
+        )
+        if named and not taking_over and not drains:
+            _, left = _left(room, wall, "proactive", after)
+            if named[0] == left or entries[named[0]].token_dead():
+                notes = dict(reasons)
+                spent, spent_axis = _rank_on(after, "proactive", False, left, barred)
+                if spent:
+                    ordered = [*spent, *([left] if left in named else [])]
+                    rank_axis = spent_axis
+                else:
+                    reasons.clear()
+                    reasons.update(notes)
     if (
         not ordered
         and api_key_candidates
