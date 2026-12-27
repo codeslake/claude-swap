@@ -3302,7 +3302,7 @@ class TestAnActionReportedDoneMustReReadWhatItChanged:
         assert "_cswapPinWiredKeys" in cfg.read_text(), "fixture no longer valid"
 
     def test_one_place_decides_the_install_command(self):
-        """A second hardcoded hint diverged from the derived one on pipx."""
+        """One function decides the pin extra's install command."""
         import ast
         from pathlib import Path
 
