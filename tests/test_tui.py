@@ -10642,28 +10642,63 @@ def test_dynamic_panel_keeps_the_walks_order_where_the_wall_leaves_nobody(temp_h
     assert (h.active_number(), "".join(ordered), key) == (1, "2", WALK_KEY)
 
 
-def test_dynamic_panel_passes_over_a_dead_login_as_the_tick_does(temp_home):
-    """2 resets next but its login is dead. At 99% the tick passes over it to the
-    next by room, 4, not to 3, the walk's second."""
+def _dead_login(h, reading: dict) -> UsageEntry:
+    """``reading``, held for an account whose stored login is dead."""
+    return UsageEntry(
+        last_good=reading, fetched_at=h.clock.now, age_s=0.0,
+        auth_dead_strikes=2, held_until=h.clock.now + 600,
+    )
+
+
+@pytest.mark.parametrize(
+    "days", [(1, 2, 3), (3, 1, 4)], ids=["active-resets-first", "dead-resets-first"]
+)
+def test_dynamic_panel_passes_over_a_dead_login_as_the_tick_does(temp_home, days):
+    """2 resets before every other peer but its login is dead. At 99% the tick passes
+    over it to the next by room, 4, not to 3, the walk's next."""
     from tests.test_autoswitch import _xw, _xw_harness
 
     h = _xw_harness(temp_home)
     h.clock.now = time.time()
+    active, dead, third = (d * 86400 for d in days)
     fleet = {
-        "1": _xw(h, 10.0, 40.0, 86400),
-        "2": _xw(h, 10.0, 50.0, 2 * 86400),
-        "3": _xw(h, 10.0, 60.0, 3 * 86400),
+        "1": _xw(h, 10.0, 40.0, active),
+        "2": _xw(h, 10.0, 50.0, dead),
+        "3": _xw(h, 10.0, 60.0, third),
         "4": _xw(h, 10.0, 10.0, 5 * 86400),
     }
     entries = _entries(h, fleet)
-    entries["2"] = UsageEntry(
-        last_good=fleet["2"], fetched_at=h.clock.now, age_s=0.0,
-        auth_dead_strikes=2, held_until=h.clock.now + 600,
-    )
+    entries["2"] = _dead_login(h, fleet["2"])
     ordered, *_ = _panel_of(h, entries)
     fleet["1"]["seven_day"]["pct"] = 99.0
     h.tick_with_entries(entries)
     assert (h.active_number(), "".join(ordered)) == (4, "43")
+
+
+def test_dynamic_panel_keeps_the_account_just_left_that_the_walk_skips(temp_home):
+    """2 resets next but its login is dead. 3, just left, has no known 7d reset, so
+    the walk never names it: the list still has it, behind 4, where the tick goes."""
+    from tests.test_autoswitch import _xw, _xw_harness, _xw_state
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    _xw_state(
+        h, lastSwitchFrom=3, lastSwitchTo="1", leftTrigger="alternation",
+        leftHeadroom=4.0, leftRecoveryAt=h.clock.now + 2 * 86400,
+    )
+    fleet = {
+        "1": _xw(h, 10.0, 40.0, 86400),
+        "2": _xw(h, 10.0, 50.0, 2 * 86400),
+        "3": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 96.0}},
+        "4": _xw(h, 10.0, 10.0, 5 * 86400),
+    }
+    entries = _entries(h, fleet)
+    entries["2"] = _dead_login(h, fleet["2"])
+    reasons: dict = {}
+    ordered, *_ = _panel_of(h, entries, reasons=reasons)
+    fleet["1"]["seven_day"]["pct"] = 99.0
+    h.tick_with_entries(entries)
+    assert (h.active_number(), "".join(ordered), reasons.get("3")) == (4, "43", None)
 
 
 def test_dynamic_panel_keeps_the_peers_the_walk_skips_where_the_model_binds(temp_home):

@@ -741,23 +741,23 @@ def rank_switch_candidates(
         if named:
             ordered = [*named, *(n for n in ordered if n not in named)]
             rank_axis = "soonest 7d reset"
-        # With nobody taking over now, the active is left at its wall, where the tick is
-        # `proactive`: past an account it cannot enter it goes by that order, not the
-        # walk's. Readings are whole percents, so an active that drains leaves earlier,
-        # by the walk.
+        # With nobody taking over now (a dead login takes over from nobody), the active
+        # is left at its wall, where the tick is `proactive`: past an account it cannot
+        # enter it goes by that order, not the walk's. Readings are whole percents, so
+        # an active that drains leaves earlier, by the walk.
         drains = (
             "drain" in state and not by_hand
             and _drain_latch(state["drain"]).get(active_number, 0.0) <= now  # not taken back
             and _plan_weight(getattr(entries.get(active_number), "plan", None))
             <= DRAIN_S * _burn_rate(state.get("burn"), now)
         )
-        if named and not taking_over and not drains:
+        if named and not drains and all(entries[n].token_dead() for n in named[:taking_over]):
             _, left = _left(room, wall, "proactive", after)
             if named[0] == left or entries[named[0]].token_dead():
                 notes = dict(reasons)
                 spent, spent_axis = _rank_on(after, "proactive", False, left, barred)
                 if spent:
-                    ordered = [*spent, *([left] if left in named else [])]
+                    ordered = [*spent, *([left] if left in ordered else [])]
                     rank_axis = spent_axis
                 else:
                     reasons.clear()
