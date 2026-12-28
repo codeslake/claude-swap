@@ -3378,6 +3378,35 @@ class TestRelocationReadsTheProfile:
             "5", ACCOUNT_EMAIL
         ) == ROTATED_CREDS
 
+    @pytest.mark.parametrize("command", ["move", "swap", "add-over-the-folder"])
+    def test_an_api_key_accounts_profile_stops_nothing(
+        self, seeded_switcher, monkeypatch, command
+    ):
+        """It has no login family to follow, so its item is not read."""
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        data = seeded_switcher._get_sequence_data()
+        data["accounts"][ACCOUNT_NUM]["kind"] = "api_key"
+        seeded_switcher._write_json(seeded_switcher.sequence_file, data)
+        TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+
+        if command == "move":
+            seeded_switcher.move_account(ACCOUNT_NUM, "5")
+            where = "5"
+        elif command == "swap":
+            seeded_switcher.swap_accounts(ACCOUNT_NUM, "1")
+            where = "1"
+        else:
+            seeded_switcher.add_account_from_token(
+                "sk-ant-oat01-new", ACCOUNT_EMAIL, slot=2, assume_yes=True
+            )
+            where = ACCOUNT_NUM
+
+        stored = seeded_switcher.read_account_credentials(where, ACCOUNT_EMAIL)
+        assert ("sk-ant-oat01-new" if where == ACCOUNT_NUM else "") in stored
+        assert stored
+
     @pytest.mark.parametrize("profile", ["marked-stale", "no-directory"])
     def test_a_profile_with_no_login_to_keep_does_not_stop_a_move(
         self, seeded_switcher, monkeypatch, profile
