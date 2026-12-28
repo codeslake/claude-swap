@@ -3615,6 +3615,7 @@ class AutoSwitchEngine:
         self._stop_lock = threading.RLock()
         # The first `stop()`'s reason, for the `auto off:` line.
         self._stop_reason: str | None = None
+        self._off_logged = False
         self._unhealthy_ticks = 0
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
@@ -4159,23 +4160,35 @@ class AutoSwitchEngine:
     def _release_live(self) -> None:
         """Drop the LIVE lock if held; call under ``_stop_lock``. Detached
         first, so a ``stop()`` that interrupts finds no lock. A stopped LIVE
-        engine writes its ``auto off:`` line here, so it is its last one."""
+        engine writes its ``auto off:`` line before the release."""
         lock, self._live_lock = self._live_lock, None
         if lock is None:
             return
         try:
+            self.log_auto_off(lock)
+        finally:
+            lock.release()
+
+    def log_auto_off(self, detached: FileLock | None = None) -> None:
+        """Write a stopped LIVE engine's ``auto off:`` line, once; the lock
+        stays as it is. For a release, which passes the lock it ``detached``,
+        and for a quit that will not wait for the tick."""
+        with self._stop_lock:
             if (
-                self._stop_reason is not None
-                and not self.dry_run
-                and self.settings.decision_log
+                self._off_logged
+                or self._stop_reason is None
+                or self.dry_run
+                or (detached or self._live_lock) is None
+                or not self.settings.decision_log
             ):
+                return
+            self._off_logged = True
+            try:
                 decision_logger(self.switcher.backup_dir).info(
                     "%s auto off: %s", _now_iso(), self._stop_reason
                 )
-        except Exception as exc:  # noqa: BLE001 (the lock comes first)
-            _logger.warning(f"auto-off decision line not written: {exc}")
-        finally:
-            lock.release()
+            except Exception as exc:  # noqa: BLE001 (release and quit go on)
+                _logger.warning(f"auto-off decision line not written: {exc}")
 
     def _retry_live_promotion(self) -> None:
         """Reclaim LIVE once the holder exits — a demotion is contention, not
@@ -8582,8 +8595,9 @@ class AutoSwitchEngine:
         at its next step; a switch already begun is completed.
 
         A stopped LIVE engine writes one ``<ts> auto off: <reason>``
-        decision-log line as it frees the LIVE lock, with the first stop's
-        ``reason``: a short caller label, never account text.
+        decision-log line as it frees the LIVE lock (earlier if
+        :meth:`log_auto_off` is called), with the first stop's ``reason``: a
+        short caller label, never account text.
 
         Never blocks on a tick. With none running the LIVE lock is freed here,
         so a successor built in the same call (the TUI's mode toggle) can take

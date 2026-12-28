@@ -19,15 +19,18 @@ from unittest.mock import MagicMock
 import pytest
 
 from claude_swap import app_bundle, menubar, oauth
-from claude_swap.autoswitch import ConfigWarningEvent, ErrorEvent
+from claude_swap.autoswitch import LIVE_LOCK_FILENAME, ConfigWarningEvent, ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.locking import FileLock
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
 from claude_swap.session import session_dir_for
+from claude_swap.settings import set_setting
 from claude_swap.switcher import (
     USAGE_API_KEY,
     USAGE_RELOGIN_REQUIRED,
     ClaudeAccountSwitcher,
 )
+from tests.test_autoswitch import EngineHarness
 from tests.test_session import make_live
 from tests.test_switcher import _TWO, _TWO_ORGS, _managing, _rows, _sign_in
 
@@ -766,6 +769,9 @@ class _HeldEngine:
     def stop(self, _reason):
         pass
 
+    def log_auto_off(self):
+        pass
+
 
 def _app_with_real_threads(tmp_path, monkeypatch, source):
     """``_menubar_app``, then real threads, with no worker left over."""
@@ -832,6 +838,100 @@ def test_quit_gives_up_on_a_thread_that_never_ends(tmp_path, monkeypatch):
         app.switcher._logger.warning.assert_called_once()
     finally:
         engine.release.set()
+
+
+def _app_with_a_stuck_tick(temp_home, tmp_path, monkeypatch):
+    """A real engine under ``_menubar_app`` whose tick waits for ``release``,
+    past the quit bound."""
+    monkeypatch.setattr(menubar, "QUIT_WAIT_S", 0.2)
+    real_thread = threading.Thread
+    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
+    monkeypatch.setattr(menubar.threading, "Thread", real_thread)
+    app._worker_thread = None
+    h = EngineHarness(temp_home)
+    h.seed(1, "a@example.com")
+    h.seed(2, "b@example.com")
+    h.make_live("a@example.com", 1)
+    set_setting(h.switcher.backup_dir, "autoswitch.decisionLog", "true")
+    app.switcher = h.switcher
+    entered, release = threading.Event(), threading.Event()
+
+    def held_usage(*_args, **_kwargs):
+        entered.set()
+        release.wait(10)
+        return {}
+
+    monkeypatch.setattr(h.switcher, "usage_entries_by_account", held_usage)
+    threads: list = []
+    run_engine = app._run_engine
+
+    def recorded(engine):
+        threads.append(threading.current_thread())
+        run_engine(engine)
+
+    app._run_engine = recorded
+    return app, h, entered, release, threads
+
+
+def _auto_off_lines(backup_dir):
+    log = backup_dir / "autoswitch-decisions.log"
+    text = log.read_text() if log.exists() else ""
+    return [ln.split(" ", 1)[1] for ln in text.splitlines() if "auto off" in ln]
+
+
+def _live_lock_is_free(backup_dir):
+    lock = FileLock(backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+    free = lock.acquire()
+    if free:
+        lock.release()
+    return free
+
+
+@pytest.mark.parametrize(
+    "restarts, reason", [(0, "quit"), (1, "restart")], ids=["hosted", "replaced"]
+)
+def test_a_quit_that_gives_up_writes_the_holders_auto_off_line_once(
+    temp_home, tmp_path, monkeypatch, restarts, reason
+):
+    """A replaced engine can be the holder while the hosted one is on standby."""
+    app, h, entered, release, threads = _app_with_a_stuck_tick(
+        temp_home, tmp_path, monkeypatch
+    )
+    h.engine.stop()
+    backup = h.switcher.backup_dir
+    try:
+        app._start_engine()
+        assert entered.wait(5), "premise: a tick is running"
+        for _ in range(restarts):
+            app._restart_engine()
+        app.on_quit(None)
+        assert _auto_off_lines(backup) == [f"auto off: {reason}"]
+        assert not _live_lock_is_free(backup)
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(10)
+    assert not any(t.is_alive() for t in threads)
+    assert _auto_off_lines(backup) == [f"auto off: {reason}"]
+    assert _live_lock_is_free(backup)
+
+
+def test_a_quit_that_gives_up_writes_no_line_for_an_engine_on_standby(
+    temp_home, tmp_path, monkeypatch
+):
+    app, h, entered, release, threads = _app_with_a_stuck_tick(
+        temp_home, tmp_path, monkeypatch
+    )
+    try:
+        app._start_engine()
+        assert entered.wait(5), "premise: a tick is running"
+        assert app._engine.demoted_from_live, "premise: on standby"
+        app.on_quit(None)
+        assert _auto_off_lines(h.switcher.backup_dir) == []
+    finally:
+        release.set()
+        for thread in threads:
+            thread.join(10)
 
 
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():

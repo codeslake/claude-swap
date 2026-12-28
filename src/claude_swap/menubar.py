@@ -906,9 +906,9 @@ def run(switcher) -> int:
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
             self._engine = None
-            # What `on_quit` waits for: a replaced engine's thread stays here
-            # until its last tick ends.
-            self._engine_threads: list[threading.Thread] = []
+            # What `on_quit` waits for: a replaced engine stays here, with its
+            # thread, until its last tick ends.
+            self._engine_runs: list[tuple[AutoSwitchEngine, threading.Thread]] = []
             self._worker_thread: threading.Thread | None = None
             # Why the engine is not running although auto-switch is enabled:
             # a failed start or a thread that died. Shown in the health row.
@@ -1077,8 +1077,8 @@ def run(switcher) -> int:
             self._engine_failure = None
             thread = threading.Thread(target=self._run_engine, args=(engine,), daemon=True)
             thread.start()
-            self._engine_threads = [t for t in self._engine_threads if t.is_alive()]
-            self._engine_threads.append(thread)
+            self._engine_runs = [r for r in self._engine_runs if r[1].is_alive()]
+            self._engine_runs.append((engine, thread))
 
         def _run_engine(self, engine):
             # Engine thread. Whatever ends the loop, tell the main thread which
@@ -1517,7 +1517,9 @@ def run(switcher) -> int:
             # The threads are daemons: ending the process kills them, maybe
             # between a refresh grant's POST and the store of its successor.
             # Neither needs the main thread to end.
-            threads = [t for t in (*self._engine_threads, self._worker_thread) if t]
+            threads = [t for _, t in self._engine_runs]
+            if self._worker_thread:
+                threads.append(self._worker_thread)
             deadline = time.monotonic() + QUIT_WAIT_S
             for thread in threads:
                 thread.join(max(0.0, deadline - time.monotonic()))
@@ -1526,6 +1528,10 @@ def run(switcher) -> int:
                     "quitting with a check or switch still running after %ss",
                     QUIT_WAIT_S,
                 )
+                # The process ends before a stuck tick's release writes the line.
+                for engine, thread in self._engine_runs:
+                    if thread.is_alive():
+                        engine.log_auto_off()
             rumps.quit_application()
 
         def on_toggle_name(self, _sender):
