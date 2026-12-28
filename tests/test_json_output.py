@@ -918,6 +918,82 @@ class TestStatusJson:
         assert active["usage"] == list_row["usage"] is None
 
 
+class TestRefusedLoginJson:
+    """A bound strike keeps a row out of switch decisions, not out of the export."""
+
+    CREDS = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-active", "refreshToken": "rt-active",
+        "expiresAt": 99_999_999_999_000,
+    }})
+    IDENT = {"1": ("test@example.com", "")}
+
+    def _switcher(self, sample_sequence_data: dict, *, checked_since: bool):
+        from claude_swap.usage_store import FetchRecord
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        records = [
+            FetchRecord(usage={"five_hour": {"pct": 25.0}}),
+            FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(self.CREDS),
+            ),
+        ]
+        if checked_since:
+            records.append(FetchRecord(usage={"five_hour": {"pct": 40.0}}))
+        for record in records:
+            switcher._usage_store.record({"1": record}, self.IDENT)
+        return switcher
+
+    def _payloads(self, switcher) -> tuple[dict, dict]:
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(self.CREDS, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=""), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None, error="timeout")):
+            listed = switcher.list_accounts(json_output=True, read_only=True)
+            status = switcher.status(json_output=True, read_only=True)
+        row = next(a for a in listed["accounts"] if a["number"] == 1)
+        return listed, {"list": row, "status": status["active"]}
+
+    def test_a_check_that_succeeds_exports_the_reading(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, tmp_path: Path, capsys,
+    ):
+        from claude_swap.transfer import import_usage
+
+        switcher = self._switcher(sample_sequence_data, checked_since=True)
+        listed, rows = self._payloads(switcher)
+
+        for command, row in rows.items():
+            assert row["usageStatus"] == "ok", command
+            assert row["usage"]["fiveHour"]["pct"] == 40.0, command
+        entry = switcher._usage_store.entries(self.IDENT)["1"]
+        assert entry.auth_dead_strikes == 1
+        assert entry.decision_value() is None
+
+        document = tmp_path / "usage.json"
+        document.write_text(json.dumps(listed))
+        switcher._usage_store.path.unlink()  # another machine has no reading
+        capsys.readouterr()
+        import_usage(switcher, str(document))
+        assert "Adopted usage for test@example.com" in capsys.readouterr().err
+
+    def test_a_refusal_with_no_check_since_is_named(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        switcher = self._switcher(sample_sequence_data, checked_since=False)
+        _listed, rows = self._payloads(switcher)
+
+        for command, row in rows.items():
+            assert row["usageStatus"] == "unavailable", command
+            assert row["usage"] is None, command
+            assert row["usageError"] == "invalid_grant", command
+
+
 # --------------------------------------------------------------------------- #
 # --switch / --switch-to --json
 # --------------------------------------------------------------------------- #

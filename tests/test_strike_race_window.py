@@ -1,8 +1,8 @@
 """A quarantine with no exit, enterable by a race.
 
-`_row_eligible` refuses a struck row and `record` clears the strike only on a
-success, so a quarantined slot can never reach the fetch that would prove it
-alive. The strike can be a race artifact: not from the consume gate (both
+`_row_eligible` refuses a struck row and a strike bound to a login clears only
+when the stored login moves off the refused one, so a quarantined slot can
+never reach a fetch that would prove it alive. The strike can be a race artifact: not from the consume gate (both
 POST sites hold `.consume-N.lock` now), but from a concurrent Claude Code or a
 sibling machine rotating the same lineage, outside every lock cswap holds. The dead direction is pinned first and deliberately: this guard
 trades a false alarm for a silent failure if it is one line too wide.
@@ -77,9 +77,10 @@ def test_a_sibling_machines_rotation_is_doubted_however_long_ago_it_was():
     written for.
 
     THE COUNT IS WHAT BOUNDS THE COST, as the constant's comment already says.
-    Doubt permits one POST that returns a verdict: it succeeds and `record`
-    zeroes the count, or it lands a second strike no window excuses. One extra
-    request, once, and the fleet's own answer decides which.
+    Doubt permits one POST that returns a verdict: it succeeds and saves a login
+    that moved off the refused one, which clears the strike, or it lands a
+    second strike no window excuses. One extra request, once, and the fleet's
+    own answer decides which.
     """
     hours = 6_600.0
     entry = UsageEntry(auth_dead_strikes=AUTH_DEAD_STRIKES,
@@ -124,10 +125,10 @@ def test_a_strike_moments_after_a_success_is_not_read_as_dead():
 
 def test_a_suspected_race_is_fetched_again():
     """The escape. Display alone would leave the row quarantined forever —
-    only eligibility lets the success that clears the strike happen."""
+    only eligibility lets the fetch that moves the stored login happen."""
     assert _row_eligible(_row(1_000.0), now=9_999.0,
                          respect_plans=False), (
-        "a suspected race stayed locked out of the fetch that would clear it"
+        "a suspected race stayed locked out of the fetch that would settle it"
     )
 
 
@@ -261,12 +262,12 @@ def test_a_transient_retry_does_not_erase_the_doubt(store, clock):
                              respect_plans=False), (
         "the doubt survived the transient AND the pacing that bounds it"
     )
-    # DISPLAY IS THE LESSER HALF. Only a fetch can land the success that
-    # clears the strike, so the row must stay ELIGIBLE — `now` is past the
+    # DISPLAY IS THE LESSER HALF. A fetch is what moves the stored login off
+    # the refused one, so the row must stay ELIGIBLE — `now` is past the
     # failure backoff so the strike guard is the only thing that can veto.
     assert _row_eligible(store._read_rows()["1"], now=clock.now + 100_000,
                          respect_plans=False), (
-        "a doubted row was locked out of the fetch that would clear it"
+        "a doubted row was locked out of the fetch that would settle it"
     )
 
 
@@ -287,8 +288,8 @@ def test_a_lease_taken_and_never_recorded_does_not_erase_the_doubt(store, clock)
 
 
 def test_a_row_struck_before_the_field_existed_keeps_its_doubt(store, clock):
-    """THE UPGRADE. A row struck with no `struckAt` keeps its doubt: only a
-    fetch can clear a strike, so condemning it would be permanent."""
+    """THE UPGRADE. A row struck with no `struckAt` keeps its doubt: a
+    condemned row is never fetched, so condemning it would cut it off."""
     store._write_rows({"1": {
         "email": "a@x.com", "organizationUuid": "",
         "authDeadStrikes": AUTH_DEAD_STRIKES,

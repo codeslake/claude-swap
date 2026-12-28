@@ -2344,7 +2344,13 @@ def json_decision_value(entry: UsageEntry) -> dict | str | None:
     the real measurement: exporting it as "ok" would hand ``cswap
     import-usage`` a fabricated reading to persist as a real lastGood. A
     sentinel still wins and the STALE_OK_S/``trust_extended`` freshness gate
-    still applies, from the entry's own stored reading — this only turns
-    ``walled`` off before those checks run.
+    still applies, from the entry's own stored reading. A strike is turned off
+    as ``walled`` is, unless the last check was itself refused
+    (``PERMANENT_AUTH_ERRORS``).
     """
-    return replace(entry, walled=False).decision_value()
+    refused = entry.last_error in PERMANENT_AUTH_ERRORS
+    return replace(
+        entry,
+        walled=False,
+        auth_dead_strikes=entry.auth_dead_strikes if refused else 0,
+    ).decision_value()
