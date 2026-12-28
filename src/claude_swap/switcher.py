@@ -11478,10 +11478,12 @@ class ClaudeAccountSwitcher:
 
         Strictly newer and a full token pair only; equal, older, unreadable or
         partial leaves the backup as it was, and so does a stored login with
-        no expiry to compare (a setup token). The caller has already written
-        the safety copy, so this never removes the only copy of anything.
+        no expiry to compare (a setup token). The caller has the copy of the
+        live login. A stored one that may still be good is copied here first,
+        and where that fails it is not replaced.
         Called inside the switch's locks. Store and lock faults return
-        False; a refusal from the write propagates.
+        False; a refusal from the write, or a list of safety copies that
+        cannot be read, propagates.
         """
         try:
             live = oauth.extract_oauth_data(original_creds) or {}
@@ -11514,6 +11516,9 @@ class ClaudeAccountSwitcher:
                 return False
             if float(live.get("expiresAt") or 0) <= float(stored_exp or 0):
                 return False
+            self._set_aside_replaced_login(
+                foreign_slot, email, backup, original_creds
+            )
             self._write_account_credentials(foreign_slot, email, original_creds)
             self._logger.info(
                 "Resynced account %s's backup to its newer live credential "
