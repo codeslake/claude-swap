@@ -1892,7 +1892,7 @@ class SessionManager:
         return SessionError(
             f"Session profile for Account-{account_num} ({email}) could "
             "not be verified: `claude auth status` did not run or did "
-            "not answer in time. The profile is left in place — check "
+            "not answer in time. The profile is left in place. Check "
             "that `claude` is on PATH, and that the machine is not "
             f"too loaded for it to answer, then retry.{there}"
         )
