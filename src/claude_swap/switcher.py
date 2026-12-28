@@ -4966,7 +4966,7 @@ class ClaudeAccountSwitcher:
                         not signed_out
                         and self._live_login_is_slots(
                             live_creds, account_num, email, org_uuid,
-                            ask_backups=True, strict=True,
+                            ask_backups=True, strict=True, stored=refresh_input,
                         )
                     )
                 except ConfigError:
@@ -6774,6 +6774,7 @@ class ClaudeAccountSwitcher:
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str, *,
         ask_backups: bool = False, strict: bool = False,
+        stored: str | None = None,
     ) -> bool:
         """Whether the live store, as just read under the lock, is still slot
         ``account_num``'s: the check of the locked refresh and of the
@@ -6797,6 +6798,10 @@ class ClaudeAccountSwitcher:
         without ids that no backup holds is that of the slot it is the own
         rotation of (``_login_stamp_slot``). With ``strict`` a config that
         has to decide and cannot be read raises ``ConfigError``.
+
+        The refresh gate passes this slot's ``stored`` login: a sign-in stamp
+        it shares with the live one, and no readable sibling does, says yes
+        before any other backup is read, whichever of the two expires later.
         """
         ids = pin.login_ids(self, self._store._without_stripped_ids(live))
         if ids:
@@ -6807,6 +6812,17 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
+        # ``stored`` is not read again: a sibling's failed Keychain read backs
+        # the Keychain off, and this slot's backup would read as unreadable.
+        if stored is not None and self._live_is_own_newer_generation(
+            str(account_num),
+            {**(oauth.extract_oauth_data(live) or {}), "expiresAt": math.inf},
+            stored, self._get_sequence_data() or {},
+            unreadable_collides=False,
+        ) and not self._confirmed_foreign(
+            str(account_num), email, oauth.credential_fingerprint(live) or "",
+        ):
+            return True
         if ask_backups:
             data = self._get_sequence_data() or {}
             accounts = data.get("accounts", {})
