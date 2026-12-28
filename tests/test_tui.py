@@ -3109,6 +3109,34 @@ class TestAutoScreen:
             "   3  user3@example.com  5h  20% used  re-login needed",
         ]
 
+    async def test_candidates_leave_full_model_windows_out_with_dynamic(
+        self, tmp_path, fake_engine
+    ):
+        """The watched model is spent everywhere: the rows show the windows
+        the engine decides on."""
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"strategy": "dynamic", "model": "Fable"},
+        }))
+        spent = [("Fable", 100.0)]
+        app = make_app(FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(99.0, 20.0, scoped=spent)),
+                make_account(2, entry=make_entry(40.0, 10.0, scoped=spent)),
+            ],
+            tmp_path,
+        ))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+
+        assert plain.split("\n") == [
+            "Next best", "   2  user2@example.com  5h  40% used",
+        ]
+
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(
         self, tmp_path, fake_engine, strategy

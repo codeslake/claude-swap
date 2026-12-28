@@ -3244,6 +3244,39 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
+    def recorded_account_number(self) -> str | None:
+        """Slot recorded as active: written by a switch, ``add``, ``swap``,
+        ``move`` and :meth:`record_live_account`, and not by a sign-in in
+        Claude Code."""
+        data = self._get_sequence_data() or {}
+        active = data.get("activeAccountNumber")
+        return None if active is None else str(active)
+
+    def slot_holds_live_login(self, account_num: str) -> bool:
+        """Whether the slot's stored login is the live one. False also when
+        that cannot be told."""
+        stored = self._read_account_credentials(
+            account_num, self.account_email(account_num)
+        )
+        return self._live_login_holds(stored) is True
+
+    def record_live_account(self, account_num: str, previous: str | None) -> bool:
+        """Record a slot that holds the live login as the active one, after a
+        sign-in that no switch made. Only ``sequence.json`` is written, and
+        only while it still records ``previous`` and the slot still holds that
+        login; False otherwise."""
+        with FileLock(self.lock_file):
+            data = self._get_sequence_data() or {}
+            if (
+                self.recorded_account_number() != previous
+                or not self.slot_holds_live_login(account_num)
+            ):
+                return False
+            data["activeAccountNumber"] = int(account_num)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+        return True
+
     def current_account_number(self) -> str | None:
         """Slot of the live login; ``None`` when there is none or it's unmanaged.
 

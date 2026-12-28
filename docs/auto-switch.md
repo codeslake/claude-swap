@@ -12,6 +12,10 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`. In the TUI's a
 - `priority-consume-first` follows your own ranking first (see *Account priority tiers* below), then the soonest weekly reset within a tier.
 - `dynamic` is `consume-first` with a fixed line and fewer early moves, since each move makes Claude Code write its prompt cache again on the other account. It spends the account whose weekly window resets soonest, up to 99% of every window, and leaves early for one that resets sooner only when waiting could let weekly quota lapse: when the quota left (the active account's quota first, then the sooner ones in reset order) comes to more than half of what the current burn would use by one of those resets. The burn is measured from how fast the 7-day readings of all accounts rose over the last three hours; with under ten minutes of readings, or nothing used, it moves at once. Accounts on plans of different sizes are counted alike, so for them this is rough.
 
+  A switch you make by hand while auto-switch runs, or since it last ran, is kept: it leaves early only when the quota of the sooner accounts alone would lapse. A `/login` into an account that has a slot only renews that login: once it is saved there, a running auto-switch goes back to the account it was on while that one is under its lines and weekly cap (`--once` starts anew each time, does not see the `/login` and stays on the new account). To use an account now, run `cswap switch <num>`.
+
+  With `--model`, when the watched models' weekly windows are all that leaves no account to work on, it decides by the 5h and 7d windows.
+
   `--threshold`, `--weekly-threshold` and the hysteresis margin do not apply to `dynamic` (its margin is 2 points); a per-account threshold does. An account is run to 99%, so a heavy turn can hit its limit. Elsewhere on this page it behaves as `consume-first` does, except that an early move may go straight back to the account it just left, and that an unused week with no reset reported is no reason to move early.
 
 ## Cooldown and hysteresis
@@ -48,7 +52,7 @@ Automatic selection also skips an account whose stored login has passed the end 
 
 ## Per-model limits
 
-By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room.
+By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room. Under `dynamic`, once those model windows are all that leaves no account to work on (the active account is at its line, no other has 2 points under its own, and without the model windows one of them would), they are not counted until one has that room again, and they alone never move you to an API-key account; the poll line says so (`modelWindowsFull` in `--json`).
 
 **Model names** are Anthropic's own per-model `display_name`s, matched case-insensitively. The exact strings for your accounts are the per-model rows in `cswap list` (e.g. a line reading `Fable: 100%`).
 

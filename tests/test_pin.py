@@ -1588,6 +1588,34 @@ def test_a_login_no_slot_is_active_for_is_saved_in_its_accounts_slot(
     assert lookups.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "config, pinned", [("b", True), ("d", False), ("b", False)],
+    ids=["pinned", "unmanaged-name", "another-name"])
+def test_dynamic_goes_back_from_a_login_it_had_to_save(
+    temp_home, lookups, config, pinned
+):
+    """A `/login` that no config name points at: `dynamic` saves it in its
+    account's slot and returns to the account it was on."""
+    machine = signed_in("b" if pinned else "a", pinned=pinned, live=login("a"))
+    events: list = []
+    engine = AutoSwitchEngine(
+        machine.s, settings.AutoSwitchSettings(strategy="dynamic"),
+        events.append,
+    )
+    engine.tick()
+    machine.name_in_config(config)
+    machine.s._write_credentials(NEW)
+    machine.later()
+
+    engine.tick()
+    machine.later()
+    engine.tick()
+
+    assert machine.holders(NEW) == "3"
+    assert token_of(machine.s._read_credentials()) == token_of(login("a"))
+    assert [e.trigger for e in events if e.kind == "switch"] == ["login-renewed"]
+
+
 def test_a_dry_run_saves_no_login(temp_home, lookups):
     machine = signed_in("d")
 

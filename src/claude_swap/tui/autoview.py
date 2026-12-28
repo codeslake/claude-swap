@@ -40,7 +40,6 @@ from claude_swap.settings import (
     SETTING_SPECS,
     engine_settings,
     load_settings,
-    parse_model_names,
 )
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
@@ -418,7 +417,6 @@ class AutoScreen(Screen):
         # replaces) and the weekly line.
         palette = Palette.from_theme(self.app.current_theme)
         settings = self._settings
-        models = parse_model_names(settings.model) if settings else ()
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
         now = time.time()
@@ -431,6 +429,9 @@ class AutoScreen(Screen):
             snap, settings, now, active_number, state=state
         )
         out = data.out_of_rotation(snap, state, now)
+        models = data.decision_models(
+            snap, settings, now, active_number, state=state
+        )
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
         for acc in candidates:

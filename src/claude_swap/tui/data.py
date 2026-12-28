@@ -28,6 +28,7 @@ from claude_swap.autoswitch import (
     _active_reading_blind,
     _apply_weekly_caps,
     _headroom_by_account,
+    _models_block_all,
 )
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountsSnapshot
@@ -230,6 +231,36 @@ def out_of_rotation(snap: AccountsSnapshot, state: dict, now: float) -> dict[str
     return reasons
 
 
+def decision_models(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str | None,
+    *,
+    state: dict,
+) -> tuple[str, ...]:
+    """The model windows a tick on these readings counts: none of the watched
+    ones while ``dynamic`` judges them all that leaves no account to work on."""
+    settings = engine_settings(settings)
+    models = parse_model_names(settings.model)
+    if not models or settings.strategy != "dynamic" or active_number is None:
+        return models
+    out = out_of_rotation(snap, state, now)
+    peers = [
+        acc.number for acc in snap.accounts
+        if acc.number != active_number and acc.switchable
+        and acc.number not in out and acc.kind != "api_key"
+    ]
+    policies = {acc.number: acc.policy for acc in snap.accounts}
+    full = _models_block_all(
+        {acc.number: acc.usage.ranking_value(now) for acc in snap.accounts},
+        active_number, peers, models,
+        _engine_rules()._resolve_thresholds(settings, policies=policies),
+        settings.hysteresis_pct, policies,
+    )
+    return () if full else models
+
+
 def rank_switch_candidates(
     snap: AccountsSnapshot,
     settings: AutoSwitchSettings,
@@ -245,9 +276,10 @@ def rank_switch_candidates(
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
     Not mirrored: a quarantine released for a replaced login, the waits before
     a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
-    weekly quota would lapse), the new reads before one, and the checks as a
-    target is entered (a ``cswap run`` session that is live or unreadable,
-    another account's login in the slot, a failed refresh or switch).
+    weekly quota would lapse, and its way back after a ``/login``), the new
+    reads before one, and the checks as a target is entered (a ``cswap run``
+    session that is live or unreadable, another account's login in the slot,
+    a failed refresh or switch).
     """
     # ``dynamic`` decides on lines of its own, as the engine does.
     settings = engine_settings(settings)
@@ -257,7 +289,9 @@ def rank_switch_candidates(
         return [], "no managed active account: nothing judged"
     if accounts[current].kind == "api_key" and not settings.include_api_key_accounts:
         return [], "active account is an API key with no quota to watch: nothing judged"
-    rules = _engine_rules(_models=parse_model_names(settings.model))
+    rules = _engine_rules(
+        _models=decision_models(snap, settings, now, current, state=state)
+    )
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
     policies = {num: acc.policy for num, acc in accounts.items()}
@@ -365,6 +399,7 @@ def rank_switch_candidates(
 __all__ = [
     "ActionResult",
     "SnapshotSource",
+    "decision_models",
     "format_age",
     "format_duration",
     "last_seen_note",
