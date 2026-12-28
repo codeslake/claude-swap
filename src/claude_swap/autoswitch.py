@@ -95,6 +95,7 @@ from claude_swap.usage_store import (
     CLOCK_SLACK_S,
     STALE_OK_S,
     UsageEntry,
+    UsageStore,
     due_candidates,
     plan_oversleeps_interval,
 )
@@ -167,6 +168,9 @@ FRESHEN_BUFFER_MS = 10 * 60 * 1000
 # a long engine sleep must not suppress the fetch that discovers it.
 MAX_SLEEP_S = poll_policy.EXHAUSTED_INTERVAL_S
 NO_RESET_FALLBACK_S = 300.0
+
+# How often a sleep looks for a usage store written by another process.
+STORE_CHECK_S = 5.0
 
 # Idle-hold cap (elapsed, not ticks — the hold itself slows the cadence to
 # NO_RESET_FALLBACK_S): an owned-and-expired token normally means Claude Code
@@ -4040,6 +4044,46 @@ class AutoSwitchEngine:
         except Exception:
             return delay
 
+    def _full_active(self) -> str | None:
+        """The active slot if its stored reading has no headroom left."""
+        try:
+            num = self.switcher.current_account_number()
+            entry = self.switcher.usage_entries_by_account(fetch=set()).get(num)
+            if entry is None:
+                return None
+            left = oauth.account_headroom(
+                entry.ranking_value(self.clock()), self._models
+            )
+        except Exception:
+            return None  # best effort: the sleep then runs its length
+        return num if left is not None and left <= 0 else None
+
+    def _sleep(self, delay: float) -> None:
+        """Wait ``delay`` seconds, or until woken, or until the store shows the
+        active account full. An account already full as the sleep begins is left
+        to the next tick, so that a fleet with nowhere to go does not spin."""
+        path = UsageStore(self.switcher.backup_dir / "cache").path
+
+        def written() -> int | None:
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return None
+
+        stamp = written()  # before the read, so no write falls between them
+        full = self._full_active()
+        # Counted down rather than timed, so a stubbed wait still ends the sleep.
+        while delay > 0:
+            if self._wake.wait(min(delay, STORE_CHECK_S)):
+                return
+            delay -= STORE_CHECK_S
+            if (new := written()) == stamp:
+                continue
+            stamp = new
+            was, full = full, self._full_active()
+            if full not in (None, was):
+                return
+
     def run_loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it.
 
@@ -4081,7 +4125,7 @@ class AutoSwitchEngine:
                     delay = self.settings.interval_seconds * (
                         0.9 + 0.2 * random.random()
                     )
-                self._wake.wait(delay)
+                self._sleep(delay)
         except Exception:
             failed = True
             raise
