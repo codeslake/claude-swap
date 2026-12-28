@@ -42620,38 +42620,56 @@ class TestLoginOnlyInTheCredentialsFile:
             s.add_account()
         assert self._stored(s) == "rt-old"
 
-    @pytest.mark.parametrize("rt, signed_in, stored, served", [
-        ("rt-file", None, True, False),
-        ("rt-file", None, False, False),
-        ("rt-old", None, True, True),
-        ("rt-file", _FUTURE, True, True),
-    ], ids=["another-token", "nothing-stored", "same-token", "dated-item"])
-    def test_what_the_file_may_stand_for_once_a_pin_has_run(
-        self, temp_home, block_real_keychain, rt, signed_in, stored, served
+    @pytest.mark.parametrize("server", ["names", "silent", "401"])
+    @pytest.mark.parametrize("uuid, ids, pinned", [
+        ("uuid-2", False, False),
+        ("uuid-2", True, True),
+        ("uuid-9", False, False),
+    ], ids=["no-ids", "stripped-ids", "unmanaged"])
+    def test_another_accounts_login_in_the_file_stays_its_own_after_a_pin(
+        self, temp_home, block_real_keychain, monkeypatch, uuid, ids, pinned,
+        server,
     ):
-        item = self._login("", "", 0, signed_in=signed_in)
-        file = self._login(rt, "sk-file", self._FUTURE)
-        s = self._world(temp_home, block_real_keychain, item=item, file=file,
-                        backup=self._old)
-        (s.backup_dir / "pin-proxy").mkdir()
-        read = s._read_account_credentials_ex
-        with patch.object(
-            s, "_read_account_credentials_ex",
-            side_effect=read if stored else lambda *a: ("", False),
-        ):
-            active = s._read_active_credentials()
-        assert active.value == (file if served else item)
-
-    def test_a_switch_keeps_a_copy_of_the_login_a_pin_left_in_the_file(
-        self, temp_home, block_real_keychain
-    ):
+        """The slot in use keeps its login, nothing is posted, and the other
+        account's login is kept."""
+        login = json.loads(self._login(
+            "rt-other", "sk-other", self._FUTURE, uuid=uuid))
+        if not ids:
+            del login["claudeAiOauth"]["accountUuid"]
         s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=self._new, backup=self._old)
+                        file=json.dumps(login), backup=self._old)
         (s.backup_dir / "pin-proxy").mkdir()
-        with self._server():
+        if pinned:
+            (s.backup_dir / "pin-accounts.json").write_text(
+                json.dumps([[uuid, ""]]))
+        profile = {"uuid": uuid, "email": f"{uuid}@example.com",
+                   "organizationUuid": None}
+        if uuid == "uuid-2":
+            profile["email"] = self._E2
+        real = time.time
+        later = [0]
+        monkeypatch.setattr(time, "time", lambda: real() + later[0])
+        with self._server() as post, patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=profile if server == "names" else None,
+        ), patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome(
+                None, "http-401" if server == "401" else None),
+        ):
+            for _ in range(3):
+                later[0] += 3600
+                s.usage_entries_by_account()
             s.switch_to("2", json_output=True)
+            s.switch_to("1", json_output=True)
+        post.assert_not_called()
         assert self._stored(s) == "rt-old"
-        assert self._stashed(s) == ["rt-new"]
+        kept = [
+            oauth.extract_oauth_data(s._read_account_credentials(
+                num, account["email"]))["refreshToken"]
+            for num, account in s._get_sequence_data()["accounts"].items()
+        ]
+        assert "rt-other" in kept + self._stashed(s)
 
     @pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
     def test_a_login_to_a_slot_is_stored_beside_a_blank_item(

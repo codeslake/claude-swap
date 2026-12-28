@@ -1337,9 +1337,7 @@ class ClaudeAccountSwitcher:
         """The store's read, plus one rule that needs the roster: beside a
         blank Keychain item with no sign-in date, the file's login is served
         only where the slot signed in to has no later stored login and the
-        login is not another account's, and once a pin has run here, only
-        where the slot stores the same refresh token. Else the blank item is
-        the answer.
+        login is not another account's. Else the blank item is the answer.
         """
         item = active.item_behind
         if (
@@ -1380,15 +1378,10 @@ class ClaudeAccountSwitcher:
             )
             if unreadable:
                 return False
-            if (
+            if not backup or (
                 oauth.credential_fingerprint(backup)
                 == oauth.credential_fingerprint(login)
             ):
-                return True
-            # After a pin no id vouches for another refresh token.
-            if pin.has_run(self):
-                return False
-            if not backup:
                 return True
             stored_ends = _credential_stamp(backup, "expiresAt")
             ends = _credential_stamp(login, "expiresAt")
