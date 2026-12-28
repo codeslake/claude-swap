@@ -11628,6 +11628,12 @@ class TestWarmthAndAlternation:
         assert log.read_text().count("no switch: already-active (manual: cli)") == 1
         h.switcher.switch_to("3", force=True, manual_source="cli")  # a rewrite, not that
         assert log.read_text().count("no switch: already-active (manual: cli)") == 1
+        # Of a disabled account it is recorded, as a rewrite all the same.
+        h.switcher.set_account_disabled("3", True)
+        h.switcher.switch_to("3", force=True, manual_source="cli")
+        assert log.read_text().count("no switch: activated (manual: cli)") == 1
+        assert log.read_text().count("no switch: already-active (manual: cli)") == 1
+        assert h.engine._read_state()["lastManualSwitchTo"] == "3"
 
 
 class TestConsumeFirstStrategy:
@@ -17746,6 +17752,35 @@ class TestSwitchMadeDuringATick:
             assert not harness.switcher.has_live_login()
         else:
             assert harness.active_number() == 3
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["active-changed"]
+        assert "lastSwitchAt" not in harness.state()
+
+    def test_by_hand_onto_the_only_candidate(self, harness):
+        """Its token near its end, the refresh then finds the live login
+        holding it: the decision is void, not without a target."""
+        harness.seed(
+            2, "b@example.com", expires_at=int(harness.clock.now * 1000) + 60_000
+        )
+        real = harness.engine._freshen_target
+        said = []
+
+        def by_hand_first(number, email):
+            harness.switcher.switch_to("2", json_output=True)
+            said.append(real(number, email))
+            return said[-1]
+
+        with patch.object(
+            harness.engine, "_freshen_target", side_effect=by_hand_first
+        ):
+            outcome = harness.tick_with_usage(
+                {"1": _usage(95), "2": _usage(5), "3": _usage(100)}
+            )
+
+        assert said == ["skip-live-login"]
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 2
         assert [
             e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
         ] == ["active-changed"]

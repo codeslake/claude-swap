@@ -2474,6 +2474,7 @@ def record_manual_switch(
     source: str,
     from_ref: dict | None,
     to_ref: dict | None,
+    unmoved: str = "already-active",
 ) -> None:
     """A hand switch leaves the engine's trace: a decisions-log line
     (when ``decision_log`` is on) and, for a real move, ``lastActiveAt`` for
@@ -2496,7 +2497,7 @@ def record_manual_switch(
         event = (
             SwitchEvent(trigger=f"manual: {source}", from_ref=from_ref, to_ref=to_ref)
             if moved
-            else NoSwitchEvent(reason="already-active", detail=f"manual: {source}")
+            else NoSwitchEvent(reason=unmoved, detail=f"manual: {source}")
         )
         backup_dir = switcher.backup_dir
         if load_settings(backup_dir).decision_log:
@@ -6410,6 +6411,15 @@ class AutoSwitchEngine:
                 ) < _SYSTEMIC_STATUSES.index(systemic):
                     systemic = status
                 continue
+            if status == "skip-live-login":
+                # A switch by hand to this candidate reads this way too.
+                try:
+                    self.switcher._refuse_a_void_decision(current)
+                except ActiveAccountChangedError as exc:
+                    self._emit(
+                        NoSwitchEvent(reason="active-changed", detail=str(exc))
+                    )
+                    return TickOutcome.NO_ACTION
             if status in ("skip-live-session", "skip-live-login"):
                 continue
             try:

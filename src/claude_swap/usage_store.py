@@ -285,8 +285,9 @@ class FetchRecord:
     error: str | None = None
     retry_after_s: float | None = None
     sentinel: str | None = None
-    # On a sentinel: did the pass send a request for this account? One that
-    # sent none gives its attempt back to the hourly cap.
+    # On a sentinel, or a refusal the row holds already: did the pass send a
+    # request for this account? One that sent none gives its attempt back to
+    # the hourly cap.
     sent: bool = False
     # Fingerprint of the credential whose refresh token was POSTed when a
     # permanent auth error came back. Strikes bind to it: token_dead() holds
@@ -336,7 +337,7 @@ class UsageEntry:
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
     struck_fingerprint: str | None = None
-    # The refused access token a live session's fetch stamped (see
+    # The refused access token a read-only fetch stamped (see
     # ``FetchRecord.rejected_fp``); None once a fetch succeeds.
     rejected_fingerprint: str | None = None
     # Staleness past STALE_OK_S is still decision-trusted when it is

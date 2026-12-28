@@ -14795,7 +14795,11 @@ class ClaudeAccountSwitcher:
         }
 
     def _record_manual_switch(
-        self, manual_source: str | None, from_ref: dict | None, to_ref: dict | None
+        self,
+        manual_source: str | None,
+        from_ref: dict | None,
+        to_ref: dict | None,
+        unmoved: str = "already-active",
     ) -> None:
         """Leave a hand switch's trace for the engine. Only a hand
         caller names a ``manual_source``; the engine's own switches stamp for
@@ -14804,7 +14808,7 @@ class ClaudeAccountSwitcher:
             # Function-local: autoswitch imports this module at load.
             from claude_swap.autoswitch import record_manual_switch
 
-            record_manual_switch(self, manual_source, from_ref, to_ref)
+            record_manual_switch(self, manual_source, from_ref, to_ref, unmoved)
 
     def switch(
         self,
@@ -15603,8 +15607,8 @@ class ClaudeAccountSwitcher:
         `/login`; a caller nobody asked passes ``land_on_empty=False``.
 
         ``expected_active`` is the slot the caller decided from: if another is
-        in use once the switch holds its locks, or when the target is refused,
-        ``ActiveAccountChangedError``.
+        in use once the switch holds its locks, or when the target is refused
+        or passed over for a fault of its slot, ``ActiveAccountChangedError``.
 
         A target whose login is refused (``_perform_switch``) comes back as a
         no-op payload with ``json_output``, and otherwise raises
@@ -15823,7 +15827,10 @@ class ClaudeAccountSwitcher:
         if not (force and op["from"] == op["to"]) or self.is_account_disabled(
             target_account
         ):
-            self._record_manual_switch(manual_source, op["from"], op["to"])
+            self._record_manual_switch(
+                manual_source, op["from"], op["to"],
+                unmoved="activated" if force else "already-active",
+            )
         # Warn, never refuse: the engine moves off a capped account next tick.
         cap_note = self._weekly_cap_note(target_account) if manual_source else None
         if cap_note and not json_output:
