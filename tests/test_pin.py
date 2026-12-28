@@ -7450,7 +7450,7 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
 
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
         sw._read_active_credentials = lambda: ActiveCredentials(live, False, False)
-        sw._read_capture_credentials = lambda: live
+        sw._read_capture_credentials = lambda *_: live
         sw._refuse_session_shell = lambda: None
         sw._setup_directories = lambda: None
         sw._init_sequence_file = lambda: None
