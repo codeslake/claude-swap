@@ -410,7 +410,8 @@ class AutoScreen(Screen):
         """The accounts the engine would switch to, in its own order, then the
         other switchable ones by headroom against their own switch lines.
         Accounts at their weekly cap follow every other reading: the engine does
-        not land on them."""
+        not land on them. Those out of rotation stand last, under a heading for
+        each reason."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`
@@ -425,10 +426,11 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
+        state = data.read_engine_state(self.app.switcher.backup_dir)
         ordered, note = data.rank_switch_candidates(
-            snap, settings, time.time(), active_number,
-            state=data.read_engine_state(self.app.switcher.backup_dir),
+            snap, settings, now, active_number, state=state
         )
+        out = data.out_of_rotation(snap, state, now)
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
         for acc in candidates:
@@ -498,17 +500,26 @@ class AutoScreen(Screen):
         order = [
             lines[number]
             for _key, number in sorted(
-                ranked, key=lambda row: (place.get(row[1], len(place)), *row)
+                ranked,
+                key=lambda row: (
+                    place.get(row[1], len(place)), out.get(row[1], ""), *row
+                ),
             )
         ]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
-        for row in fit_login(
+        rows = fit_login(
             lambda login: [
                 Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))
                 for acc, head, tail in order
             ],
             budget,
-        ):
+        )
+        heading = ""
+        for (acc, _head, _tail), row in zip(order, rows):
+            reason = out.get(acc.number, "")
+            if reason != heading:
+                heading = reason
+                text.append(f"\n  {reason}:", style=palette.muted)
             text.append(row)
         return text
