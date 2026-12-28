@@ -6369,6 +6369,7 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             clear_session_stale,
             delete_macos_keychain_entry,
+            mark_session_stale,
         )
 
         session_dir = self._session_dir(account_num, email)
@@ -6380,14 +6381,25 @@ class ClaudeAccountSwitcher:
         # that entry, holding the account's rotated tokens, at a name no
         # command names again: `purge` builds its list from the profile dirs
         # that still exist, so it never reaches it either.
-        delete_macos_keychain_entry(session_dir)
+        dropped = delete_macos_keychain_entry(session_dir)
         if session_dir.exists():
             shutil.rmtree(session_dir, ignore_errors=True)
-        # NOT under that `if`. The marker lives OUTSIDE the dir, so it
-        # outlives it: `purge` removes profile dirs (`iterdir()` + `is_dir()`)
-        # and leaves the dot-file beside them by design. Early-returning on
-        # the missing dir left that marker for the next profile in this slot,
-        # which then re-bootstraps on a flag nothing set for it.
+        # An item that stayed is still read through a directory that stayed, so
+        # that profile is marked, and the next run does not reuse it.
+        if not dropped and session_dir.exists():
+            marked = mark_session_stale(session_dir)
+            self._logger.warning(
+                "Account %s's session profile at %s and its Keychain item "
+                "could not be removed%s.", account_num, session_dir,
+                "" if marked else ", nor the profile marked stale",
+            )
+            return
+        # NOT under an `exists()` guard. The marker lives OUTSIDE the dir, so
+        # it outlives it: `purge` removes profile dirs (`iterdir()` +
+        # `is_dir()`) and leaves the dot-file beside them by design.
+        # Early-returning on the missing dir left that marker for the next
+        # profile in this slot, which then re-bootstraps on a flag nothing set
+        # for it.
         cleared = clear_session_stale(session_dir)
         if session_dir.exists() or not cleared:
             # Both removals tolerate a denied dir, which is right -- the

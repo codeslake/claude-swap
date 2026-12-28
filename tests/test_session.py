@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -26,7 +27,10 @@ from claude_swap import oauth
 from claude_swap import session as session_mod
 from claude_swap import settings as settings_mod
 from claude_swap import signin
-from claude_swap.credentials import CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE
+from claude_swap.credentials import (
+    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+    without_identity_ids,
+)
 from claude_swap.exceptions import (
     AccountNotFoundError,
     CredentialReadError,
@@ -2907,6 +2911,121 @@ class TestBootstrap:
         assert seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
         ) == CREDS
+
+    @staticmethod
+    def _refuse_the_item_delete(monkeypatch, session_dir: Path):
+        """The profile's item stays readable but cannot be deleted. Returns the
+        working delete."""
+        item = keychain_service_name(session_dir)
+        delete = macos_keychain.delete_password
+
+        def delete_password(service: str, account: str) -> None:
+            if service == item:
+                raise macos_keychain.KeychainError("delete refused")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
+        return delete
+
+    @pytest.mark.parametrize("marked, login", [
+        (True, ROTATED_CREDS),
+        # Older than the stored login, so it is not saved to the slot first.
+        (False, CREDS.replace('"expiresAt": 1', '"expiresAt": 0')
+                     .replace("stored-", "older-")),
+    ], ids=["marked", "unmarked"])
+    def test_an_item_that_stays_with_another_login_stops_the_launch(
+        self, manager, seeded_switcher, monkeypatch, marked, login
+    ):
+        # An unmarked profile is reused unless the probe refuses it.
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, login,
+            probe_failures=0 if marked else 2,
+        )
+        seed = session_dir / ".credentials.json"
+        seed.write_text(login)
+        if marked:
+            _mark_stale(session_dir)
+        delete = self._refuse_the_item_delete(monkeypatch, session_dir)
+        service = keychain_service_name(session_dir)
+        account = session_mod._keychain_account_name()
+
+        for _ in range(2):
+            with pytest.raises(SessionError, match=re.escape(service)):
+                manager.setup_session("2", share=False)
+            assert session_mod.is_session_stale(session_dir)
+            assert macos_keychain.get_password(service, account) == login
+            assert not seed.exists() or seed.read_text() == login
+
+        monkeypatch.setattr(macos_keychain, "delete_password", delete)
+        manager.setup_session("2", share=False)
+
+        assert macos_keychain.get_password(service, account) is None
+        assert seed.read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("stored, item", [
+        (CREDS, json.loads(CREDS)),
+        # Without a refresh token the fingerprint covers the whole text.
+        ('{"claudeAiOauth": {"accessToken": "setup-token"}}',
+         {"claudeAiOauth": {"accessToken": "setup-token"}, "mcpOAuth": {}}),
+        # Ids are stamped on the stored copy and dropped from the seed.
+        ('{"claudeAiOauth": {"accessToken": "setup-token", "accountUuid": "a"}}',
+         {"claudeAiOauth": {"accessToken": "setup-token"}}),
+    ], ids=["same-text", "token-beside-another-key", "ids-alone"])
+    def test_an_item_that_stays_with_the_stored_login_is_seeded(
+        self, manager, seeded_switcher, monkeypatch, stored, item
+    ):
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, stored
+        )
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, json.dumps(item), probe_failures=0,
+        )
+        _mark_stale(session_dir)
+        self._refuse_the_item_delete(monkeypatch, session_dir)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == (
+            without_identity_ids(stored)
+        )
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_newer_login_in_an_item_that_stays_is_saved_and_run(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        self._refuse_the_item_delete(monkeypatch, session_dir)
+
+        manager.setup_session("2", share=False)
+
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_a_replaced_account_whose_profile_stays_is_not_reused(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The new account has the same email, so the sign-in probe passes the
+        old profile, and its item would be the login Claude reads."""
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=0
+        )
+        self._refuse_the_item_delete(monkeypatch, session_dir)
+        service = keychain_service_name(session_dir)
+        # A file in the profile that cannot be removed leaves the directory.
+        monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
+
+        seeded_switcher.add_account_from_token(
+            "sk-ant-oat01-new", ACCOUNT_EMAIL, slot=2, assume_yes=True
+        )
+
+        with pytest.raises(SessionError, match=re.escape(service)):
+            manager.setup_session("2", share=False)
+        assert session_mod.is_session_stale(session_dir)
 
     def test_no_profile_directory_is_seeded_with_its_keychain_item_unreadable(
         self, manager, seeded_switcher, auth_status_tracks_seed,
