@@ -5007,6 +5007,54 @@ class TestAutoScreen:
             assert engine.dry_run and not engine.demoted_from_live
             assert str(badge.render()) == " DRY-RUN "
 
+    async def test_the_key_withdraws_a_request_being_promoted(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        """A promotion landing while the key reads the flags: still a
+        withdrawal, with no question asked."""
+        from claude_swap.tui.modals import ConfirmModal
+
+        class Promoting(fake_engine):
+            armed = False
+
+            @property
+            def dry_run(self):
+                value = self._dry_run
+                if self.armed:
+                    self._dry_run = self.demoted_from_live = False
+                return value
+
+            @dry_run.setter
+            def dry_run(self, value):
+                self._dry_run = value
+
+        monkeypatch.setattr(
+            "claude_swap.tui.autoview.AutoSwitchEngine", Promoting
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            screen = app.screen
+            engine = screen._engine
+            engine.demoted_from_live = True
+            toggle = screen.action_toggle_live
+
+            def toggle_armed():
+                # Armed at the key press, so no earlier redraw uses it up.
+                engine.armed = True
+                toggle()
+
+            monkeypatch.setattr(screen, "action_toggle_live", toggle_armed)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert engine.armed
+            assert not isinstance(app.screen, ConfirmModal)
+            assert engine.stopped and app.screen._engine.dry_run
+
     @pytest.mark.parametrize("waiting", [False, True], ids=["live", "standby"])
     async def test_a_stopped_engine_still_on_screen_reads_dry_run(
         self, tmp_path, monkeypatch, waiting

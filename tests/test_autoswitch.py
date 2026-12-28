@@ -7689,6 +7689,59 @@ class TestRunLoop:
         assert len(calls) == 2
         assert any(isinstance(e, ErrorEvent) for e in harness.events)
 
+    def test_an_error_in_the_delay_keeps_the_engine_live(
+        self, harness, monkeypatch
+    ):
+        engine = harness.engine
+        ticks: list = []
+        waits: list[float] = []
+
+        def tick():
+            ticks.append((engine.dry_run, harness._make_engine().demoted_from_live))
+            return TickOutcome.NO_ACTION
+
+        def broken_delay(outcome):
+            raise RuntimeError("bad reading")
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) == 2:
+                engine.stop()
+
+        monkeypatch.setattr(engine, "tick", tick)
+        monkeypatch.setattr(engine, "_next_delay", broken_delay)
+        monkeypatch.setattr(engine._wake, "wait", wait)
+
+        assert engine.run_loop() == 0
+        # LIVE on both ticks, and a second engine still finds the lock taken.
+        assert ticks == [(False, True)] * 2
+        interval = engine.settings.interval_seconds
+        assert all(0.9 * interval <= w <= 1.1 * interval for w in waits), waits
+        assert [
+            (e.message, e.transient)
+            for e in harness.events if isinstance(e, ErrorEvent)
+        ] == [("RuntimeError: bad reading", True)] * 2
+
+    def test_a_failing_loop_is_off_before_it_says_so(self, harness, monkeypatch):
+        engine = harness.engine
+        seen: list = []
+        engine.on_event = lambda event: seen.append(
+            (event, engine.dry_run, engine._live_lock)
+        )
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("the sleep failed")
+
+        monkeypatch.setattr(engine._wake, "wait", broken_wait)
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ), pytest.raises(RuntimeError):
+            engine.run_loop()
+        event, dry_run, lock = seen[-1]
+        assert event.message == "engine stopped: unhandled error"
+        assert not event.transient
+        assert dry_run is True and lock is None
+
     def test_normal_stop_leaves_no_engine_stopped_line(self, harness):
         # CONTROL for the exit-cleanup below: `stop()` already released the
         # LIVE lock and this exit is expected, so run_loop's own cleanup must
@@ -16786,6 +16839,22 @@ class TestLiveLock:
         finally:
             demoted.stop()
 
+    def test_a_promotion_after_a_lock_error_names_no_holder(self, harness):
+        harness.engine.stop()
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            with patch(
+                "claude_swap.locking.FileLock.acquire",
+                side_effect=OSError(13, "Permission denied"),
+            ):
+                engine = harness._make_engine()
+                engine.tick()
+            engine.tick()  # the lock file can be written again
+        assert not engine.dry_run
+        said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert "now LIVE" in said[-1] and "holder" not in said[-1], said
+
     @pytest.mark.usefixtures("no_usage_fetch")
     def test_a_promotion_before_any_announcement_stays_silent(self, harness):
         """An errno recorded while nothing has been announced yet.
@@ -17601,6 +17670,14 @@ class TestLiveLock:
         assert out.stdout.strip() == "False", out.stderr
 
 
+class _StubLock:
+    def __init__(self):
+        self.released = 0
+
+    def release(self):
+        self.released += 1
+
+
 class TestStopWhileATickRuns:
     """The LIVE lock stays held until what still runs has ended."""
 
@@ -17664,6 +17741,29 @@ class TestStopWhileATickRuns:
         h.engine = successors[0]
         h.tick_with_usage({"1": _usage(5), "2": _usage(5)})
         assert not h.engine.demoted_from_live and not h.engine.dry_run
+
+    def test_a_stop_during_a_refused_target_frees_the_lock_and_tries_no_other(
+        self, harness
+    ):
+        engine = harness.engine
+        lock = engine._live_lock = _StubLock()
+        released_mid_switch: list[int] = []
+
+        def sigterm_then_refuse(number, **kw):
+            engine.stop()
+            released_mid_switch.append(lock.released)
+            raise TargetSlotError("no usable backup")
+
+        with patch.object(
+            harness.switcher, "switch_to", side_effect=sigterm_then_refuse
+        ) as switch_to:
+            harness.tick_with_usage(
+                {"1": _usage(95), "2": _usage(5), "3": _usage(10)}
+            )
+        assert released_mid_switch == [0]
+        assert lock.released == 1
+        switch_to.assert_called_once()
+        assert harness.active_number() == 1
 
     def test_a_stop_from_another_thread_mid_tick_is_no_dry_run(self, harness):
         def stop_then_read(*a, **kw):
