@@ -69,6 +69,9 @@ STALE_OK_S = 300.0  # trusted for switch decisions; older → headroom unknown
 # polling interval.
 CLAIM_TTL_S = 90.0  # in-flight claim window: skip just-claimed accounts
 LEGACY_CLAIM_TTL_S = 10.0  # additive-schema overlap with older collectors
+# A stored time further ahead of the clock than this was not written by the clock as
+# it is now. Another process's write of a moment ago stays inside it.
+CLOCK_SLACK_S = 60.0
 
 
 def _live_claim(
@@ -657,7 +660,13 @@ class UsageStore:
         if not isinstance(raw, dict) or raw.get("schemaVersion") != SCHEMA_VERSION:
             return {}  # legacy snapshot or future schema: start empty
         rows = raw.get("accounts")
-        return rows if isinstance(rows, dict) else {}
+        if not isinstance(rows, dict):
+            return {}
+        now = self.clock()
+        return {
+            num: _without_future_stamps(row, now) if isinstance(row, dict) else row
+            for num, row in rows.items()
+        }
 
     def _write_rows(self, rows: dict[str, dict]) -> None:
         atomic_write_json(
@@ -1199,6 +1208,31 @@ class UsageStore:
 
 def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
+
+
+def _without_future_stamps(row: dict, now: float) -> dict:
+    """``row`` without what a clock ahead of ``now`` wrote: such a reading would
+    stay fresh, and its deadlines would hold until the clock is there again.
+
+    A reading goes with its time: one of unknown age can be shown neither as
+    current nor with an age.
+    """
+
+    def future(key: str) -> bool:
+        return (_num_or_none(row.get(key)) or 0.0) > now + CLOCK_SLACK_S
+
+    late = {k for k in ("fetchedAt", "lastAttemptAt") if future(k)}
+    if late:
+        gone = late | {
+            "nextPollAt", "backoffUntil", "claimUntil", "heldUntil", "last429At"
+        }
+        if "fetchedAt" in late:
+            gone.add("lastGood")
+    elif future("last429At"):
+        gone = {"backoffUntil", "last429At"}
+    else:
+        return row
+    return {k: v for k, v in row.items() if k not in gone}
 
 
 def _pruned_attempts(row: dict, now: float) -> list[float]:

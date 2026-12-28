@@ -11602,3 +11602,31 @@ class TestADryRunWritesNoLogin:
             later.switcher.usage_entries_by_account()
 
         assert len(posted) == 1
+
+
+class TestAStateStampFromAClockSetBack:
+    """The engine's own times, taken while the clock ran ``AHEAD_S`` ahead."""
+
+    AHEAD_S = 6 * 3600.0
+
+    def test_the_cooldown_is_not_held(self, harness):
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock() + self.AHEAD_S)
+        )
+        outcome = harness.tick_with_usage({
+            "1": _usage(95), "2": _usage(10), "3": _usage(50),
+        })
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_a_stamp_a_moment_ahead_still_holds_the_cooldown(self, harness):
+        assert harness.engine._in_cooldown({"lastSwitchAt": harness.clock() + 30})
+
+    def test_the_idle_hold_starts_over(self, harness):
+        held = {"1": USAGE_TOKEN_EXPIRED, "2": _usage(10), "3": _usage(20)}
+        harness.clock.advance(self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(-self.AHEAD_S)
+        harness.tick_with_usage(held)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_usage(held)
+        assert harness.engine._unhealthy_ticks == 1
