@@ -109,7 +109,7 @@ from claude_swap.usage_store import (
 STATE_FILENAME = "autoswitch_state.json"
 STATE_LOCK_FILENAME = ".autoswitch_state.lock"
 STATE_SCHEMA_VERSION = 1
-# Held for the lifetime of a LIVE engine; a second one starts dry-run.
+# Held for the lifetime of a LIVE engine; a second one waits on standby.
 LIVE_LOCK_FILENAME = ".auto-live.lock"
 # `report_reply`: how long its caller waits for the engine, which is also how
 # old a report may be and still be heard; then how often each side looks.
@@ -3613,8 +3613,8 @@ class AutoSwitchEngine:
         # thread-safe). Reentrant: `stop()` is also a signal handler, and can
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
-        # Set before the `auto off:` line is written, so it is written once.
-        self._off_said = False
+        # The first `stop()`'s reason, for the `auto off:` line.
+        self._stop_reason: str | None = None
         self._unhealthy_ticks = 0
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
@@ -4158,9 +4158,23 @@ class AutoSwitchEngine:
 
     def _release_live(self) -> None:
         """Drop the LIVE lock if held; call under ``_stop_lock``. Detached
-        first, so a ``stop()`` that interrupts the release finds no lock."""
+        first, so a ``stop()`` that interrupts finds no lock. A stopped LIVE
+        engine writes its ``auto off:`` line here, so it is its last one."""
         lock, self._live_lock = self._live_lock, None
-        if lock is not None:
+        if lock is None:
+            return
+        try:
+            if (
+                self._stop_reason is not None
+                and not self.dry_run
+                and self.settings.decision_log
+            ):
+                decision_logger(self.switcher.backup_dir).info(
+                    "%s auto off: %s", _now_iso(), self._stop_reason
+                )
+        except Exception as exc:  # noqa: BLE001 (the lock comes first)
+            _logger.warning(f"auto-off decision line not written: {exc}")
+        finally:
             lock.release()
 
     def _retry_live_promotion(self) -> None:
@@ -4488,13 +4502,12 @@ class AutoSwitchEngine:
         else:
             self.switcher._login_writes = LoginWrites.NONE
         if self._stop.is_set():
-            # BEFORE the mutators, not among them. `stop()` releases the LIVE
-            # lock synchronously and no caller joins the worker, so the
-            # successor may already own LIVE while this tick runs on. Below
-            # this line the tick releases quarantines, fetches live, POSTs
-            # one-time refresh grants and writes usage rows and poll plans —
-            # all for accounts it has handed over. A gate further down stops
-            # the last of those and none of the earlier ones.
+            # BEFORE the mutators, not among them. A stop that came before
+            # this tick freed the LIVE lock, so a successor may own LIVE.
+            # Below this line the tick releases quarantines, fetches live,
+            # POSTs one-time refresh grants and writes usage rows and poll
+            # plans, all for accounts it has handed over. A gate further down
+            # stops the last of those and none of the earlier ones.
             raise _EngineStopped()
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
@@ -7819,12 +7832,10 @@ class AutoSwitchEngine:
                 due = due_candidates(disabled, pre, now)[:1]
             plan.update(due)
         # A STOPPED ENGINE ISSUES NO FETCHES, and an entry gate is not enough:
-        # `stop()` returns while a worker is parked in an emit (the exemption
-        # that keeps the TUI from deadlocking), and that worker then wakes and
-        # runs on — including the path that POSTs one-time refresh grants,
-        # spent for a successor that already owns the lock. This method has
-        # three fetch sites, so the gate sits at each; the `fetch=set()` reads
-        # touch no network and stay.
+        # `stop()` never waits, so a tick already past that gate runs on,
+        # including to the path that POSTs one-time refresh grants. This
+        # method has three fetch sites, so the gate sits at each; the
+        # `fetch=set()` reads touch no network and stay.
         if self._stop.is_set():
             raise _EngineStopped()
         entries = self.switcher.usage_entries_by_account(
@@ -8570,8 +8581,9 @@ class AutoSwitchEngine:
         exits immediately (engines are single-use). A tick in progress gives up
         at its next step; a switch already begun is completed.
 
-        A LIVE engine's stop writes one ``<ts> auto off: <reason>`` decision-log
-        line; ``reason`` is a short caller label, never account text.
+        A stopped LIVE engine writes one ``<ts> auto off: <reason>``
+        decision-log line as it frees the LIVE lock, with the first stop's
+        ``reason``: a short caller label, never account text.
 
         Never blocks on a tick. With none running the LIVE lock is freed here,
         so a successor built in the same call (the TUI's mode toggle) can take
@@ -8582,22 +8594,12 @@ class AutoSwitchEngine:
         elsewhere. Widening it from there would let a dry-run tick already past
         its ``_stop`` gates write. ``run_loop``'s ``finally`` puts it back.
         """
+        # Before `_stop`: a tick that sees the stop may free the lock at once.
+        if self._stop_reason is None:
+            self._stop_reason = reason
         self._stop.set()
         self._wake.set()
         with self._stop_lock:
-            if (
-                self._live_lock is not None
-                and not self.dry_run
-                and not self._off_said
-            ):
-                self._off_said = True
-                if self.settings.decision_log:
-                    try:
-                        decision_logger(self.switcher.backup_dir).info(
-                            "%s auto off: %s", _now_iso(), reason
-                        )
-                    except Exception as exc:  # noqa: BLE001 (the lock comes first)
-                        _logger.warning(f"auto-off decision line not written: {exc}")
             if not self._ticking:
                 self._release_live()
 
@@ -8922,9 +8924,9 @@ class AutoSwitchEngine:
                 # THE LINE FIRST, THEN THE FLIP: `_emit` logs only while
                 # `dry_run` is False, and the badge (`not engine.dry_run`)
                 # redraws on this very event. So write the line here, flip,
-                # and `_emit` writes nothing. `auto off:` stays `stop()`'s;
-                # the watchers read a crash by this line. A failed write never
-                # strands the lock.
+                # and `_emit` writes nothing. No `auto off:` here, which is
+                # a stop's: the watchers read a crash by this line. A failed
+                # write never strands the lock.
                 try:
                     if self.settings.decision_log and not self.dry_run:
                         decision_logger(self.switcher.backup_dir).info(

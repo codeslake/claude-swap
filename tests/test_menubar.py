@@ -749,6 +749,91 @@ def test_a_promotion_marks_the_menu_for_a_rebuild(tmp_path, monkeypatch):
     assert app._dirty
 
 
+class _HeldEngine:
+    """An engine whose thread ends only when the test says so, stopped or not."""
+
+    built: list = []
+
+    def __init__(self, *_args, **_kwargs):
+        self.release = threading.Event()
+        self.ended = False
+        self.built.append(self)
+
+    def run_loop(self):
+        self.release.wait(10)
+        self.ended = True
+
+    def stop(self, _reason):
+        pass
+
+
+def _app_with_real_threads(tmp_path, monkeypatch, source):
+    """``_menubar_app``, then real threads, with no worker left over."""
+    real_thread = threading.Thread
+    _HeldEngine.built = []
+    monkeypatch.setattr("claude_swap.autoswitch.AutoSwitchEngine", _HeldEngine)
+    app = _menubar_app(tmp_path, monkeypatch, source)
+    monkeypatch.setattr(menubar.threading, "Thread", real_thread)
+    app._worker = lambda *_args: None
+    app._refreshing = False
+    app.refresh_async()
+    return app
+
+
+@pytest.mark.parametrize("restarts", [0, 1], ids=["running", "replaced"])
+def test_quit_waits_for_every_engine_thread(tmp_path, monkeypatch, restarts):
+    """A tick can hold a posted refresh grant, and the threads are daemons."""
+    app = _app_with_real_threads(tmp_path, monkeypatch, MagicMock())
+    app._start_engine()
+    for _ in range(restarts):
+        app._restart_engine()
+    engines = list(_HeldEngine.built)
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = (
+        lambda: at_quit.append([e.ended for e in engines])
+    )
+    # The replaced engine's tick is the last to end.
+    timers = [
+        threading.Timer(0.3 - 0.2 * i, e.release.set) for i, e in enumerate(engines)
+    ]
+    for timer in timers:
+        timer.start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True] * (restarts + 1)]
+    app.switcher._logger.warning.assert_not_called()
+
+
+def test_quit_waits_for_the_refresh_worker(tmp_path, monkeypatch):
+    app = _app_with_real_threads(tmp_path, monkeypatch, MagicMock())
+    release, ended = threading.Event(), []
+    app._worker = lambda *_args: (release.wait(10), ended.append(True))
+    app._refreshing = False
+    app.refresh_async()
+    at_quit = []
+    sys.modules["rumps"].quit_application.side_effect = lambda: at_quit.append(list(ended))
+    threading.Timer(0.2, release.set).start()
+
+    app.on_quit(None)
+
+    assert at_quit == [[True]]
+
+
+def test_quit_gives_up_on_a_thread_that_never_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(menubar, "QUIT_WAIT_S", 0.2, raising=False)
+    app = _app_with_real_threads(tmp_path, monkeypatch, MagicMock())
+    app._start_engine()
+    engine, = _HeldEngine.built
+    try:
+        app.on_quit(None)
+        assert not engine.ended
+        sys.modules["rumps"].quit_application.assert_called_once_with()
+        app.switcher._logger.warning.assert_called_once()
+    finally:
+        engine.release.set()
+
+
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     calls = []
 

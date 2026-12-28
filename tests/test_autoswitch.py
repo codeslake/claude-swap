@@ -17736,11 +17736,57 @@ class TestStopWhileATickRuns:
         assert h.active_number() == 2
         assert [e.dry_run for e in h.events if isinstance(e, SwitchEvent)] == [False]
         log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
-        after = log.split("auto off: switched to LIVE", 1)[1]
-        assert after.count("Switched") == 1 and "would switch" not in log
+        lines = log.splitlines()
+        assert lines[-1].endswith("auto off: switched to LIVE"), lines
+        assert log.count("Switched") == 1 and "would switch" not in log
         h.engine = successors[0]
         h.tick_with_usage({"1": _usage(5), "2": _usage(5)})
         assert not h.engine.demoted_from_live and not h.engine.dry_run
+
+    def test_a_tick_ending_inside_stop_still_leaves_one_auto_off_line(
+        self, temp_home, monkeypatch
+    ):
+        h = EngineHarness(temp_home, decision_log=True)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        engine = h.engine
+        entered, release = threading.Event(), threading.Event()
+
+        def blocking_usage(*a, **kw):
+            entered.set()
+            release.wait(5)
+            return {}
+
+        with patch.object(h.switcher, "usage_entries_by_account", blocking_usage):
+            worker = threading.Thread(target=engine.tick)
+            worker.start()
+            assert entered.wait(5), "premise: a tick is running"
+
+            def end_the_tick():
+                release.set()
+                worker.join(10)
+
+            # `stop()` wakes the loop after it set `_stop`, before its lock.
+            monkeypatch.setattr(engine._wake, "set", end_the_tick)
+            engine.stop("view closed")
+
+        assert engine._live_lock is None
+        log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
+        lines = log.splitlines()
+        assert [ln for ln in lines if "auto off" in ln] == lines[-1:], lines
+        assert lines[-1].endswith("auto off: view closed"), lines
+
+    def test_a_failed_auto_off_write_still_frees_the_lock(self, temp_home):
+        h = EngineHarness(temp_home, decision_log=True)
+        lock = h.engine._live_lock = _StubLock()
+
+        with patch.object(
+            autoswitch_mod, "decision_logger", side_effect=OSError("read-only")
+        ):
+            h.engine.stop("view closed")
+
+        assert lock.released == 1
 
     def test_a_stop_during_a_refused_target_frees_the_lock_and_tries_no_other(
         self, harness
@@ -17805,7 +17851,6 @@ class TestStopWhileATickRuns:
     ):
         h = EngineHarness(temp_home, decision_log=True)
         engine = h.engine
-        engine._ticking = True
         real = autoswitch_mod.decision_logger(h.switcher.backup_dir)
 
         class _Signal:
@@ -19477,8 +19522,8 @@ class TestDecisionLog:
         "decision_log, dry_run, in_flight, want",
         [
             (True, False, False, 1),
-            # A stop mid-tick leaves the release to the tick's end, so a
-            # second one still finds the lock held.
+            # A stop mid-tick leaves the release, and the line, to the
+            # tick's end, so a second one still finds the lock held.
             (True, False, True, 1),
             (False, False, False, 0),
             (True, True, False, 0),
@@ -19489,10 +19534,20 @@ class TestDecisionLog:
     ):
         h = EngineHarness(temp_home, decision_log=decision_log)
         engine = h._make_engine(dry_run=True) if dry_run else h.engine
-        engine._ticking = in_flight
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
 
-        engine.stop("view closed")
-        engine.stop("again")
+        def stop_twice(*a, **kw):
+            engine.stop("view closed")
+            engine.stop("again")
+            return {}
+
+        if in_flight:
+            with patch.object(h.switcher, "usage_entries_by_account", stop_twice):
+                engine.tick()
+        else:
+            stop_twice()
 
         log = h.switcher.backup_dir / "autoswitch-decisions.log"
         lines = log.read_text().splitlines() if log.exists() else []
