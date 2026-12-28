@@ -27501,8 +27501,8 @@ class TestEndedLoginHeldOutOfSelection:
         assert harness.active_number() == 2
 
     def test_only_a_passed_end_is_ended_and_the_slot_stays_listed(self, harness):
-        self._login_ends(harness, 2,-1)
-        self._login_ends(harness, 3,4)
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, 4)
         # Slot 1 records no end at all, which is not an end.
         assert harness.switcher.ended_login_numbers() == {"2"}
         assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
@@ -27511,7 +27511,7 @@ class TestEndedLoginHeldOutOfSelection:
     def test_manual_rotation_passes_over_a_lapsed_slot(
         self, harness, capsys, strategy
     ):
-        self._login_ends(harness, 2,-1)
+        self._login_ends(harness, 2, -1)
         with patch.object(harness.switcher, "_usage_by_account", return_value={
             "1": _usage(90.0), "2": _usage(0.0), "3": _usage(50.0)
         }):
@@ -27520,7 +27520,7 @@ class TestEndedLoginHeldOutOfSelection:
         assert "sign in again with cswap login 2" in capsys.readouterr().out
 
     def test_the_live_slot_is_not_dropped_for_its_stored_end(self, harness):
-        self._login_ends(harness, 1,-1)
+        self._login_ends(harness, 1, -1)
         assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
 
     def test_with_no_live_login_a_lapsed_slot_is_not_activated(
@@ -27535,8 +27535,8 @@ class TestEndedLoginHeldOutOfSelection:
     def test_with_no_live_login_each_lapsed_slot_passed_is_named(
         self, harness, temp_home, capsys
     ):
-        self._login_ends(harness, 1,-1)
-        self._login_ends(harness, 2,-1)
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
         (temp_home / ".claude.json").unlink()
         harness.switcher.switch()
         assert harness.active_number() == 3
@@ -27548,8 +27548,8 @@ class TestEndedLoginHeldOutOfSelection:
         self, harness, temp_home, capsys
     ):
         harness.switcher.set_account_disabled("1", True)
-        self._login_ends(harness, 2,-1)
-        self._login_ends(harness, 3,-1)
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
         (temp_home / ".claude.json").unlink()
         capsys.readouterr()
         with pytest.raises(ConfigError, match="cswap login <number>"):
@@ -27650,8 +27650,8 @@ class TestEndedLoginHeldOutOfSelection:
     def test_an_ended_slot_is_reported_as_ended_and_promises_no_recovery(
         self, harness
     ):
-        self._login_ends(harness, 1,-1)
-        self._login_ends(harness, 2,-1)
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
         usage = {
             "1": _usage(100.0, _R_LATEST),
             "2": _usage(100.0, _R_SOON),
@@ -27663,7 +27663,7 @@ class TestEndedLoginHeldOutOfSelection:
         assert harness.engine._earliest_recovery(usage)[1] == "3"
 
     def test_a_polled_ended_slot_cuts_the_sleep(self, harness):
-        self._login_ends(harness, 2,-1)
+        self._login_ends(harness, 2, -1)
         entries = {
             "2": UsageEntry(
                 last_good=_usage(10.0),
@@ -27679,8 +27679,8 @@ class TestEndedLoginHeldOutOfSelection:
     def test_an_ended_slot_sets_no_poll_cadence(self, harness):
         harness.switcher.set_account_threshold("1", 80)
         harness.switcher.set_account_threshold("2", 50)
-        self._login_ends(harness, 1,-1)
-        self._login_ends(harness, 2,-1)
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
         # The live slot's line still counts.
         assert harness.engine._min_effective_threshold() == 80
 
@@ -27689,7 +27689,7 @@ class TestEndedLoginHeldOutOfSelection:
         for num, email in enumerate(("a", "b", "c"), start=1):
             h.seed(num, f"{email}@example.com")
         h.make_live("a@example.com", 1)
-        self._login_ends(h, 2,-1)
+        self._login_ends(h, 2, -1)
         now = h.clock.now
 
         def window(seven: float, reset_s: float) -> dict:
@@ -28507,4 +28507,3 @@ def test_why_a_peer_is_unreadable_says_no_age_for_an_unknown_time(fetched_at, re
         consecutive_failures=1, last_error="timeout",
     )
     assert autoswitch._unreadable_reason({"2": entry}, "2", now) == reason
-
