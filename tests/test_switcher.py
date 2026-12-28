@@ -26989,6 +26989,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            expected_active=None,
             land_on_empty=True, live_was_stored=False,
         )
 

@@ -10440,6 +10440,31 @@ def test_a_siblings_keychain_failure_does_not_unname_the_live_accounts_slot(
         "1", "a@example.com") == ("", True)
 
 
+@pytest.mark.parametrize("live, recorded, server", [
+    (login("a"), "a", "names"),
+    (login("a", 2), "a", "silent"),
+    (login("a", 2), "c", "names"),   # nothing but the server's answer places it
+    (login("a", 2), "c", "silent"),
+    (login("a", 2, ids="a"), "c", "silent"),
+], ids=["stored", "renewed", "renewed-asked", "renewed-unasked", "by-its-ids"])
+def test_under_a_pin_the_check_in_the_locks_names_the_account_the_caller_saw(
+    machine, monkeypatch, live, recorded, server
+):
+    """A switch decided for that account goes through. A second answer that
+    differed would refuse every one."""
+    if server == "silent":
+        monkeypatch.setattr(LOOKUP, silent)
+    machine.s._write_credentials(live)
+    machine.set_active(recorded)
+    seen = machine.s.current_account_number()
+    assert seen is not None
+
+    result = machine.s.switch_to(
+        "3" if seen != "3" else "1", json_output=True, expected_active=seen)
+
+    assert result["switched"]
+
+
 @pytest.mark.parametrize("case", ["one slot", "two slots", "no pin folder"])
 def test_a_setup_token_beside_mcp_sign_ins_keeps_its_slot(
     machine, monkeypatch, case

@@ -71,6 +71,10 @@ class TargetSlotError(SwitchError):
     login: auto-switch passes over the slot and tries the next."""
 
 
+class ActiveAccountChangedError(SwitchError):
+    """The account in use is not the one the caller's decision was about."""
+
+
 class TargetLoginGone(TargetSlotError):
     """The target slot holds no stored login any more: a rotation passes over
     it too."""

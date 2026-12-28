@@ -60,7 +60,12 @@ from typing import ClassVar
 
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
+from claude_swap.exceptions import (
+    ActiveAccountChangedError,
+    ClaudeSwitchError,
+    LockError,
+    TargetSlotError,
+)
 from claude_swap.json_output import (
     SCHEMA_VERSION,
     USAGE_FOREIGN_CREDENTIAL,
@@ -7802,24 +7807,22 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
-            # A switch made while this tick read usage (by hand, the pin's, a
-            # login) stands: the decision was about another account.
-            if self.switcher.current_account_number() != decided_on:
-                self._emit(
-                    NoSwitchEvent(
-                        reason="active-changed",
-                        detail="the active account changed while this check ran",
-                    )
-                )
-                return TickOutcome.NO_ACTION
-
             # A stopped engine must not act. Tested under the state lock, so
             # another engine cannot switch between this test and ours.
             if self._stop.is_set():
                 raise _EngineStopped()
-            result = self.switcher.switch_to(
-                number, json_output=True, land_on_empty=False
-            )
+            # A switch made while this tick ran (by hand, the pin's, a login)
+            # stands: the decision was about `decided_on`.
+            try:
+                result = self.switcher.switch_to(
+                    number, json_output=True, land_on_empty=False,
+                    expected_active=decided_on,
+                )
+            except ActiveAccountChangedError as exc:
+                self._emit(
+                    NoSwitchEvent(reason="active-changed", detail=str(exc))
+                )
+                return TickOutcome.NO_ACTION
             if not result or not result.get("switched"):
                 reason = (result or {}).get("reason", "")
                 if reason == "target-credential-dead":

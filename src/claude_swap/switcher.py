@@ -23,6 +23,7 @@ from claude_swap import macos_keychain
 
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ActiveAccountChangedError,
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
@@ -4253,7 +4254,7 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
-    def current_account_number(self) -> str | None:
+    def current_account_number(self, *, ask_server: bool = True) -> str | None:
         """Slot of the live login; ``None`` when there is none or it's unmanaged.
 
         Decided from the login itself, with the account ``~/.claude.json``
@@ -4265,17 +4266,30 @@ class ClaudeAccountSwitcher:
         overwrite a login cswap doesn't own (``_perform_switch`` would take
         the no-backup direct-activation path). Use :meth:`has_live_login` to
         tell the two ``None`` cases apart.
+
+        ``ask_server=False`` for a caller inside the locks
+        (:meth:`_live_login_identity`).
         """
         def fresh() -> ActiveCredentials:
             with macos_keychain.fresh_reads():  # `_active_slot` decides by it
                 return self._read_active_credentials()
 
         read = functools.cache(fresh)  # one read for this answer
-        identity = self._live_login_identity(read=read)
+        identity = self._live_login_identity(ask_server=ask_server, read=read)
         if identity is None:
             return None
         data = self._get_sequence_data() or {}
         return self._active_slot(data, identity, read=read)[0]
+
+    def _refuse_a_void_decision(self, expected_active: str | None) -> None:
+        """Raise ``ActiveAccountChangedError`` where the slot in use is no
+        longer ``expected_active``. Sends no request: safe under the locks."""
+        if expected_active is not None and self.current_account_number(
+            ask_server=False
+        ) != expected_active:
+            raise ActiveAccountChangedError(
+                "the active account changed while this check ran"
+            )
 
     def live_login_account(
         self, identity: tuple[str, str] | None
@@ -15700,6 +15714,7 @@ class ClaudeAccountSwitcher:
         force: bool = False,
         manual_source: str | None = None,
         land_on_empty: bool = True,
+        expected_active: str | None = None,
     ) -> dict | None:
         """Switch to specific account.
 
@@ -15713,6 +15728,10 @@ class ClaudeAccountSwitcher:
 
         A target with no stored login is switched to logged out, awaiting
         `/login`; a caller nobody asked passes ``land_on_empty=False``.
+
+        ``expected_active`` is the slot the caller decided from: if another is
+        in use once the switch holds its locks, or when the target is refused,
+        ``ActiveAccountChangedError``.
 
         A target whose login is refused (``_perform_switch``) comes back as a
         no-op payload with ``json_output``, and otherwise raises
@@ -15884,8 +15903,11 @@ class ClaudeAccountSwitcher:
                 provenance=provenance,
                 land_on_empty=land_on_empty,
                 live_was_stored=relist,
+                expected_active=expected_active,
             )
         except TargetCredentialDead as exc:
+            # A refused target says nothing about a decision already void.
+            self._refuse_a_void_decision(expected_active)
             if not json_output:
                 raise
             # Nothing was activated: the login in use is still the current
@@ -17598,6 +17620,7 @@ class ClaudeAccountSwitcher:
         provenance: dict | None = None,
         land_on_empty: bool = False,
         live_was_stored: bool = False,
+        expected_active: str | None = None,
     ) -> dict:
         """Switch, then re-ask the org-policy question. See the body below.
 
@@ -17621,6 +17644,7 @@ class ClaudeAccountSwitcher:
             provenance=provenance,
             land_on_empty=land_on_empty,
             live_was_stored=live_was_stored,
+            expected_active=expected_active,
         )
         self._refresh_policy_cache()
         return result
@@ -17633,6 +17657,7 @@ class ClaudeAccountSwitcher:
         provenance: dict | None = None,
         land_on_empty: bool = False,
         live_was_stored: bool = False,
+        expected_active: str | None = None,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -17870,6 +17895,9 @@ class ClaudeAccountSwitcher:
         # interleaving with Claude Code's own config writes. Everything under
         # here is local I/O — no network while locks are held.
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
+            # A switch takes these locks, so one made while the caller decided
+            # is finished by now or comes after this one.
+            self._refuse_a_void_decision(expected_active)
             # Before the target's login is read: its backup may be behind the
             # Keychain.
             try:
