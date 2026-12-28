@@ -2308,7 +2308,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
-            earliest = self._earliest_recovery(usage)
+            earliest = self._earliest_recovery(usage, thresholds)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
             self._emit(
@@ -3683,7 +3683,8 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, usage: dict[str, dict | str | None]
+        self, usage: dict[str, dict | str | None],
+        thresholds: Mapping[str, float],
     ) -> datetime | None:
         """Earliest moment any account becomes usable again (UTC), or None
         when that moment can't be proven.
@@ -3698,22 +3699,23 @@ class AutoSwitchEngine:
         fallback re-check, rather than sleeping toward another account's
         later known reset.
 
-        Under ``dynamic`` the model windows stop counting as soon as an account
-        has 5h and 7d room, so only those two are waited for."""
-        models = () if self.settings.strategy == "dynamic" else self._models
+        Under ``dynamic`` a window is spent at the account's own line, where
+        the engine leaves it, and the model windows stop counting as soon as an
+        account has 5h and 7d room, so only those two are waited for."""
+        dynamic = self.settings.strategy == "dynamic"
+        models = () if dynamic else self._models
         earliest: float | None = None
         now = self.clock()
-        for value in usage.values():
+        for num, value in usage.items():
             if not isinstance(value, dict):
                 continue
-            blocked = [
-                resets_at
-                for _, pct, resets_at in oauth.relevant_windows(value, models)
-                if pct >= 100.0
-            ]
-            if not blocked:
+            line = thresholds[num] if dynamic else 100.0
+            if not any(
+                pct >= line
+                for _, pct, _ in oauth.relevant_windows(value, models)
+            ):
                 continue  # not exhausted — doesn't gate the blocked state
-            usable_at = _limiting_reset_ts(value, models)
+            usable_at = _limiting_reset_ts(value, models, line)
             if usable_at is None or usable_at <= now:
                 return None  # blocked with unprovable recovery — don't oversleep
             if earliest is None or usable_at < earliest:

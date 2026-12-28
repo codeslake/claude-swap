@@ -6259,27 +6259,36 @@ class TestDynamicStrategy:
         calls = self._reads(h, entries, entries)
         assert (call(fetch={"1", "2"}) in calls) is fetches
 
-    @pytest.mark.parametrize("strategy, hours", [
-        ("dynamic", 2),  # its model windows stop counting once 5h has room
-        ("consume-first", 96),
+    @pytest.mark.parametrize("strategy, own, pct5, hours", [
+        # 5h of accounts 1 and 2, which reset in 1 and 3 hours. Under dynamic
+        # the model windows stop counting once one of these has room.
+        ("dynamic", None, (100, 100), 1),
+        ("dynamic", None, (99, 100), 1),  # it leaves an account at its line
+        ("dynamic", None, (99, 99), 1),
+        ("dynamic", 80, (85, 100), 1),  # an account's own line
+        ("consume-first", None, (99, 100), 96),
     ])
     def test_the_exhausted_wait_names_the_reset_it_waits_for(
-        self, temp_home, strategy, hours
+        self, temp_home, strategy, own, pct5, hours
     ):
         h = self._harness(temp_home, model="Fable")
         h.engine.stop()
         h.settings = replace(h.settings, strategy=strategy)
         h.engine = h._make_engine()
+        if own:
+            h.switcher.set_account_threshold("1", own)
 
         def at(hours: float) -> str:
             return _iso_at(h.clock.now + hours * 3600)
 
-        spent = {
-            "five_hour": {"pct": 100.0, "resets_at": at(2)},
-            "seven_day": {"pct": 50.0, "resets_at": at(100)},
-            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
-        }
-        h.tick_with_usage({"1": spent, "2": spent})
+        h.tick_with_usage({
+            str(num): {
+                "five_hour": {"pct": pct, "resets_at": at(2 * num - 1)},
+                "seven_day": {"pct": 50.0, "resets_at": at(100)},
+                "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
+            }
+            for num, pct in enumerate(pct5, 1)
+        })
         event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == at(hours)
 
