@@ -26,6 +26,7 @@ from claude_swap.autoswitch import (
     STATE_FILENAME,
     AutoSwitchEngine,
     _active_reading_blind,
+    _apply_weekly_caps,
     _headroom_by_account,
 )
 from claude_swap.exceptions import ClaudeSwitchError
@@ -242,15 +243,17 @@ def rank_switch_candidates(
     rules = _engine_rules(_models=parse_model_names(settings.model))
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.decision_value() for num, entry in entries.items()}
-    headroom = _headroom_by_account(usage, rules._models)
     policies = {num: acc.policy for num, acc in accounts.items()}
+    capped, headroom = _apply_weekly_caps(
+        usage, _headroom_by_account(usage, rules._models), policies
+    )
     thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
     consume_first = settings.strategy in ("consume-first", "dynamic")
 
     active_headroom = headroom[current]
     binding = rules._binding(usage[current], settings, thresholds[current])
-    below = binding is not None and not binding.over
+    below = current not in capped and binding is not None and not binding.over
     if (active_headroom is None or below) and _active_reading_blind(
         entries[current], now
     ):

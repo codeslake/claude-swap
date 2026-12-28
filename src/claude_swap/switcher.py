@@ -3090,8 +3090,13 @@ class ClaudeAccountSwitcher:
             print(f"{accent('Set')} Account-{account_num} ({email}) "
                   f"threshold to {normalized:g}%.")
 
-    def set_account_weekly_cap(self, identifier: str, cap: object | None) -> None:
-        """Set one account's weekly cap, or pop it with None/100. Validate first."""
+    def set_account_weekly_cap(
+        self, identifier: str, cap: object | None, shown: dict | None = None
+    ) -> None:
+        """Set one account's weekly cap, or pop it with None/100. Validate first.
+
+        ``shown`` is checked as in :meth:`remove_account`.
+        """
         normalized = None if cap is None else normalize_account_weekly_cap(cap)
         if normalized == 100.0:
             normalized = None
@@ -3099,6 +3104,10 @@ class ClaudeAccountSwitcher:
             account_num, email, data, record = self._resolve_for_policy_write(
                 identifier
             )
+            if shown is not None:
+                self._reject_changed_slot(
+                    account_num, {"accounts": {account_num: shown}}, data
+                )
             if record.get("weeklyCap") != normalized:
                 if normalized is None:
                     del record["weeklyCap"]
@@ -3106,8 +3115,8 @@ class ClaudeAccountSwitcher:
                     record["weeklyCap"] = normalized
                 data["lastUpdated"] = get_timestamp()
                 self._write_json(self.sequence_file, data)
-        shown = "none" if normalized is None else f"{normalized:g}%"
-        print(f"Account-{account_num} ({email}) weekly cap: {shown}")
+        state = "none" if normalized is None else f"{normalized:g}%"
+        print(f"Account-{account_num} ({email}) weekly cap: {state}")
 
     def set_account_priority(self, identifier: str, priority: object | None) -> None:
         """Set a priority tier, or remove it with None/0. Validate before writing."""

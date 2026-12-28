@@ -11022,6 +11022,9 @@ _PARITY = {
     "dynamic-unused-week": (
         {"strategy": "dynamic"},
         ["20/20/5", "20/0/unreported", "10/10/9"], None),
+    # A weekly cap of 50%: no landing on it, and the active account is left.
+    "capped-peer": ({}, ["95/20/5", "5/60/1", "70/10/3"], "3"),
+    "capped-active": ({}, ["20/60/5", "40/40/1", "10/10/3"], "3"),
 }
 
 
@@ -11066,6 +11069,10 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         h.switcher.set_account_threshold("1", 50)
     elif case == "disabled-peer":
         h.switcher.set_account_disabled("3", True)
+    elif case in ("capped-peer", "capped-active"):
+        h.switcher.set_account_weekly_cap(
+            "2" if case == "capped-peer" else "1", 50.0
+        )
     elif case == "quarantined-peer":
         state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
     elif case == "ended-login-peer":
