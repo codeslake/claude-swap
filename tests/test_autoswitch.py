@@ -6305,6 +6305,101 @@ class TestDynamicStrategy:
         calls = self._reads(h, entries, entries)
         assert (call(fetch={"1", "2"}) in calls) is fetches
 
+    @pytest.mark.parametrize("strategy, hours", [
+        ("dynamic", 2),  # its model windows stop counting once 5h has room
+        ("consume-first", 96),
+    ])
+    def test_the_exhausted_wait_names_the_reset_it_waits_for(
+        self, temp_home, strategy, hours
+    ):
+        h = self._harness(temp_home, model="Fable")
+        h.engine.stop()
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+
+        def at(hours: float) -> str:
+            return _iso_at(h.clock.now + hours * 3600)
+
+        spent = {
+            "five_hour": {"pct": 100.0, "resets_at": at(2)},
+            "seven_day": {"pct": 50.0, "resets_at": at(100)},
+            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
+        }
+        h.tick_with_usage({"1": spent, "2": spent})
+        event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == at(hours)
+
+    @pytest.mark.parametrize("engine_per_tick", [False, True])
+    def test_with_the_model_uncounted_the_usual_cadence_holds(
+        self, temp_home, engine_per_tick
+    ):
+        h = self._harness(temp_home, model="Fable")
+        fleet = {
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 200),
+        }
+        reads = {"1": [], "2": []}
+
+        def fetch(num, *args, **kwargs):
+            reads[str(num)].append(h.clock.now)
+            return oauth.UsageOutcome(fleet[str(num)])
+
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                side_effect=fetch,
+            ),
+        ):
+            for _ in range(61):  # an hour, one check a minute
+                if engine_per_tick:
+                    h.engine.stop()
+                    h.engine = h._make_engine()
+                h.engine.tick()
+                h.clock.advance(60)
+        gaps = {
+            num: [b - a for a, b in zip(at, at[1:])]
+            for num, at in reads.items()
+        }
+        # The active account as usual, after at most one read planned before
+        # the windows were known to be full.
+        assert max(gaps["1"][1:]) <= poll_policy.ACTIVE_MAX_INTERVAL_S + 60
+        # A peer no more often than an idle one.
+        assert min(gaps["2"]) >= poll_policy.CANDIDATE_DEFAULT_INTERVAL_S * 0.9
+
+    def test_a_session_threshold_keeps_the_models_uncounted(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 10), "2": self._fable(h, 100, 100),
+        })
+        h.engine.apply_threshold(80)
+        assert h.switcher._poll_policy_inputs()[2] == ()
+
+    def test_spent_model_windows_alone_take_no_api_key_account(
+        self, temp_home
+    ):
+        h = self._harness(
+            temp_home, n=3, model="Fable", include_api_key_accounts=True
+        )
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["3"]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 10, 99), "2": self._fable(h, 100, 100),
+        })
+        assert self._live(h) == "2"
+
+    def test_another_strategy_counts_the_model_again(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        usage = {
+            "1": self._fable(h, 100, 10), "2": self._fable(h, 100, 100),
+        }
+        h.tick_with_usage(usage)
+        assert self._poll(h).models_full is True
+        h.engine.settings = replace(h.engine.settings, strategy="best")
+        h.tick_with_usage(usage)
+        assert self._poll(h).models_full is False
+        assert h.switcher._poll_policy_inputs()[2] == ("Fable",)
+
 
 class TestConsumeFirstDepartureRecordsItsOwnTrigger:
     """A `consume-first` departure's phase-2 refetch can write

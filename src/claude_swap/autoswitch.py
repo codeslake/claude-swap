@@ -921,8 +921,8 @@ class AutoSwitchEngine:
 
     @property
     def _decision_models(self) -> tuple[str, ...]:
-        """The model windows a decision counts. Poll planning, the name check,
-        the poll event's figures and the exhausted sleep keep ``_models``."""
+        """The model windows a decision and its poll plan count. The name
+        check and the poll event's figures keep ``_models``."""
         return () if self._models_full else self._models
 
     def __init__(
@@ -1488,7 +1488,9 @@ class AutoSwitchEngine:
         ]
         return min(values) if values else self.settings.threshold
 
-    def _refresh_poll_policy_inputs(self, thresholds: ThresholdMap) -> None:
+    def _refresh_poll_policy_inputs(
+        self, thresholds: ThresholdMap | None
+    ) -> None:
         """Re-pin poll cadence from this tick's threshold map.
 
         ``set_poll_policy_inputs`` used to be called in exactly two places,
@@ -1515,7 +1517,7 @@ class AutoSwitchEngine:
         self.switcher.set_poll_policy_inputs(
             self._min_effective_threshold(thresholds),
             self.settings.weekly_threshold,
-            self._models,
+            self._decision_models,
         )
 
     def _load_health_counters(self, state: dict, current: str) -> None:
@@ -3272,6 +3274,14 @@ class AutoSwitchEngine:
         ]
 
         pre = self.switcher.usage_entries_by_account(fetch=set())
+        # Judged on the stored readings too, so that this fetch is planned on
+        # the models its decision will count, also by a new engine per tick.
+        self._judge_models(
+            current,
+            {num: entry.decision_value() for num, entry in pre.items()},
+            quarantined,
+            thresholds,
+        )
         plan: set[str] = set()
         active_pre = pre.get(current)
         # The active account is nominated when never fetched, poll-due per its
@@ -3288,7 +3298,8 @@ class AutoSwitchEngine:
             and active_pre.age_s >= poll_policy.ACTIVE_MAX_INTERVAL_S
             and (active_pre.poll_interval_s or 0.0)
             > poll_policy.ACTIVE_MAX_INTERVAL_S
-            and (binding_pct(active_pre.last_good, self._models) or 0.0) < 100.0
+            and (binding_pct(active_pre.last_good, self._decision_models) or 0.0)
+            < 100.0
         )
         overslept_plan = (
             active_pre is not None
@@ -3406,20 +3417,27 @@ class AutoSwitchEngine:
         self, current: str, usage: dict[str, dict | str | None],
         quarantined: set[str], thresholds: Mapping[str, float] | None,
     ) -> None:
-        """Set ``_models_full`` for this snapshot."""
-        if not self._models or self.settings.strategy != "dynamic":
-            return
-        unusable = {current, *quarantined, *self.switcher.ended_login_numbers()}
-        peers = [
-            num for num in self.switcher.switchable_account_numbers()
-            if num not in unusable
-            and self.switcher.account_kind_for(num) != "api_key"
-        ]
-        self._models_full = _models_block_all(
-            usage, current, peers, self._models,
-            self._resolve_thresholds() if thresholds is None else thresholds,
-            self.settings.hysteresis_pct,
-        )
+        """Set ``_models_full`` for this snapshot, and the poll plan with
+        it when it changes."""
+        full = False
+        if self._models and self.settings.strategy == "dynamic":
+            unusable = {
+                current, *quarantined, *self.switcher.ended_login_numbers()
+            }
+            peers = [
+                num for num in self.switcher.switchable_account_numbers()
+                if num not in unusable
+                and self.switcher.account_kind_for(num) != "api_key"
+            ]
+            full = _models_block_all(
+                usage, current, peers, self._models,
+                self._resolve_thresholds() if thresholds is None
+                else thresholds,
+                self.settings.hysteresis_pct,
+            )
+        if full != self._models_full:
+            self._models_full = full
+            self._refresh_poll_policy_inputs(thresholds)
 
     def _perform(
         self,
@@ -3668,7 +3686,11 @@ class AutoSwitchEngine:
         reset time at all could recover at any moment, so it makes the whole
         answer unprovable: return None and let the bounded blocked-cadence
         fallback re-check, rather than sleeping toward another account's
-        later known reset."""
+        later known reset.
+
+        Under ``dynamic`` the model windows stop counting as soon as an account
+        has 5h and 7d room, so only those two are waited for."""
+        models = () if self.settings.strategy == "dynamic" else self._models
         earliest: float | None = None
         now = self.clock()
         for value in usage.values():
@@ -3676,12 +3698,12 @@ class AutoSwitchEngine:
                 continue
             blocked = [
                 resets_at
-                for _, pct, resets_at in oauth.relevant_windows(value, self._models)
+                for _, pct, resets_at in oauth.relevant_windows(value, models)
                 if pct >= 100.0
             ]
             if not blocked:
                 continue  # not exhausted — doesn't gate the blocked state
-            usable_at = _limiting_reset_ts(value, self._models)
+            usable_at = _limiting_reset_ts(value, models)
             if usable_at is None or usable_at <= now:
                 return None  # blocked with unprovable recovery — don't oversleep
             if earliest is None or usable_at < earliest:
@@ -3741,7 +3763,7 @@ class AutoSwitchEngine:
         self.switcher.set_poll_policy_inputs(
             self._min_effective_threshold(),
             self.settings.weekly_threshold,
-            self._models,
+            self._decision_models,
         )
 
     def _next_delay(self, outcome: TickOutcome) -> float:
