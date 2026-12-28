@@ -57,6 +57,7 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
+from claude_swap.logging_config import decision_logger
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
@@ -3448,6 +3449,11 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
+        # `human()` is what the TUI panel renders, so log and screen cannot drift.
+        if self.settings.decision_log and not self.dry_run:
+            decision_logger(self.switcher.backup_dir).info(
+                "%s %s", event.ts, event.human()
+            )
         try:
             self.on_event(event)
         except Exception as exc:  # noqa: BLE001 (see below)
@@ -3467,7 +3473,7 @@ class AutoSwitchEngine:
 
     # -- loop -------------------------------------------------------------------
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "stopped") -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
         exits immediately (engines are single-use). A tick in progress gives up
@@ -3476,12 +3482,22 @@ class AutoSwitchEngine:
         Never blocks on a tick. With none running the LIVE lock is freed here,
         so a successor built in the same call (the TUI's mode toggle) can take
         it; a running tick frees it as it ends.
+
+        A LIVE engine's stop writes one ``<ts> auto off: <reason>`` decision-log
+        line; ``reason`` is a short caller label, never account text.
         """
-        self._stop.set()
-        self._wake.set()
         with self._stop_lock:
-            if not self._ticking:
-                self._release_live()
+            first = not self._stop.is_set()
+            self._stop.set()
+            self._wake.set()
+            try:
+                if first and self.settings.decision_log and not self.dry_run:
+                    decision_logger(self.switcher.backup_dir).info(
+                        "%s auto off: %s", _now_iso(), reason
+                    )
+            finally:
+                if not self._ticking:
+                    self._release_live()
 
     def wake(self) -> None:
         """Cut the current inter-tick sleep short and tick now."""

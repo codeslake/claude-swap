@@ -1528,7 +1528,7 @@ Defaults live in settings.json in the backup root; flags override them.
 
         def _stop(signum):
             stopped_by.append(signum)
-            engine.stop()
+            engine.stop(signum.name)
 
         def _interrupt(*_):
             # ESCALATE. `stop()` again would do nothing. Restoring the default
