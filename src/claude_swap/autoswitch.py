@@ -3552,9 +3552,9 @@ class AutoSwitchEngine:
         # walled at (its own, or SPENT_HEADROOM_PCT).
         self._bars: dict[str, float] = {}
         self._active_wall = SPENT_HEADROOM_PCT
-        # Slot -> the model windows and the wall a `dynamic` tick last judged it
-        # by while it was in use (`_would_be_left`).
-        self._held_by: dict[str, tuple[tuple[str, ...], float]] = {}
+        # The slot a tick last judged in use, with the model windows it read and
+        # its wall without a threshold of its own (`_would_be_left`).
+        self._held_by: tuple[str, tuple[str, ...], float] | None = None
         # Per tick: the vetoed-peer clause `_emit` appends to every NoSwitchEvent,
         # cleared when the tick ends so it never reaches an event outside it.
         self._veto_note = ""
@@ -4236,10 +4236,12 @@ class AutoSwitchEngine:
     def _would_be_left(self, num: str, email: str, org_uuid: str) -> bool:
         """Whether putting ``num`` back would only have it left again: it is
         disabled and not kept by hand, or its stored reading is at its weekly
-        cap or at the line it would be left by. Under `dynamic` that line is the
-        one a tick last held it by (`_held_by`); else its threshold, or the
-        strategy's bar. Reads what is stored, nothing else; a reading the
-        engine would not decide on is over nothing."""
+        cap or at the line it would be left by: its threshold as set now, or the
+        strategy's bar. Under `dynamic`, while ``num`` is the account a tick
+        last judged in use (`_held_by`), the model windows are that tick's, and
+        so is the wall of an account without a threshold. Reads what is stored,
+        nothing else; a reading the engine would not decide on is over
+        nothing."""
         state = self._read_state()
         if _left_for_being_disabled(
             self.switcher.is_account_disabled(num),
@@ -4255,14 +4257,15 @@ class AutoSwitchEngine:
         cap = policies.get(num, AccountPolicy()).weekly_cap
         if weekly_capped(cap, value) is not None:
             return True
-        held = self._held_by.get(num) if settings.strategy == "dynamic" else None
-        if held is not None:
-            axis, wall = held
+        thresholds = self._resolve_thresholds(settings, policies=policies)
+        held = self._held_by
+        if settings.strategy == "dynamic" and held is not None and held[0] == num:
+            _, axis, wall = held
             room = oauth.account_headroom(
                 value if isinstance(value, dict) else None, axis
             )
-            return room is not None and room <= wall
-        line = self._resolve_thresholds(settings, policies=policies).get(
+            return room is not None and room <= _wall_headroom(thresholds.get(num), wall)
+        line = thresholds.get(
             num, proactive_switch_bar_pct(settings.strategy, settings.threshold)
         )
         return over_own_threshold(
@@ -4843,9 +4846,10 @@ class AutoSwitchEngine:
         active_headroom = _dynamic_active_headroom(
             settings, self._axis, usage, current, active_headroom, thresholds
         )
-        self._held_by[current] = (
+        self._held_by = (
+            current,
             () if active_headroom != raw_active_headroom else self._axis,
-            self._active_wall,
+            _departure_wall(current, expiring, {}),
         )
         # Whether the active is at its wall, for a healthy tick's own moves and for
         # a blind active alike. One the user switched to is read widened: where the

@@ -189,6 +189,21 @@ def test_the_login_in_use_is_reseated_though_the_list_names_another(
     no_refresh.assert_not_called()
 
 
+def test_a_login_that_proves_no_slot_is_not_reseated_while_the_list_names_another(
+    temp_home: Path, block_real_keychain, no_refresh,
+):
+    s, _live = _mac(temp_home, block_real_keychain, item=_blank(), file=_login())  # no ids
+    s._write_account_credentials("2", SLOTS[2][0], json.dumps(_login()))  # both backups hold it
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = 2
+    s._write_json(s.sequence_file, data)
+
+    s._build_accounts_info()
+
+    assert json.loads(block_real_keychain.data[KEY]) == _blank()
+    no_refresh.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("key", "email", "recorded", "reseated"),
     [

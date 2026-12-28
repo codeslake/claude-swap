@@ -20706,9 +20706,10 @@ class TestSettleWiring:
     ):
         monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
         h = EngineHarness(temp_home, strategy="dynamic")
-        login = self._seed_settle_candidate(h, age_s=10.0)  # A = 1, N = 2
-        if "threshold" in own:
-            h.switcher.set_account_threshold("1", own["threshold"])
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.set_active(1)
+        self._see_a_live(h)
         if "weekly_cap" in own:
             h.switcher.set_account_weekly_cap("1", own["weekly_cap"])
         if "disabled" in own:
@@ -20735,6 +20736,13 @@ class TestSettleWiring:
 
         with patch("claude_swap.oauth.try_fetch_usage_for_account",
                    side_effect=fetch):
+            if "threshold" in own:
+                h.engine.tick()  # A is held, under no line of its own yet
+                assert h.active_number() == 1 and not [
+                    e for e in h.events if isinstance(e, SwitchEvent)
+                ], "premise: the engine keeps A"
+                h.switcher.set_account_threshold("1", own["threshold"])
+            login = self._sign_in_to_b(h)
             h.engine.tick()
             if restored:
                 assert live() == oauth.credential_fingerprint(held)
@@ -20778,20 +20786,24 @@ class TestSettleWiring:
             h.switcher._read_credentials()
         ) == oauth.credential_fingerprint(held if since else login)
 
-    @pytest.mark.parametrize("strategy, model, first, later, restored", [
-        ("dynamic", "Fable", _model_usage(20.0, 100.0), None, True),
-        ("dynamic", None, _usage7(98.0, 10.0, _R_SOON), None, True),
-        ("dynamic", "Fable", _model_usage(20.0, 100.0), _model_usage(100.0, 100.0), False),
-        ("dynamic", None, _usage7(60.0, 10.0, _R_SOON), _usage7(99.5, 10.0, _R_SOON), False),
-    ], ids=["model-blackout", "primary-at-98", "blackout-then-spent", "held-then-spent"])
+    @pytest.mark.parametrize("model, line, first, later, restored", [
+        ("Fable", None, _model_usage(20.0, 100.0), None, True),
+        (None, None, _usage7(98.0, 10.0, _R_SOON), None, True),
+        ("Fable", None, _model_usage(20.0, 100.0), _model_usage(100.0, 100.0), False),
+        (None, None, _usage7(60.0, 10.0, _R_SOON), _usage7(99.5, 10.0, _R_SOON), False),
+        (None, 50, _usage7(40.0, 10.0, _R_SOON), _usage7(60.0, 10.0, _R_SOON), True),
+    ], ids=["model-blackout", "primary-at-98", "blackout-then-spent", "held-then-spent",
+            "own-line-since-cleared"])
     def test_the_former_account_is_judged_by_the_line_it_was_held_by(
-        self, temp_home: Path, monkeypatch, strategy, model, first, later, restored,
+        self, temp_home: Path, monkeypatch, model, line, first, later, restored,
     ):
         monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
-        h = EngineHarness(temp_home, strategy=strategy, model=model)
+        h = EngineHarness(temp_home, strategy="dynamic", model=model)
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
+        if line:
+            h.switcher.set_account_threshold("1", line)
         other = (
             _model_usage(20.0, 100.0) if model else _usage7(10.0, 10.0, _R_LATER))
 
@@ -20806,6 +20818,8 @@ class TestSettleWiring:
             ], "premise: the engine keeps A"
             held = h.switcher._read_account_credentials("1", "a@example.com")
             login = self._sign_in_to_b(h)
+            if line:
+                h.switcher.set_account_threshold("1", None)
             if later is not None:
                 # Read again while B is the one in use.
                 h.switcher._usage_store.record(
@@ -20813,9 +20827,40 @@ class TestSettleWiring:
             h.events.clear()
             h.engine.tick()
 
+        # An ordinary switch back to A would hide a refused restore.
+        assert ("login-restored" in [
+            getattr(e, "reason", "") for e in h.events]) is restored
         assert oauth.credential_fingerprint(
             h.switcher._read_credentials()
         ) == oauth.credential_fingerprint(held if restored else login)
+
+    def test_a_blackout_is_forgotten_once_another_account_is_judged_in_use(
+        self, temp_home: Path, monkeypatch,
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy="dynamic", model="Fable")
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        spent = _model_usage(20.0, 100.0)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(spent)):
+            h.engine.tick()
+            login = self._sign_in_to_b(h)
+            with monkeypatch.context() as session:  # a `cswap run` session has A
+                session.setattr(
+                    "claude_swap.session.profile_is_quiescent", lambda _d: False)
+                h.engine.tick()  # refused: B is judged in use
+            # B's model window is free again, and the session has ended.
+            h.switcher._usage_store.record(
+                {"2": FetchRecord(usage=_model_usage(20.0, 10.0))},
+                {"2": ("b@example.com", "")})
+            h.engine.tick()
+
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(login)
 
     def test_tick_waits_under_the_floor_and_touches_nothing(
         self, temp_home: Path,
