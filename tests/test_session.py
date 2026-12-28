@@ -650,7 +650,7 @@ class TestBootstrap:
         )
         make_live(session_dir)
 
-        with pytest.raises(SessionError, match="could not be confirmed") as raised:
+        with pytest.raises(SessionError, match="Close that instance") as raised:
             manager.setup_session("2", share=False)
 
         sessions = session_mod.scan_live_sessions(session_dir)[0]
@@ -1462,7 +1462,7 @@ class TestBootstrap:
             make_live(session_dir)
             refusal = (
                 rf"\(PID {os.getpid()}\).*could not be confirmed.*"
-                "Run this again, or exit it first"
+                r"Run this again\. Close that instance first"
             )
         else:
             (session_dir / "sessions").mkdir(parents=True)
