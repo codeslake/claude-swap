@@ -5903,6 +5903,179 @@ class TestDynamicStrategy:
         assert self._live(h) == now_on
         assert self._reasons(h) == ["soonest-can-wait"]
 
+    def _fable(
+        self, h: EngineHarness, fable: float, hours: float, pct7: float = 50
+    ) -> dict:
+        return {
+            **self._week(h, pct7, hours),
+            "scoped": [{"name": "Fable", "pct": fable}],
+        }
+
+    def _poll(self, h: EngineHarness) -> PollEvent:
+        return [e for e in h.events if isinstance(e, PollEvent)][-1]
+
+    @pytest.mark.parametrize("own7, trigger", [
+        (50, "consume-first"),  # moves by reset
+        (99, "proactive"),  # at its weekly line
+    ])
+    def test_spent_model_windows_everywhere_are_not_counted(
+        self, temp_home, own7, trigger
+    ):
+        h = self._harness(temp_home, model="Fable")
+        outcome = h.tick_with_usage({
+            "1": self._fable(h, 100, 100, own7), "2": self._fable(h, 100, 10),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert self._live(h) == "2"
+        assert self._switch(h).trigger == trigger
+        assert "all-exhausted" not in h.kinds()
+
+    def test_the_poll_line_keeps_the_figures_and_says_so(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 10), "2": self._fable(h, 100, 100),
+        })
+        poll = self._poll(h)
+        assert poll.headroom == {"1": 0.0, "2": 0.0}
+        assert poll.windows["1"]["Fable"] == 100
+        assert poll.to_json()["modelWindowsFull"] is True
+        assert "7d 50% used" in poll.human()
+        assert "model windows full, not counted" in poll.human()
+
+    @pytest.mark.parametrize("peer, lands", [
+        (99, "1"), (98, "1"),  # a reading that dips by one does not end it
+        (97, "2"),
+    ])
+    def test_it_ends_when_a_peer_has_the_landing_room(
+        self, temp_home, peer, lands
+    ):
+        h = self._harness(temp_home, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100), "2": self._fable(h, peer, 200),
+        })
+        assert self._live(h) == lands
+
+    def test_an_account_with_model_room_is_taken_as_before(self, temp_home):
+        h = self._harness(temp_home, n=3, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 10),
+            "3": self._fable(h, 30, 200),
+        })
+        assert self._live(h) == "3"
+        assert self._poll(h).models_full is False
+        assert "modelWindowsFull" not in self._poll(h).to_json()
+
+    def test_model_room_behind_an_ended_login_does_not_count(self, temp_home):
+        h = self._harness(temp_home, n=3, model="Fable")
+        with patch.object(
+            h.switcher, "ended_login_numbers", return_value={"3"}
+        ):
+            h.tick_with_usage({
+                "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 10),
+                "3": self._fable(h, 30, 200),
+            })
+        assert self._live(h) == "2"
+
+    def test_spent_weekly_windows_are_still_exhausted(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        outcome = h.tick_with_usage({
+            "1": self._fable(h, 100, 100, 100),
+            "2": self._fable(h, 100, 10, 100),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+
+    @pytest.mark.parametrize("strategy", [
+        "best", "weekly-first", "consume-first", "priority-consume-first",
+    ])
+    def test_other_strategies_keep_counting_the_model(
+        self, temp_home, strategy
+    ):
+        h = self._harness(temp_home, model="Fable")
+        h.engine.stop()
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 10),
+        })
+        assert self._live(h) == "1"
+        assert self._poll(h).models_full is False
+
+    def test_the_account_left_is_recorded_as_it_was_decided(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100, 99), "2": self._fable(h, 100, 10),
+        })
+        assert h.state()["leftHeadroom"] == 1.0
+
+    def test_a_login_goes_back_although_the_model_is_spent(self, temp_home):
+        h = self._harness(temp_home, n=3, model="Fable")
+        self._burning(h, 30.0)
+        usage = {
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 50),
+            "3": self._fable(h, 100, 10),
+        }
+        h.tick_with_usage(usage)
+        self._login(h, 2)
+        h.tick_with_usage(usage)
+        assert self._live(h) == "1"
+
+    def _reads(self, h: EngineHarness, stored: dict, fresh: dict) -> list:
+        """One tick in which a fetch of every account reads ``fresh``."""
+        def read(fetch=None, **kw):
+            return fresh if fetch == set(stored) and not kw else stored
+
+        with patch.object(
+            h.switcher, "usage_entries_by_account", side_effect=read
+        ) as reads:
+            h.engine.tick()
+        return reads.call_args_list
+
+    @pytest.mark.parametrize("sooner, lands", [(10, "2"), (100, "1")])
+    def test_a_refetch_that_ends_it_counts_the_model_again(
+        self, temp_home, sooner, lands
+    ):
+        """The early move then needs its sooner reset as ever; the next check
+        leaves the account at its model line."""
+        h = self._harness(temp_home, n=3, model="Fable")
+        stored = {
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 10),
+            "3": self._fable(h, 100, 200),
+        }
+        fresh = {
+            **stored,
+            "2": self._fable(h, sooner, 10),
+            "3": self._fable(h, 10, 200),
+        }
+        self._reads(h, *(
+            {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+            for usage in (stored, fresh)
+        ))
+        assert self._live(h) == lands
+        if lands == "1":
+            h.tick_with_usage(fresh)
+            assert self._live(h) == "3"
+            assert self._switch(h).trigger == "at-limit"
+
+    @pytest.mark.parametrize("own7, fetches", [
+        (50, False),  # the model line is not one it is near
+        (90, True),  # near its weekly line: a parked account is read too
+    ])
+    def test_it_escalates_on_the_windows_it_decides_by(
+        self, temp_home, own7, fetches
+    ):
+        h = self._harness(temp_home, model="Fable")
+        now = h.clock.now
+        parked = replace(
+            _entry_for(self._fable(h, 100, 200), now),
+            next_poll_at=now + 600, poll_interval_s=600.0,
+        )
+        entries = {
+            "1": _entry_for(self._fable(h, 100, 100, own7), now), "2": parked,
+        }
+        calls = self._reads(h, entries, entries)
+        assert (call(fetch={"1", "2"}) in calls) is fetches
+
 
 class TestConsumeFirstDepartureRecordsItsOwnTrigger:
     """A `consume-first` departure's phase-2 refetch can write

@@ -14,6 +14,8 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 
   A switch you make by hand is kept: it leaves early only when the quota of the sooner accounts alone would lapse. A `/login` into an account that has a slot only renews that login, and a running auto-switch goes back to the account it was on while that one is under its lines (`--once` starts anew each time, does not see the `/login` and stays on the new account). To use an account now, run `cswap switch <num>`.
 
+  With `--model`, when the watched models' weekly windows are all that leaves no account to work on, it decides by the 5h and 7d windows.
+
   `--threshold`, `--weekly-threshold` and the hysteresis margin do not apply to `dynamic` (its margin is 2 points); a per-account threshold does. An account is run to 99%, so a heavy turn can hit its limit. Elsewhere on this page it behaves as `consume-first` does, except that an early move may go straight back to the account it just left.
 
 ## Cooldown and hysteresis
@@ -44,7 +46,7 @@ Automatic selection also skips an account whose stored login has passed the end 
 
 ## Per-model limits
 
-By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room.
+By default only the account-wide 5h/7d windows drive switching. If you work on one model and hit its **weekly per-model limit** first (e.g. Fable), add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 5h/7d windows still have room. Under `dynamic`, once those model windows are all that leaves no account to work on (the active account is at its line, no other has 2 points under its own, and without the model windows one of them would), they are not counted until one has that room again; the poll line says so (`modelWindowsFull` in `--json`).
 
 **Model names** are Anthropic's own per-model `display_name`s, matched case-insensitively. The exact strings for your accounts are the per-model rows in `cswap list` (e.g. a line reading `Fable: 100%`).
 

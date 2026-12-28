@@ -305,6 +305,10 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
+    # ``dynamic`` only: the watched models' windows leave no account to work
+    # on, so the decision does not count them. Additive field, emitted only
+    # when so; the figures above keep them.
+    models_full: bool = False
 
     def _fields(self) -> dict:
         fields = {
@@ -318,6 +322,8 @@ class PollEvent(AutoSwitchEvent):
             fields["windowsPct"] = self.windows
         if self.weekly_threshold is not None:
             fields["weeklyThreshold"] = self.weekly_threshold
+        if self.models_full:
+            fields["modelWindowsFull"] = True
         return fields
 
     def _describe(self, num: str) -> str:
@@ -342,8 +348,11 @@ class PollEvent(AutoSwitchEvent):
             # at 85%)" reads as a contradiction once the weekly window has a
             # line of its own, and the bare pct hid which window bound (the
             # #115 ambiguity). Same rule as the engine's trigger.
+            counted = wins
+            if self.models_full:
+                counted = {k: wins[k] for k in ("5h", "7d") if k in wins} or wins
             binding = binding_window(
-                ((label, pct, None) for label, pct in wins.items()),
+                ((label, pct, None) for label, pct in counted.items()),
                 self.threshold,
                 self.weekly_threshold,
             )
@@ -360,6 +369,8 @@ class PollEvent(AutoSwitchEvent):
             if n != str(num)
         )
         tail = f" | others: {others}" if others else ""
+        if self.models_full:
+            tail += " | model windows full, not counted"
         return (
             f"Account-{num} ({self.active.get('email')}): {used} "
             f"(switch at {pct_label(line)}%){tail}"
@@ -782,6 +793,29 @@ def _headroom_by_account(
     }
 
 
+def _models_block_all(
+    usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
+    models: tuple[str, ...], thresholds: Mapping[str, float], margin: float,
+) -> bool:
+    """Whether the ``models`` windows are all that leaves no account to work on:
+    with them the active account is at its line and no peer has ``margin``
+    points under its own, without them one of these does. The margin keeps a
+    reading that dips by a point from counting as room."""
+
+    def room_to_work(counted: tuple[str, ...]) -> bool:
+        headroom = _headroom_by_account(
+            {num: usage.get(num) for num in (current, *peers)}, counted
+        )
+        return any(
+            h is not None
+            and (room := h - (100.0 - thresholds[num])) > 0
+            and (num == current or room >= margin)
+            for num, h in headroom.items()
+        )
+
+    return not room_to_work(models) and room_to_work(())
+
+
 def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
     """Whether a 429 is keeping the ACTIVE account's usage from being read.
 
@@ -880,6 +914,16 @@ class AutoSwitchEngine:
     a ``BrokenPipeError`` also ends ``run_loop``. ``clock`` is wall time
     (persisted cooldown timestamps must survive processes).
     """
+
+    # Set for each usage snapshot: whether ``dynamic`` leaves the model windows
+    # out of the decision (`_models_block_all`).
+    _models_full = False
+
+    @property
+    def _decision_models(self) -> tuple[str, ...]:
+        """The model windows a decision counts. Poll planning, the name check,
+        the poll event's figures and the exhausted sleep keep ``_models``."""
+        return () if self._models_full else self._models
 
     def __init__(
         self,
@@ -1631,6 +1675,7 @@ class AutoSwitchEngine:
             quarantined,
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
+            thresholds=thresholds,
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
@@ -1638,7 +1683,8 @@ class AutoSwitchEngine:
         self._emit(
             PollEvent(
                 active=active_ref,
-                headroom=headroom,
+                headroom=_headroom_by_account(usage, self._models),
+                models_full=self._models_full,
                 # The active account's own line: the number the CLI and TUI
                 # render as "the threshold" must be the one the departure
                 # gate below actually used, or the UI contradicts the engine.
@@ -2025,7 +2071,8 @@ class AutoSwitchEngine:
                 fetch={
                     n for n in oauth_candidates
                     if not _parked_exhausted(
-                        entries.get(n), usage.get(n), self._models, self.clock()
+                        entries.get(n), usage.get(n), self._decision_models,
+                        self.clock(),
                     )
                 }
             )
@@ -2042,7 +2089,8 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             usage = {num: entry.decision_value() for num, entry in entries.items()}
-            headroom = _headroom_by_account(usage, self._models)
+            self._judge_models(current, usage, quarantined, thresholds)
+            headroom = _headroom_by_account(usage, self._decision_models)
             active_headroom = headroom.get(current)
 
         decided_now = self.clock()
@@ -2120,7 +2168,11 @@ class AutoSwitchEngine:
                 fetch={current, *candidates}
             )
             usage = {num: entry.decision_value() for num, entry in entries.items()}
-            headroom = _headroom_by_account(usage, self._models)
+            # A refetch that ends the blackout ranks with the model windows:
+            # an early move still needs its sooner reset, and the next tick
+            # leaves an active account that is at its model line.
+            self._judge_models(current, usage, quarantined, thresholds)
+            headroom = _headroom_by_account(usage, self._decision_models)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
             ordered, any_known, active_reset_ts = _rank(
@@ -2249,7 +2301,7 @@ class AutoSwitchEngine:
             active_headroom,
             _binding_recovery_ts(
                 usage.get(current),
-                self._models,
+                self._decision_models,
                 decided_now,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
@@ -2686,7 +2738,7 @@ class AutoSwitchEngine:
                 return True
             peer_recovery_ts = _binding_recovery_ts(
                 usage.get(barred),
-                self._models,
+                self._decision_models,
                 now,
                 threshold=thresholds[barred],
                 weekly_threshold=settings.weekly_threshold,
@@ -2694,7 +2746,7 @@ class AutoSwitchEngine:
             )
             active_recovery_ts = _binding_recovery_ts(
                 usage.get(current),
-                self._models,
+                self._decision_models,
                 now,
                 threshold=thresholds[current],
                 weekly_threshold=settings.weekly_threshold,
@@ -2779,7 +2831,7 @@ class AutoSwitchEngine:
         return (
             _binding_recovery_ts(
                 usage.get(barred),
-                self._models,
+                self._decision_models,
                 now,
                 threshold=thresholds[barred],
                 weekly_threshold=settings.weekly_threshold,
@@ -3012,7 +3064,9 @@ class AutoSwitchEngine:
             # Most raw headroom, the binding window's reset breaking an exact
             # tie: the all-above key, and a consume-first escape's below its
             # room bar.
-            return (-h, _binding_recovery_ts(usage.get(num), self._models, now))
+            return (-h, _binding_recovery_ts(
+                usage.get(num), self._decision_models, now
+            ))
 
         qualifying: list[tuple[tuple, str]] = []
         any_known = False
@@ -3150,6 +3204,7 @@ class AutoSwitchEngine:
         *,
         threshold: float | None = None,
         weekly_threshold: float | None = None,
+        thresholds: Mapping[str, float] | None = None,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with a due-only baseline.
 
@@ -3267,10 +3322,12 @@ class AutoSwitchEngine:
             scheduled=not stale_candidate_plan,
         )
         usage = {num: entry.decision_value() for num, entry in entries.items()}
+        self._judge_models(current, usage, quarantined, thresholds)
 
         active_value = usage.get(current)
         active_headroom = oauth.account_headroom(
-            active_value if isinstance(active_value, dict) else None, self._models
+            active_value if isinstance(active_value, dict) else None,
+            self._decision_models,
         )
         # The caller's tick-snapshotted lines, so one tick fetches and decides
         # on the same values even if apply_threshold() lands mid-tick. No
@@ -3285,7 +3342,8 @@ class AutoSwitchEngine:
         # this is exactly "binding utilization within the margin".
         active_windows = list(
             oauth.relevant_windows(
-                active_value if isinstance(active_value, dict) else None, self._models
+                active_value if isinstance(active_value, dict) else None,
+                self._decision_models,
             )
         )
         near_a_line = any(
@@ -3313,7 +3371,7 @@ class AutoSwitchEngine:
             # exhausted row at that or wider) instead of refetching that token.
             for num in tuple(escalation_fetch):
                 if _parked_exhausted(
-                    entries.get(num), usage.get(num), self._models, now
+                    entries.get(num), usage.get(num), self._decision_models, now
                 ):
                     escalation_fetch.remove(num)
             if self._stop.is_set():
@@ -3322,9 +3380,29 @@ class AutoSwitchEngine:
                 fetch=escalation_fetch
             )
             usage = {num: entry.decision_value() for num, entry in entries.items()}
+            self._judge_models(current, usage, quarantined, thresholds)
 
-        headroom = _headroom_by_account(usage, self._models)
+        headroom = _headroom_by_account(usage, self._decision_models)
         return entries, usage, headroom
+
+    def _judge_models(
+        self, current: str, usage: dict[str, dict | str | None],
+        quarantined: set[str], thresholds: Mapping[str, float] | None,
+    ) -> None:
+        """Set ``_models_full`` for this snapshot."""
+        if not self._models or self.settings.strategy != "dynamic":
+            return
+        unusable = {current, *quarantined, *self.switcher.ended_login_numbers()}
+        peers = [
+            num for num in self.switcher.switchable_account_numbers()
+            if num not in unusable
+            and self.switcher.account_kind_for(num) != "api_key"
+        ]
+        self._models_full = _models_block_all(
+            usage, current, peers, self._models,
+            self._resolve_thresholds() if thresholds is None else thresholds,
+            self.settings.hysteresis_pct,
+        )
 
     def _perform(
         self,
@@ -3460,12 +3538,12 @@ class AutoSwitchEngine:
         """The window binding this account under the tick's lines (see
         ``lines.binding_window``), or None when it reports no window. ``line``
         is the account's effective threshold from the tick's map. Reads
-        only ``self._models`` and the ``settings`` it is handed, never
+        only ``self._decision_models`` and the ``settings`` it is handed, never
         ``self.settings``: a tick snapshots its settings once, and the ranking
         helpers are exercised directly on bare engines."""
         return binding_window(
             oauth.relevant_windows(
-                value if isinstance(value, dict) else None, self._models
+                value if isinstance(value, dict) else None, self._decision_models
             ),
             line,
             settings.weekly_threshold,
@@ -3480,7 +3558,7 @@ class AutoSwitchEngine:
         Same inputs as ``_binding``."""
         return line_room(
             oauth.relevant_windows(
-                value if isinstance(value, dict) else None, self._models
+                value if isinstance(value, dict) else None, self._decision_models
             ),
             line,
             settings.weekly_threshold,
