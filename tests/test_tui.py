@@ -3260,27 +3260,6 @@ class TestOrderedAccounts:
             snap, "1", _WARM_ORDER_SETTINGS, state=state
         )
 
-    @pytest.mark.parametrize("taken_back", [False, True])
-    def test_a_disabled_active_switched_to_by_hand_is_not_shown_as_leaving(
-        self, taken_back
-    ):
-        snap = AccountsSnapshot(
-            accounts=[
-                make_account(1, active=True, disabled=True, entry=make_entry(50.0, 20.0)),
-                make_account(2, entry=make_entry(5.0, 5.0)),
-            ],
-            active_number="1", taken_at=0.0,
-        )
-        state = {"lastManualSwitchAt": time.time(), "lastManualSwitchTo": "1"}
-        if taken_back:
-            state["lastManualSwitchTakenBack"] = True
-
-        _, _, trigger, _ = tui_data.rank_switch_candidates(
-            snap, _ORDER_SETTINGS, time.time(), "1", state=state
-        )
-
-        assert (trigger == "disabled-active") is taken_back, trigger
-
     def test_an_unranked_no_plan_slot_sorts_after_an_unswitchable_one(self):
         """A no-plan slot (`oauth_not_allowed_for_organization`) the pass did
         not rank sinks below even an unswitchable slot, on BOTH screens: the
@@ -5722,6 +5701,36 @@ class TestAutoScreen:
             assert notes == [f"Could not save {text}: read-only"]
             summary = app.screen.query_one("#auto-summary", Static)
             assert f"{text} on" in summary.render().plain
+
+    @pytest.mark.parametrize("taken_back", [False, True])
+    async def test_a_disabled_active_switched_to_by_hand_is_not_shown_as_leaving(
+        self, tmp_path, fake_engine, taken_back
+    ):
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": "best"},
+        }))
+        state = {"lastManualSwitchAt": time.time(), "lastManualSwitchTo": "1"}
+        if taken_back:
+            state["lastManualSwitchTakenBack"] = True
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps(state))
+        app = make_app(FakeSwitcher(
+            [
+                make_account(1, active=True, disabled=True, entry=make_entry(50.0, 20.0)),
+                make_account(2, entry=make_entry(5.0, 5.0)),
+            ],
+            tmp_path,
+        ))
+
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            plain = app.screen.query_one("#candidates", Static).render().plain
+
+        # An active that stays is below the threshold, so nothing is previewed.
+        kept = "not previewed (active below threshold)"
+        assert (kept in plain) is not taken_back, plain
 
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         import json as _json
