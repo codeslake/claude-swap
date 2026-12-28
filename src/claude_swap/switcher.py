@@ -2030,29 +2030,40 @@ class ClaudeAccountSwitcher:
         ``best`` and auto-switch all skipped, and had the TUI advise a login
         on a slot whose credential was fine.
         """
-        return bool(self._switchable_credentials(account_num))
-
-    def _switchable_credentials(self, account_num: str) -> str:
-        """The stored credentials of a switchable slot, else ``""``."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
         if not record:
-            return ""
+            return False
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
         # candidates): served from the display read cache. Every activation
         # path re-reads the backup fresh before using it.
-        return (
+        return bool(
             self._read_account_credentials(str(account_num), email, cached=True)
-            or ""
         )
 
     def _account_is_rotation_eligible(self, account_num: str) -> bool:
         """Switchable, and the stored login has not passed its end."""
-        if not self._account_is_switchable(account_num):
-            return False
-        creds = self._switchable_credentials(account_num)
-        return (oauth.login_expires_at_epoch(creds) or math.inf) > time.time()
+        return self._account_is_switchable(account_num) and not self._login_ended(
+            self._get_sequence_data() or {}, str(account_num)
+        )
+
+    def _login_ended(self, data: dict, num: str) -> bool:
+        """Whether the slot's stored login is past the end it records."""
+        email = data.get("accounts", {}).get(num, {}).get("email", "")
+        end = oauth.login_expires_at_epoch(
+            self._read_account_credentials(num, email, cached=True)
+        )
+        return end is not None and end <= time.time()
+
+    def ended_login_numbers(self) -> set[str]:
+        """Slots whose stored login is past the end it records."""
+        data = self._get_sequence_data() or {}
+        return {
+            str(num)
+            for num in data.get("sequence", [])
+            if self._login_ended(data, str(num))
+        }
 
     def _note_lapsed_skip(
         self, account_num: str, json_output: bool, warnings: list[str]
@@ -3834,26 +3845,19 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups, slots whose stored login
-        has passed its end and slots the user has disabled (``cswap disable``).
-        The login's end holds a switch into a slot, so it never drops the live
-        one.
-        Disabled slots stay managed and remain valid explicit
-        ``cswap switch <num|email>`` targets: they are only held out of
-        automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups and slots the user has
+        disabled (``cswap disable``). Disabled slots stay managed and remain
+        valid explicit ``cswap switch <num|email>`` targets: they are only held
+        out of automatic rotation and the usage-aware strategies. A slot whose
+        stored login has ended is listed, so that it is polled; selection holds
+        it out (:meth:`ended_login_numbers`).
         """
         data = self._get_sequence_data() or {}
         return [
             str(num)
             for num in data.get("sequence", [])
             if not self._disabled_from_data(data, str(num))
-            and (
-                self._account_is_rotation_eligible(str(num))
-                or (
-                    self._account_is_switchable(str(num))
-                    and str(num) == self.current_account_number()
-                )
-            )
+            and self._account_is_switchable(str(num))
         ]
 
     def _empty_rotation_advice(self, any_readable: bool) -> str:

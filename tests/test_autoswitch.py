@@ -27338,8 +27338,8 @@ class TestLapsedLoginHeldOutOfRotation:
     def test_a_lapsed_slot_is_not_switchable_and_a_later_end_is(self, harness):
         self._login_ends(harness, 2, "b@example.com", -1)
         self._login_ends(harness, 3, "c@example.com", 4)
-        # Slot 1 records no end at all: unknown stays switchable.
-        assert harness.switcher.switchable_account_numbers() == ["1", "3"]
+        # Slot 1 records no end at all, which is not an end.
+        assert harness.switcher.ended_login_numbers() == {"2"}
 
     def test_the_engine_passes_over_a_lapsed_slot(self, harness):
         self._login_ends(harness, 2, "b@example.com", -1)
@@ -27433,6 +27433,216 @@ class TestLapsedLoginHeldOutOfRotation:
             "No accounts remain in rotation. Re-enable one with: "
             "cswap enable <num|email>"
         )
+
+    def test_the_engine_still_acts_on_a_live_slot_with_a_stored_end(self, harness):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_the_model_check_still_reads_a_live_slot_with_a_stored_end(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, model="Fable")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._login_ends(h, 1, "a@example.com", -1)
+        # Only the live account reports the window.
+        h.tick_with_usage({"1": _model_usage(5, 10), "2": _usage(10.0)})
+        assert "config-warning" not in h.kinds()
+
+    def test_ended_slots_add_no_read_of_the_live_login(self, harness):
+        usage = {num: _usage(10.0) for num in ("1", "2", "3")}
+
+        def live_reads() -> int:
+            with patch.object(
+                harness.switcher,
+                "_read_active_credentials",
+                wraps=harness.switcher._read_active_credentials,
+            ) as read:
+                harness.tick_with_usage(usage)
+            return read.call_count
+
+        harness.tick_with_usage(usage)
+        with_none_ended = live_reads()
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", -1)
+        assert live_reads() <= with_none_ended
+
+    @staticmethod
+    def _sign_in_again_in_a_session(harness: EngineHarness) -> None:
+        """An exited `cswap run` session of slot 2 that signed in again."""
+        profile = harness.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2-new",
+            "refreshToken": "rt-2-new",
+            "expiresAt": int((time.time() + 7200) * 1000),
+            "refreshTokenExpiresAt": int((time.time() + 30 * 86400) * 1000),
+        }}))
+        (profile / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}}
+        ))
+
+    def test_a_login_renewed_in_a_session_makes_the_slot_a_target(
+        self, harness, monkeypatch
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._sign_in_again_in_a_session(harness)
+        usage = {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+
+        # The real collection: the poll of slot 2 is what takes the login over.
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                side_effect=lambda num, *a, **k: oauth.UsageOutcome(usage[num]),
+            ),
+        ):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    # A row with a reading has its first refusal doubted: one more poll.
+    @pytest.mark.parametrize(("read_before", "asked"), [(False, 1), (True, 2)])
+    def test_an_unrenewed_ended_slot_posts_nothing_and_heals_once_renewed(
+        self, harness, monkeypatch, read_before, asked
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        if read_before:
+            harness.switcher._usage_store.record(
+                {n: FetchRecord(usage=_usage(0.0)) for n in ("2", "3")},
+                {"2": ("b@example.com", ""), "3": ("c@example.com", "")},
+            )
+            harness.clock.advance(700.0)
+        for num, email in ((2, "b@example.com"), (3, "c@example.com")):
+            harness.switcher._write_account_credentials(
+                str(num),
+                email,
+                json.dumps({"claudeAiOauth": {
+                    "accessToken": f"sk-{num}",
+                    "refreshToken": f"rt-{num}",
+                    "expiresAt": 1_000_000_000_000,
+                    "refreshTokenExpiresAt": 1_000_000_000_000,
+                }}),
+            )
+        usage = {"1": _usage(10.0), "2": _usage(0.0), "3": _usage(0.0)}
+        polls: list[str] = []
+        real_fetch = oauth.try_fetch_usage_for_account
+
+        def fetch(num, email, creds, *args, **kwargs):
+            polls.append(num)
+            if (oauth.extract_oauth_data(creds) or {}).get("expiresAt") == 1_000_000_000_000:
+                return real_fetch(num, email, creds, *args, **kwargs)
+            return oauth.UsageOutcome(usage[num])
+
+        # The endpoint's answer to an expired access token.
+        refused = urllib.error.HTTPError("url", 401, "Unauthorized", {}, None)
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch("claude_swap.oauth.request_usage_data", side_effect=refused),
+            patch("claude_swap.oauth.try_refresh_oauth_credentials") as post,
+            patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch),
+        ):
+            for _ in range(20):
+                harness.engine.tick()
+                harness.clock.advance(700.0)
+            # Then no more polls, no grant sent, the live slot unhindered.
+            assert (polls.count("2"), polls.count("3")) == (asked, asked)
+            assert polls.count("1") == 20
+            rows = harness.switcher.usage_entries_by_account(fetch=set())
+            assert [rows[n].auth_dead_strikes for n in ("2", "3")] == [asked, asked]
+            assert "quarantine" not in harness.state()
+
+            self._sign_in_again_in_a_session(harness)
+            harness.switcher._session_login_checks.clear()
+            usage["1"] = _usage(99.0)
+            outcome = harness.engine.tick()
+
+        post.assert_not_called()
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_an_ended_slot_is_reported_as_ended_and_promises_no_recovery(
+        self, harness
+    ):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        usage = {
+            "1": _usage(100.0, _R_LATEST),
+            "2": _usage(100.0, _R_SOON),
+            "3": _usage(100.0, _R_LATER),
+        }
+        harness.tick_with_usage(usage)
+        poll = [e for e in harness.events if isinstance(e, PollEvent)][-1]
+        assert poll.excluded == {"2": "login ended"}
+        assert harness.engine._earliest_recovery(usage)[1] == "3"
+
+    def test_a_polled_ended_slot_cuts_the_sleep(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        entries = {
+            "2": UsageEntry(
+                last_good=_usage(10.0),
+                fetched_at=harness.clock.now,
+                next_poll_at=harness.clock.now + 120.0,
+            ),
+        }
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ):
+            assert harness.engine._respect_poll_plan(600.0) == 120.0
+
+    def test_an_ended_slot_sets_no_poll_cadence(self, harness):
+        harness.switcher.set_account_threshold("1", 80)
+        harness.switcher.set_account_threshold("2", 50)
+        self._login_ends(harness, 1, "a@example.com", -1)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        # The live slot's line still counts.
+        assert harness.engine._min_effective_threshold() == 80
+
+    def test_an_ended_slot_is_no_peer_in_a_blind_actives_wall(self, temp_home):
+        h = EngineHarness(temp_home, strategy="dynamic", unhealthy_ticks=3)
+        for num, email in enumerate(("a", "b", "c"), start=1):
+            h.seed(num, f"{email}@example.com")
+        h.make_live("a@example.com", 1)
+        self._login_ends(h, 2, "b@example.com", -1)
+        now = h.clock.now
+
+        def window(seven: float, reset_s: float) -> dict:
+            return {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": seven, "resets_at": _iso_at(now + reset_s)},
+            }
+
+        def peer(value: dict) -> UsageEntry:
+            return replace(
+                TestActiveStaleLanding._read(value, now),
+                next_poll_at=now + 600.0, poll_interval_s=600.0,
+            )
+
+        # The active is the primary, one point short of its wall, unless the
+        # ended slot, whose week resets first, is counted.
+        entries = {
+            "1": TestActiveStaleLanding._blind(window(98.0, 7200.0), now),
+            "2": peer(window(10.0, 3600.0)),
+            "3": peer(window(20.0, 6 * 86400.0)),
+        }
+        fetched: list[set] = []
+
+        def serve(fetch=None, **kwargs):
+            fetched.append(set(fetch or ()))
+            return entries
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=serve):
+            outcome = h.engine.tick()
+        assert not any({"2", "3"} <= peers for peers in fetched), fetched
+        assert outcome is TickOutcome.NO_ACTION
 
 
 class TestLoginWriteRulesTogether:

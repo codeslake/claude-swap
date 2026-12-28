@@ -1690,8 +1690,8 @@ class PollEvent(AutoSwitchEvent):
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
     # account number → why auto-switch will not pick it ("disabled",
-    # "quarantined", "no backup" or "weekly cap 80%", one per account), so such
-    # a row does not read like a pickable one. Additive field.
+    # "quarantined", "login ended", "no backup" or "weekly cap 80%", one per
+    # account), so such a row does not read like a pickable one. Additive field.
     excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
@@ -4364,7 +4364,7 @@ class AutoSwitchEngine:
         )
 
     def _min_effective_threshold(
-        self, thresholds: ThresholdMap | None = None
+        self, thresholds: ThresholdMap | None = None, current: str | None = None
     ) -> float:
         """The lowest effective threshold across switchable accounts.
 
@@ -4379,14 +4379,23 @@ class AutoSwitchEngine:
         omit it and resolve their own.
         """
         thresholds = thresholds if thresholds is not None else self._resolve_thresholds()
+        # An ended login sets no pace, unless it is the live one (``current``,
+        # read here when the caller has none and it can matter).
+        ended = self.switcher.ended_login_numbers()
+        if ended:
+            ended.discard(current or self.switcher.current_account_number())
         values = [
             thresholds[num]
             for num in self.switcher.switchable_account_numbers()
+            if num not in ended
         ]
         return min(values) if values else self.settings.threshold
 
     def _refresh_poll_policy_inputs(
-        self, thresholds: ThresholdMap, weekly_cap: float | None = None
+        self,
+        thresholds: ThresholdMap,
+        weekly_cap: float | None = None,
+        current: str | None = None,
     ) -> None:
         """Re-pin poll cadence from this tick's threshold map.
 
@@ -4408,10 +4417,11 @@ class AutoSwitchEngine:
         Called before ``_collect_scheduled_usage`` so the tick that discovers
         the change also plans on it. The pin itself is a bare attribute write
         (``ClaudeAccountSwitcher.set_poll_policy_inputs``); the only added
-        per-tick cost is one ``switchable_account_numbers()`` read, which
-        ``_tick_inner`` already performs for candidate construction.
+        per-tick cost is the ``switchable_account_numbers()`` and
+        ``ended_login_numbers()`` reads, which ``_tick_inner`` performs for
+        candidate construction anyway.
         """
-        lowest = self._min_effective_threshold(thresholds)
+        lowest = self._min_effective_threshold(thresholds, current)
         self.switcher.set_poll_policy_inputs(
             lowest,
             _capped_weekly_line(weekly_cap, self.settings.weekly_threshold, lowest),
@@ -4631,7 +4641,7 @@ class AutoSwitchEngine:
         active_disabled = self.switcher.is_account_disabled(current)
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
-        self._refresh_poll_policy_inputs(thresholds, active_cap)
+        self._refresh_poll_policy_inputs(thresholds, active_cap, current)
         # AN ACCOUNT'S OWN THRESHOLD (the `threshold` key, a used-%) REPLACES
         # THE STRATEGY'S BAR FOR THAT ACCOUNT ONLY, and only where a bar is
         # applied: leaving it while it is active (`departure_pct`,
@@ -4686,10 +4696,14 @@ class AutoSwitchEngine:
         # active under must be the one the tick leaves it by.
         def _peers_on(usage):
             """(eligible, vetoed, candidates, oauth_candidates) on ``usage``."""
+            # An ended login is no peer. Asked here too, as the collection asks
+            # before the tick has held those slots out.
+            ended = self.switcher.ended_login_numbers()
             eligible = [
                 num
                 for num in switchable
-                if num != current and num not in quarantined and _capped(num, usage) is None
+                if num != current and num not in quarantined and num not in ended
+                and _capped(num, usage) is None
             ]
             vetoed = [num for num in eligible if _over_own(num, usage)]
             candidates = [num for num in eligible if num not in vetoed]
@@ -4789,6 +4803,9 @@ class AutoSwitchEngine:
             LoginRestoreOutcome.RESTORED, LoginRestoreOutcome.WAITING,
         ):
             return TickOutcome.NO_ACTION
+        # An ended login is no target. The live one is not judged by its copy.
+        # Ended logins are still polled: a poll takes over one renewed in a session.
+        quarantined |= self.switcher.ended_login_numbers() - {current}
         eligible, vetoed, candidates, oauth_candidates = _peers_on(usage)
         self._veto_note = _vetoed_clause(vetoed, thresholds)
         # Read for the walk, which only `dynamic` runs: a tick of another strategy
@@ -4805,7 +4822,7 @@ class AutoSwitchEngine:
         if self._writes:
             self._store_drain(state.get("drain"), taken_back, now)
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
-        unavailable = self._unavailable_peers(usage)
+        unavailable = self._unavailable_peers(usage, current)
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -8466,20 +8483,24 @@ class AutoSwitchEngine:
             )
 
     def _unavailable_peers(
-        self, usage: dict[str, dict | str | None]
+        self, usage: dict[str, dict | str | None], current: str | None
     ) -> dict[str, str]:
         """Accounts in ``usage`` candidate selection drops for a reason other
-        than a cap or a line, mapped to that reason."""
+        than a cap or a line, mapped to that reason. ``current``, the live
+        account, is not dropped for its stored login's end."""
         disabled = set(self.switcher.disabled_account_numbers())
         switchable = set(self.switcher.switchable_account_numbers())
+        ended = self.switcher.ended_login_numbers() - {current}
         quarantine = self._read_state().get("quarantine")
         quarantined = set(quarantine) if isinstance(quarantine, dict) else set()
         return {
             num: "disabled" if num in disabled
             else "quarantined" if num in quarantined
+            else "login ended" if num in ended
             else "no backup"
             for num in usage
-            if num in disabled or num in quarantined or num not in switchable
+            if num in disabled or num in quarantined or num in ended
+            or num not in switchable
         }
 
     def _earliest_recovery(
@@ -8506,7 +8527,7 @@ class AutoSwitchEngine:
         all_provable = True
         now = self.clock()
         current = self.switcher.current_account_number()
-        skip = set(self._unavailable_peers(usage)) - {current}
+        skip = set(self._unavailable_peers(usage, current)) - {current}
         policies = self.switcher.account_policies()
         for num, value in usage.items():
             if num in skip or not isinstance(value, dict):
