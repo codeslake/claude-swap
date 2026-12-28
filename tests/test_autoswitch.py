@@ -785,6 +785,133 @@ class TestDecisionTable:
         assert harness.engine._sleep_until_ts is None
         assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
 
+    @pytest.mark.parametrize("disabled_reset", [1800.0, None])
+    def test_the_wait_is_for_an_account_it_can_switch_to(
+        self, harness, disabled_reset
+    ):
+        now = harness.clock.now
+        harness.switcher.set_account_disabled("3", True)
+        harness.tick_with_usage({
+            "1": _usage(100, _iso_at(now + 10800)),
+            "2": _usage(100, _iso_at(now + 3600)),
+            "3": _usage(100, disabled_reset and _iso_at(now + disabled_reset)),
+        })
+        event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
+        assert event.to_json()["waitingOn"] == {"number": 2, "email": "b@example.com"}
+        assert event.human() == (
+            f"all accounts exhausted; earliest reset {_iso_at(now + 3600)} (Account-2)"
+        )
+        assert harness.engine._sleep_until_ts == now + 3600 + poll_policy.RESET_SLACK_S
+
+    def test_an_unread_active_account_is_not_called_exhausted(self, harness):
+        now = harness.clock.now
+        usage = {
+            "1": None,
+            "2": _usage(100, _iso_at(now + 3600)),
+            "3": _usage(100, _iso_at(now + 7200)),
+        }
+        for _ in range(harness.settings.unhealthy_ticks):
+            outcome = harness.tick_with_usage(usage)
+
+        assert outcome is TickOutcome.BLOCKED
+        assert "all-exhausted" not in harness.kinds()
+        assert harness.events[-1].human() == (
+            "no switch: active-usage-unknown (the active account's usage is "
+            "unknown and every account it could switch to is at its limit; "
+            f"earliest reset {_iso_at(now + 3600)} (Account-2))"
+        )
+        assert harness.engine._blocked_wait_long
+        assert harness.engine._sleep_until_ts == now + 3600 + poll_policy.RESET_SLACK_S
+
+    @pytest.mark.parametrize("include_api_keys", [False, True])
+    def test_the_poll_says_which_accounts_are_out_of_rotation(
+        self, harness, monkeypatch, include_api_keys
+    ):
+        harness.engine.settings = replace(
+            harness.engine.settings, include_api_key_accounts=include_api_keys
+        )
+        harness.tick_with_usage({num: _usage(5.0) for num in ("1", "2", "3")})
+        assert "excluded" not in harness.events[0].to_json()
+
+        for num, name in enumerate("defgh", start=4):
+            harness.seed(num, f"{name}@example.com")
+        harness.switcher._usage_store.record(
+            {"8": FetchRecord(error="invalid_grant")}, {"8": ("h@example.com", "")}
+        )
+        # One reason each, the first of: disabled, quarantined, login ended,
+        # then what this tick's reading says. The active account has none.
+        harness.switcher.set_account_disabled("1", True)
+        harness.switcher.set_account_disabled("2", True)
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.engine._quarantine("3", "c@example.com", "invalid_grant")
+        TestEndedLoginHeldOutOfSelection._login_ends(harness, 3, -1)
+        TestEndedLoginHeldOutOfSelection._login_ends(harness, 4, -1)
+        harness.switcher._delete_account_credentials("5", "e@example.com")
+        # A backup that is there and cannot be read.
+        unreadable = harness.switcher._backup_enc_path("6", "f@example.com")
+        unreadable.unlink()
+        unreadable.mkdir()
+        harness.switcher._write_account_credentials(
+            "7", "g@example.com", "sk-ant-api03-seven"
+        )
+        data = harness.switcher._get_sequence_data()
+        data["accounts"]["7"]["kind"] = "api_key"
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+        harness.events.clear()
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        # The real collection: what each store holds decides its reading.
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                return_value=oauth.UsageOutcome(_usage(5.0)),
+            ),
+        ):
+            harness.engine.tick()
+
+        expected = {
+            "2": "disabled",
+            "3": "quarantined",
+            "4": "login-ended",
+            "5": "no-stored-login",
+            "6": "keychain-unavailable",
+            "8": "login-refused",
+        }
+        if not include_api_keys:
+            expected["7"] = "api-key"
+        poll = harness.events[0]
+        assert poll.to_json()["excluded"] == expected
+        for num, reason in expected.items():
+            label = reason.replace("-", " ")
+            assert re.search(rf"#{num}: [^,]* \({label}\)", poll.human())
+
+    def test_the_poll_names_an_account_at_its_weekly_cap(self, harness):
+        harness.switcher.set_account_weekly_cap("2", 50)
+        harness.tick_with_usage(
+            {"1": _usage(5.0), "2": _usage7(5.0, 60.0), "3": _usage(5.0)}
+        )
+        poll = harness.events[0]
+        assert poll.to_json()["excluded"] == {"2": "weekly-cap"}
+        assert re.search(r"#2: [^,]* \(weekly cap\)", poll.human())
+
+    def test_the_wait_counts_a_weekly_cap(self, harness):
+        """2's 5-hour window is back first, but its week holds it at its cap."""
+        harness.switcher.set_account_weekly_cap("2", 50)
+        now = harness.clock.now
+
+        def walled(hours: float, pct7: float = 10.0) -> dict:
+            usage = _usage7(100.0, pct7, _iso_at(now + 72 * 3600))
+            usage["five_hour"]["resets_at"] = _iso_at(now + hours * 3600)
+            return usage
+
+        harness.tick_with_usage(
+            {"1": walled(5), "2": walled(1, pct7=60.0), "3": walled(2)}
+        )
+        event = harness.events[-1]
+        assert event.kind == "all-exhausted", harness.events
+        assert event.earliest_reset_at == _iso_at(now + 2 * 3600)
+        assert str(event.waiting_on["number"]) == "3"
+
 
 class TestIdleHold:
     """Active token expired while Claude Code owns it → hold, don't fail over."""
@@ -10825,7 +10952,7 @@ class TestEndedLoginHeldOutOfSelection:
     def _login_ends(harness: EngineHarness, num: int, days: float) -> None:
         harness.switcher._write_account_credentials(
             str(num),
-            f"{'abc'[num - 1]}@example.com",
+            f"{'abcde'[num - 1]}@example.com",
             json.dumps({"claudeAiOauth": {
                 "accessToken": f"sk-{num}",
                 "refreshToken": f"rt-{num}",
