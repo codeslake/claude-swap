@@ -20786,19 +20786,25 @@ class TestSettleWiring:
             h.switcher._read_credentials()
         ) == oauth.credential_fingerprint(held if since else login)
 
-    @pytest.mark.parametrize("model, line, first, later, restored", [
-        ("Fable", None, _model_usage(20.0, 100.0), None, True),
-        (None, None, _usage7(98.0, 10.0, _R_SOON), None, True),
-        ("Fable", None, _model_usage(20.0, 100.0), _model_usage(100.0, 100.0), False),
-        (None, None, _usage7(60.0, 10.0, _R_SOON), _usage7(99.5, 10.0, _R_SOON), False),
-        (None, 50, _usage7(40.0, 10.0, _R_SOON), _usage7(60.0, 10.0, _R_SOON), True),
+    @pytest.mark.parametrize("strategy, model, line, first, later, restored", [
+        ("dynamic", "Fable", None, _model_usage(20.0, 100.0), None, True),
+        ("dynamic", None, None, _usage7(98.0, 10.0, _R_SOON), None, True),
+        ("dynamic", "Fable", None, _model_usage(20.0, 100.0),
+         _model_usage(100.0, 100.0), False),
+        ("dynamic", None, None, _usage7(60.0, 10.0, _R_SOON),
+         _usage7(99.5, 10.0, _R_SOON), False),
+        ("dynamic", None, 50, _usage7(40.0, 10.0, _R_SOON),
+         _usage7(60.0, 10.0, _R_SOON), True),
+        ("consume-first", None, None, _usage7(60.0, 10.0, _R_SOON),
+         _usage7(92.0, 10.0, _R_SOON), False),
     ], ids=["model-blackout", "primary-at-98", "blackout-then-spent", "held-then-spent",
-            "own-line-since-cleared"])
+            "own-line-since-cleared", "consume-first-over-the-line"])
     def test_the_former_account_is_judged_by_the_line_it_was_held_by(
-        self, temp_home: Path, monkeypatch, model, line, first, later, restored,
+        self, temp_home: Path, monkeypatch, strategy, model, line, first, later,
+        restored,
     ):
         monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
-        h = EngineHarness(temp_home, strategy="dynamic", model=model)
+        h = EngineHarness(temp_home, strategy=strategy, model=model)
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
