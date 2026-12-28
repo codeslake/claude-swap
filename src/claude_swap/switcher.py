@@ -12392,11 +12392,16 @@ class ClaudeAccountSwitcher:
                         str(num), email, creds, rejected_fp, last_usage
                     ),
                 )
-                if not expired and record.sentinel == USAGE_TOKEN_EXPIRED:
-                    if degraded:
-                        return FetchRecord(error="http-401")
-                    if unmirrored:
-                        return FetchRecord(error="store-unmirrored")
+                if (
+                    not expired
+                    and record.sentinel == USAGE_TOKEN_EXPIRED
+                    and (degraded or unmirrored)
+                ):
+                    # The refused token's stamp goes with the failure.
+                    return dataclasses.replace(
+                        record, sentinel=None,
+                        error="http-401" if degraded else "store-unmirrored",
+                    )
                 return record
             return self._fetch_active_usage(
                 str(num), email, creds, org_uuid, last_usage
@@ -12555,7 +12560,7 @@ class ClaudeAccountSwitcher:
         account's."""
         stamp = oauth.access_token_fingerprint(creds)
         if stamp is not None and stamp == rejected_fp:
-            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, rejected_fp=stamp)
         outcome = oauth.try_fetch_usage_for_account(
             num, email, creds, is_active=True,
             **self._probe_options(last_usage),

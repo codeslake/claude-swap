@@ -27629,7 +27629,13 @@ class TestADryRunWritesNoLogin:
 
         def refused(token, **kwargs):
             asked.append(token)
-            raise urllib.error.HTTPError("u", 401, "no", None, None)
+            if token in ("sk-1", "sk-2"):
+                raise urllib.error.HTTPError("u", 401, "no", None, None)
+            return {"five_hour": {"utilization": 10.0}}
+
+        def next_pass():
+            h.clock.now += BACKOFF_CAP_S + 1
+            return h.switcher.usage_entries_by_account()["1"]
 
         with self._server() as posted, patch(
             "claude_swap.oauth.request_usage_data", refused
@@ -27646,10 +27652,36 @@ class TestADryRunWritesNoLogin:
                     "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
                 )
             entry = h.switcher.usage_entries_by_account()["1"]
+            later = [next_pass(), next_pass()]
 
-        assert posted == []
-        assert asked == ["sk-1"]
-        assert entry.last_error == ("http-401" if degraded else "store-unmirrored")
+            assert posted == []
+            assert asked == ["sk-1"]
+            error = "http-401" if degraded else "store-unmirrored"
+            assert entry.last_error == error
+            # Refused just now is one failure; a token refused earlier adds
+            # none, and a pass that sends nothing costs no attempt.
+            assert (entry.backoff_until is None) is stamped
+            for seen in (entry, *later):
+                assert (
+                    seen.last_error, seen.consecutive_failures,
+                    seen.backoff_until, seen.attempts_in_window,
+                ) == (error, int(not stamped), entry.backoff_until,
+                      int(not stamped))
+
+            changed = login.replace("sk-1", "sk-2")
+            read[0] = ActiveCredentials(changed, False, degraded)
+            entry = next_pass()
+            assert asked == ["sk-1", "sk-2"]
+            assert entry.consecutive_failures == int(not stamped) + 1
+
+            read[0] = ActiveCredentials(changed, False, False)
+            monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+            h.switcher._login_writes = LoginWrites.ALL
+            entry = next_pass()
+
+        assert asked == ["sk-1", "sk-2", "sk-2", "sk-renewed"]
+        assert posted == [changed]
+        assert (entry.last_error, entry.consecutive_failures) == (None, 0)
 
     @pytest.mark.parametrize("stale", [True, False], ids=["stale", "older"])
     def test_an_exited_profile_that_is_not_ahead_gives_way_to_the_backup(

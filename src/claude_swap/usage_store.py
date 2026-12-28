@@ -296,10 +296,10 @@ class FetchRecord:
     # predate the field — those strikes bind unconditionally, the legacy
     # behavior).
     struck_fp: str | None = None
-    # Hash of the access token a live session's read-only fetch was refused
-    # with. Rides on the sentinel and is the one thing a sentinel record
-    # persists: later passes skip the request while the credential still
-    # carries that token, and a success clears it.
+    # Hash of the access token a read-only fetch was refused with. Rides on
+    # the sentinel (the one thing a sentinel record persists) or on the
+    # failure recorded in its place: later read-only fetches skip the request
+    # while the credential still carries that token, and a success clears it.
     rejected_fp: str | None = None
     # The plan label (``oauth.plan_label``) of the credential the fetch held.
     # Display only; stamped on the row beside ``lastGood``, never inside it.
@@ -1553,7 +1553,8 @@ class UsageStore:
         measurement. A sentinel record clears
         the claim and persists nothing but the refused credential stamp it
         may carry; a fenced one that sent no request also takes its attempt
-        back from the hourly ledger. Unfenced callers
+        back from the hourly ledger. A failure with the stamp the row already
+        holds is taken the same way and names its error. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
         A fenced success that started more than ``CLAIM_TTL_S`` after a wall
         mark and contradicts it removes the mark (see ``mark_at_limit``).
@@ -1569,9 +1570,18 @@ class UsageStore:
             rec = outcomes[num]
             row["claimId"] = None
             row["claimUntil"] = 0.0
-            if rec.sentinel is not None:
-                if rec.rejected_fp is not None:
-                    row["rejectedFingerprint"] = rec.rejected_fp
+            # A failure with the stamp the row holds already is a token refused
+            # earlier: it names the error, and counts and delays nothing.
+            refused_before = (
+                rec.sentinel is None
+                and rec.rejected_fp is not None
+                and rec.rejected_fp == row.get("rejectedFingerprint")
+            )
+            if rec.rejected_fp is not None:
+                row["rejectedFingerprint"] = rec.rejected_fp
+            if refused_before:
+                row["lastError"] = rec.error
+            if rec.sentinel is not None or refused_before:
                 # The cap is on requests. A fenced outcome that sent none
                 # takes back the stamp its ``reserve`` wrote.
                 if claims is not None and not rec.sent:
