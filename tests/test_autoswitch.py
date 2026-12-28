@@ -11653,6 +11653,31 @@ class TestAnEndedLoopDropsTheLock:
         assert not event.transient
         assert dry_run is True and lock is None
 
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_the_decision_log_holds_a_loop_that_failed(
+        self, temp_home, monkeypatch, dry_run
+    ):
+        """The engine is off when it says so, and the log still has the line
+        of one that was live."""
+        h = EngineHarness(temp_home, decision_log=True)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        h.engine.stop()  # frees the LIVE lock for the engine under test
+        engine = h._make_engine(dry_run=dry_run)
+        assert engine.dry_run is dry_run
+
+        def broken_wait(timeout=None):
+            raise RuntimeError("the sleep failed")
+
+        monkeypatch.setattr(engine._wake, "wait", broken_wait)
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value={}
+        ), pytest.raises(RuntimeError):
+            engine.run_loop()
+        log = h.switcher.backup_dir / "autoswitch-decisions.log"
+        text = log.read_text() if log.exists() else ""
+        assert ("engine stopped: unhandled error" in text) is not dry_run
+
     def test_an_interrupted_loop_drops_the_lock_and_says_nothing(self, harness):
         engine = harness.engine
         seen: list = []

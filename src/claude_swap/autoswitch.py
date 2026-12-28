@@ -4143,9 +4143,13 @@ class AutoSwitchEngine:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc), earliest_num
 
-    def _emit(self, event: AutoSwitchEvent) -> None:
+    def _emit(self, event: AutoSwitchEvent, *, live: bool | None = None) -> None:
+        """Log and hand out ``event``. ``live`` is for a loop that has already
+        marked itself off: whether it was writing decisions until then."""
         # `human()` is what the TUI panel renders, so log and screen cannot drift.
-        if self.settings.decision_log and not self.dry_run:
+        if self.settings.decision_log and (
+            not self.dry_run if live is None else live
+        ):
             decision_logger(self.switcher.backup_dir).info(
                 "%s %s", event.ts, event.human()
             )
@@ -4379,6 +4383,7 @@ class AutoSwitchEngine:
         finally:
             with self._stop_lock:
                 stopped = self._stop.is_set()
+                live = not self.dry_run
                 if not stopped:
                     # Flipped first: the TUI redraws its badge on the event below.
                     self.dry_run = True
@@ -4388,5 +4393,6 @@ class AutoSwitchEngine:
             if not stopped and (failed or self._consumer_gone):
                 reason = "consumer gone" if self._consumer_gone else "unhandled error"
                 self._emit(
-                    ErrorEvent(message=f"engine stopped: {reason}", transient=False)
+                    ErrorEvent(message=f"engine stopped: {reason}", transient=False),
+                    live=live,
                 )
