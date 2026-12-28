@@ -2928,9 +2928,7 @@ class ClaudeAccountSwitcher:
         )
         return self._live_login_holds(stored) is True
 
-    def record_live_account(
-        self, account_num: str, previous: str | None
-    ) -> bool:
+    def record_live_account(self, account_num: str, previous: str | None) -> bool:
         """Record a slot that holds the live login as the active one, after a
         sign-in that no switch made. Only ``sequence.json`` is written, and
         only while it still records ``previous`` and the slot still holds that

@@ -1718,14 +1718,30 @@ class AutoSwitchEngine:
         # somebody signed in, which renews that account's login and leaves the
         # prompt cache on the recorded one.
         recorded = self.switcher.recorded_account_number() if dynamic else None
-        go_back = unsaved = False
+        go_back = unsaved = chosen = False
         if dynamic and current == recorded:
             self._in_step = True
+            # Chosen by hand: not the account the engine last landed on or
+            # accepted. An entry of another switch than the state's last one
+            # says nothing (an older build keeps the key), so it is written anew.
+            at = state.get("lastSwitchAt")
+            entry = self._engine_account(current, at)
+            landed = state.get("engineAccount")
+            if isinstance(landed, list) and landed[2:] == [at]:
+                chosen = landed != entry
+            elif not self.dry_run:
+                try:
+                    self._mutate_state(lambda state: state.update(engineAccount=entry))
+                except (OSError, LockError) as exc:
+                    _logger.warning("Could not record the account: %s", exc)
         elif dynamic:
             # Replacing a login that its slot does not hold can lose it. A dry
-            # run stores nothing, so there it counts as held.
+            # run stores nothing, so there it counts as held, except an API
+            # key's, which no slot is ever found to hold.
             unsaved = not (
-                self.dry_run or self.switcher.slot_holds_live_login(current)
+                self.dry_run
+                and self.switcher.account_kind_for(current) != "api_key"
+                or self.switcher.slot_holds_live_login(current)
             )
             if not unsaved:
                 go_back = self._in_step and self._can_return_to(
@@ -1736,18 +1752,9 @@ class AutoSwitchEngine:
                         # The cache is lost: the order's account at once.
                         burn = 0.0
                     self._in_step = self._accept_login(current, recorded)
-        # Chosen by hand: the recorded account, and not the one the engine
-        # last switched to or accepted.
-        landed = state.get("engineAccount")
-        chosen = (
-            current == recorded
-            and landed is not None
-            and landed != self._identity(current)
-        )
 
         if (
-            not go_back
-            and self.switcher.account_kind_for(current) == "api_key"
+            self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
         ):
             self._emit(
@@ -1808,7 +1815,10 @@ class AutoSwitchEngine:
                 if unsaved:  # no early move may replace it either
                     self._emit(NoSwitchEvent(
                         reason="login-not-saved",
-                        detail="this login is not saved in its slot yet",
+                        detail=(
+                            "this login is not saved in its slot yet: waiting "
+                            "for the account lookup; `cswap add` saves it"
+                        ),
                     ))
                     return TickOutcome.NO_ACTION
                 if not (dynamic or priority_mode or settings.strategy == "consume-first"):
@@ -3513,11 +3523,9 @@ class AutoSwitchEngine:
                 return TickOutcome.SWITCHED
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION
-            state["lastSwitchAt"] = self.clock()
+            state["lastSwitchAt"] = at = self.clock()
             state["lastSwitchTo"] = number
-            # The account and not its number, which ``swap`` and ``move``
-            # change.
-            state["engineAccount"] = self._identity(number)
+            state["engineAccount"] = self._engine_account(number, at)
             # WHERE we came from, so the next tick can refuse to undo this,
             # and WHAT IT LOOKED LIKE, so that refusal has a release that burn
             # cannot fake. See `_left_account_recovered` for why the present
@@ -3553,10 +3561,12 @@ class AutoSwitchEngine:
 
     # -- helpers --------------------------------------------------------------
 
-    def _identity(self, num: str) -> list[str]:
-        """The account in slot ``num``, as the state file names it."""
+    def _engine_account(self, num: str, at: object) -> list:
+        """``engineAccount`` for slot ``num``: the account and not its number,
+        which ``swap`` and ``move`` change, with the ``lastSwitchAt`` it is
+        written beside."""
         identity = self.switcher.account_identity(num)
-        return [identity["email"], identity["organizationUuid"]]
+        return [identity["email"], identity["organizationUuid"], at]
 
     def _accept_login(self, current: str, recorded: str | None) -> bool:
         """Go on from a `/login`: record ``current`` in place of ``recorded``.
@@ -3564,19 +3574,19 @@ class AutoSwitchEngine:
         if self.dry_run:
             return False
         try:
-            identity = self._identity(current)
-            self._mutate_state(
-                lambda state: state.update(engineAccount=identity)
-            )
+            self._mutate_state(lambda state: state.update(
+                engineAccount=self._engine_account(
+                    current, state.get("lastSwitchAt")
+                )
+            ))
             return self.switcher.record_live_account(current, recorded)
         except (OSError, LockError) as exc:
             _logger.warning("Could not record the new login: %s", exc)
             return False
 
     def _can_return_to(
-        self, num: str | None, quarantined: set[str],
-        usage: dict[str, dict | str | None], settings: AutoSwitchSettings,
-        thresholds: Mapping[str, float],
+        self, num: str | None, quarantined: set[str], usage: dict,
+        settings: AutoSwitchSettings, thresholds: Mapping[str, float],
     ) -> bool:
         """Whether ``dynamic`` can go back to ``num`` after a `/login`: an
         account it may switch to now, read and under its lines."""

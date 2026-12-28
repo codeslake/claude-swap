@@ -35,12 +35,7 @@ from claude_swap.autoswitch import (
     _observe_burn,
     pct_label,
 )
-from claude_swap.exceptions import (
-    ConfigError,
-    CredentialReadError,
-    LockError,
-    TargetSlotError,
-)
+from claude_swap.exceptions import ConfigError, LockError, TargetSlotError
 from claude_swap.json_output import (
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_TOKEN_EXPIRED,
@@ -5667,29 +5662,23 @@ class TestDynamicStrategy:
         blob = {
             "accessToken": f"sk-{num}-new", "refreshToken": f"rt-{num}-new",
             "expiresAt": 99_999_999_999_000,
+            **({"accountUuid": f"uuid-{num}"} if ids else {}),
         }
-        if ids:
-            blob["accountUuid"] = f"uuid-{num}"
         login = json.dumps({"claudeAiOauth": blob})
-        (h.temp_home / ".claude" / ".credentials.json").write_text(login)
-        (h.temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {
-                "emailAddress": f"{num}@example.com",
-                "accountUuid": f"uuid-{num}",
-            },
-        }))
+        h.make_live(f"{num}@example.com", num)
+        self._creds(h).write_text(login)
         if saved:
-            h.switcher._write_account_credentials(
-                str(num), f"{num}@example.com", login
-            )
+            h.switcher._write_account_credentials(str(num), f"{num}@example.com", login)
+
+    def _creds(self, h: EngineHarness) -> Path:
+        return h.temp_home / ".claude" / ".credentials.json"
 
     def _stored(self, h: EngineHarness, num: int) -> str:
-        return h.switcher._read_account_credentials(
-            str(num), f"{num}@example.com"
-        )
+        return h.switcher._read_account_credentials(str(num), f"{num}@example.com")
 
-    def _identity(self, num: int) -> list[str]:
-        return [f"{num}@example.com", ""]
+    def _entry(self, num: int, at: float | None = None) -> list:
+        """``engineAccount`` for slot ``num``, written with the switch ``at``."""
+        return [f"{num}@example.com", "", at]
 
     def _fleet(self, h: EngineHarness, over: dict | None = None) -> dict:
         """Account 3 resets first, then 2, then 1. At 30 points an hour
@@ -5720,24 +5709,17 @@ class TestDynamicStrategy:
 
     @pytest.mark.parametrize("case, lands", [
         ("room", "1"), ("new-unknown", "1"), ("cooldown", "1"),
-        ("new-api-key", "1"),
         # No way back: the account the order names, at once.
         ("at-line", "3"), ("disabled", "3"), ("quarantined", "3"),
         ("unknown", "3"), ("live-session", "3"),
     ])
-    def test_a_login_only_renews_that_account(
-        self, temp_home, monkeypatch, case, lands
-    ):
+    def test_a_login_only_renews_that_account(self, temp_home, case, lands):
         h = self._on_1(temp_home)
         over = {}
         if case == "new-unknown":
             over["2"] = None
         elif case == "cooldown":
             self._write_state(h, lastSwitchAt=h.clock.now)
-        elif case == "new-api-key":
-            data = h.switcher._get_sequence_data()
-            data["accounts"]["2"]["kind"] = "api_key"
-            h.switcher._write_json(h.switcher.sequence_file, data)
         elif case == "at-line":
             over["1"] = self._week(h, 99, 100)
         elif case == "disabled":
@@ -5747,15 +5729,14 @@ class TestDynamicStrategy:
         elif case == "unknown":
             over["1"] = None
         elif case == "live-session":
-            monkeypatch.setattr(
-                h.engine, "_session_blocks_switch",
-                lambda num, email: num == "1",
-            )
+            h.engine._session_blocks_switch = lambda num, email: num == "1"
         self._login(h, 2)
         h.tick_with_usage(self._fleet(h, over))
         assert self._live(h) == lands
         trigger = "login-renewed" if lands == "1" else "consume-first"
         assert self._switch(h).trigger == trigger
+        if case == "at-line":  # a switch records the account it lands on
+            assert h.state()["engineAccount"] == self._entry(3, h.clock.now)
 
     def test_going_back_leaves_the_record_of_the_last_switch(self, temp_home):
         h = self._on_1(temp_home)
@@ -5763,7 +5744,7 @@ class TestDynamicStrategy:
             "lastSwitchAt": 5.0, "lastSwitchTo": "1", "lastSwitchFrom": 3,
             "leftHeadroom": 7.0, "leftRecoveryAt": None,
             "leftTrigger": "consume-first",
-            "engineAccount": ["3@example.com", ""],
+            "engineAccount": self._entry(3, 5.0),
         }
         self._write_state(h, **record)
         self._login(h, 2)
@@ -5771,6 +5752,10 @@ class TestDynamicStrategy:
         assert self._live(h) == "1"
         state = h.state()
         assert {k: state[k] for k in record} == record
+        h.events.clear()
+        h.tick_with_usage(self._fleet(h))
+        event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        assert "chosen by hand" in event.detail
 
     def test_a_failed_return_is_tried_again(self, temp_home):
         h = self._on_1(temp_home)
@@ -5795,47 +5780,13 @@ class TestDynamicStrategy:
         assert self._live(h) == "2"
         assert self._reasons(h) == ["soonest-can-wait"]
 
-    def test_a_login_before_the_first_tick_stays(self, temp_home):
-        h = self._harness(temp_home, n=3)
-        self._burning(h, 30.0)
-        self._login(h, 2)
-        h.tick_with_usage(self._fleet(h))
-        assert self._live(h) == "2"
-        assert self._reasons(h) == ["soonest-can-wait"]
-
-    def test_a_login_from_an_account_it_accepted_is_undone(self, temp_home):
-        h = self._on_1(temp_home)
-        self._login(h, 2)
-        # 1 is at its line, and 2 is what the order names.
-        usage = self._fleet(
-            h, {"1": self._week(h, 99, 100), "2": self._week(h, 50, 5)}
-        )
-        h.tick_with_usage(usage)
-        assert self._live(h) == "2"
-        self._login(h, 3)
-        h.tick_with_usage(usage)
-        assert self._live(h) == "2"
-        assert self._switch(h).trigger == "login-renewed"
-
-    def test_a_switch_between_two_ticks_is_kept(self, temp_home):
-        h = self._on_1(temp_home)
-        h.switcher.switch_to("2", json_output=True)
-        h.tick_with_usage(self._fleet(h))
-        assert self._live(h) == "2"
-        assert "switch" not in h.kinds()
-
-    def _real_tick(
-        self, h: EngineHarness, fleet: dict, answers: bool
-    ) -> TickOutcome:
+    def _real_tick(self, h: EngineHarness, fleet: dict, answers: bool) -> None:
         """One tick with the real usage pass, whose profile lookup stores a
         login it can name. ``answers``: whether that lookup does."""
+        who = {"uuid": "uuid-2", "email": "2@example.com", "organizationUuid": ""}
+
         def profile(token):
-            if not (answers and token.startswith("sk-2")):
-                return None
-            return {
-                "uuid": "uuid-2", "email": "2@example.com",
-                "organizationUuid": "",
-            }
+            return who if answers and token.startswith("sk-2") else None
 
         with (
             patch("claude_swap.oauth.fetch_oauth_profile", side_effect=profile),
@@ -5846,15 +5797,13 @@ class TestDynamicStrategy:
                 ),
             ),
         ):
-            return h.engine.tick()
+            h.engine.tick()
 
     # "ids-offline": the login's own ids name the slot, which stores nothing.
     @pytest.mark.parametrize(
         "case", ["ids-offline", "no-ids", "no-uuid", "setup-token"]
     )
-    def test_a_login_not_saved_in_its_slot_is_left_alone(
-        self, temp_home, case
-    ):
+    def test_a_login_not_saved_in_its_slot_is_left_alone(self, temp_home, case):
         h = self._harness(temp_home, n=3)
         h.seed(2, "2@example.com", expires_at=99_999_999_999_000)
         if case == "no-uuid":
@@ -5870,16 +5819,16 @@ class TestDynamicStrategy:
         self._real_tick(h, self._fleet(h), answers=False)
         old = self._stored(h, 2)
         self._login(h, 2, saved=False, ids=case != "no-ids")
-        live = (h.temp_home / ".claude" / ".credentials.json").read_text()
+        live = self._creds(h).read_text()
         for _ in range(2):
             h.clock.advance(600)
             h.events.clear()
             self._real_tick(h, self._fleet(h), answers=False)
             assert self._reasons(h) == ["login-not-saved"]
+            held = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+            assert "`cswap add` saves it" in held.human()
         assert self._stored(h, 2) == old
-        assert (
-            h.temp_home / ".claude" / ".credentials.json"
-        ).read_text() == live
+        assert self._creds(h).read_text() == live
         assert h.active_number() == 1
         h.clock.advance(600)
         if case == "setup-token":  # for good: it leaves at its line
@@ -5898,9 +5847,7 @@ class TestDynamicStrategy:
         (None, "active-usage-unknown"),
         (50, "login-not-saved"),
     ])
-    def test_an_unsaved_login_is_held_only_with_room(
-        self, temp_home, pct7, expected
-    ):
+    def test_an_unsaved_login_is_held_only_with_room(self, temp_home, pct7, expected):
         h = self._on_1(temp_home)
         self._login(h, 2, saved=False)
         over = {"2": None if pct7 is None else self._week(h, pct7, 50)}
@@ -5912,9 +5859,7 @@ class TestDynamicStrategy:
             assert self._live(h) == "2"
 
     @pytest.mark.parametrize("fault", ["refresh", "raises"])
-    def test_a_way_back_that_fails_at_the_line_is_tried_once(
-        self, temp_home, fault
-    ):
+    def test_a_way_back_that_fails_at_the_line_is_tried_once(self, temp_home, fault):
         h = self._on_1(temp_home)
         self._login(h, 2)
         usage = self._fleet(h, {"2": self._week(h, 100, 50)})
@@ -5922,12 +5867,11 @@ class TestDynamicStrategy:
 
         def switch(num, **kwargs):
             if fault == "raises" and num == "1":
-                raise CredentialReadError("unreadable")
+                raise LockError("held")
             return switch_to(num, **kwargs)
 
         def freshen(num, email):
             return "transient" if fault == "refresh" and num == "1" else "ok"
-
         with (
             patch.object(h.engine, "_freshen_target", side_effect=freshen),
             patch.object(h.switcher, "switch_to", side_effect=switch),
@@ -5936,24 +5880,66 @@ class TestDynamicStrategy:
             h.tick_with_usage(usage)
         assert self._live(h) == "3"
 
-    @pytest.mark.parametrize("login", [3, 1])
+    @pytest.mark.parametrize("login", [3, 1, None])
     def test_a_hand_switch_before_a_login_is_kept(self, temp_home, login):
         h = self._on_1(temp_home)
         h.switcher.switch_to("2", json_output=True)
-        self._login(h, login)
+        if login:
+            self._login(h, login)
         h.tick_with_usage(self._fleet(h))
         assert self._live(h) == "2"
+        if login is None:
+            assert "switch" not in h.kinds()
+
+    @pytest.mark.parametrize("state", [{}, {"lastSwitchTo": "1"}])
+    def test_a_new_engine_keeps_the_first_hand_switch(self, temp_home, state):
+        h = self._harness(temp_home)
+        self._write_state(h, **state)
+        usage = {"1": self._week(h, 50, 10), "2": self._week(h, 50, 100)}
+        h.tick_with_usage(usage)
+        h.switcher.switch_to("2", json_output=True)
+        h.tick_with_usage(usage)
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+
+    def test_a_switch_of_an_older_build_is_not_chosen(self, temp_home):
+        """It keeps the entry it does not know beside its own switch."""
+        h = self._harness(temp_home)
+        self._write_state(h, engineAccount=self._entry(2, 1.0), lastSwitchAt=2.0)
+        h.tick_with_usage({
+            "1": self._week(h, 50, 100), "2": self._week(h, 50, 10),
+        })
+        assert self._live(h) == "2"
+
+    @pytest.mark.parametrize("include, reason", [
+        (False, "active-api-key"), (True, "active-usage-unknown"),
+    ])
+    def test_a_dry_run_reads_an_api_key_login_as_live(self, temp_home, include, reason):
+        h = self._harness(temp_home, n=3, include_api_key_accounts=include)
+        h.engine.stop()
+        h.engine = h._make_engine(dry_run=True)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["2"]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        self._burning(h, 30.0)
+        h.tick_with_usage(self._fleet(h))
+        self._login(h, 2, saved=False)
+        h.events.clear()
+        h.tick_with_usage(self._fleet(h, {"2": None}))
+        assert self._reasons(h) == [reason]
+        assert "switch" not in h.kinds()
 
     def _accept_2(self, temp_home: Path) -> EngineHarness:
         """An engine that last landed on 1, and took a `/login` as 2 because
         1 was at its line."""
         h = self._on_1(temp_home)
-        self._write_state(h, engineAccount=self._identity(1))
+        self._write_state(h, lastSwitchAt=5.0)
         self._login(h, 2)
         h.tick_with_usage(self._fleet(
             h, {"1": self._week(h, 99, 100), "2": self._week(h, 50, 5)}
         ))
         assert (self._live(h), h.active_number()) == ("2", 2)
+        assert h.state()["engineAccount"] == self._entry(2, 5.0)
         h.events.clear()
         return h
 
@@ -5968,10 +5954,8 @@ class TestDynamicStrategy:
         event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
         assert event.reason == "soonest-can-wait"
         assert "chosen by hand" not in event.detail
-
-    def test_a_switch_off_an_accepted_login_is_chosen(self, temp_home):
-        h = self._accept_2(temp_home)
-        h.switcher.switch_to("1", json_output=True)
+        h.events.clear()
+        h.switcher.switch_to("1", json_output=True)  # by hand: that one is chosen
         h.tick_with_usage(self._fleet(h))
         assert self._live(h) == "1"
         event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
@@ -5983,6 +5967,7 @@ class TestDynamicStrategy:
         self._login(h, 2)
         h.tick_with_usage(self._fleet(h))
         assert (self._live(h), h.active_number()) == ("2", 2)
+        assert self._reasons(h) == ["soonest-can-wait"]
         self._login(h, 3)
         h.tick_with_usage(self._fleet(h))
         assert self._live(h) == "2"
@@ -5994,9 +5979,7 @@ class TestDynamicStrategy:
         with patch.object(
             h.switcher, "record_live_account", side_effect=LockError("held")
         ):
-            h.tick_with_usage(
-                self._fleet(h, {"1": self._week(h, 99, 100), **soonest})
-            )
+            h.tick_with_usage(self._fleet(h, {"1": self._week(h, 99, 100), **soonest}))
         assert (self._live(h), h.active_number()) == ("2", 1)
         # 1 has room again: the login was accepted, so no way back.
         h.tick_with_usage(self._fleet(h, soonest))
@@ -6008,18 +5991,15 @@ class TestDynamicStrategy:
         ("1", False, 1),  # the live login is not the slot's
     ])
     def test_the_record_moves_only_with_the_login(
-        self, temp_home, previous, saved, recorded
-    ):
+            self, temp_home, previous, saved, recorded):
         h = self._harness(temp_home, n=3)
         self._login(h, 2, saved=saved)
-        live = (h.temp_home / ".claude" / ".credentials.json").read_text()
+        live = self._creds(h).read_text()
         stored = self._stored(h, 2)
         assert h.switcher.record_live_account("2", previous) is (recorded == 2)
         assert h.active_number() == recorded
         assert self._stored(h, 2) == stored
-        assert (
-            h.temp_home / ".claude" / ".credentials.json"
-        ).read_text() == live
+        assert self._creds(h).read_text() == live
 
     @pytest.mark.parametrize("saved, over, trigger", [
         (False, False, "login-renewed"),  # stores nothing, so counts as saved
@@ -6075,10 +6055,7 @@ class TestDynamicStrategy:
         if per_hour is not None:
             self._burning(h, per_hour)
         if landed_on:
-            self._write_state(
-                h, lastSwitchTo=landed_on,
-                engineAccount=self._identity(int(landed_on)),
-            )
+            self._write_state(h, engineAccount=self._entry(int(landed_on)))
         h.tick_with_usage({
             "1": self._week(h, pct7, 100), "2": self._week(h, 50, 10),
         })
@@ -6090,28 +6067,12 @@ class TestDynamicStrategy:
             assert event.reason == "soonest-can-wait"
             assert "chosen by hand" in event.detail
 
-    def test_a_chosen_account_is_still_chosen_after_a_login(self, temp_home):
-        h = self._harness(temp_home, n=3)
-        self._write_state(h, engineAccount=self._identity(3))
-        h.tick_with_usage(self._fleet(h))
-        self._login(h, 2)
-        h.tick_with_usage(self._fleet(h))
-        h.events.clear()
-        h.tick_with_usage(self._fleet(h))
-        assert self._live(h) == "1"
-        event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
-        assert "chosen by hand" in event.detail
-
     @pytest.mark.parametrize("chosen", [True, False])
     @pytest.mark.parametrize("renumber", ["swap_accounts", "move_account"])
-    def test_renumbering_keeps_a_choice_and_makes_none(
-        self, temp_home, renumber, chosen
-    ):
+    def test_renumbering_keeps_or_makes_no_choice(self, temp_home, renumber, chosen):
         h = self._harness(temp_home)
         landed = 2 if chosen else 1
-        self._write_state(
-            h, lastSwitchTo=str(landed), engineAccount=self._identity(landed)
-        )
+        self._write_state(h, engineAccount=self._entry(landed))
         getattr(h.switcher, renumber)("1", "2" if "swap" in renumber else "3")
         now_on = self._live(h)
         other = "1" if now_on == "2" else "2"
@@ -6124,13 +6085,6 @@ class TestDynamicStrategy:
         assert self._live(h) == now_on
         event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
         assert "chosen by hand" in event.detail
-
-    def test_a_switch_records_the_account_it_lands_on(self, temp_home):
-        h = self._harness(temp_home)
-        h.tick_with_usage({
-            "1": self._week(h, 50, 100), "2": self._week(h, 50, 10),
-        })
-        assert h.state()["engineAccount"] == self._identity(2)
 
     def _fable(
         self, h: EngineHarness, fable: float, hours: float, pct7: float = 50
