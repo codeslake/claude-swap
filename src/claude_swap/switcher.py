@@ -4472,8 +4472,7 @@ class ClaudeAccountSwitcher:
         ``CredentialReadError``: the profile's Keychain item cannot be read. A
         credentials file that cannot be read counts as absent.
         ``CredentialWriteError``: the stored login cannot be read, so no copy
-        can be decided on, or the copy cannot be listed. Any other failure to
-        make the copy passes through.
+        can be decided on, or the copy cannot be written or listed.
         """
         from claude_swap.session import (
             read_config_dir_credentials,
@@ -4529,7 +4528,7 @@ class ClaudeAccountSwitcher:
                 },
                 reuse=True,  # a drop that did not finish is tried again
             )
-        except CredentialReadError as e:  # the stash's list, not this login
+        except (CredentialReadError, OSError) as e:  # the stash, not this login
             raise CredentialWriteError(str(e)) from e
         self._logger.info(
             "Account-%s's session profile login is being dropped: a copy is "
@@ -12540,7 +12539,7 @@ class ClaudeAccountSwitcher:
                         # and a failure to do that aborts the switch.
                         self._stash_live_credential(
                             original_creds, "displaced-live-login",
-                            current_account, provenance.get("resolved"),
+                            current_account, stash_identity,
                         )
                         note = " (config only; the stored login is newer)"
                     else:

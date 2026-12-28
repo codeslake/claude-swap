@@ -29,6 +29,7 @@ from claude_swap.autoswitch import (
     _apply_weekly_caps,
     _headroom_by_account,
     _models_block_all,
+    _paused_landings,
 )
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountsSnapshot
@@ -295,9 +296,8 @@ def rank_switch_candidates(
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
     policies = {num: acc.policy for num, acc in accounts.items()}
-    capped, headroom = _apply_weekly_caps(
-        usage, _headroom_by_account(usage, rules._models), policies
-    )
+    measured = _headroom_by_account(usage, rules._models)
+    capped, headroom = _apply_weekly_caps(usage, measured, policies)
     thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
     consume_first = settings.strategy in ("consume-first", "dynamic")
@@ -311,6 +311,8 @@ def rank_switch_candidates(
         trigger = "active-stale"
     elif active_headroom is None:
         trigger = "failover"
+    elif current in capped:
+        trigger = "weekly-capped"
     elif not below:
         trigger = "at-limit" if active_headroom <= 0 else "proactive"
     elif priority:
@@ -325,6 +327,7 @@ def rank_switch_candidates(
     candidates = [n for n in switchable if n != current and n not in out]
     oauth_candidates = [n for n in candidates if accounts[n].kind != "api_key"]
 
+    ordered: list[str] = []
     if trigger == "active-stale":
         ordered = rules._rank_verified_landings(
             oauth_candidates=oauth_candidates, entries=entries, usage=usage,
@@ -338,7 +341,9 @@ def rank_switch_candidates(
             settings=settings, now=now, thresholds=thresholds,
             policies=policies,
         )
-    else:
+    # At its cap with no tier to take over, priority moves as any escape does.
+    if (trigger != "active-stale" and not ordered
+            and (not priority or trigger == "weekly-capped")):
         recovered = rules._left_account_recovered(
             state, usage, headroom, active_headroom, settings, now, current,
             thresholds=thresholds, entries=entries,
@@ -362,7 +367,8 @@ def rank_switch_candidates(
         ordered = ranked(no_return)
         if no_return is not None and not ordered and recovered:
             ordered = ranked(None)
-        if trigger == "at-limit":
+        if (trigger in ("at-limit", "weekly-capped") and not priority
+                and measured[current] <= 0):
             # As the engine does for a spent account: a peer only throttled
             # since its last reading is judged on it, behind the measured ones.
             last = {
@@ -383,9 +389,14 @@ def rank_switch_candidates(
     if (
         not ordered
         and settings.include_api_key_accounts
-        and trigger in ("proactive", "at-limit", "failover")
+        and trigger in ("proactive", "at-limit", "failover", "weekly-capped")
     ):
         ordered = [n for n in candidates if accounts[n].kind == "api_key"]
+    # Nothing can serve; work at its own limit is paused already and stays.
+    if not ordered and trigger == "weekly-capped" and measured[current] > 0:
+        ordered = _paused_landings(
+            oauth_candidates, capped, headroom, usage, rules._models
+        )
     if ordered:
         return ordered, ""
     # These two move an account that is below its line, so with no one better it stays.

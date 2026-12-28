@@ -6995,6 +6995,8 @@ class TestDynamicStrategy:
         ("dynamic", "Fable", None, (100, 100), (3, 1), (50, 97), 1),
         # The account in use has room again once its 5h resets.
         ("dynamic", None, None, (99, 100), (1, 3), (50, 50), 1),
+        # On its own line alone: the peers' margin is not asked of it.
+        ("dynamic", None, None, (99, 100), (1, 3), (98, 50), 1),
     ])
     def test_the_exhausted_wait_names_the_reset_it_waits_for(
         self, temp_home, strategy, model, own, pct5, reset5, pct7, hours
@@ -12145,6 +12147,16 @@ _PARITY = {
     # A weekly cap of 50%: no landing on it, and the active account is left.
     "capped-peer": ({}, ["95/20/5", "5/60/1", "70/10/3"], "3"),
     "capped-active": ({}, ["20/60/5", "40/40/1", "10/10/3"], "3"),
+    # A cap is no limit: a throttled peer's last reading is not used for it,
+    # unless the capped account is spent as well.
+    "capped-active-throttled": ({}, ["20/60/5", "throttled", "api"], None),
+    "capped-active-spent": ({}, ["20/100/5", "throttled", "api"], "2"),
+    # No tier can take over, so it moves as any escape does.
+    "capped-active-priority": (
+        {"strategy": "priority-consume-first"},
+        ["20/60/5", "95/10/3", "api"], "2"),
+    # Nobody can serve: to the account at its limit that is back first.
+    "capped-active-pause": ({}, ["20/60/5", "20/100/3", "20/100/1"], "3"),
     # 2's week has ended since it was read: it counts as unused.
     "ended-window": ({}, ["95/20/5", "20/100/-0.01", "50/10/3"], "2"),
     # At the limit, a peer only throttled since its last reading is reached
@@ -12202,10 +12214,10 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         h.switcher.set_account_threshold("1", 50)
     elif case == "disabled-peer":
         h.switcher.set_account_disabled("3", True)
-    elif case in ("capped-peer", "capped-active", "throttled-capped-peer"):
-        h.switcher.set_account_weekly_cap(
-            "1" if case == "capped-active" else "2", 50.0
-        )
+    elif case.startswith("capped-active"):
+        h.switcher.set_account_weekly_cap("1", 50.0)
+    elif case in ("capped-peer", "throttled-capped-peer"):
+        h.switcher.set_account_weekly_cap("2", 50.0)
     elif case == "quarantined-peer":
         state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
     elif case == "ended-login-peer":

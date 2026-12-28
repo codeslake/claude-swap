@@ -968,6 +968,34 @@ class TestActiveSlotFromLogin:
         assert "does not belong to" not in caplog.text
         assert "Backed up account 1 (config only;" in caplog.text
 
+    def test_a_login_the_lookup_did_not_see_is_not_kept_under_its_answer(
+        self, temp_home, sample_sequence_data
+    ):
+        """The live login is renewed between the lookup and the switch's locks:
+        the safety copy of the new one names no owner."""
+        s, _, _ = self._renewed_in_the_backup_only(
+            sample_sequence_data, account_uuid="uuid-1"
+        )
+        # Its own account ids place the new one in slot 1.
+        renewed = self._login(
+            "rt-later", "uuid-1", expires_at=8_000_000_000_000,
+            stamp=self._SIGN_IN,
+        )
+
+        def named(*args, **kwargs):
+            s._write_credentials(renewed)
+            return {
+                "uuid": "uuid-1", "email": self._EMAILS["1"],
+                "organizationUuid": "",
+            }
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", named):
+            s.switch_to("2", json_output=True)
+
+        assert self._stash_rows(s) == [("displaced-live-login", "1", renewed)]
+        (row,) = s._store._list_unclaimed_credentials().values()
+        assert row["resolvedIdentity"] is None
+
     def test_a_switch_away_that_cannot_keep_the_older_login_does_not_move(
         self, temp_home, sample_sequence_data
     ):

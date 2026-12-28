@@ -8203,8 +8203,13 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
 
         assert session_mod.is_session_stale(session_dir)
 
+    @pytest.mark.parametrize(
+        "failure",
+        [CredentialReadError("no list"), OSError(28, "No space left on device")],
+        ids=["list", "write"],
+    )
     def test_a_login_that_cannot_be_copied_stays_and_the_validation_is_reported(
-        self, manager, seeded_switcher, refresh_rotates, monkeypatch,
+        self, manager, seeded_switcher, refresh_rotates, monkeypatch, failure,
     ):
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
@@ -8223,7 +8228,7 @@ class TestAConsumedGrantIsNotSpentOnAProfileThatWonBootstrap:
         monkeypatch.setattr(session_mod.subprocess, "run", not_logged_in)
         monkeypatch.setattr(
             seeded_switcher._store, "_write_unclaimed_credential",
-            MagicMock(side_effect=CredentialReadError("no list")),
+            MagicMock(side_effect=failure),
         )
 
         with pytest.raises(SessionError, match="failed validation"):

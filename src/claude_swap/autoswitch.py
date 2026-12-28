@@ -881,6 +881,25 @@ def _apply_weekly_caps(
     return capped, {**headroom, **dict.fromkeys(capped, 0.0)}
 
 
+def _paused_landings(
+    numbers: Sequence[str],
+    capped: Mapping[str, tuple[str, float]],
+    headroom: Mapping[str, float | None],
+    usage: Mapping[str, dict | str | None],
+    models: tuple[str, ...],
+) -> list[str]:
+    """Where an account at its weekly cap goes when none can serve: the
+    ``numbers`` at their limit and under their own cap, the one back soonest
+    first, so work pauses there instead of going on past the cap."""
+    return sorted(
+        (
+            n for n in numbers
+            if n not in capped and (h := headroom.get(n)) is not None and h <= 0
+        ),
+        key=lambda n: _limiting_reset_ts(usage.get(n), models) or math.inf,
+    )
+
+
 def _models_block_all(
     usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
     models: tuple[str, ...], thresholds: Mapping[str, float], margin: float,
@@ -2467,10 +2486,18 @@ class AutoSwitchEngine:
             if _can_wait():
                 return TickOutcome.NO_ACTION
 
-        if trigger == "at-limit" and not priority_mode:
-            # The active is spent: a peer whose check is only being throttled
-            # is judged on its last reading, behind the measured ones, and is
-            # reached when none of those can be taken.
+        # Measured headroom: a weekly cap is neither a limit nor exhaustion.
+        measured = _headroom_by_account(usage, self._decision_models)
+        own = measured.get(current)
+
+        if (
+            trigger in ("at-limit", "weekly-capped")
+            and not priority_mode
+            and own <= 0
+        ):
+            # The active is spent, capped or not: a peer whose check is only
+            # being throttled is judged on its last reading, behind the measured
+            # ones, and is reached when none of those can be taken.
             last = {
                 num: value
                 for num in oauth_candidates
@@ -2511,22 +2538,12 @@ class AutoSwitchEngine:
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
 
-        # Measured headroom: a weekly cap is neither a limit nor exhaustion.
-        measured = _headroom_by_account(usage, self._decision_models)
-        own = measured.get(current)
         if (not ordered and trigger == "weekly-capped" and current in capped
                 and (own is None or own > 0)):
-            # Nothing can serve. Move to the account at its limit that is back
-            # soonest: work pauses there instead of going on past the cap.
-            # Work at its own limit is paused already and stays.
-            ordered = sorted(
-                (
-                    n for n in oauth_candidates
-                    if n not in capped
-                    and (h := headroom.get(n)) is not None and h <= 0
-                ),
-                key=lambda n: _limiting_reset_ts(usage.get(n), self._decision_models)
-                or math.inf,
+            # Nothing can serve. Work at its own limit is paused already and
+            # stays.
+            ordered = _paused_landings(
+                oauth_candidates, capped, headroom, usage, self._decision_models
             )
 
         if not ordered:
