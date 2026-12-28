@@ -1673,6 +1673,24 @@ class SessionManager:
             # The gate's other answers that leave the stored login unfit to
             # copy: spent, older than another copy, or another account's.
             # ``_bootstrap`` would write it over the profile's login.
+            if outcome.error == "stash-unreadable":
+                raise SessionError(
+                    f"Account-{account_num}: the stored login may be spent: a "
+                    "login set aside by an earlier refresh may be waiting, and "
+                    "that login or the list of them cannot be read. Make the "
+                    f".unclaimed-* files in {self.switcher.credentials_dir} "
+                    "readable, then retry. Only for a login that stays "
+                    "unreadable, or a list (.unclaimed-manifest.json) that is "
+                    "damaged: `cswap unclaimed` lists the entries, and `cswap "
+                    "unclaimed --purge ID` removes one and drops the login "
+                    "saved in it. One purge is enough to clear a damaged list."
+                )
+            if outcome.error == "stash-write-failed":
+                raise SessionError(
+                    f"Account-{account_num}: the stored login is spent, and "
+                    "the refreshed one could not be written back. Fix the "
+                    "storage failure, then retry."
+                )
             unfit = {
                 "live-store-current": (
                     "login is the one Claude Code is using now, and the stored "
@@ -1687,21 +1705,6 @@ class SessionManager:
                 "foreign-lineage": (
                     "stored login is another account's. Sign in again: "
                     f"cswap login {account_num}"
-                ),
-                "stash-unreadable": (
-                    "stored login may be spent: a login set aside by an "
-                    "earlier refresh may be waiting, and that login or the "
-                    "list of them cannot be read. Make the .unclaimed-* files "
-                    f"in {self.switcher.credentials_dir} readable, then retry. "
-                    "Only for a login that stays unreadable, or a list "
-                    "(.unclaimed-manifest.json) that is damaged: `cswap "
-                    "unclaimed` lists the entries, and `cswap unclaimed "
-                    "--purge ID` removes one and drops the login saved in it. "
-                    "One purge is enough to clear a damaged list."
-                ),
-                "stash-write-failed": (
-                    "stored login is spent, and its successor could not be "
-                    "written back. Fix the storage failure, then retry."
                 ),
             }.get(outcome.error)
             if unfit:

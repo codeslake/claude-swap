@@ -8524,16 +8524,31 @@ class TestTokenIdentity:
         def stored() -> str:
             return harness.switcher.read_account_credentials("2", "b@example.com")
 
+        def login(token: str) -> str:
+            # A refresh copies the ids, so only the fingerprint tells the
+            # adopted token from the slot's own login.
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": 99_999_999_999_000 if token == "2f" else 0,
+                "accountUuid": "uuid-2",
+            }})
+
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", login("2"),
+        )
+        renewed = oauth.RefreshOutcome(
+            login("2f"), None, self._OTHER_ACCOUNT.token_account,
+        )
         with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
-            return_value=self._OTHER_ACCOUNT,
+            return_value=renewed,
         ), self._first_save_of_2_fails(harness):
             harness.tick_with_usage(self._ONLY_2)
             harness.tick_with_usage(self._ONLY_2)
             assert harness.active_number() == 1
             # What a usage listing does: the gate adopts the set-aside token.
             harness.switcher.consume_backup_grant("2", "b@example.com", stored())
-            assert stored() == self._OTHER_ACCOUNT.credentials
+            assert stored() == renewed.credentials
             harness.tick_with_usage(self._ONLY_2)
         assert harness.active_number() == 1
         assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
@@ -8547,6 +8562,23 @@ class TestTokenIdentity:
         }))
         harness.tick_with_usage(self._ONLY_2)
         assert "2" not in harness.state()["quarantine"]
+
+    def test_a_stop_during_a_set_aside_refresh_names_both_logins(self, harness):
+        harness.seed(2, "b@example.com", expires_at=0)
+
+        def refresh(_creds, **_kwargs):
+            harness.engine.stop()  # lands inside the refresh POST
+            return self._OTHER_ACCOUNT
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh,
+        ), self._first_save_of_2_fails(harness):
+            harness.tick_with_usage(self._ONLY_2)
+        entry = harness.state()["quarantine"]["2"]
+        assert entry["setAsideFingerprint"] == oauth.credential_fingerprint(
+            self._OTHER_ACCOUNT.credentials
+        )
 
     def test_the_ledger_reader_bars_every_login_of_an_identity_conflict(
         self, harness
@@ -18936,6 +18968,20 @@ class TestFreshenRoutesThroughGate:
         ):
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == "transient"
+
+    def test_a_failed_write_back_is_not_reported_as_network_trouble(
+        self, temp_home
+    ):
+        from claude_swap import oauth as oauth_mod
+
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth_mod.RefreshOutcome(None, "stash-write-failed"),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "stash-write-failed"
 
     def test_freshen_calls_consume_gate(self, temp_home, monkeypatch):
         from claude_swap import oauth as oauth_mod

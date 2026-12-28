@@ -1492,102 +1492,55 @@ class TestTryRefreshOAuthCredentials:
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
 
-    @pytest.mark.parametrize(
-        "bad_body,check",
-        [
-            (
-                {"refresh_token": "new-refresh"},
-                lambda rotated: oauth.is_oauth_token_expired(rotated["expiresAt"]),
-            ),
-            # No access token: the old one must not get the new lifetime.
-            (
-                {"refresh_token": "new-refresh", "expires_in": 3600},
-                lambda rotated: oauth.is_oauth_token_expired(rotated["expiresAt"]),
-            ),
-            (
-                {
-                    "access_token": "new-access", "expires_in": "not-a-number",
-                    "refresh_token": "new-refresh",
-                },
-                lambda rotated: (
-                    oauth.is_oauth_token_expired(rotated["expiresAt"])
-                    and rotated["accessToken"] == "new-access"
-                ),
-            ),
-            (
-                {
-                    "access_token": "new-access", "expires_in": float("inf"),
-                    "refresh_token": "new-refresh",
-                },
-                lambda rotated: (
-                    oauth.is_oauth_token_expired(rotated["expiresAt"])
-                    and rotated["accessToken"] == "new-access"
-                ),
-            ),
-            (
-                {
-                    "access_token": "new-access", "expires_in": float("nan"),
-                    "refresh_token": "new-refresh",
-                },
-                lambda rotated: (
-                    oauth.is_oauth_token_expired(rotated["expiresAt"])
-                    and rotated["accessToken"] == "new-access"
-                ),
-            ),
-            # An int too large for a float must not raise past the save.
-            (
-                {
-                    "access_token": "new-access", "expires_in": 10**400,
-                    "refresh_token": "new-refresh",
-                },
-                lambda rotated: (
-                    oauth.is_oauth_token_expired(rotated["expiresAt"])
-                    and rotated["accessToken"] == "new-access"
-                ),
-            ),
-            (
-                {
-                    "access_token": "new-access", "expires_in": 3600,
-                    "refresh_token": "new-refresh", "scope": ["user:profile"],
-                },
-                lambda rotated: (
-                    rotated["scopes"]
-                    == ["user:profile", "user:inference", "user:sessions:claude_code"]
-                    and rotated["expiresAt"] > 0
-                ),
-            ),
-        ],
-        ids=[
-            "missing-access-token", "lifetime-without-access-token",
-            "non-numeric-expires-in",
-            "infinite-expires-in", "nan-expires-in", "huge-int-expires-in",
-            "non-string-scope",
-        ],
-    )
-    def test_malformed_200_body_still_keeps_the_new_refresh_token(
-        self, bad_body, check
-    ):
-        """The token endpoint already answered 200 -- the grant is consumed
-        whatever the body's shape. A missing/mistyped `access_token` or
-        `expires_in` must not raise into the generic `except Exception`
-        (which reports `transient` and makes the caller re-POST the very
-        refresh token the server just spent); it must still capture a new
-        `refresh_token` when the body carries one, stored as expired so the
-        next reader refreshes again instead."""
+    def _answered_200(self, body, credentials=None):
+        """The outcome of a refresh POST answered 200 with ``body``."""
         mock_response = MagicMock()
-        mock_response.read.return_value = json.dumps(bad_body).encode()
+        mock_response.read.return_value = json.dumps(body).encode()
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
-
         with patch(
             "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
         ):
-            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+            return oauth.try_refresh_oauth_credentials(
+                credentials or self._make_credentials()
+            )
+
+    @pytest.mark.parametrize(
+        "fields,access_token",
+        [
+            # No access token: the old one must not get the new lifetime.
+            ({"expires_in": 3600}, "old-access"),
+            ({}, "old-access"),
+            ({"access_token": "new-access", "expires_in": "soon"}, "new-access"),
+            # An int too large for a float must not raise past the save.
+            ({"access_token": "new-access", "expires_in": 10**400}, "new-access"),
+            # No real lifetime is this long: it must not stamp the login good.
+            ({"access_token": "new-access", "expires_in": 5e11}, "new-access"),
+            ({"access_token": "new-access", "expires_in": float("inf")}, "new-access"),
+            ({"access_token": "new-access", "expires_in": float("nan")}, "new-access"),
+        ],
+        ids=[
+            "no-access-token",
+            "nothing-but-the-refresh-token",
+            "non-numeric-expires-in",
+            "huge-int-expires-in",
+            "too-long-expires-in",
+            "infinite-expires-in",
+            "nan-expires-in",
+        ],
+    )
+    def test_malformed_200_body_still_keeps_the_new_refresh_token(
+        self, fields, access_token
+    ):
+        """A 200 has consumed the grant whatever the body's shape, so reporting
+        ``transient`` would make the caller re-POST the spent refresh token."""
+        outcome = self._answered_200({"refresh_token": "new-refresh", **fields})
 
         assert outcome.error is None
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
         assert rotated["refreshToken"] == "new-refresh"
-        assert check(rotated)
+        assert rotated["accessToken"] == access_token
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"])
 
     @pytest.mark.parametrize(
         "old_in_ms,fields,reads_expired",
@@ -1596,55 +1549,62 @@ class TestTryRefreshOAuthCredentials:
             (120_000, {}, True),
             (3_600_000, {}, False),
             (-60_000, {"access_token": "new-access", "expires_in": -3600}, True),
+            (None, {}, True),
+            ("soon", {}, True),
         ],
-        ids=["passed", "about-to-pass", "hours-ahead", "negative-lifetime"],
+        ids=[
+            "passed",
+            "about-to-pass",
+            "hours-ahead",
+            "negative-lifetime",
+            "no-old-expiry",
+            "string-old-expiry",
+        ],
     )
     def test_a_kept_refresh_token_is_stored_newer(
         self, old_in_ms, fields, reads_expired
     ):
         """The higher ``expiresAt`` marks the newer login, so the stored value
-        must sort after the one it replaces. It reads as expired where that one
-        had passed or was about to."""
-        old_ms = int(datetime.now(timezone.utc).timestamp() * 1000) + old_in_ms
+        must sort after a number it replaces. It reads as expired where that
+        one had passed or was about to, or where there was no number."""
         creds = json.loads(self._make_credentials())
-        creds["claudeAiOauth"]["expiresAt"] = old_ms
-        mock_response = MagicMock()
-        mock_response.read.return_value = json.dumps(
-            {"refresh_token": "new-refresh", **fields}
-        ).encode()
-        mock_response.__enter__ = lambda s: s
-        mock_response.__exit__ = MagicMock(return_value=False)
+        stored = creds["claudeAiOauth"]
+        if old_in_ms is None:
+            del stored["expiresAt"]
+        elif isinstance(old_in_ms, str):
+            stored["expiresAt"] = old_in_ms
+        else:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            stored["expiresAt"] = now_ms + old_in_ms
 
-        with patch(
-            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
-        ):
-            outcome = oauth.try_refresh_oauth_credentials(json.dumps(creds))
+        # A ``scope`` that is no string leaves the stored scopes.
+        outcome = self._answered_200(
+            {"refresh_token": "new-refresh", "scope": ["user:profile"], **fields},
+            json.dumps(creds),
+        )
 
+        assert outcome.error is None
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
-        assert rotated["expiresAt"] > old_ms
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["scopes"] == stored["scopes"]
+        if isinstance(old_in_ms, int):
+            assert rotated["expiresAt"] > stored["expiresAt"]
         assert oauth.is_oauth_token_expired(rotated["expiresAt"]) is reads_expired
 
     @pytest.mark.parametrize(
         "body",
-        [{}, [], {"expires_in": 3600}, {"access_token": "", "refresh_token": ""}],
+        [
+            [], {"access_token": "", "refresh_token": "", "expires_in": 3600},
+            {}, {"expires_in": 3600},
+        ],
     )
     def test_a_200_with_no_token_is_a_failure(self, body, caplog):
-        mock_response = MagicMock()
-        mock_response.read.return_value = json.dumps(body).encode()
-        mock_response.__enter__ = lambda s: s
-        mock_response.__exit__ = MagicMock(return_value=False)
-
-        with patch(
-            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
-        ), caplog.at_level(logging.INFO, logger="claude-swap"):
-            outcome = oauth.try_refresh_oauth_credentials(
-                self._make_credentials(), slot="3"
-            )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = self._answered_200(body)
 
         assert (outcome.error, outcome.credentials) == ("transient", None)
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "got no usable reply (200 with no token)" in said, said
-        assert ": ok in" not in said, said
+        assert "got no usable reply (200 with no token)" in caplog.text
+        assert ": ok in" not in caplog.text
 
 
 class TestBuildTokenStatus:
@@ -3886,7 +3846,7 @@ class TestConsumeBusyIsDeterministic:
     @pytest.mark.parametrize(
         "kind", [
             "consume-busy", "live-login", "identity-unreadable",
-            "foreign-lineage", "profile-unreadable",
+            "foreign-lineage", "profile-unreadable", "stash-write-failed",
         ]
     )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):

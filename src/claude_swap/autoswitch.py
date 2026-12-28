@@ -4021,7 +4021,7 @@ class AutoSwitchEngine:
         ``"identity-conflict"`` (alive but authenticates as a different
         account: quarantine, do not activate, also when the gate could only
         set the new token aside), ``"transient"`` (network
-        trouble, try again next tick), ``"skip-live-session"`` (also when
+        trouble — try again next tick), ``"skip-live-session"`` (also when
         the session records could not be read) or ``"skip-live-login"`` (the
         live login already holds this slot's grant). Only ever touches the
         slot's *backup* store; the active credential belongs to Claude Code.
@@ -6439,10 +6439,10 @@ class AutoSwitchEngine:
                     )
                 raise _EngineStopped()
             if status == "identity-conflict":
-                # The slot's login is alive (stored, or set aside for it) but
-                # belongs to a different account: switching onto it would
-                # silently run the wrong account. Quarantine (auto-released
-                # once the slot holds its own account's login again).
+                # The slot's credential is alive but belongs to a different
+                # account — switching onto it would silently run the wrong
+                # account. Quarantine (auto-released once the slot holds its
+                # own account's login again).
                 self._quarantine(
                     num, email, "identity-conflict",
                     self._refused_fp, self._set_aside_fp,

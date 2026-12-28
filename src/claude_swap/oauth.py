@@ -586,13 +586,9 @@ def try_refresh_oauth_credentials(
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         if not isinstance(resp_data, dict):
             resp_data = {}
-        # The grant is consumed the instant the server answers 200, whatever
-        # the body's shape — read `refresh_token` FIRST and apply it
-        # unconditionally, so a malformed `access_token`/`expires_in` below
-        # can never discard a rotation the server already committed. A
-        # caller that got "transient" here would retry with the refresh
-        # token the server just spent, and the very next response
-        # invalid_grants a live account.
+        # A 200 has consumed the grant whatever the body's shape, so a new
+        # refresh token is kept even beside bad fields: "transient" would
+        # re-POST the spent one and invalid_grant a live account.
         new_rt = resp_data.get("refresh_token")
         access_token = resp_data.get("access_token")
         got_rt = isinstance(new_rt, str) and bool(new_rt)
