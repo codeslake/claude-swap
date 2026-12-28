@@ -3762,7 +3762,10 @@ def auth_status_reads_profile(monkeypatch):
     def fake_run(cmd, env=None, **kwargs):
         config_dir = Path(env["CLAUDE_CONFIG_DIR"])
         payload = {"loggedIn": False, "authMethod": "none"}
-        if (config_dir / ".credentials.json").exists():
+        in_keychain = macos_keychain.item_exists(
+            keychain_service_name(config_dir), session_mod._keychain_account_name()
+        )
+        if in_keychain or (config_dir / ".credentials.json").exists():
             account = json.loads(
                 (config_dir / ".claude.json").read_text(encoding="utf-8")
             )["oauthAccount"]
@@ -4476,6 +4479,81 @@ class TestGuards:
         sys.platform == "win32" or os.geteuid() == 0,
         reason="needs POSIX permission semantics (non-root)",
     )
+    @pytest.mark.parametrize("platform", [Platform.LINUX, Platform.MACOS])
+    def test_a_profile_that_stays_does_not_keep_the_old_login_for_the_next_run(
+        self,
+        request,
+        monkeypatch,
+        capsys,
+        auth_status_reads_profile,
+        capture_exec,
+        gate,
+        platform,
+    ):
+        """A login of the same email without an organisation takes the slot,
+        and the old profile folder cannot be removed. The reuse check compares
+        organisations only when both sides have one, so the stale marker is
+        what keeps the next run off the old login. On macOS the profile's
+        login is in its Keychain item, which refuses the delete during the
+        add."""
+        from claude_swap import cli
+
+        request.getfixturevalue("macos_platform")
+        monkeypatch.setattr(Platform, "detect", classmethod(lambda cls: platform))
+        switcher = request.getfixturevalue("seeded_switcher")
+        manager = SessionManager(switcher)
+        session_dir = manager.setup_session(ACCOUNT_NUM, share=False)[0]
+        seed = session_dir / ".credentials.json"
+        delete = macos_keychain.delete_password
+        if platform is Platform.MACOS:  # claude moves the seed into its item
+            item = keychain_service_name(session_dir)
+            macos_keychain.set_password(
+                item, session_mod._keychain_account_name(), seed.read_text()
+            )
+            seed.unlink()
+
+            def locked(service, account):
+                if service == item:
+                    raise macos_keychain.KeychainError("keychain is locked")
+                delete(service, account)
+
+            monkeypatch.setattr(macos_keychain, "delete_password", locked)
+
+        session_dir.chmod(0o500)
+        try:
+            switcher.add_account_from_token(
+                "sk-ant-oat01-new",
+                email=ACCOUNT_EMAIL,
+                slot=int(ACCOUNT_NUM),
+                assume_yes=True,
+            )
+            assert session_dir.is_dir(), "premise: the profile stays"
+            assert session_mod.is_session_stale(session_dir)
+            monkeypatch.setattr(macos_keychain, "delete_password", delete)
+            if platform is Platform.LINUX:  # the old seed cannot be unlinked
+                monkeypatch.setattr(sys, "argv", ["cswap", "run", ACCOUNT_NUM])
+                with pytest.raises(SystemExit) as stopped:
+                    cli.main()
+                assert stopped.value.code == 1
+                err = capsys.readouterr().err
+                assert (
+                    f"Account-{ACCOUNT_NUM} ({ACCOUNT_EMAIL}): the old login in "
+                    "its session profile could not be removed"
+                ) in err
+                assert "check the permissions on the folder" in err
+                assert session_mod.is_session_stale(session_dir)
+        finally:
+            session_dir.chmod(0o700)
+
+        manager.setup_session(ACCOUNT_NUM, share=False)
+
+        assert "sk-ant-oat01-new" in seed.read_text()
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs POSIX permission semantics (non-root)",
+    )
     @pytest.mark.parametrize(
         "deny, marker",
         [
@@ -4484,6 +4562,7 @@ class TestGuards:
             (None, "legacy"),
             ("parent", "sibling"),
             ("parent", None),
+            ("parent", "sibling_without_dir"),
         ],
         ids=[
             "denied_with_legacy_marker",
@@ -4491,20 +4570,18 @@ class TestGuards:
             "writable_with_marker",
             "denied_parent_with_sibling_marker",
             "denied_parent_no_marker",
+            "denied_parent_dir_already_gone",
         ],
     )
     def test_delete_session_profile_survives_a_denied_dir_with_legacy_marker(
         self, seeded_switcher, caplog, deny, marker
     ):
-        """`clear_session_stale` unlinks two marker locations: a legacy CHILD
-        of the profile dir, and the SIBLING (in the profile dir's PARENT)
-        that is where every marker is written today. The
-        `rmtree(ignore_errors=True)` right above it already tolerates EACCES
-        on the profile dir -- neither `unlink` does on its own, so only the
-        COMBINATION (a denied dir + a marker actually inside it) raises,
-        right after `remove_account` has already deleted the credentials but
-        before it writes the roster. Covers both marker locations and both
-        denied dirs (the profile dir itself, and its parent)."""
+        """A denied profile dir, or a denied parent, must not raise:
+        `remove_account` has already deleted the credentials and still has to
+        write the roster. What is left on disk is named at WARNING+. A folder
+        that stays is marked stale, or the warning says it could not be. A
+        folder already gone whose marker cannot be cleared is warned about as
+        that marker, not reported as removed."""
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -4513,6 +4590,9 @@ class TestGuards:
         if marker == "legacy":
             (session_dir / session_mod.STALE_MARKER).touch()
         elif marker == "sibling":
+            stale_marker_for(session_dir).touch()
+        elif marker == "sibling_without_dir":
+            shutil.rmtree(session_dir)
             stale_marker_for(session_dir).touch()
         denied_dir = session_dir if deny == "child" else session_dir.parent
         if deny:
@@ -4545,6 +4625,14 @@ class TestGuards:
             f"reported removal while {[str(x) for x in leftovers]} survived, "
             "and said nothing at WARNING+"
         )
+        # A folder that stays is marked, or the warning says it could not be.
+        if session_dir.exists():
+            assert session_mod.is_session_stale(session_dir) or (
+                "could not be marked stale" in warned[0].getMessage()
+            )
+        if marker == "sibling_without_dir":
+            assert "Left: its stale marker" in warned[0].getMessage()
+            assert "Removed session profile" not in caplog.text
 
     @pytest.mark.skipif(
         sys.platform == "win32" or os.geteuid() == 0,
