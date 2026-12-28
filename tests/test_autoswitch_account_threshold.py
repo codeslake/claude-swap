@@ -1607,6 +1607,97 @@ class TestWeeklyCap:
         assert "no-candidates" in _reasons(h)
         assert "weekly cap (7d 85%)" in _details(h)[-1]
 
+    @pytest.mark.parametrize(
+        "strategy", ["best", "consume-first", "dynamic", "priority-consume-first"]
+    )
+    @pytest.mark.parametrize(
+        "peer_reset", [_R_SOON, _R_LATEST], ids=["peers-back-sooner", "peers-back-later"]
+    )
+    def test_a_capped_active_at_its_own_limit_stays(
+        self, temp_home, strategy, peer_reset
+    ):
+        """Its work is paused already: a spent peer would add nothing."""
+        h = _fleet(temp_home, strategy=strategy)
+        h.switcher.set_account_weekly_cap("1", 90)
+        outcome = h.tick_with_usage({
+            "1": _usage57(100, _R_LATER, 92, _R_LATEST),
+            "2": _usage57(100, peer_reset, 0),
+            "3": _usage57(100, peer_reset, 0),
+        })
+        assert outcome is TickOutcome.BLOCKED, _reasons(h)
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        ("usage", "strategy", "capped", "reason"),
+        [
+            # (active, peer 2, peer 3); a capped account is at 7d 55 over 50.
+            ((_usage7(10, 55), _usage7(10, 55), _usage7(10, 55)),
+             "best", "123", "no-candidates"),
+            ((_usage7(10, 55), None, None), "best", "1", "no-comparison"),
+            ((_usage7(10, 55), _usage7(10, 10), _usage7(10, 10)),
+             "best", "1", "no-viable-target"),
+            ((_usage7(92, 0), _usage7(10, 55), _usage7(95, 0)),
+             "best", "2", "no-qualifying-candidate"),
+            ((_usage7(100, 0), _usage7(10, 55), _usage7(100, 0)),
+             "priority-consume-first", "2", "no-qualifying-candidate"),
+        ],
+        ids=["no-candidates", "no-comparison", "no-viable-target",
+             "no-qualifying-candidate", "priority"],
+    )
+    def test_every_blocked_exit_names_each_account_a_cap_holds(
+        self, temp_home, usage, strategy, capped, reason
+    ):
+        h = _fleet(temp_home, strategy=strategy)
+        for num in capped:
+            h.switcher.set_account_weekly_cap(num, 50)
+        with patch.object(h.engine, "_freshen_target", return_value="invalid_grant"):
+            outcome = h.tick_with_usage(dict(zip("123", usage)))
+        assert outcome is TickOutcome.BLOCKED and _reasons(h)[-1] == reason, _reasons(h)
+        for num in capped:
+            assert f"Account-{num} is past its weekly cap (7d 55%)" in _details(h)[-1]
+
+    def test_the_hold_over_own_lines_names_a_capped_peer_too(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("1", 50)
+        h.switcher.set_account_weekly_cap("2", 50)
+        h.switcher.set_account_threshold("3", 50.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage(
+            {"1": _usage7(10, 55), "2": _usage7(10, 55), "3": _usage7(60, 10)}
+        )
+        assert outcome is TickOutcome.BLOCKED, _reasons(h)
+        assert _reasons(h)[-1] == "no-qualifying-candidate"
+        for num in "12":
+            assert f"Account-{num} is past its weekly cap (7d 55%)" in _details(h)[-1]
+
+    def test_an_exhausted_fleet_names_the_peer_a_cap_holds(self, temp_home):
+        """2 has room under no cap: "all exhausted" alone would hide why."""
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_cap("2", 50)
+        outcome = h.tick_with_usage(
+            {"1": _usage7(100, 0), "2": _usage7(10, 55), "3": _usage7(100, 0)}
+        )
+        assert outcome is TickOutcome.BLOCKED
+        event = h.events[-1]
+        assert event.kind == "all-exhausted", _reasons(h)
+        assert "Account-2 is past its weekly cap (7d 55%)" in event.human()
+        assert "Account-2 is past" in event.to_json()["detail"]
+
+    def test_a_blind_active_that_waits_names_a_capped_peer(self, temp_home):
+        h = _fleet(temp_home, unhealthy_ticks=1)
+        h.switcher.set_account_weekly_cap("2", 50)
+        now = h.clock.now
+        h.tick_with_entries({
+            "1": UsageEntry(
+                last_good=_usage7(10, 10), fetched_at=now - 3600, age_s=3600,
+                last_error="http-429", consecutive_failures=1,
+            ),
+            "2": _entry_for(_usage7(0, 55), now),
+            "3": _entry_for(_usage7(100, 10), now),
+        })
+        assert _reasons(h)[-1] == "no-verified-target", _reasons(h)
+        assert "Account-2 is past its weekly cap (7d 55%)" in _details(h)[-1]
+
     @pytest.mark.parametrize(("cap", "lands"), [(None, 2), (75, 3)])
     def test_a_capped_candidate_is_never_landed_on(self, temp_home, cap, lands):
         h = _fleet(temp_home)

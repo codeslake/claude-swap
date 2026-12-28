@@ -1884,12 +1884,15 @@ class AllExhaustedEvent(AutoSwitchEvent):
     # without this `human()` had no way to say whether the wait it announced
     # was for the active's own reset or a peer's. Additive field.
     waiting_on: dict | None = None
+    # The accounts a weekly cap holds. Additive field, absent when none is.
+    detail: str = ""
 
     def _fields(self) -> dict:
         return {
             "earliestResetAt": self.earliest_reset_at,
             "deliberateWait": self.deliberate_wait,
             "waitingOn": self.waiting_on,
+            **({"detail": self.detail} if self.detail else {}),
         }
 
     def human(self) -> str:
@@ -1899,9 +1902,10 @@ class AllExhaustedEvent(AutoSwitchEvent):
             else "all accounts exhausted"
         )
         who = f" (Account-{self.waiting_on['number']})" if self.waiting_on else ""
+        held = f"; {self.detail}" if self.detail else ""
         if self.earliest_reset_at:
-            return f"{what}; earliest reset {self.earliest_reset_at}{who}"
-        return f"{what}; no reset time known"
+            return f"{what}; earliest reset {self.earliest_reset_at}{who}{held}"
+        return f"{what}; no reset time known{held}"
 
 
 @dataclass(frozen=True)
@@ -4556,6 +4560,15 @@ class AutoSwitchEngine:
             never entered, by any trigger or regime."""
             return over_own_threshold(num, usage, settings, self._models, own_bars)
 
+        def _named(detail: str = "") -> str:
+            """``detail`` of a tick that stays, plus each account a weekly cap holds."""
+            return "; ".join(filter(None, (detail, *(
+                f"Account-{num} is past its weekly cap ({hit[0]} {pct_label(hit[1])}%)"
+                for num in (current, *(n for n in switchable if n != current))
+                if (num == current or num not in quarantined)
+                and (hit := _capped(num, usage)) is not None
+            ))))
+
         def _after_refetch(peers: list[str], usage: Mapping[str, dict | str | None]) -> list[str]:
             """``peers`` still eligible on a fresh read: it can carry one past its
             weekly cap or its own line. Both vetoes apply, and the line's is named."""
@@ -5072,7 +5085,7 @@ class AutoSwitchEngine:
             # does not change when that reading's window resets. An API-key
             # account is the last resort for an account that must be left,
             # which this is not.
-            return self._stay_blind(active_binding, active_entry)
+            return self._stay_blind(active_binding, active_entry, held=_named())
 
         # `dynamic`'s OWN admission+ranking for its `proactive` and healthy-
         # active triggers, resolved BEFORE `_rank_candidates_pass` ever
@@ -5546,14 +5559,7 @@ class AutoSwitchEngine:
             as the designed hold."""
             self._emit(NoSwitchEvent(
                 reason="no-qualifying-candidate",
-                detail=(
-                    "no other account to land on"
-                    + (
-                        f"; Account-{current} is past its weekly cap "
-                        f"({active_capped[0]} {pct_label(active_capped[1])}%)"
-                        if active_capped else ""
-                    )
-                ),
+                detail=_named("no other account to land on"),
             ))
             return TickOutcome.BLOCKED
 
@@ -5565,12 +5571,7 @@ class AutoSwitchEngine:
             self._blocked_wait_long = True
             self._emit(NoSwitchEvent(
                 reason="no-candidates",
-                detail=(
-                    f"Account-{current} is past its weekly cap "
-                    f"({active_capped[0]} {pct_label(active_capped[1])}%) "
-                    "and no other account is eligible"
-                    if active_capped else ""
-                ),
+                detail=_named("no other account is eligible") if _named() else "",
             ))
             return TickOutcome.BLOCKED
 
@@ -5847,7 +5848,8 @@ class AutoSwitchEngine:
                 candidate_headrooms=[headroom.get(n) for n in oauth_candidates],
             ) == "all-exhausted"
             return self._stay_blind(
-                active_binding, active_entry, usage if spent else None
+                active_binding, active_entry, usage if spent else None,
+                held=_named(),
             )
 
         if (
@@ -5965,7 +5967,7 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="account-refused",
-                        detail=(
+                        detail=_named(
                             "the API refused model requests on Account-"
                             + ", Account-".join(would_have_landed)
                             + "; not a landing spot while the refusal mark holds"
@@ -5986,7 +5988,7 @@ class AutoSwitchEngine:
             if priority_mode:
                 self._emit(NoSwitchEvent(
                     reason="no-qualifying-candidate",
-                    detail=(
+                    detail=_named(
                         "no candidate is below every switch line with readable "
                         "usage; waiting for recovery"
                     ),
@@ -6005,7 +6007,7 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="no-comparison",
-                        detail="no candidate has readable usage",
+                        detail=_named("no candidate has readable usage"),
                     )
                 )
                 # Below its lines there was nothing it had to do, as under
@@ -6057,7 +6059,7 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="no-qualifying-candidate",
-                        detail=(
+                        detail=_named(
                             "no candidate is below its switch lines and better "
                             "than the active account by the hysteresis "
                             "margin, or usage is unreadable this tick"
@@ -6123,7 +6125,9 @@ class AutoSwitchEngine:
                             + earliest.isoformat().replace("+00:00", "Z")
                         )
                     self._emit(
-                        NoSwitchEvent(reason="active-usage-unknown", detail=detail)
+                        NoSwitchEvent(
+                            reason="active-usage-unknown", detail=_named(detail)
+                        )
                     )
                     return TickOutcome.BLOCKED
             self._emit(
@@ -6141,6 +6145,7 @@ class AutoSwitchEngine:
                         if earliest_num is not None
                         else None
                     ),
+                    detail=_named(),
                 )
             )
             return TickOutcome.BLOCKED
@@ -6409,7 +6414,7 @@ class AutoSwitchEngine:
         self._emit(
             NoSwitchEvent(
                 reason="no-viable-target",
-                detail=f"{len(ordered)} ranked candidate(s), none freshened",
+                detail=_named(f"{len(ordered)} ranked candidate(s), none freshened"),
             )
         )
         return TickOutcome.BLOCKED
@@ -6519,6 +6524,7 @@ class AutoSwitchEngine:
         binding: BindingWindow | None,
         entry: UsageEntry | None,
         spent_usage: dict[str, dict | str | None] | None = None,
+        held: str = "",
     ) -> TickOutcome:
         """Keep a blind active account for want of a measured landing: a
         decision, so NO_ACTION. With every peer spent (``spent_usage``, their
@@ -6536,6 +6542,7 @@ class AutoSwitchEngine:
                 detail += "; earliest reset " + earliest.isoformat().replace(
                     "+00:00", "Z"
                 )
+        detail = "; ".join(filter(None, (detail, held)))
         self._emit(NoSwitchEvent(reason="no-verified-target", detail=detail))
         return outcome
 
@@ -7027,16 +7034,21 @@ class AutoSwitchEngine:
                 # A CAPPED ACTIVE ASKS NO RECOVERY MARGIN: staying is the one
                 # thing the cap forbids, so with every peer over its lines a
                 # spent one is admitted whenever it returns (the all-above
-                # key below orders them soonest return first).
+                # key below orders them soonest return first). One at its own
+                # limit is paused already and stays.
                 #
                 # NEVER ON FAILOVER: the active was not read, so there is
                 # no provable return to beat, and the 5h/7d retry's unmodeled
                 # reading of a header-probe active can still show one.
                 if not (
-                    (all_above and trigger == "weekly-capped")
+                    (
+                        all_above
+                        and trigger == "weekly-capped"
+                        and (active_headroom is None or active_headroom > 0)
+                    )
                     or (
                         all_above
-                        and trigger != "failover"
+                        and trigger not in ("failover", "weekly-capped")
                         and (active_headroom or 0.0) <= 0
                         and best_candidate_headroom <= SPENT_HEADROOM_PCT
                         and active_recovery_ts != float("inf")

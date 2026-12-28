@@ -37,7 +37,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from claude_swap.oauth import FIVE_HOUR_LABEL, relevant_windows
+from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL, relevant_windows
 
 
 def window_line(label: str, threshold: float, weekly_threshold: float | None) -> float:
@@ -57,15 +57,15 @@ def weekly_capped(cap: float | None, usage: dict | str | None) -> tuple[str, flo
     and the lines above are untouched. Every weekly window the usage reports
     counts (7d and all per-model ones, whatever ``autoswitch.model`` selects),
     so the engine, ``cswap switch`` and the screens agree. ``None`` and 100 are
-    no cap, and the 5h window never counts."""
-    if cap is None or cap >= 100.0:
+    no cap; neither the 5h window nor a refused request is a weekly reading."""
+    if cap is None or cap >= 100.0 or not isinstance(usage, dict):
         return None
     over = [
         (label, pct)
-        for label, pct, _ in relevant_windows(
-            usage if isinstance(usage, dict) else None, ("all",)
-        )
-        if label != FIVE_HOUR_LABEL and pct >= cap
+        # Without its ``source``: a header reading short of a window is not fit
+        # to rank, but what it does report still counts toward a cap.
+        for label, pct, _ in relevant_windows({**usage, "source": None}, ("all",))
+        if label not in (FIVE_HOUR_LABEL, REJECTED_LABEL) and pct >= cap
     ]
     return max(over, key=lambda w: w[1]) if over else None
 
