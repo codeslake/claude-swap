@@ -57,6 +57,7 @@ from claude_swap.autoswitch import (
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError, LockError, SwitchError, ConfigError, TargetSlotError
 from claude_swap.json_output import USAGE_API_KEY, USAGE_FOREIGN_CREDENTIAL, USAGE_KEYCHAIN_UNAVAILABLE, USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED, error_envelope
+from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
@@ -7693,8 +7694,8 @@ class TestRunLoop:
         # LIVE lock and this exit is expected, so run_loop's own cleanup must
         # stay silent here — the guard that fires for every OTHER exit must
         # not fire for this one too. Read via `on_event` (unconditional),
-        # not the decision log: `stop()` sets `dry_run = True`, which gates
-        # the log write on its own and would pass this even unguarded.
+        # not the decision log: a stopped engine logs no event, which would
+        # pass this even unguarded.
         harness.engine.stop()
         assert harness.engine.run_loop() == 0
         assert not any(
@@ -7748,15 +7749,12 @@ class TestRunLoop:
     def test_stop_initiated_exit_does_not_also_touch_the_live_lock(
         self, harness, monkeypatch
     ):
-        """`stop()` releases under `_stop_lock` and decides `dry_run` itself
-        (autoview's LIVE badge reads `not dry_run`). If run_loop's own
-        cleanup ALSO calls `_release_live()` on this exit, the two race for
-        `_live_lock`: `stop()` can find it already `None` and skip
-        `dry_run = True`, leaving a dead engine badged LIVE."""
+        """A `stop()` exit's release is `stop()`'s (or the running tick's);
+        run_loop's own cleanup is for every other exit."""
         engine = harness.engine
         calls = []
-        monkeypatch.setattr(engine, "_release_live", lambda: calls.append(1))
         engine.stop()
+        monkeypatch.setattr(engine, "_release_live", lambda: calls.append(1))
         assert engine.run_loop() == 0
         assert calls == [], "run_loop must leave the LIVE release to stop()"
 
@@ -16446,7 +16444,7 @@ class TestLiveLock:
 
         second._announce_demotion()
 
-        assert "takes over when that one exits" in said[0].message
+        assert "takes over when the lock is free" in said[0].message
 
     def test_a_demoted_engine_does_not_switch(self, harness):
         second = harness._make_engine()
@@ -16473,14 +16471,8 @@ class TestLiveLock:
     def test_tick_keeps_its_never_raises_promise_when_the_lock_dir_is_unwritable(
         self, harness
     ):
-        """`_retry_live_promotion` runs BEFORE tick()'s try, on purpose.
-
-        The preamble's ordering is load-bearing and documented, so the guard
-        belongs at the raising call rather than in a restructured tick. What
-        must hold either way is the docstring: tick() returns an outcome.
-        `cli.py` does `sys.exit(engine.tick().value)` with a documented
-        0/1/2/3 contract, and an escaping OSError replaces that with a
-        traceback and interpreter exit 1.
+        """`cli.py` does `sys.exit(engine.tick().value)` with a documented
+        0/1/2/3 contract, so a retry that cannot take the lock is no error.
         """
         from claude_swap import autoswitch as autoswitch_mod
 
@@ -16566,7 +16558,7 @@ class TestLiveLock:
         said = [e.message for e in events
                 if isinstance(e, ConfigWarningEvent)]
         assert said, "the demotion was silent — nothing said why it stopped"
-        assert not any("already running" in m for m in said), (
+        assert not any("holds the LIVE lock" in m for m in said), (
             f"a lock that could not be created was reported as contention: {said}"
         )
         assert any("Permission denied" in m or "denied" in m.lower()
@@ -16602,28 +16594,10 @@ class TestLiveLock:
         assert any(e.dry_run for e in events if isinstance(e, SwitchEvent))
 
     def test_stop_is_idempotent_and_reentrant(self, harness):
-        """`cli.py` installs `stop()` as the SIGTERM handler on the MAIN thread.
-
-        Python delivers signals on the main thread, interrupting whatever
-        frame is running — including `_perform`, which owns the in-flight
-        flag. So `stop()` can run ON TOP of the frame that would clear it,
-        and a second SIGTERM (an impatient operator, systemd's retry) runs a
-        second handler nested on the same thread.
-
-        Without the guard both frames reach
-        `self._live_lock.release()` and the inner one raises
-
-            AttributeError: 'NoneType' object has no attribute 'release'
-
-        which propagated into `_perform` INSIDE `with self._state_lock():`,
-        past `atomic_write_json` — the account switched but `lastSwitchAt` was
-        never written, so the next engine saw no cooldown. Eight concurrent
-        `stop()` calls produced `ValueError: I/O operation on closed file`
-        from `FileLock.release()` double-closing.
-        """
-        import threading
-
+        """Nested (a second signal inside the first one's release) and from
+        many threads: no error, one release."""
         engine = harness.engine
+        released: list[bool] = []
         errors: list = []
 
         def call_stop():
@@ -16632,79 +16606,22 @@ class TestLiveLock:
             except Exception as e:  # noqa: BLE001 - the point of the test
                 errors.append(f"{type(e).__name__}: {e}")
 
-        # NESTED, the signal shape: stop() runs on top of a stop() that is
-        # inside its own wait. A plain barrier cannot model this — the second
-        # frame must start while the first is blocked, on the SAME thread.
-        engine._tick_in_flight.clear()
-        depth = {"max": 0, "cur": 0}
-        real_wait = engine._tick_in_flight.wait
+        class _Lock:
+            def release(self):
+                released.append(True)
+                call_stop()  # the second SIGTERM, on this very thread
 
-        def reentrant_wait(timeout=None):
-            depth["cur"] += 1
-            depth["max"] = max(depth["max"], depth["cur"])
-            try:
-                if depth["cur"] == 1:
-                    # The second SIGTERM, delivered on the same thread while
-                    # the first handler is inside its wait. It must not touch
-                    # the lock the outer frame is about to release.
-                    call_stop()
-                return True
-            finally:
-                depth["cur"] -= 1
-
-        engine._tick_in_flight.wait = reentrant_wait
-        try:
-            call_stop()
-        finally:
-            engine._tick_in_flight.wait = real_wait
-            engine._tick_in_flight.set()
-
-        assert depth["max"] >= 1, "premise: the wait was reached"
-        assert errors == [], f"a nested stop() raised {errors}"
-
+        engine._live_lock = _Lock()
+        call_stop()
         threads = [threading.Thread(target=call_stop) for _ in range(8)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(10)
 
-        assert errors == [], f"concurrent stop() raised {errors}"
-        engine.stop()          # and again, serially
+        assert errors == [], f"a nested or concurrent stop() raised {errors}"
+        assert released == [True]
         assert engine._live_lock is None
-
-    def test_the_switch_flag_is_armed_before_the_stop_gate(self, harness):
-        """The deferral had a two-statement hole at its own entrance.
-
-        `_perform` tested `_stop` and THEN armed `_switch_in_flight`. A signal
-        handler runs inside the frame it interrupts, so a SIGTERM between them
-        found `own_tick=True, _switch_in_flight=False`, and `stop()` took the
-        immediate-release path: measured, the switch ran to completion with
-        LIVE already released and claimable by a successor.
-
-        Asserts the ORDER directly. Driving a signal into that window needs
-        `_stop.is_set` stubbed, and `stop()` calls it too — measured, the stub
-        changes `stop()`'s own behaviour, so the test then reports a release
-        on the FIXED code as well. A test whose instrument perturbs the thing
-        it measures answers a different question; the order is the property,
-        and it is observable without touching the runtime.
-        """
-        import inspect
-
-        src = inspect.getsource(harness.engine._perform)
-        arm = src.index("self._switch_in_flight = True")
-        # THE GATE THAT GUARDS THE SWITCH, not any gate after the arm. Asking
-        # "is there a gate below the arm" is `arm < max(gates)`, which a new
-        # checkpoint anywhere below `switch_to` satisfies while the SIGTERM
-        # window this exists for is fully reopened. The subject is the last
-        # gate BEFORE the switch; the byte window this replaced picked its
-        # gate by distance and raised `ValueError` once the anchor moved.
-        gate = src.rfind("if self._stop.is_set():", 0, src.index("self.switcher.switch_to("))
-        assert gate != -1, "premise: no `_stop` gate precedes the switch call"
-        assert arm < gate, (
-            "`_switch_in_flight` is armed after the `_stop` gate that guards "
-            "the switch; a signal between them takes stop()'s "
-            "immediate-release path"
-        )
 
     def test_a_stopped_engine_does_not_fetch_usage(self, harness):
         """`stop()` returns while a worker is parked in an emit — by design.
@@ -16758,23 +16675,17 @@ class TestLiveLock:
     def test_a_stop_during_the_promotion_does_not_strand_the_lock(
         self, harness
     ):
-        """`acquire()` and the assignment are two statements.
-
-        `stop()` between them reads `_live_lock is None`, returns, and the
-        promotion then hands a real cross-process flock to an engine that will
-        never tick again. Nothing reclaims it — `_release_live` runs only from
-        `_perform`'s finally — so no engine on the machine can go LIVE until
-        the process exits. Measured without the re-check:
-        `stopped=True holds_lock=True successor_demoted=True`.
+        """`stop()` between `acquire()` and the publish: the promotion runs
+        inside the tick, so the tick's end frees what was just taken.
 
         Asserts a SUCCESSOR can take LIVE, not that `_live_lock` is None: the
         attribute is bookkeeping, the flock is the resource.
         """
-        from claude_swap.locking import FileLock
-
         demoted = harness._make_engine(dry_run=False)
         assert demoted.demoted_from_live, "premise: the harness holds LIVE"
         harness.engine.stop()                       # the holder exits
+        said: list = []
+        demoted.on_event = said.append
 
         real_acquire = FileLock.acquire
 
@@ -16784,12 +16695,11 @@ class TestLiveLock:
                 demoted.stop()                      # lands in the window
             return ok
 
-        FileLock.acquire = acquire_then_stop
-        try:
-            demoted._retry_live_promotion()
-        finally:
-            FileLock.acquire = real_acquire
+        with patch.object(FileLock, "acquire", acquire_then_stop):
+            assert demoted.tick() is TickOutcome.NO_ACTION
 
+        assert demoted.stopped
+        assert not any("now LIVE" in getattr(e, "message", "") for e in said)
         successor = harness._make_engine(dry_run=False)
         try:
             assert not successor.demoted_from_live, (
@@ -16817,10 +16727,10 @@ class TestLiveLock:
                 super().__setattr__(name, value)
 
         demoted.__class__ = _SignalAtTheFlip
-        demoted._retry_live_promotion()
+        demoted.tick()
 
-        assert demoted.dry_run, "a stopped engine reads LIVE"
-        assert not said, [e.message for e in said]
+        assert demoted.stopped
+        assert not any("now LIVE" in getattr(e, "message", "") for e in said)
         successor = harness._make_engine(dry_run=False)
         try:
             assert not successor.demoted_from_live
@@ -17002,7 +16912,7 @@ class TestLiveLock:
             engine._announce_demotion()
             said = [getattr(e, "message", "") for e in harness.events]
             assert any("could not be taken" in m for m in said), said
-            assert not any("another LIVE" in m for m in said), said
+            assert not any("holds the LIVE lock" in m for m in said), said
         finally:
             engine.stop()
 
@@ -17033,87 +16943,39 @@ class TestLiveLock:
     def test_a_stop_one_statement_later_does_not_strand_the_lock(
         self, harness
     ):
-        """The sibling test fires `stop()` from inside `FileLock.acquire`.
-
-        That lands BEFORE the re-check, which is exactly the case the
-        re-check catches. One statement later, after the re-check passed and
-        before `_live_lock = lock`, a stop reproduces the same symptom verbatim:
-        `stop()` reads `_live_lock is None`, takes its idempotent early
-        return, and the assignment then hands a live cross-process flock to an
-        engine that will never tick again. Nothing reclaims it, so no engine
-        on the machine can go LIVE until the process exits.
-
-        Same window, second symptom: `dry_run = False` is published with no
-        stop re-check after it either, and `autoview._update_badge` renders
-        " LIVE " from exactly `not engine.dry_run` — so a dead engine reads
-        LIVE. `test_a_stopped_engine_is_not_badged_live` covers the plain
-        `stop()` path; this is the other way in.
-
-        A check-then-act pair cannot be closed by adding a third check, so
-        this drives the stop through `_stop_lock` — the one lock `stop()`
-        itself takes. Serializing against that lock is what "indivisible with
-        respect to `stop()`" means here; a fix that publishes outside it
-        leaves the window open no matter how many checks precede it.
-        """
+        """A signal's `stop()` just before the lock is published finds no lock
+        to free; the tick's end frees it."""
         demoted = harness._make_engine(dry_run=False)
         assert demoted.demoted_from_live, "premise: the harness holds LIVE"
         harness.engine.stop()                       # the holder exits
-
-        real_lock = demoted._stop_lock
         fired: list[bool] = []
 
-        class _StopInsideTheWindow:
-            """`stop()` lands after the re-check, before the publish."""
-
-            def __enter__(self):
-                real_lock.__enter__()
-                # Once: the `stop()` below re-enters this same RLock.
-                if not fired:
+        class _SignalBeforeThePublish(AutoSwitchEngine):
+            def __setattr__(self, name, value):
+                if name == "_live_lock" and value is not None:
                     fired.append(True)
-                    demoted.stop()
-                return self
+                    self.stop()
+                super().__setattr__(name, value)
 
-            def __exit__(self, *exc):
-                return real_lock.__exit__(*exc)
+        demoted.__class__ = _SignalBeforeThePublish
+        demoted.tick()
 
-        demoted._stop_lock = _StopInsideTheWindow()
-        try:
-            demoted._retry_live_promotion()
-        finally:
-            demoted._stop_lock = real_lock
-
-        assert fired, (
-            "premise: the acquire->publish transition must run under "
-            "`_stop_lock`, the lock `stop()` also takes — outside it the "
-            "window stays open and no number of re-checks closes it"
-        )
-        assert demoted.dry_run, (
-            "a stopped engine reports dry_run=False after the promotion, so "
-            "the badge reads LIVE for an engine that will never tick"
-        )
+        assert fired, "premise: the promotion published a lock"
+        assert demoted.stopped
         successor = harness._make_engine(dry_run=False)
         try:
             assert not successor.demoted_from_live, (
-                "a stopped engine still holds the LIVE flock; nothing on this "
-                "machine can go LIVE until the process exits"
+                "a stopped engine still holds the LIVE flock"
             )
         finally:
             successor.stop()
 
     @pytest.mark.usefixtures("no_usage_fetch")
     def test_a_raising_consumer_does_not_escape_the_tick(self, harness):
-        """`tick()` documents "Never raises" and its try covers only
-        `_tick_inner`.
+        """`tick()` documents "Never raises", and `cswap auto --once --json |
+        head -1` must keep its 0/1/2/3 exit contract when the pipe closes.
 
-        So an emit from `_announce_demotion` / `_retry_live_promotion` (before
-        the try) or from the except handlers (outside it) escaped. Measured
-        through the real CLI: `cswap auto --once --json | head -1` closed the
-        pipe and the documented 0/1/2/3 exit contract became a BrokenPipeError
-        traceback, losing the tick's outcome.
-
-        Drives BOTH shapes — the ordinary path and a pending demotion
-        announcement — because fixing only the pre-try emits leaves the
-        handlers open.
+        Drives both the ordinary path and a pending demotion announcement.
         """
         engine = harness.engine
         engine.on_event = lambda ev: (_ for _ in ()).throw(
@@ -17133,20 +16995,13 @@ class TestLiveLock:
             second.stop()
 
     def test_a_stopped_engine_is_not_badged_live(self, harness):
-        """`autoview` renders the badge from `not engine.dry_run`.
-
-        Leaving it False after the release made a dead engine read " LIVE ".
-        Masked in the normal flow because `_restart_engine` replaces `_engine`
-        at once — but `_start_engine` can raise after this `stop()`, and the
-        screen then points at the stopped one.
-        """
+        """`stop()` leaves `dry_run` as it was, so a tick still running does
+        not turn into a dry run; a view asks `stopped` instead."""
         engine = harness.engine
-        assert not engine.dry_run, "premise: this engine is LIVE"
+        assert not engine.dry_run and not engine.stopped, "premise: LIVE"
         engine.stop()
-        assert engine.dry_run, (
-            "a stopped engine still reports dry_run=False, so the badge reads "
-            "LIVE for an engine that will never tick"
-        )
+        assert engine.stopped
+        assert engine.dry_run is False
 
     def test_a_stop_mid_collection_is_not_an_unhealthy_tick(self, harness):
         """The stop-returns were indistinguishable from a failed fetch.
@@ -17231,22 +17086,9 @@ class TestLiveLock:
         second.stop()
 
     def test_a_stopped_demoted_engine_makes_no_flock_attempt(self, harness):
-        """`:841` (`if not self.demoted_from_live or self._stop.is_set():
-        return`) is not redundant with `:870`'s post-acquire re-check.
-
-        `:870` catches a `stop()` landing DURING the promotion and releases
-        the lock afterwards — the outcome converges either way. But without
-        `:841`, a stopped engine still ISSUES the flock acquire, and
-        `timeout=0` means that attempt can WIN: measured, a stopped engine
-        took the machine's LIVE lock (0 flock attempts -> 1, and the
-        attempt succeeded). A concurrent successor's own `timeout=0`
-        acquire then loses to a lock held by an engine that will never
-        tick again.
-
-        Pins the PRE-check: a stopped, demoted engine must issue ZERO
-        acquire calls, not merely end up dry-run (which :870 alone would
-        also produce, so an outcome-only assertion cannot tell the two
-        gates apart, which is how this gate would survive mutation).
+        """`timeout=0` means a stopped engine's attempt can WIN, and a
+        successor's own would then lose to it. A stopped, demoted engine issues
+        no acquire at all.
         """
         from claude_swap.locking import FileLock
 
@@ -17330,164 +17172,11 @@ class TestLiveLock:
             "the deferred release never ran — the lock outlives the engine"
         )
 
-    def test_the_release_warning_survives_a_consumer_that_cannot_take_it(
-        self, harness, caplog
-    ):
-        """The one message that matters is the one that could not be delivered.
-
-        When the ceiling expires, `stop()` releases LIVE anyway and warns that
-        two engines may act once. It sent that through `_emit` — which in the
-        TUI is `call_from_thread`, refused by Textual from the app's own
-        thread, and `autoview._emit_from_thread` swallows the RuntimeError. So
-        on the one surface where the timeout actually fires, the warning went
-        nowhere.
-
-        Stands the refusal in for Textual's: any consumer that raises. The
-        logger has no thread affinity, which is the whole point — a warning
-        routed through the UI thread cannot describe a UI thread that is stuck.
-        """
-        import logging
-
-        engine = harness.engine
-        engine.on_event = lambda e: (_ for _ in ()).throw(
-            RuntimeError("must run in a different thread")
-        )
-        released: list[bool] = []
-
-        class _Lock:
-            def release(self):
-                released.append(True)
-
-        engine._live_lock = _Lock()
-        engine._tick_thread_id = -1          # someone else's tick, not ours
-        engine._tick_in_flight.clear()
-
-        from claude_swap import autoswitch as autoswitch_mod
-
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            with patch.object(autoswitch_mod, "_STOP_SWITCH_WAIT_S", 0.05):
-                engine.stop()
-
-        assert released == [True], "premise: the lock was released anyway"
-
-        assert any(
-            "two engines may act once" in r.getMessage() for r in caplog.records
-        ), (
-            f"log records {[r.getMessage() for r in caplog.records]} — the "
-            "release warning was swallowed with the consumer's exception, so "
-            "an operator has two engines and no explanation"
-        )
-
-    def test_the_release_warning_reaches_a_consumer_too(
-        self, harness
-    ):
-        """The sibling test asserts on `caplog` only, so it passed while the
-        `_emit` beside the log line was dead code on EVERY surface.
-
-        `_stop.set()` is the FIRST statement of `stop()`, so an `_emit` that
-        drops events lacking `.reason == "engine-stopped"` drops `ErrorEvent`, which has
-        no `.reason` at all. `cswap auto --json` then gets no `error` record for
-        the one condition where two engines can act at once, which is the
-        single most important thing this engine can tell an operator.
-
-        The log line matters for the TUI (Textual refuses `call_from_thread`
-        from the app's own thread); the event matters for every consumer that
-        is not the TUI. Both, not either.
-        """
-        import logging
-
-        from claude_swap import autoswitch as autoswitch_mod
-
-        engine = harness.engine
-        released: list[bool] = []
-
-        class _Lock:
-            def release(self):
-                released.append(True)
-
-        engine._live_lock = _Lock()
-        engine._tick_thread_id = -1          # someone else's tick, not ours
-        engine._tick_in_flight.clear()
-        harness.events.clear()
-
-        with patch.object(autoswitch_mod, "_STOP_SWITCH_WAIT_S", 0.05):
-            engine.stop()
-
-        assert released == [True], "premise: the ceiling expired"
-        assert any(
-            isinstance(e, ErrorEvent) and "two engines may act once" in e.message
-            for e in harness.events
-        ), (
-            f"events {[type(e).__name__ for e in harness.events]} — a JSONL "
-            "consumer gets no `error` record for the one condition where two "
-            "engines can act at once"
-        )
-
-    def test_the_release_warning_does_not_touch_the_workers_emit_flag(
-        self, harness
-    ):
-        """`_emit_in_flight` belongs to the WORKER, and it has no refcount.
-
-        Routing `stop()`'s own ceiling warning through `_emit` set the flag
-        on this thread and cleared it in `finally` — so a worker that entered
-        `on_event` in the meantime came back to a cleared flag, and the next
-        `stop()` waited the whole ceiling instead of taking the exemption
-        that exists to stop the TUI deadlocking.
-        """
-        from claude_swap import autoswitch as autoswitch_mod
-
-        engine = harness.engine
-        seen: list[bool] = []
-        original = engine.on_event
-
-        def watch(event):
-            seen.append(engine._emit_in_flight.is_set())
-            original(event)
-
-        engine.on_event = watch
-
-        class _Lock:
-            def release(self):
-                pass
-
-        engine._live_lock = _Lock()
-        engine._tick_thread_id = -1
-        engine._tick_in_flight.clear()
-        harness.events.clear()
-
-        with patch.object(autoswitch_mod, "_STOP_SWITCH_WAIT_S", 0.05):
-            engine.stop()
-
-        assert seen, "premise: the ceiling expired and the warning was emitted"
-        assert not any(seen), (
-            "stop() marked the worker's emit flag while delivering its own "
-            "message, so its finally clears a flag it never owned"
-        )
-
     def test_stop_on_the_ui_thread_does_not_block_on_the_worker(self, harness):
-        """`own_tick` covers ONE thread. The TUI has two, and it is the shape.
-
-        The sibling test drives emit and `stop()` on the SAME thread, which is
-        the SIGTERM shape: the handler runs inside the frame it interrupts, so
-        `own_tick` is True and the wait is skipped. In the TUI the tick runs on
-        a Textual worker and `stop()` is called from `on_unmount` /
-        `_restart_engine` on the UI thread — `_tick_thread_id` is the worker's,
-        `own_tick` is False, and `stop()` waits.
-
-        Meanwhile the worker is inside `_emit` → `call_from_thread`, which
-        blocks it until the UI thread runs the callback. The UI thread is in
-        `stop()`. Neither can move, so the wait always runs to the ceiling:
-        30s of frozen dashboard on every `l` toggle or screen exit that lands
-        mid-emit.
-
-        Not a race — the `_stop` checks added for the freshen loop GUARANTEE an
-        emit at the next checkpoint once `_stop` is set, which is the first
-        thing `stop()` does.
-
-        Bounds the assertion well under the ceiling: the point is that the UI
-        thread does not wait for a worker that is waiting for it, not the exact
-        duration. A real `call_from_thread` is stood in for by a barrier with
-        the same dependency, so the test needs no Textual app.
+        """In the TUI the tick runs on a Textual worker, inside `_emit` ->
+        `call_from_thread`, while `stop()` is called on the UI thread that the
+        worker waits for. `stop()` must return without waiting for the tick.
+        A barrier with the same dependency stands in for `call_from_thread`.
         """
         import threading
         import time
@@ -17519,9 +17208,7 @@ class TestLiveLock:
         w = threading.Thread(target=worker, daemon=True)
         w.start()
         assert emitted.wait(10.0), "premise: the worker reached an emit"
-        assert engine._tick_thread_id not in (None, threading.get_ident()), (
-            "premise: the tick is on the OTHER thread, so own_tick is False"
-        )
+        assert engine._ticking, "premise: a tick runs on the other thread"
 
         t0 = time.monotonic()
         engine.stop()                       # the UI thread
@@ -17536,103 +17223,12 @@ class TestLiveLock:
             "is frozen for the whole ceiling"
         )
 
-    def test_stop_rereads_the_emit_gate_it_checked_before_waiting(
-        self, harness
-    ):
-        """The sibling above waits for the emit BEFORE calling `stop()`, so it
-        only ever drives the state the one-shot check already handled.
-
-        The uncovered case is the ordinary one: `stop()` arrives while the
-        worker is mid-tick and NOT yet emitting — inside a usage fetch, say.
-        The gate reads clear, the wait is entered, and only then does the
-        worker reach `_emit` and park on this thread. From that moment the
-        wait cannot be satisfied by anything, because the thread the worker
-        needs is the one sitting in it. A single read of the gate cannot see
-        that; the wait has to re-read it.
-
-        `_stop.set()` is the first statement of `stop()` and `_emit` has no
-        stop gate by design, so an emit after the check is guaranteed on every
-        path rather than being a narrow race.
-        """
-        import threading
-        import time
-
-        engine = harness.engine
-        in_tick = threading.Event()
-        release_worker = threading.Event()
-        ui_ran_callback = threading.Event()
-
-        def emit_blocks_until_ui_runs_it(event):
-            ui_ran_callback.wait(10.0)
-
-        engine.on_event = emit_blocks_until_ui_runs_it
-
-        def parked_usage(*_a, **_kw):
-            # The tick is underway and has emitted nothing yet.
-            in_tick.set()
-            release_worker.wait(10.0)
-            return {
-                num: _entry_for(value, harness.clock.now)
-                for num, value in {"1": _usage(95), "2": _usage(5)}.items()
-            }
-
-        def worker():
-            with patch.object(
-                harness.switcher, "usage_entries_by_account", parked_usage
-            ):
-                engine.tick()
-
-        w = threading.Thread(target=worker, daemon=True)
-        w.start()
-        assert in_tick.wait(10.0), "premise: the worker reached the tick body"
-        assert not engine._emit_in_flight.is_set(), (
-            "premise: nothing has emitted yet, so the gate reads clear"
-        )
-        assert engine._tick_thread_id not in (None, threading.get_ident()), (
-            "premise: the tick is on the OTHER thread, so own_tick is False"
-        )
-
-        # Let the worker reach its emit only AFTER stop() is already waiting.
-        threading.Timer(0.05, release_worker.set).start()
-
-        t0 = time.monotonic()
-        engine.stop()
-        blocked = time.monotonic() - t0
-
-        ui_ran_callback.set()
-        w.join(10.0)
-
-        assert blocked < 5.0, (
-            f"stop() held the UI thread {blocked:.2f}s. The gate was clear "
-            "when it was read and set a moment later, so a one-shot check "
-            "commits the dashboard to the whole ceiling"
-        )
-
     def test_stop_does_not_wait_on_a_tick_that_is_waiting_on_it(
         self, harness
     ):
-        """The waiter must not be the thread the tick depends on.
-
-        `_tick_in_flight` covers the whole tick, not only `switch_to`, and
-        the whole tick includes `_emit`. In the TUI, `_emit_from_thread` is
-        `app.call_from_thread`, which blocks the WORKER until the UI thread
-        runs the callback — and `stop()` is called ON that UI thread
-        (`_restart_engine`, `on_unmount`). Worker waits for UI, UI waits for
-        worker.
-
-        Measured on the shipped 30s ceiling: every `l` toggle or screen exit
-        landing mid-emit froze the whole TUI for 30s, then logged "a tick did
-        not finish".
-
-        The same shape hangs `cswap auto`: `cli.py` installs `stop()` as the
-        SIGTERM handler while `run_loop` is on the main thread, so the handler
-        runs INSIDE the tick it interrupts and waits on a flag only that
-        thread can set (measured 3.000s against a 3s ceiling).
-
-        A wait whose own thread owns the work is not a wait, it is a
-        deadlock — so `stop()` returns immediately when called from the thread
-        running the tick.
-        """
+        """`stop()` from inside the tick's own emit returns at once: the TUI
+        calls it on the thread the worker waits for, and a signal handler runs
+        on the thread that runs the tick."""
         import threading
         import time
 
@@ -17667,81 +17263,34 @@ class TestLiveLock:
     def test_a_sigterm_deep_in_the_tick_does_not_block_on_its_own_thread(
         self, harness
     ):
-        """`not own_tick` in the wait condition is load-bearing and untested.
-
-        The two shipped tests reach `stop()` from inside `_emit` (exempted by
-        `_emit_in_flight`) or inside `switch_to` (exempted by
-        `_switch_in_flight`). A SIGTERM landing ANYWHERE ELSE in the tick —
-        `_freshen_target`'s refresh POST is the widest such window — has all
-        three flags in the one state only `own_tick` handles:
-        `_tick_in_flight` clear, `_emit_in_flight` clear,
-        `_switch_in_flight` False.
-
-        With `not own_tick` removed and the ceiling patched to 2.0s the
-        run shows `stop()` blocking the full 2.00s on its own thread
-        and then logging the unsafe-release warning. At the shipped 30s
-        ceiling that is a 30s `cswap auto` SIGTERM hang followed by an unsafe
-        release — the signal handler waiting on a flag only the frame it
-        interrupted can set.
-
-        Bounded well under the patched ceiling: the point is that the handler
-        does not wait on itself, not the exact duration.
-        """
-        import time
-
-        from claude_swap import autoswitch as autoswitch_mod
-
+        """A SIGTERM inside `_freshen_target`, with no emit and no switch
+        around it: `stop()` returns at once, and the lock stays held until the
+        tick ends."""
         harness.seed(2, "b@example.com")
         engine = harness.engine
         elapsed: list[float] = []
+        held: list[bool] = []
 
         def freshen_then_sigterm(number, email):
-            # The signal handler runs INSIDE the frame it interrupts, so this
-            # is `stop()` on the tick's own thread with no flag exempting it.
-            assert not engine._tick_in_flight.is_set(), "premise: tick running"
-            assert not engine._emit_in_flight.is_set(), "premise: not emitting"
-            assert not engine._switch_in_flight, "premise: not switching"
+            assert engine._ticking, "premise: tick running"
             t0 = time.monotonic()
             engine.stop()
             elapsed.append(time.monotonic() - t0)
+            held.append(engine._live_lock is not None)
             return "ok"
 
         engine._freshen_target = freshen_then_sigterm
-        entries = {
-            num: _entry_for(value, harness.clock.now)
-            for num, value in {"1": _usage(99), "2": _usage(5)}.items()
-        }
-        with patch.object(autoswitch_mod, "_STOP_SWITCH_WAIT_S", 2.0):
-            with patch.object(
-                harness.switcher, "usage_entries_by_account",
-                return_value=entries,
-            ):
-                engine.tick()
+        harness.tick_with_usage({"1": _usage(99), "2": _usage(5)})
 
         assert elapsed, "premise: stop() ran from inside the tick"
-        assert elapsed[0] < 1.0, (
-            f"stop() blocked {elapsed[0]:.2f}s waiting on the tick whose own "
-            "thread called it — a SIGTERM to `cswap auto` hangs for the full "
-            "ceiling and then releases LIVE unsafely"
-        )
+        assert elapsed[0] < 1.0, f"stop() blocked {elapsed[0]:.2f}s"
+        assert held == [True]
+        assert engine._live_lock is None
 
     def test_the_freshen_loop_stops_between_candidates(self, harness):
-        """The ceiling is a backstop; the loop must not need it.
-
-        `_STOP_SWITCH_WAIT_S` is 30s, and ONE candidate's freshen can serially
-        take a consume-lock acquire (10s) + the slot FileLock (10s) + a
-        refresh POST (10s). The loop iterates over EVERY candidate, so the
-        ceiling sits below a single candidate's worst case, not above a
-        tick's. Measured on the shipped ceiling:
-
-            stop() gave up after 30.0s
-            successor dry_run=False; predecessor tick still running=True
-            predecessor freshened so far ['2'], in total ['2', '3']
-
-        The successor holds LIVE while the predecessor keeps consuming
-        one-time grants. Checking `_stop` between candidates bounds it by the
-        work rather than by a number.
-        """
+        """One candidate's freshen can take a lock wait and a refresh POST, and
+        the loop runs over every candidate: a stopped engine must not go on to
+        the next one and spend its one-time grant."""
         import threading
 
         engine = harness.engine
@@ -17772,26 +17321,11 @@ class TestLiveLock:
         )
 
     def test_the_freshen_loop_names_the_stop_not_a_stale_fetch(self, harness):
-        """The sibling test asserts `len(freshened) == 1` and passes with the
-        gate deleted, because `stop()` flips `dry_run = True` and the NEXT
-        iteration took `_perform`'s dry-run branch and returned. The loop was
-        bounded by that flip, not by the guard the test names.
+        """The stop is what the next iteration reports. Without the gate between
+        candidates, consume-first reaches the staleness check first and blames
+        a backoff or a poller for an engine that simply stopped.
 
-        The flip does not decide it: `_perform` asks `_stop` before it
-        reads `dry_run` — so the grants are bounded either way. What the gate
-        still owns is the DIAGNOSIS. Reached from consume-first, the next
-        iteration hits the staleness check first, and with the gate removed a
-        stopped engine reports:
-
-            reasons=['PollEvent', 'stale-usage']
-
-        against `['PollEvent', 'engine-stopped']` unmutated. "usage could not
-        be refreshed this tick (backoff, a hold, or a concurrent poller);
-        retrying" sends an operator after a fetch problem that does not
-        exist, for an engine that simply stopped.
-
-        Asserts the REASON, which is what the gate decides now, rather than
-        the freshen count, which something else already bounds.
+        Asserts the REASON: the freshen count is bounded by other gates too.
         """
         harness.seed(2, "b@example.com")
         harness.seed(3, "c@example.com")
@@ -17835,23 +17369,8 @@ class TestLiveLock:
         )
 
     def test_a_stopped_engine_does_not_finish_freshening(self, harness):
-        """`_tick_in_flight` must cover the whole tick, not only `switch_to`.
-
-        With only `switch_to` covered, the flag stays SET elsewhere, so `stop()`
-        returns instantly and frees LIVE while the predecessor is still
-        inside `_freshen_target`, which POSTs a ONE-TIME refresh grant.
-        Measured that way:
-
-            stop() returned in 0.000s; successor LIVE=True
-            grants the STOPPED engine consumed after handover: ['2', '3']
-
-        `test_a_stopped_engine_stops_MUTATING_not_just_switching` covers a
-        tick that STARTS after `stop()`. This covers one already in flight,
-        which is the common case: the TUI's `_restart_engine` stops and
-        reconstructs in the same call while the worker is mid-tick.
-        """
-        import threading
-
+        """A freshen POSTs a ONE-TIME refresh grant, so the LIVE lock stays
+        held while one is in flight: an engine built meanwhile is on standby."""
         engine = harness.engine
         entered = threading.Event()
         release = threading.Event()
@@ -17880,47 +17399,21 @@ class TestLiveLock:
         worker.start()
         try:
             assert entered.wait(5), "premise: a freshen is in flight"
-
-            stopped = threading.Event()
-
-            def do_stop():
-                engine.stop()
-                stopped.set()
-
-            stopper = threading.Thread(target=do_stop)
-            stopper.start()
-            assert not stopped.wait(0.05), (
-                "stop() returned while a freshen was in flight — it freed the "
-                "LIVE lock and the predecessor went on to POST a one-time "
-                "refresh grant for an account the successor now owns"
+            engine.stop()
+            assert harness._make_engine().demoted_from_live, (
+                "the LIVE lock was free while a freshen was in flight"
             )
         finally:
             release.set()
             worker.join(10)
-            stopper.join(10)
+        assert freshened == ["2"]
+        assert harness._make_engine().demoted_from_live is False
 
     def test_the_LIVE_lock_is_not_freed_while_a_switch_is_in_flight(
         self, harness
     ):
-        """`stop()` sets the flag AFTER releasing the lock, so the check is stale.
-
-        `_perform` tests `_stop` under the state lock and then calls
-        `switch_to` still holding it, which is correct against a successor
-        that respects the state lock. But `stop()` releases the LIVE lock
-        first, so a successor constructed in the same call — every caller does
-        — claims LIVE while the predecessor's switch is still running. Both
-        then act, and the at-limit escape skips the cooldown by design, so the
-        second undoes the first's choice inside one cooldown window.
-
-        That is the failure the LIVE lock exists to prevent, reached through
-        the handover rather than through two TUIs.
-
-        Setting the flag BEFORE the release closes it: any `_perform` that has
-        not yet passed its check refuses, and one that has is already inside
-        `switch_to` with the successor unable to hold LIVE yet.
-        """
-        import threading
-
+        """The at-limit escape skips the cooldown, so a successor that took
+        LIVE during the predecessor's switch could undo it at once."""
         engine = harness.engine
         entered = threading.Event()
         release = threading.Event()
@@ -17947,33 +17440,21 @@ class TestLiveLock:
 
         worker = threading.Thread(target=run)
         worker.start()
-        assert entered.wait(5), "premise: a switch is in flight"
-
-        stopped = threading.Event()
-
-        def do_stop():
+        try:
+            assert entered.wait(5), "premise: a switch is in flight"
             engine.stop()
-            stopped.set()
-
-        stopper = threading.Thread(target=do_stop)
-        stopper.start()
-        assert not stopped.wait(0.05), (
-            "stop() returned while a switch was in flight — it freed the LIVE "
-            "lock without waiting for the state lock the switch holds"
-        )
-        # A successor built DURING the switch must not hold LIVE. Built after
-        # it, taking LIVE is correct — the handover is complete.
-        mid = harness._make_engine()
-        assert mid.dry_run is True, (
-            "a successor constructed while the predecessor's switch was still "
-            "running took LIVE — two engines acting, which is what the lock "
-            "prevents"
-        )
-        mid.stop()
-
-        release.set()
-        stopper.join(10)
-        worker.join(10)
+            # A successor built DURING the switch must not hold LIVE.
+            mid = harness._make_engine()
+            assert mid.dry_run is True, (
+                "a successor constructed while the predecessor's switch was "
+                "still running took LIVE"
+            )
+            mid.stop()
+        finally:
+            release.set()
+            worker.join(10)
+        assert outcome == [TickOutcome.SWITCHED]
+        assert harness._make_engine().demoted_from_live is False
 
     def test_a_stopped_engine_writes_no_state_at_all(self, harness):
         """The gate has to precede the mutators, not sit among them.
@@ -18076,7 +17557,8 @@ class TestLiveLock:
             second.tick()
         warnings = [e for e in events if isinstance(e, ConfigWarningEvent)]
         assert len(warnings) == 1
-        assert "already running" in warnings[0].message
+        assert "holds the LIVE lock" in warnings[0].message
+        assert "on standby" in warnings[0].message
 
     def test_an_explicit_dry_run_engine_never_takes_the_lock(self, temp_home):
         """A dry-run engine must not lock out the LIVE one — otherwise a
@@ -18119,6 +17601,128 @@ class TestLiveLock:
         assert out.stdout.strip() == "False", out.stderr
 
 
+class TestStopWhileATickRuns:
+    """The LIVE lock stays held until what still runs has ended."""
+
+    def test_a_stop_during_a_check_returns_at_once_and_the_check_frees_the_lock(
+        self, harness
+    ):
+        entered, release = threading.Event(), threading.Event()
+
+        def blocking_usage(*a, **kw):
+            entered.set()
+            release.wait(5)
+            return {}
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", blocking_usage
+        ):
+            worker = threading.Thread(target=harness.engine.tick)
+            worker.start()
+            try:
+                assert entered.wait(5)
+                started = time.monotonic()
+                harness.engine.stop()
+                assert time.monotonic() - started < 1.0
+                successor = harness._make_engine()
+                assert successor.demoted_from_live
+            finally:
+                release.set()
+                worker.join(10)
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            successor.tick()
+        assert not successor.demoted_from_live and not successor.dry_run
+
+    def test_a_switch_already_begun_completes_and_nothing_after_it_acts(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, decision_log=True)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        engine = h.engine
+        successors: list = []
+        real_switch = h.switcher.switch_to
+
+        def stop_then_switch(number, **kw):
+            engine.stop("switched to LIVE")
+            successors.append(h._make_engine())
+            assert successors[0].demoted_from_live
+            return real_switch(number, **kw)
+
+        with patch.object(h.switcher, "switch_to", stop_then_switch):
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert [e.dry_run for e in h.events if isinstance(e, SwitchEvent)] == [False]
+        log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
+        after = log.split("auto off: switched to LIVE", 1)[1]
+        assert after.count("Switched") == 1 and "would switch" not in log
+        h.engine = successors[0]
+        h.tick_with_usage({"1": _usage(5), "2": _usage(5)})
+        assert not h.engine.demoted_from_live and not h.engine.dry_run
+
+    def test_a_stop_from_another_thread_mid_tick_is_no_dry_run(self, harness):
+        def stop_then_read(*a, **kw):
+            thread = threading.Thread(target=harness.engine.stop)
+            thread.start()
+            thread.join(5)
+            return {
+                num: _entry_for(value, harness.clock.now)
+                for num, value in {"1": _usage(95), "2": _usage(5)}.items()
+            }
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", stop_then_read
+        ):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+
+    def test_a_stopped_engine_stores_no_health_counters(self, harness):
+        engine = harness.engine
+        engine._unhealthy_ticks = 2
+        engine.stop()
+        engine._persist_health_counters("1")
+        assert "healthAccount" not in harness.state()
+
+    def test_a_stopped_engine_takes_up_no_report(self, harness):
+        report = {"number": "1", "kind": "overload", "at": harness.clock.now}
+        with patch.object(autoswitch_mod, "_open_report", return_value=report):
+            assert harness.engine._unheard_report() == report
+            harness.engine.stop()
+            assert harness.engine._unheard_report() is None
+
+    def test_a_signal_inside_the_first_stop_writes_one_auto_off_line(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, decision_log=True)
+        engine = h.engine
+        engine._ticking = True
+        real = autoswitch_mod.decision_logger(h.switcher.backup_dir)
+
+        class _Signal:
+            def info(self, *a):
+                engine.stop("SIGTERM")
+                real.info(*a)
+
+        with patch.object(
+            autoswitch_mod, "decision_logger", return_value=_Signal()
+        ):
+            engine.stop("view closed")
+
+        log = h.switcher.backup_dir / "autoswitch-decisions.log"
+        lines = log.read_text().splitlines()
+        assert len(lines) == 1 and lines[0].endswith("auto off: view closed"), lines
+
+
 def _seed_healed_strike(h: EngineHarness, num: str, email: str, *, stale: bool = False):
     """A row that trips `_collect_usage_entries`'s `elif` heal branch.
 
@@ -18154,8 +17758,7 @@ def _seed_healed_strike(h: EngineHarness, num: str, email: str, *, stale: bool =
 
 def _seed_stale_quarantine(h: EngineHarness, num: str, email: str) -> None:
     """Fingerprint no longer matches -> released next tick, which EMITS.
-    That emit is the stop's landing site, and it is exempt from stop()'s
-    wait by design (autoswitch.py's `_emit_in_flight` exemption)."""
+    That emit is where a stop lands mid-tick."""
     (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps({
         "schemaVersion": 1,
         "quarantine": {
@@ -18295,25 +17898,10 @@ class TestStoppedEngineDoesNotAct:
     ):
         """Exit 0 = SWITCHED for a switch that never happened.
 
-        The freshen loop's `_stop` gate sits BEFORE `_freshen_target`, so a
-        `stop()` landing inside the refresh POST (the widest window in the
-        loop) is caught only by the re-check after the freshen returns and by
-        `_perform`'s own `_stop` test. `stop()` also flips `dry_run` True, so
-        with both checks gone `_perform` takes its dry-run branch, emits a
-        `dryRun: true` SwitchEvent and returns SWITCHED.
-
-        The result with both checks gone:
-
-            outcome=SWITCHED exit_code=0 active=1
-
-        `cli.py:703` is `sys.exit(engine.tick().value)`, so a cron wrapper
-        keying on exit 0 records a successful switch that did not occur, the
-        one-time grant is already spent, and the successor inherits a burned
-        generation. The `dryRun: true` on the SwitchEvent is the only trace,
-        and a reader of the exit code never sees it.
-
-        `_EngineStopped` is the shape for this: abandon the tick, do not
-        report work.
+        The widest window in the freshen loop is the refresh POST. A `stop()`
+        landing there must end the tick: the grant is spent, and reporting a
+        switch would also tell a cron wrapper (`sys.exit(tick().value)`) that
+        the account changed.
         """
         harness.seed(2, "b@example.com")
         engine = harness.engine
@@ -18349,25 +17937,8 @@ class TestStoppedEngineDoesNotAct:
         )
 
     def test_stop_between_freshen_and_perform_reports_no_switch(self, harness):
-        """Gate :1702, `_perform`'s own entry re-check, is not
-        mutation-covered by anything else in the suite -- deleting it alone
-        still leaves every other test passing (measured: full suite green
-        with it disabled).
-
-        `test_a_stop_in_the_refresh_post_does_not_report_a_switch` (above)
-        lands its `stop()` INSIDE `_freshen_target`, which the freshen
-        loop's OWN gate at :1336 catches immediately on the way back out --
-        `_perform` is never even reached, so :1702 does nothing there.
-
-        This lands `stop()` strictly AFTER `_freshen_target` returns "ok"
-        and the loop's :1336 re-check has already passed -- in the one-
-        statement gap between `return self._perform(...)` being called and
-        `_perform`'s own first line running. `stop()` flips BOTH `_stop`
-        and (moments later, under its own lock) `dry_run = True`; without
-        :1702 as the FIRST statement in `_perform`, execution falls straight
-        to `if self.dry_run:`, now True, and reports a fake dry-run SWITCHED
-        for a switch that never ran on this now-dead engine.
-        """
+        """A `stop()` landing after the freshen loop's last gate and before
+        `_perform`'s first line: no switch, and no report of one."""
         harness.seed(2, "b@example.com")
         engine = harness.engine
         assert not engine.dry_run, "premise: this engine is LIVE"
@@ -18500,29 +18071,13 @@ class TestStoppedEngineDoesNotAct:
     def test_stop_between_candidates_freshens_no_further_candidate(
         self, harness
     ):
-        """Gate :1304 (the loop-top gate, BETWEEN candidates) is not
-        mutation-covered by anything else in the suite -- deleting it alone
-        still leaves every other test passing. Every existing stop test in
-        this loop lands the stop INSIDE `_freshen_target` for the LAST
-        candidate, which the OTHER gate at :1336 catches
-        immediately -- :1304 never even gets exercised.
+        """The loop-top gate, BETWEEN candidates. Every other stop test in this
+        loop lands the stop inside the LAST candidate's freshen, which the gate
+        after it catches, so this one stops at a quarantine that `continue`s to
+        the next candidate.
 
-        `engine._stop.set()` directly, NOT `engine.stop()`: `stop()` sets
-        `_stop` first and only THEN flips `dry_run = True` under its own
-        lock, a two-statement window a concurrent reader can observe between
-        them. Calling `stop()` here collapses that window in-process --
-        `dry_run` flips too, and the loop's OWN `if self.dry_run:` check
-        (right after this gate) would mask a deleted :1304, freshening
-        nothing regardless of the gate. `_stop.set()` alone reproduces
-        exactly the window :1304 exists to close: `_stop` observed True,
-        `dry_run` still False.
-
-        Three candidates, most headroom first ("3" then "2"): "3"'s freshen
-        fails with `invalid_grant`, quarantines (stop lands here), then
-        `continue`s to the loop top for "2". With the gate present,
-        `_freshen_target` is called once, for "3" only. Deleted, the loop
-        proceeds to freshen "2" too -- a network POST for a successor that
-        already owns LIVE.
+        Three candidates, most headroom first ("3" then "2"): with the gate,
+        `_freshen_target` is called once, for "3" only.
         """
         harness.seed(4, "d@example.com")
         engine = harness.engine
@@ -19822,8 +19377,8 @@ class TestDecisionLog:
         "decision_log, dry_run, in_flight, want",
         [
             (True, False, False, 1),
-            # A stop landing mid-switch defers its release and a second one
-            # finishes it: the re-entry sees `dry_run` already True.
+            # A stop mid-tick leaves the release to the tick's end, so a
+            # second one still finds the lock held.
             (True, False, True, 1),
             (False, False, False, 0),
             (True, True, False, 0),
@@ -19834,12 +19389,9 @@ class TestDecisionLog:
     ):
         h = EngineHarness(temp_home, decision_log=decision_log)
         engine = h._make_engine(dry_run=True) if dry_run else h.engine
-        if in_flight:
-            engine._tick_thread_id = threading.get_ident()
-            engine._switch_in_flight = True
+        engine._ticking = in_flight
 
         engine.stop("view closed")
-        engine._switch_in_flight = False
         engine.stop("again")
 
         log = h.switcher.backup_dir / "autoswitch-decisions.log"

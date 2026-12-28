@@ -91,7 +91,7 @@ This behaviour is recent and still changing; Claude Code's [changelog](https://g
 
 ## Dry run
 
-A dry run (`cswap auto --dry-run`, or a second engine while another is live) never switches and never changes a login or the account list. It still asks usage and caches the answers, and shows an expired token as expired instead of renewing it. The TUI's auto view in dry-run still renews expired tokens, since nothing else does while it is open.
+A dry run (`cswap auto --dry-run`, or an engine on standby) never switches and never changes a login or the account list. It still asks usage and caches the answers, and shows an expired token as expired instead of renewing it. The TUI's auto view in dry-run still renews expired tokens, since nothing else does while it is open.
 
 ## Cron and systemd timers
 
@@ -103,7 +103,7 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 
 ## One live engine per machine
 
-Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one runs dry-run, says so, and takes over when the first exits. A `cswap auto --once` that would have switched while another engine is live does not switch and exits `2`.
+Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one is on standby: it switches nothing, says so, and takes over once the first stops. An engine started while the previous one still finishes a check is also on standby until its next check. A `cswap auto --once` that would have switched while another engine is live does not switch and exits `2`.
 
 ## Decision log
 

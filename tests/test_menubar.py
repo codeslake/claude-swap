@@ -318,7 +318,7 @@ def test_format_account_label_usage_unavailable_still_carries_the_note():
     assert label == "2  loc@papaya.asia  usage unavailable · re-login in 5h 7m"
 
 
-def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
+def test_auto_switch_item_shows_a_demoted_engine_as_standby():
     class Engine:
         demoted_from_live = False
 
@@ -328,7 +328,7 @@ def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
     assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
     # The flag clears on a later promotion, so the item follows it live.
     engine.demoted_from_live = True
-    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (dry run)", -1)
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (standby)", -1)
     engine.demoted_from_live = False
     assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
 
@@ -740,7 +740,7 @@ def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
 
 
 def test_a_promotion_marks_the_menu_for_a_rebuild(tmp_path, monkeypatch):
-    """The auto-switch item says "(dry run)" until the menu is rebuilt, and a
+    """The auto-switch item says "(standby)" until the menu is rebuilt, and a
     promotion reaches the menu bar as a config warning."""
     app = _menubar_app(tmp_path, monkeypatch, MagicMock())
     app._dirty = False
@@ -1338,14 +1338,14 @@ def test_health_label_running():
     assert attention is False
 
 
-def test_health_label_demoted_engine_is_dry_run_not_running():
+def test_health_label_demoted_engine_is_standby_not_running():
     # An engine that lost the live lock stays hosted but only dry-runs; the
     # auto-switch item already says so, and "stopped" would offer a restart
     # that returns early while an engine is hosted.
     label, attention = menubar.health_label(
-        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30, refresh_interval=60
+        auto_enabled=True, engine_running=True, standby=True, usage_age=30, refresh_interval=60
     )
-    assert label == "Auto-switch dry run · usage read just now"
+    assert label == "Auto-switch standby · usage read just now"
     assert attention is False
 
 

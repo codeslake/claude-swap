@@ -4970,9 +4970,10 @@ class TestAutoScreen:
     async def test_the_key_withdraws_a_waiting_live_request(
         self, tmp_path, monkeypatch
     ):
-        """The real engine, demoted by a held lock: the key returns it to a
-        plain dry run, which does not take over when the lock comes free."""
-        from textual.widgets import Static
+        """The real engine, demoted by a held lock, shows standby: the key
+        returns it to a plain dry run, which does not take over when the lock
+        comes free."""
+        from textual.widgets import RichLog, Static
 
         from claude_swap.autoswitch import (
             LIVE_LOCK_FILENAME,
@@ -4991,6 +4992,10 @@ class TestAutoScreen:
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await self._go_live_while_the_lock_is_held(pilot)
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert str(badge.render()) == " STANDBY "
+            assert "engine started: STANDBY" in "".join(l.text for l in log.lines)
 
             await pilot.press("l")
             await pilot.pause()
@@ -5000,7 +5005,50 @@ class TestAutoScreen:
             engine = app.screen._engine
             engine._retry_live_promotion()
             assert engine.dry_run and not engine.demoted_from_live
-            assert app.screen.query_one("#mode-badge", Static).has_class("dry")
+            assert str(badge.render()) == " DRY-RUN "
+
+    @pytest.mark.parametrize("waiting", [False, True], ids=["live", "standby"])
+    async def test_a_stopped_engine_still_on_screen_reads_dry_run(
+        self, tmp_path, monkeypatch, waiting
+    ):
+        """As when building its successor fails: nothing switches, so the badge
+        says neither LIVE nor STANDBY, and the key asks to go live."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        if waiting:
+            assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert str(badge.render()) == (" STANDBY " if waiting else " LIVE ")
+
+            app.screen._engine.stop()
+            app.screen._update_badge()
+            assert str(badge.render()) == " DRY-RUN "
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        if waiting:
+            holder.release()
 
     async def test_the_key_asks_again_after_a_demoted_engine_dies(
         self, tmp_path, monkeypatch

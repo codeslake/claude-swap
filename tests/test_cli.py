@@ -1881,6 +1881,7 @@ class TestAutoCommand:
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
+            self.demoted_from_live = False
             type(self).instances.append(self)
 
         def tick(self):
@@ -2148,46 +2149,31 @@ class TestAutoCommand:
                 cli.main()
         assert excinfo.value.code == 2
 
-    def test_the_banner_says_dry_run_for_a_demoted_engine(
-        self, temp_home, capsys
+    @pytest.mark.parametrize(
+        "argv, waiting, said",
+        [([], True, "(standby)"), (["--dry-run"], False, "(dry-run)")],
+    )
+    def test_the_banner_tells_standby_from_dry_run(
+        self, temp_home, capsys, monkeypatch, argv, waiting, said
     ):
-        """THE ENGINE, NOT THE REQUEST.
+        # A second `cswap auto` demotes itself: it was not asked for a dry run.
+        init = self.FakeEngine.__init__
 
-        A second `cswap auto` loses the LIVE lock and demotes itself in
-        `__init__`, so `engine.dry_run` is True while `args.dry_run` is False.
-        Every other banner case drives a stub whose `dry_run` AGREES with the
-        flag, so both readings print the same line and none of them can say
-        which one it came from -- reverting this to `args.dry_run` left the
-        whole suite green.
-        """
-        class _Engine:
-            dry_run = True          # demoted; no --dry-run was asked for
+        def demoted(engine, *args, **kwargs):
+            init(engine, *args, **kwargs)
+            engine.demoted_from_live = waiting
 
-            def stop(self, reason="stopped"):
-                pass
-
-            def run_loop(self):
-                return 0
-
-        with patch("claude_swap.autoswitch.AutoSwitchEngine",
-                   return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto"]):
-            with pytest.raises(SystemExit):
-                cli.main()
-
+        monkeypatch.setattr(self.FakeEngine, "__init__", demoted)
+        assert self._run(argv, temp_home) == 0
         out = capsys.readouterr().out
-        assert "Auto-switch running" in out, "premise: the banner never printed"
-        assert "(dry-run)" in out, (
-            "the banner read the REQUEST, so a demoted engine announces "
-            f"switching over a process that will switch nothing: {out!r}"
-        )
+        assert f"{said} — Ctrl-C" in out
 
     def test_the_banner_hides_threshold_under_dynamic(self, temp_home, capsys):
         """Under `dynamic` the configured threshold is not the engine's real
         bar (`proactive_switch_bar_pct`), so the banner must not print
         `threshold <n>%` at rest -- only the bar in force."""
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
@@ -2215,7 +2201,7 @@ class TestAutoCommand:
         """CONTROL: without this, the dynamic case above would pass on a
         banner that dropped `threshold ` unconditionally."""
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
@@ -2250,7 +2236,7 @@ class TestAutoCommand:
         )
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
@@ -2321,7 +2307,7 @@ class TestAutoCommand:
         stopped = []
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 stopped.append(reason)
@@ -2360,7 +2346,7 @@ class TestAutoCommand:
             installed[sig] = handler
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
@@ -2395,7 +2381,7 @@ class TestAutoCommand:
         installed = {}
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
@@ -2424,7 +2410,7 @@ class TestAutoCommand:
         installed = {}
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def __init__(self, switcher, settings, on_event, **kwargs):
                 self.on_event = on_event
@@ -2493,7 +2479,7 @@ class TestAutoCommand:
             installed[sig] = handler
 
         class _Engine:
-            dry_run = False
+            dry_run = demoted_from_live = False
 
             def stop(self, reason="stopped"):
                 pass
