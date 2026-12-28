@@ -6425,9 +6425,15 @@ class AutoSwitchEngine:
             label = "drain" if isinstance(num, _DrainTo) else logged_trigger
             detail = overload_detail
             if num in unread_ages:
+                # `ordered` leads with a measured peer where one was admitted.
+                why = (
+                    "no account with room could be read"
+                    if ordered[0] in unread_ages
+                    else "no account read with room could be switched to"
+                )
                 detail = "; ".join(filter(None, (
                     overload_detail,
-                    "no account with room could be read; this one was last read "
+                    f"{why}; this one was last read "
                     f"{round(unread_ages[num] / 60)}m ago",
                 )))
             if self.dry_run:
