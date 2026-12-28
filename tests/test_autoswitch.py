@@ -13675,6 +13675,60 @@ class TestAllAboveHeadroomDoesNotFlap:
             "eight ticks, so it does not settle at all"
         )
 
+    @pytest.mark.parametrize(
+        "weekly_line,left,spent,expect",
+        [
+            (None, (78, 20), (90, 20), 1),   # 5h line reached, 12 points of room
+            (80.0, (65, 20), (30, 80), 1),   # only the weekly line reached
+            (None, (81, 20), (90, 20), 2),   # 9 points of room: stays barred
+            (80.0, (30, 78), (90, 20), 2),   # 2 points under its weekly line
+        ],
+    )
+    def test_the_account_left_is_taken_again_once_the_active_is_at_its_line(
+        self, temp_home, weekly_line, left, spent, expect
+    ):
+        h = EngineHarness(
+            temp_home, strategy="consume-first", weekly_threshold=weekly_line
+        )
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        one = _usage7(*left, _R_LATER)
+        h.tick_with_usage({"1": one, "2": _usage7(50, 20, _R_SOON)})
+        assert h.active_number() == 2, "premise: 2's week resets sooner"
+
+        for _ in range(2):   # the move, then a check that must not undo it
+            h.clock.advance(301.0)
+            h.tick_with_usage({"1": one, "2": _usage7(*spent, _R_SOON)})
+            assert h.active_number() == expect
+
+    @pytest.mark.parametrize("strategy", ["dynamic", "consume-first", "best"])
+    @pytest.mark.parametrize("behind", [0, 3, 12], ids=["level", "close", "apart"])
+    def test_two_weeks_near_the_line_do_not_trade_places(
+        self, temp_home, strategy, behind
+    ):
+        """40 checks, the account in use burning its week: a move goes only to
+        the account that has used less of its week, so none undoes the last."""
+        h = EngineHarness(temp_home, strategy=strategy, weekly_threshold=80.0)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        week = {"1": 76.0, "2": 76.0 - behind}
+        reset = {"1": _R_LATER, "2": _R_SOON}
+        moves = []
+        for check in range(40):
+            left = str(h.active_number())
+            week[left] += 1.0
+            h.tick_with_usage(
+                {n: _usage7(30, week[n], reset[n]) for n in week})
+            h.clock.advance(301.0)
+            to = str(h.active_number())
+            if to != left:
+                moves.append((check, left, week[left], to, week[to]))
+        print("MOVES", strategy, behind, moves)
+
+        assert all(was > now for _, _, was, _, now in moves), moves
+
     def test_a_proactive_move_does_not_lock_out_the_next_one(self, harness):
         """The no-return filter has no release condition on a 2-account fleet.
 

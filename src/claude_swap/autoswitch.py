@@ -3350,10 +3350,12 @@ def left_account_recovered(
         settings.strategy == "dynamic"
         and state.get("leftTrigger") in CONSUME_FIRST_STRATEGIES
     )
-    active_at_threshold = (
-        active_headroom is not None
-        and active_headroom <= 100.0 - thresholds[current]
+    # Any of its lines, the weekly one too: headroom against the threshold
+    # alone does not show it.
+    active = None if active_headroom is None else _binding_at(
+        usage.get(current), settings, models, thresholds[current]
     )
+    active_at_threshold = active is not None and active.over
     if active_at_threshold:
         room = _room_at(
             usage.get(barred), settings, models, thresholds[barred]
