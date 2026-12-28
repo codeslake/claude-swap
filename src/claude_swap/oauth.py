@@ -233,6 +233,8 @@ def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
+        # Compared, not converted: an integer past float range raises in
+        # float(). NaN fails the comparison.
         or not _EPOCH_MS_FLOOR <= value < _EPOCH_MS_CEILING
     ):
         return None
@@ -335,15 +337,38 @@ def is_oauth_token_expired(expires_at: object, *, buffer_ms: int = OAUTH_EXPIRY_
     return now_ms + buffer_ms >= int(expires_at)
 
 
-def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
+def _millisecond_stamp(value: object) -> float | None:
+    """A login's expiry stamp where it is evidence, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    # Below the floor the number is epoch seconds. Compared, not converted: an
+    # integer past float range raises in float().
+    return float(value) if _EPOCH_MS_FLOOR <= value <= sys.float_info.max else None
+
+
+def access_token_expiry_ms(credentials: str) -> float | None:
+    """``expiresAt`` where it says when the access token ends, else None."""
+    data = extract_oauth_data(credentials) or {}
+    return _millisecond_stamp(data.get("expiresAt"))
+
+
+def refresh_token_expiry_ms(credentials: str) -> float | None:
+    """``refreshTokenExpiresAt`` where it says when the login ends, else None."""
+    return _millisecond_stamp(_refresh_token_expires_at_ms(credentials))
+
+
+def refresh_token_spent(
+    credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS
+) -> bool:
     """Has this credential's own refresh token expired?
 
     Unknown is not expired: non-JSON, JSON with no ``claudeAiOauth`` object,
     and a missing or unusable stamp all answer False. ``None`` raises
     ``TypeError``.
     """
-    return is_oauth_token_expired(
-        _refresh_token_expires_at_ms(credentials), buffer_ms=buffer_ms
+    expires_at = refresh_token_expiry_ms(credentials)
+    return expires_at is not None and is_oauth_token_expired(
+        expires_at, buffer_ms=buffer_ms
     )
 
 
