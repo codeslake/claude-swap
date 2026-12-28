@@ -21,7 +21,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
-from claude_swap.claude_locks import claude_config_lock
+from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_RELOGIN_REQUIRED,
@@ -29,6 +29,7 @@ from claude_swap.json_output import (
 )
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeCodeLockTimeout,
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
@@ -63,6 +64,7 @@ from claude_swap.switcher import (
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
+    _is_copy_of,
     _usage_entry_lines,
 )
 
@@ -22877,3 +22879,177 @@ class TestLoginOnlyInTheCredentialsFile:
             self._pass(s)
         post.assert_called_once()
         assert path.read_text() == self._new
+
+    _HOUR, _DAY = 3_600_000, 86_400_000
+    #: Account 1's sign-in date, apart from slot 2's and a new sign-in's.
+    _MINE = _FUTURE - 2 * _DAY
+    _path = property(lambda self: self.home / ".claude" / ".credentials.json")
+
+    def _dated(self, rt, ends=_FUTURE, signed_in=_MINE, uuid="uuid-1", **siblings):
+        return self._login(
+            rt, f"sk-{rt}", ends, signed_in=signed_in, uuid=uuid, **siblings
+        )
+
+    def _served_without_keychain(self):
+        """The refresh token a shell that cannot open the Keychain is served."""
+        reader = ClaudeAccountSwitcher()
+        reader.platform = Platform.MACOS
+        with patch("claude_swap.macos_keychain.get_password", _raise_locked), \
+             patch("claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0):
+            value = reader._read_active_credentials().value
+        return json.loads(value)["claudeAiOauth"]["refreshToken"]
+
+    @pytest.mark.parametrize(("email", "uuid"), [
+        pytest.param("c@example.com", "uuid-3", id="new-account"),
+        pytest.param(_E2, "uuid-2", id="existing-account"),
+    ])
+    def test_add_replaces_an_earlier_copy_of_a_stored_login(self, email, uuid):
+        other = self._dated("rt-b", signed_in=self._FUTURE - self._DAY, uuid=uuid)
+        earlier = self._dated("rt-a0", ends=self._FUTURE - self._HOUR)
+        s = self._world(item=other, file=earlier, backup=self._dated("rt-a1"))
+        (self.home / ".claude.json").write_text(self._config(email, uuid))
+        s.add_account()
+        assert self._served_without_keychain() == "rt-b"
+
+    @pytest.mark.parametrize("held", [_SPENT, _EMPTIED], ids=["former", "blanked"])
+    def test_add_replaces_the_login_of_before_a_new_sign_in(self, held):
+        new = self._dated("rt-new", signed_in=self._FUTURE - self._DAY,
+                          mcpOAuth={"server": "item"})
+        file = self._login(*held, signed_in=self._MINE, mcpOAuth={"server": "file"})
+        s = self._world(item=new, file=file,
+                        backup=self._dated("rt-old", ends=self._PAST))
+        s.add_account()
+        assert self._served_without_keychain() == "rt-new"
+        assert json.loads(self._path.read_text())["mcpOAuth"] == {"server": "file"}
+
+    @pytest.mark.parametrize("platform", [Platform.LINUX, Platform.MACOS])
+    def test_add_keeps_a_renewal_that_lands_after_the_capture(self, platform):
+        login = self._dated("rt-new")
+        later = self._login("rt-new", "sk-later", self._FUTURE + self._HOUR,
+                            signed_in=self._MINE)
+        s = self._world(item=login, file=login, backup=login)
+        s.platform = platform
+        add = s._add_account_locked
+
+        def renewed(*args):
+            add(*args)
+            self._path.write_text(later)
+
+        with patch.object(s, "_add_account_locked", renewed), patch(
+            "claude_swap.switcher.claude_credentials_lock",
+            wraps=claude_credentials_lock,
+        ) as lock:
+            s.add_account()
+        assert self._path.read_text() == later
+        assert lock.called == (platform is Platform.MACOS)
+
+    def test_add_keeps_a_sign_in_made_while_the_file_is_judged(self):
+        s = self._world(item=self._new, file=self._old, backup=self._old)
+        signed_in = self._dated("rt-x", signed_in=self._FUTURE - self._DAY)
+
+        def lands(held, stored):
+            self._path.write_text(signed_in)
+            return _is_copy_of(held, stored)
+
+        with patch("claude_swap.switcher._is_copy_of", side_effect=lands):
+            s.add_account()
+        assert self._path.read_text() == signed_in
+
+    @pytest.mark.parametrize("file", ["{", '{"mcpOAuth": {}}'])
+    def test_add_keeps_a_file_that_shows_no_login(self, file):
+        s = self._world(item=self._new, file=file, backup=self._old)
+        s.add_account()
+        assert self._path.read_text() == file
+
+    @pytest.mark.parametrize("path", ["resync", "adopt"])
+    def test_a_usage_pass_gives_the_file_the_renewed_login(self, path):
+        old, new = self._old, self._new
+        s = self._world(item=new, file=old,
+                        backup=old if path == "resync" else new)
+        with self._server(profile=self._ME) as post:
+            if path == "resync":
+                self._pass(s)
+            else:  # the collector read the login before Claude Code renewed it
+                s._fetch_active_usage("1", self._E1, old)
+        post.assert_not_called()
+        assert self._served_without_keychain() == "rt-new"
+
+    @pytest.mark.parametrize("path", ["resync", "adopt"])
+    def test_a_dry_run_leaves_the_file(self, path):
+        old, new = self._old, self._new
+        s = self._world(item=new, file=old,
+                        backup=old if path == "resync" else new)
+        s._read_only = True
+        with self._server(profile=self._ME):
+            if path == "resync":
+                self._pass(s)
+            else:
+                s._fetch_active_usage("1", self._E1, old)
+        assert self._path.read_text() == old
+
+    def test_a_login_saved_by_the_servers_word_takes_the_file_along(self):
+        s = self._world(item=self._new, file=self._old, backup=self._old)
+        data = s._get_sequence_data()
+        data["accounts"]["1"]["organizationUuid"] = "org-1"
+        s._write_json(s.sequence_file, data)
+
+        assert s._resync_named_slot(
+            self._new, {"uuid": "uuid-1", "organizationUuid": "org-1"}
+        ) == "1"
+
+        assert self._served_without_keychain() == "rt-new"
+
+    @pytest.mark.parametrize(("rt", "ends", "signed_in"), [
+        pytest.param("rt-x", _FUTURE - _HOUR, _FUTURE - 5 * _DAY,
+                     id="another-sign-in"),
+        pytest.param("rt-later", _FUTURE + _HOUR, _MINE,
+                     id="later-than-the-stored-one"),
+    ])
+    def test_add_keeps_a_file_login_no_slot_holds(self, rt, ends, signed_in):
+        other = self._dated("rt-b", signed_in=self._FUTURE - self._DAY, uuid="uuid-2")
+        file = self._dated(rt, ends=ends, signed_in=signed_in)
+        s = self._world(item=other, file=file, backup=self._dated("rt-a1"))
+        (self.home / ".claude.json").write_text(self._config(self._E2, "uuid-2"))
+        s.add_account()
+        assert self._path.read_text() == file
+
+    def test_add_leaves_a_file_that_already_holds_the_login(self):
+        file = json.dumps({**json.loads(self._new), "mcpOAuth": {}})
+        s = self._world(item=self._new, file=file, backup=self._new)
+        s.add_account()
+        assert self._path.read_text() == file
+
+    @pytest.mark.parametrize("gone", ["before", "during-the-lock-wait"])
+    def test_add_creates_no_credentials_file(self, gone, caplog):
+        s = self._world(item=self._new, file=self._old, backup=self._old)
+        if gone == "before":
+            self._path.unlink()
+
+        def waited():
+            self._path.unlink()
+            return contextlib.nullcontext()
+
+        with patch("claude_swap.switcher.claude_credentials_lock",
+                   side_effect=waited) as lock:
+            s.add_account()
+        assert lock.called == (gone != "before")
+        assert not self._path.exists()
+        assert ".credentials.json" not in caplog.text
+
+    @pytest.mark.parametrize("failure", ["lock", "write", "torn"])
+    def test_add_succeeds_where_the_file_cannot_follow(self, failure):
+        file = b"\xff" if failure == "torn" else self._old
+        s = self._world(item=self._new, file=file, backup=self._old)
+        broken = contextlib.nullcontext()
+        if failure == "lock":
+            broken = patch("claude_swap.switcher.claude_credentials_lock",
+                           side_effect=ClaudeCodeLockTimeout("held"))
+        elif failure == "write":
+            broken = patch.object(s._store, "_write_active_credentials_file",
+                                  side_effect=OSError("read-only"))
+        with broken:
+            s.add_account()
+        assert self._stored(s) == "rt-new"
+        assert self._path.read_bytes() == (
+            file if failure == "torn" else file.encode()
+        )

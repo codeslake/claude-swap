@@ -13,6 +13,7 @@ import threading
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -723,6 +724,24 @@ def _is_later_copy(stored: str, live: str) -> bool:
     if at and live_at and live_at - at > LINEAGE_STAMP_JITTER_MS:
         return False
     return ends > live_ends > 0
+
+
+def _is_copy_of(held: str, stored: str) -> bool:
+    """Whether ``held`` is the login ``stored`` or an earlier one of its
+    sign-in: an access token that ends no later, and the same refresh token or
+    the same sign-in date. Where an end is unknown, only the refresh token says.
+    """
+    if not stored:
+        return False
+    ends = [oauth.access_token_expiry_ms(c) for c in (held, stored)]
+    if None not in ends and ends[0] > ends[1]:
+        return False
+    if oauth.credential_fingerprint(held) == oauth.credential_fingerprint(stored):
+        return True
+    dates = [oauth.refresh_token_expiry_ms(c) for c in (held, stored)]
+    if None in dates + ends:
+        return False
+    return abs(dates[0] - dates[1]) <= LINEAGE_STAMP_JITTER_MS
 
 
 class ClaudeAccountSwitcher:
@@ -6064,6 +6083,7 @@ class ClaudeAccountSwitcher:
             self._add_account_locked(
                 slot, alias, identity, current_creds, asked, listed
             )
+            self._bring_file_along(current_creds, claude_credentials_lock)
 
     def _add_account_locked(
         self,
@@ -7657,6 +7677,7 @@ class ClaudeAccountSwitcher:
                                 self._write_account_credentials(
                                     account_num, email, live
                                 )
+                                self._bring_file_along(live)
                         except Exception:
                             self._logger.warning(
                                 "Backup resync after adopting a rotated "
@@ -8248,8 +8269,64 @@ class ClaudeAccountSwitcher:
                 return None
             self._set_aside_replaced_login(num, email, stored, current)
             self._write_account_credentials(num, email, current)
+            self._bring_file_along(current)
             self._logger.info("Saved a new login in account %s's backup.", num)
             return num
+
+    def _bring_file_along(self, login: str, lock=nullcontext) -> None:
+        """Write ``login``, a live login a slot was just given, over a copy of
+        it in ``.credentials.json``: Claude Code on macOS can sign in and renew
+        in the Keychain alone, and a shell that cannot open it reads the file.
+
+        A copy is of ``login`` or of a login a slot holds, now or before
+        (:func:`_is_copy_of`). Any other may be the only one of a sign-in, and
+        stays, unless both its tokens are empty. The file keeps its own shared
+        keys. Never raises. The caller holds Claude Code's credential locks, or
+        ``lock`` takes them.
+        """
+
+        def copies():
+            yield login
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            for read in (
+                self._read_account_credentials,
+                self._store._read_previous_backup,
+            ):
+                for num, account in accounts.items():
+                    yield read(num, account.get("email", ""))
+
+        try:
+            path = get_credentials_path()
+            # Elsewhere the file is the live store itself.
+            if self.platform != Platform.MACOS or not path.exists():
+                return
+            with lock():
+                held = path.read_text(encoding="utf-8")
+                data = oauth.extract_oauth_data(held)
+                if data == oauth.extract_oauth_data(login):
+                    return
+                # Claude Code empties both tokens after a refused refresh.
+                emptied = data is not None and not (
+                    data.get("accessToken") or data.get("refreshToken")
+                )
+                if not (emptied or any(_is_copy_of(held, c) for c in copies())):
+                    self._logger.debug(
+                        ".credentials.json holds a login no slot has; kept."
+                    )
+                # Claude Code's /login does not take these locks.
+                elif path.read_text(encoding="utf-8") != held:
+                    self._logger.debug(".credentials.json has changed; kept.")
+                else:
+                    self._store._refresh_stale_credentials_file(
+                        self._prepare_credentials_for_activation(login, held)
+                    )
+        except FileNotFoundError:
+            return  # removed meanwhile: there is no copy left to bring along
+        except Exception:
+            self._logger.warning(
+                "Could not bring .credentials.json to the stored login; a shell "
+                "without the Keychain may get an older one.", exc_info=True,
+            )
 
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
@@ -8404,6 +8481,7 @@ class ClaudeAccountSwitcher:
                     return
                 self._set_aside_replaced_login(account_num, email, stored, live)
                 self._write_account_credentials(account_num, email, live)
+                self._bring_file_along(live)
                 self._logger.info(
                     "Resynced account %s's backup to the rotated live "
                     "credential (rotation completed outside a collect pass).",
