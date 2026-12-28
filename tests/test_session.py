@@ -6663,6 +6663,104 @@ class TestAProfileLoginIsSetAsideBeforeItIsDropped:
         assert _rows(switcher) == []
         assert _profile_item(session_dir) is None
 
+    @staticmethod
+    def _rows_of_one_email(switcher, personal: str) -> None:
+        """Slots 1 and 2 as one email's personal account (``personal`` is its
+        slot) and its organisation account."""
+        data = switcher._get_sequence_data()
+        for num, account in data["accounts"].items():
+            account["email"] = ACCOUNT_EMAIL
+            account["organizationUuid"] = "" if num == personal else ORG_UUID
+        switcher._write_json(switcher.sequence_file, data)
+        switcher._write_account_credentials("1", ACCOUNT_EMAIL, _OLD_LOGIN)
+
+    @pytest.mark.parametrize("named", ["personal", "organisation"])
+    def test_one_email_under_another_organisation_is_another_account(
+        self, switcher, named
+    ):
+        """The slot written is the one the profile does not name. The profile's
+        login is later than the named account's and earlier than the slot's."""
+        self._rows_of_one_email(
+            switcher, personal="1" if named == "personal" else ACCOUNT_NUM
+        )
+        login = _dated_login("rt-next", 7_000_000_000_000)
+        account = {"emailAddress": ACCOUNT_EMAIL}
+        if named == "organisation":
+            account["organizationUuid"] = ORG_UUID
+        _profile(switcher, login, json.dumps({"oauthAccount": account}))
+
+        self._write(switcher)
+
+        assert _rows(switcher) == [
+            ("replaced-session-login", "1", ACCOUNT_EMAIL, login)
+        ]
+
+    def test_a_login_with_no_identity_to_read_is_kept(self, switcher):
+        other = json.dumps({"claudeAiOauth": {
+            "accessToken": "at-other", "refreshToken": "rt-other",
+        }})
+        _profile(switcher, other, "{}")
+
+        self._write(switcher)
+
+        assert _rows(switcher) == [
+            ("replaced-session-login", ACCOUNT_NUM, ACCOUNT_EMAIL, other)
+        ]
+
+    def test_a_predecessor_of_the_named_accounts_login_is_not_kept(
+        self, switcher
+    ):
+        """The session signed in to account 1, whose stored login is later."""
+        switcher._write_account_credentials(
+            "1", "account1@example.com", _RENEWED_LOGIN
+        )
+        session_dir = _profile(switcher, _OLD_LOGIN, json.dumps(
+            {"oauthAccount": {
+                "emailAddress": "account1@example.com",
+                "organizationUuid": "org-uuid-1",
+            }}
+        ))
+
+        self._write(switcher)
+
+        assert _rows(switcher) == []
+        assert _profile_item(session_dir) is None
+
+    def test_a_login_another_slot_stores_needs_no_copy(self, switcher):
+        switcher._write_account_credentials(
+            "1", "account1@example.com", _SESSION_LOGIN
+        )
+        session_dir = _profile(switcher, _SESSION_LOGIN)
+
+        self._write(switcher)
+
+        assert _rows(switcher) == []
+        assert _profile_item(session_dir) is None
+
+    def test_a_swap_sets_no_slots_predecessor_aside(self, switcher, monkeypatch):
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.LINUX)
+        )
+        switcher = ClaudeAccountSwitcher()
+        other = "account1@example.com"
+        self._write(switcher)
+        switcher._write_account_credentials(
+            "1", other, _dated_login("rt-one-renewed", 8_000_000_000_000)
+        )
+        _profile(switcher, _OLD_LOGIN)
+        one = session_dir_for(switcher.backup_dir, "1", other)
+        one.mkdir(parents=True)
+        (one / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": other, "organizationUuid": "org-uuid-1",
+        }}))
+        (one / ".credentials.json").write_text(
+            _dated_login("rt-one-old", 6_000_000_000_000)
+        )
+
+        switcher.swap_accounts("1", "2")
+
+        assert _rows(switcher) == []
+
 
 # ---------------------------------------------------------------------------
 # history sharing (run.shareHistory / --share-history / --no-share-history)

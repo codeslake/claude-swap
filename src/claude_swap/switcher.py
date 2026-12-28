@@ -5903,14 +5903,17 @@ class ClaudeAccountSwitcher:
         """Keep a safety copy of the login about to be dropped from the slot's
         session profile, where nothing else may hold it.
 
+        A login some slot stores needs no copy. Any other is ordered against
+        the stored login of the account the profile names (email and
+        organisation), whatever slot holds it. With no identity to read, or no
+        slot of that account, nothing orders it, so it is kept.
+
         Raises :class:`CredentialReadError` when the profile's login cannot be
         read, and :class:`CredentialWriteError` when the stored login cannot be
         read or no copy can be made. The caller then must not drop it."""
         from claude_swap.session import (
             read_config_dir_credentials,
             read_session_identity,
-            session_identity_drifted,
-            session_identity_unreadable,
         )
 
         login = read_config_dir_credentials(
@@ -5918,36 +5921,29 @@ class ClaudeAccountSwitcher:
         )
         if not self._has_oauth_token_pair(login or ""):
             return
-        org = self.account_identity(account_num)["organizationUuid"]
-        fp = oauth.credential_fingerprint(login)
-        drifted = session_identity_drifted(session_dir, email, org)
-        if not (drifted or session_identity_unreadable(session_dir)):
+        data = self._get_sequence_data() or {}
+        identity = read_session_identity(session_dir)
+        owner = identity and self._find_account_slot(data, *identity)
+        if owner:
             stored, unreadable = self._read_account_credentials_ex(
-                account_num, email
+                owner, identity[0]
             )
             if unreadable:
                 raise CredentialWriteError(
-                    f"Account-{account_num} ({email}): its stored login cannot "
-                    "be read, so the login in its session profile was left "
-                    "there."
+                    f"Account-{owner} ({identity[0]}): its stored login cannot "
+                    f"be read, so the login in Account-{account_num}'s session "
+                    "profile was left there."
                 )
-            if oauth.credential_fingerprint(stored) != fp:
-                self._set_aside_later_dated_or_ending_login(
-                    account_num, email, login, stored, in_session=True
-                )
-            return
-        # Dates do not order two accounts: only a slot storing it will do.
-        data = self._get_sequence_data() or {}
-        for num, row in data.get("accounts", {}).items():
-            held = self._read_account_credentials(num, row.get("email", ""))
-            if oauth.credential_fingerprint(held) == fp:
-                return
-        named_num, named_email, named_org = account_num, email, org
-        if drifted:
-            named_email, named_org = (
-                read_session_identity(session_dir) or (email, org)
+            self._set_aside_later_dated_or_ending_login(
+                owner, identity[0], login, stored, in_session=account_num
             )
-            named_num = self._find_account_slot(data, named_email, named_org)
+            return
+        if self._a_slot_stores(login):
+            return
+        named_num = None if identity else account_num
+        named_email, named_org = identity or (
+            email, self.account_identity(account_num)["organizationUuid"]
+        )
         try:
             entry_id = self._set_aside_login(
                 login, "replaced-session-login",
@@ -5963,6 +5959,17 @@ class ClaudeAccountSwitcher:
             "The login in Account-%s's session profile may be another "
             "account's and no slot stores it: stashed as %s.",
             account_num, entry_id,
+        )
+
+    def _a_slot_stores(self, login: str) -> bool:
+        """Whether any slot's stored login has ``login``'s refresh token."""
+        wanted = oauth.credential_fingerprint(login)
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        return any(
+            oauth.credential_fingerprint(
+                self._read_account_credentials(num, row.get("email", ""))
+            ) == wanted
+            for num, row in accounts.items()
         )
 
     def _invalidate_session_credentials(
@@ -18523,14 +18530,15 @@ class ClaudeAccountSwitcher:
 
     def _set_aside_later_dated_or_ending_login(
         self, account_num: str, email: str, stored: str, live: str, *,
-        in_session: bool = False,
+        in_session: str = "",
     ) -> None:
         """Keep a safety copy of ``stored`` where it is dated later or its
         access token ends later than ``live``'s, which is about to replace it.
-        ``stored`` is the slot's stored login, or with ``in_session`` the one in
-        its session profile and ``live`` the stored one. With ``in_session`` it
-        is kept too where ``live`` is no complete token pair (a setup token, an
-        API key, nothing), so no date orders the two.
+        ``stored`` is the slot's stored login, or with ``in_session``, the slot
+        of a session profile, the one in that profile and ``live`` the slot's
+        stored one. A profile's login is kept too where ``live`` is no complete
+        token pair (a setup token, an API key, nothing), so no date orders the
+        two, and not at all where some slot stores it.
 
         A later date may be a later sign-in. A later end may be the only
         successor of a spent ``live``, whose date the refresh lowered. Neither
@@ -18555,9 +18563,11 @@ class ClaudeAccountSwitcher:
             or (in_session and not self._has_oauth_token_pair(live))
         ) or self._stored_login_refused(account_num, email, stored, doubt=True):
             return
+        if in_session and self._a_slot_stores(stored):
+            return
         which, reason, outcome = (
-            ("the login in its session profile", "replaced-session-login",
-             "left there")
+            (f"the login in Account-{in_session}'s session profile",
+             "replaced-session-login", "left there")
             if in_session
             else ("its stored login", "replaced-stored-login", "not replaced")
         )
