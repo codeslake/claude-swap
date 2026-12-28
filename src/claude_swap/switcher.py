@@ -2912,6 +2912,13 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
+    def recorded_account_number(self) -> str | None:
+        """Slot recorded as active: written by a switch, ``add``, ``swap`` and
+        ``move``, and not by a sign-in in Claude Code."""
+        data = self._get_sequence_data() or {}
+        active = data.get("activeAccountNumber")
+        return None if active is None else str(active)
+
     def current_account_number(self) -> str | None:
         """Slot of the live login; ``None`` when there is none or it's unmanaged.
 

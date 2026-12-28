@@ -12,6 +12,8 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 - `priority-consume-first` follows your own ranking first (see *Account priority tiers* below), then the soonest weekly reset within a tier.
 - `dynamic` is `consume-first` with a fixed line and fewer early moves, since each move makes Claude Code write its prompt cache again on the other account. It spends the account whose weekly window resets soonest, up to 99% of every window, and leaves early for one that resets sooner only when waiting could let weekly quota lapse: when the quota left (the active account's quota first, then the sooner ones in reset order) comes to more than half of what the current burn would use by one of those resets. The burn is measured from how fast the 7-day readings of all accounts rose over the last three hours; with under ten minutes of readings, or nothing used, it moves at once. Accounts on plans of different sizes are counted alike, so for them this is rough.
 
+  A switch you make by hand is kept: it leaves early only when the quota of the sooner accounts alone would lapse. A `/login` into an account that has a slot only renews that login, and a running auto-switch goes back to the account it was on while that one is under its lines (`--once` starts anew each time, does not see the `/login` and stays on the new account). To use an account now, run `cswap switch <num>`.
+
   `--threshold`, `--weekly-threshold` and the hysteresis margin do not apply to `dynamic` (its margin is 2 points); a per-account threshold does. An account is run to 99%, so a heavy turn can hit its limit. Elsewhere on this page it behaves as `consume-first` does, except that an early move may go straight back to the account it just left.
 
 ## Cooldown and hysteresis

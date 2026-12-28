@@ -370,7 +370,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale"
+    # | "active-stale" | "login-renewed"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -679,13 +679,19 @@ def _observe_burn(
 def _quota_would_lapse(
     current: str, resets: Mapping[str, float], targets: Sequence[str],
     usage: dict, thresholds: Mapping[str, float], burn: float, now: float,
+    *, chosen: bool = False,
 ) -> bool:
     """Whether staying on ``current`` could leave weekly quota unspent.
 
     ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
     that can be landed on now. Staying spends ``current`` first: its quota plus
     all due by a target's reset is compared with ``LAPSE_MARGIN`` of the burn.
+
+    For an account ``chosen`` by hand only the sooner ones' quota counts, and
+    with no burn measured nothing does.
     """
+    if chosen and not burn:
+        return False
 
     def unspent(num: str) -> float:
         value = usage.get(num)
@@ -693,7 +699,7 @@ def _quota_would_lapse(
         return thresholds[num] - pcts.get("7d", 0.0)
 
     return any(
-        unspent(current)
+        (0.0 if chosen else unspent(current))
         + sum(max(0.0, unspent(n)) for n, r in resets.items()
               if r <= resets[num] + RESET_JITTER_S)
         > LAPSE_MARGIN * burn * (resets[num] - now)
@@ -945,6 +951,9 @@ class AutoSwitchEngine:
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
+        # The account ``dynamic`` last went on from: where the prompt cache of
+        # the running conversations is.
+        self._in_use: str | None = None
         # A dry run's own burn record (`_measure_burn`).
         self._dry_burn: dict | None = None
         # Set once the network cause of an expired active token is logged;
@@ -1656,8 +1665,34 @@ class AutoSwitchEngine:
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
+        # A switch records the account it lands on; a `/login` in Claude Code
+        # does not. So the live login having moved off the recorded account
+        # means somebody signed in, which renews that account's login and
+        # leaves the prompt cache where it was.
+        recorded = self.switcher.recorded_account_number() if dynamic else None
+        renewed = (
+            dynamic
+            and self._in_use not in (None, current)
+            and current != recorded
+        )
+        go_back = renewed and self._can_return_to(
+            self._in_use, quarantined, usage, settings, thresholds
+        )
+        if not go_back:
+            self._in_use = current
+            if renewed:
+                burn = 0.0  # the cache is lost: the order's account at once
+        # Chosen by hand: the recorded account, and not where the engine last
+        # switched to. ``swap`` and ``move`` renumber only the former, so the
+        # engine's own landing then counts too, which only makes it wait longer.
+        chosen = (
+            current == recorded
+            and str(state.get("lastSwitchTo", current)) != current
+        )
+
         if (
-            self.switcher.account_kind_for(current) == "api_key"
+            not go_back
+            and self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
         ):
             self._emit(
@@ -1684,7 +1719,9 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
-        if (active_headroom is None or below) and _active_reading_blind(
+        if go_back:
+            trigger = "login-renewed"
+        elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
             # A reading at or over its line never comes here: a crossing the
@@ -1912,6 +1949,8 @@ class AutoSwitchEngine:
             Cheap: the retry runs only when the barred list came back empty,
             which is the tick that was about to do nothing anyway.
             """
+            if trigger == "login-renewed":
+                return [self._in_use], True, None
             if trigger == "active-stale":
                 # Its own landing rule, and no no-return bar: the account
                 # this engine left qualifies again only once it has been
@@ -2038,14 +2077,20 @@ class AutoSwitchEngine:
                 if (reset := _seven_day_reset_ts(usage.get(num), decided_now))
             }
             if _quota_would_lapse(
-                current, resets, ordered, usage, thresholds, burn, decided_now
+                current, resets, ordered, usage, thresholds, burn, decided_now,
+                chosen=chosen,
             ):
                 return False
             self._emit(NoSwitchEvent(
                 reason="soonest-can-wait",
                 detail=(
-                    f"account {ordered[0]} resets sooner, and its weekly quota "
-                    "still fits before then at the measured burn"
+                    f"account {ordered[0]} resets sooner, and "
+                    + (
+                        "the active account was chosen by hand: kept while "
+                        "no weekly quota would lapse" if chosen else
+                        "its weekly quota still fits before then at the "
+                        "measured burn"
+                    )
                 ),
             ))
             return True
@@ -2296,6 +2341,8 @@ class AutoSwitchEngine:
             try:
                 return self._perform(num, email, trigger, left_snapshot)
             except TargetSlotError as exc:
+                if go_back:
+                    self._in_use = current  # no way back to it
                 self._emit(
                     ErrorEvent(
                         message=f"Account-{num} ({email}) cannot be switched to: {exc}"
@@ -3346,6 +3393,12 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
+            if trigger == "login-renewed":
+                # The engine never left this account: the record of its last
+                # switch still holds, and so does a choice made by hand.
+                self._emit_switch(trigger, result)
+                return TickOutcome.SWITCHED
+
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = self.clock()
             state["lastSwitchTo"] = number
@@ -3369,6 +3422,10 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             atomic_write_json(self.state_path, state)
 
+        self._emit_switch(trigger, result)
+        return TickOutcome.SWITCHED
+
+    def _emit_switch(self, trigger: str, result: dict) -> None:
         self._emit(
             SwitchEvent(
                 trigger=trigger,
@@ -3377,9 +3434,25 @@ class AutoSwitchEngine:
                 warnings=result.get("warnings", []),
             )
         )
-        return TickOutcome.SWITCHED
 
     # -- helpers --------------------------------------------------------------
+
+    def _can_return_to(
+        self, num: str, quarantined: set[str],
+        usage: dict[str, dict | str | None], settings: AutoSwitchSettings,
+        thresholds: Mapping[str, float],
+    ) -> bool:
+        """Whether ``dynamic`` can go back to ``num`` after a `/login`: an
+        account it may switch to now, read and under its lines."""
+        if (
+            num in quarantined
+            or num not in self.switcher.switchable_account_numbers()
+            or self.switcher.account_kind_for(num) == "api_key"
+            or self._session_blocks_switch(num, self.switcher.account_email(num))
+        ):
+            return False
+        binding = self._binding(usage.get(num), settings, thresholds[num])
+        return binding is not None and not binding.over
 
     def _binding(
         self, value: dict | str | None, settings: AutoSwitchSettings, line: float

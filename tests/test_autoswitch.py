@@ -5653,6 +5653,256 @@ class TestDynamicStrategy:
             })
         assert outcome is TickOutcome.SWITCHED
 
+    def _login(self, h: EngineHarness, num: int) -> None:
+        """A `/login` in Claude Code: new tokens and the config's account,
+        with no switch."""
+        (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": f"sk-{num}-new", "refreshToken": f"rt-{num}-new",
+                "accountUuid": f"uuid-{num}", "expiresAt": 99_999_999_999_000,
+            },
+        }))
+        (h.temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": f"{num}@example.com",
+                "accountUuid": f"uuid-{num}",
+            },
+        }))
+
+    def _fleet(self, h: EngineHarness, over: dict | None = None) -> dict:
+        """Account 3 resets first, then 2, then 1. At 30 points an hour
+        nothing lapses, so only a move for another reason reaches 3."""
+        return {
+            "1": self._week(h, 50, 100),
+            "2": self._week(h, 50, 50),
+            "3": self._week(h, 50, 10),
+            **(over or {}),
+        }
+
+    def _on_1(self, temp_home: Path, **settings) -> EngineHarness:
+        """An engine that has gone on from account 1 for one tick."""
+        h = self._harness(temp_home, n=3, **settings)
+        self._burning(h, 30.0)
+        h.tick_with_usage(self._fleet(h))
+        assert h.active_number() == 1
+        h.events.clear()
+        return h
+
+    def _live(self, h: EngineHarness) -> str | None:
+        return h.switcher.current_account_number()
+
+    def _write_state(self, h: EngineHarness, **fields) -> None:
+        (h.switcher.backup_dir / "autoswitch_state.json").write_text(
+            json.dumps({**h.state(), **fields})
+        )
+
+    @pytest.mark.parametrize("case, lands", [
+        ("room", "1"), ("new-unknown", "1"), ("cooldown", "1"),
+        ("new-api-key", "1"),
+        # No way back: the account the order names, at once.
+        ("at-line", "3"), ("disabled", "3"), ("quarantined", "3"),
+        ("unknown", "3"), ("live-session", "3"),
+    ])
+    def test_a_login_only_renews_that_account(
+        self, temp_home, monkeypatch, case, lands
+    ):
+        h = self._on_1(temp_home)
+        over = {}
+        if case == "new-unknown":
+            over["2"] = None
+        elif case == "cooldown":
+            self._write_state(h, lastSwitchAt=h.clock.now)
+        elif case == "new-api-key":
+            data = h.switcher._get_sequence_data()
+            data["accounts"]["2"]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+        elif case == "at-line":
+            over["1"] = self._week(h, 99, 100)
+        elif case == "disabled":
+            h.switcher.set_account_disabled("1", True)
+        elif case == "quarantined":
+            h.engine._quarantine("1", "1@example.com", "invalid_grant")
+        elif case == "unknown":
+            over["1"] = None
+        elif case == "live-session":
+            monkeypatch.setattr(
+                h.engine, "_session_blocks_switch",
+                lambda num, email: num == "1",
+            )
+        self._login(h, 2)
+        h.tick_with_usage(self._fleet(h, over))
+        assert self._live(h) == lands
+        trigger = "login-renewed" if lands == "1" else "consume-first"
+        assert self._switch(h).trigger == trigger
+
+    def test_going_back_leaves_the_record_of_the_last_switch(self, temp_home):
+        h = self._on_1(temp_home)
+        record = {
+            "lastSwitchAt": 5.0, "lastSwitchTo": "1", "lastSwitchFrom": 3,
+            "leftHeadroom": 7.0, "leftRecoveryAt": None,
+            "leftTrigger": "consume-first",
+        }
+        self._write_state(h, **record)
+        self._login(h, 2)
+        h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "1"
+        state = h.state()
+        assert {k: state[k] for k in record} == record
+
+    def test_a_failed_return_is_tried_again(self, temp_home):
+        h = self._on_1(temp_home)
+        self._login(h, 2)
+        with patch.object(
+            h.engine, "_freshen_target", side_effect=["transient", "ok"]
+        ):
+            assert h.tick_with_usage(self._fleet(h)) is TickOutcome.ERROR
+            assert self._live(h) == "2"
+            h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "1"
+
+    def test_an_account_that_cannot_be_switched_to_is_given_up(self, temp_home):
+        h = self._on_1(temp_home)
+        self._login(h, 2)
+        with patch.object(
+            h.switcher, "switch_to", side_effect=TargetSlotError("no login")
+        ):
+            h.tick_with_usage(self._fleet(h))
+        h.events.clear()
+        h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "2"
+        assert self._reasons(h) == ["soonest-can-wait"]
+
+    def test_a_login_before_the_first_tick_stays(self, temp_home):
+        h = self._harness(temp_home, n=3)
+        self._burning(h, 30.0)
+        self._login(h, 2)
+        h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "2"
+        assert self._reasons(h) == ["soonest-can-wait"]
+
+    def test_a_login_from_an_account_it_accepted_is_undone(self, temp_home):
+        h = self._on_1(temp_home)
+        self._login(h, 2)
+        # 1 is at its line, and 2 is what the order names.
+        usage = self._fleet(
+            h, {"1": self._week(h, 99, 100), "2": self._week(h, 50, 5)}
+        )
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+        self._login(h, 3)
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+        assert self._switch(h).trigger == "login-renewed"
+
+    def test_a_switch_between_two_ticks_is_kept(self, temp_home):
+        h = self._on_1(temp_home)
+        h.switcher.switch_to("2", json_output=True)
+        h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "2"
+        assert "switch" not in h.kinds()
+
+    @pytest.mark.parametrize("answer", [
+        None,  # offline: the ids on the login say whose it is
+        {"uuid": "uuid-2", "email": "2@example.com", "organizationUuid": ""},
+    ])
+    def test_the_new_login_is_stored_on_the_way_back(self, temp_home, answer):
+        h = self._harness(temp_home, n=3)
+        h.seed(2, "2@example.com", expires_at=1_000)
+        self._burning(h, 30.0)
+        h.tick_with_usage(self._fleet(h))
+        self._login(h, 2)
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=answer):
+            h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "1"
+        stored = h.switcher._read_account_credentials("2", "2@example.com")
+        assert "rt-2-new" in stored
+
+    def test_a_dry_run_writes_nothing_on_the_way_back(self, temp_home):
+        h = self._harness(temp_home, n=3)
+        h.engine.stop()
+        h.engine = h._make_engine(dry_run=True)
+        self._burning(h, 30.0)
+        h.tick_with_usage(self._fleet(h))
+        self._login(h, 2)
+        before = h.state(), h.switcher._get_sequence_data()
+        h.tick_with_usage(self._fleet(h))
+        assert (h.state(), h.switcher._get_sequence_data()) == before
+        event = self._switch(h)
+        assert (event.trigger, event.dry_run) == ("login-renewed", True)
+
+    @pytest.mark.parametrize(
+        "strategy", ["best", "weekly-first", "consume-first"]
+    )
+    def test_other_strategies_stay_on_the_new_login(self, temp_home, strategy):
+        h = self._on_1(temp_home)
+        h.engine.stop()
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+        usage = self._fleet(h, {"2": self._week(h, 50, 5)})
+        h.tick_with_usage(usage)
+        h.events.clear()
+        self._login(h, 2)
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+        assert "switch" not in h.kinds()
+
+    @pytest.mark.parametrize(
+        "per_hour, pct7, chosen_moves, engine_moves",
+        [
+            (None, 50, False, True),  # no burn measured
+            (13.0, 50, False, True),  # only with its own quota would some lapse
+            (1.0, 50, True, True),  # the sooner one's quota alone lapses
+            (13.0, 99, True, True),  # at its line
+        ],
+    )
+    @pytest.mark.parametrize("landed_on", ["2", "1", None])
+    def test_an_account_chosen_by_hand_is_kept(
+        self, temp_home, landed_on, per_hour, pct7, chosen_moves, engine_moves
+    ):
+        h = self._harness(temp_home)
+        if per_hour is not None:
+            self._burning(h, per_hour)
+        if landed_on:
+            self._write_state(h, lastSwitchTo=landed_on)
+        h.tick_with_usage({
+            "1": self._week(h, pct7, 100), "2": self._week(h, 50, 10),
+        })
+        chosen = landed_on == "2"
+        moves = chosen_moves if chosen else engine_moves
+        assert self._live(h) == ("2" if moves else "1")
+        if not moves:
+            event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+            assert event.reason == "soonest-can-wait"
+            assert "chosen by hand" in event.detail
+
+    def test_a_chosen_account_is_still_chosen_after_a_login(self, temp_home):
+        h = self._harness(temp_home, n=3)
+        self._write_state(h, lastSwitchTo="3")
+        h.tick_with_usage(self._fleet(h))
+        self._login(h, 2)
+        h.tick_with_usage(self._fleet(h))
+        h.events.clear()
+        h.tick_with_usage(self._fleet(h))
+        assert self._live(h) == "1"
+        event = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        assert "chosen by hand" in event.detail
+
+    @pytest.mark.parametrize("renumber", ["swap_accounts", "move_account"])
+    def test_renumbering_makes_a_landing_count_as_chosen(
+        self, temp_home, renumber
+    ):
+        """It only waits longer, until the next switch."""
+        h = self._harness(temp_home)
+        self._write_state(h, lastSwitchTo="1")
+        getattr(h.switcher, renumber)("1", "2" if "swap" in renumber else "3")
+        now_on = self._live(h)
+        other = "1" if now_on == "2" else "2"
+        h.tick_with_usage({
+            now_on: self._week(h, 50, 100), other: self._week(h, 50, 10),
+        })
+        assert self._live(h) == now_on
+        assert self._reasons(h) == ["soonest-can-wait"]
+
 
 class TestConsumeFirstDepartureRecordsItsOwnTrigger:
     """A `consume-first` departure's phase-2 refetch can write
