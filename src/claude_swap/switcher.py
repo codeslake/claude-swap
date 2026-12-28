@@ -11449,7 +11449,7 @@ class ClaudeAccountSwitcher:
         lineage so a persistent drift state doesn't re-probe every pass.
 
         :meth:`_save_active_login` calls this before any usage request, for a
-        quarantined slot's new login. The probe is then that token's first
+        struck slot's new login. The probe is then that token's first
         request, and a refused one leaves the backup alone like any other
         unresolved probe.
 
@@ -12519,6 +12519,14 @@ class ClaudeAccountSwitcher:
             if num in relogged and not self._save_active_login(
                 info, relogged[num]
             ):
+                if entry and not entry.token_dead() and self._confirmed_foreign(
+                    num, info[1],
+                    oauth.credential_fingerprint(info[5]) or "",
+                ):
+                    # As :meth:`_own_usage_only` answers: a switch repairs it.
+                    return num, FetchRecord(
+                        sentinel=USAGE_FOREIGN_CREDENTIAL, sent=True
+                    )
                 # An error, not a sentinel: the store's failure backoff then
                 # paces the next attempt.
                 self._logger.info(
@@ -18421,8 +18429,9 @@ class ClaudeAccountSwitcher:
         itself, since a refresh can lower the date within one sign-in. Never
         for a backup its ids or a verdict give to another account (a date
         does not order two accounts' logins), nor for one the server refused:
-        a new sign-in may end sooner and must still be saved. Under a pin, a
-        backup whose ``refreshTokenExpiresAt`` is within
+        a new sign-in may end sooner and must still be saved. Against a half
+        login, though, a backup whose refusal is still doubted stays ahead.
+        Under a pin, a backup whose ``refreshTokenExpiresAt`` is within
         ``_LINEAGE_STAMP_JITTER_MS`` of ``live``'s is read without the pinned
         account's ids: there they are the pin's stamp, not an owner.
 
@@ -18474,7 +18483,9 @@ class ClaudeAccountSwitcher:
             account_num, email, oauth.credential_fingerprint(backup) or ""
         )) is False:
             return False
-        return not self._stored_login_refused(account_num, email, backup)
+        return not self._stored_login_refused(
+            account_num, email, backup, doubt=half
+        )
 
     def _set_aside_login(
         self, login: str, reason: str, num: str | None, email: str, org: str

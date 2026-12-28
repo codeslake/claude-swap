@@ -18128,17 +18128,28 @@ class TestSwitchTargetLivenessGuard:
         with pytest.raises(ConfigError, match="Log in again with: cswap login"):
             s.switch(json_output=True)
 
-    @pytest.mark.parametrize("scopes", [
-        None, ["user:inference"],
-    ], ids=["half-login", "setup-token"])
+    @pytest.mark.parametrize("scopes, refused", [
+        (None, False), (["user:inference"], False), (None, True),
+    ], ids=["half-login", "setup-token", "over-one-refused-with-a-reading"])
     def test_a_half_login_is_not_stored_over_a_complete_one(
-        self, temp_home: Path, scopes
+        self, temp_home: Path, scopes, refused
     ):
-        """A setup token has no refresh token by nature and is stored."""
+        """A setup token has no refresh token by nature and is stored. A
+        refusal that is still doubted does not let the half login in."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
         self._make_live(temp_home, "a@example.com", 1)
+        if refused:
+            ident = {"1": self._identity("a@example.com")}
+            s._usage_store.record({"1": FetchRecord(usage={})}, ident)
+            s._usage_store.record({"1": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(
+                    s._read_account_credentials("1", "a@example.com")),
+            )}, ident)
+            row = s._usage_store.entries(ident)["1"]
+            assert row.auth_dead_strikes == 1 and not row.token_dead()
         live = {"accessToken": "sk-new", "refreshToken": ""}
         if scopes:
             live["scopes"] = scopes
@@ -34243,6 +34254,40 @@ class TestActiveReloginRecovery:
 
         assert s._read_account_credentials("1", self.EMAIL) == new
         assert [c[0] for c in net.mock_calls] == ["profile"]
+
+    @pytest.mark.parametrize("reading, sentinel", [
+        (True, "USAGE_FOREIGN_CREDENTIAL"), (False, "USAGE_RELOGIN_REQUIRED"),
+    ], ids=["refused-once-with-a-reading", "quarantined"])
+    def test_another_accounts_live_login_over_a_refused_one(
+        self, temp_home: Path, monkeypatch, reading, sentinel
+    ):
+        from claude_swap import json_output
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=reading)
+        data = s._get_sequence_data()
+        data["sequence"] = [1, 2]
+        data["accounts"]["2"] = {
+            "email": "other@example.com", "uuid": "other-uuid",
+            "organizationUuid": self.ORG,
+        }
+        s._write_json(s.sequence_file, data)
+        s._write_account_credentials(
+            "2", "other@example.com", self._cred("theirs", 7200)
+        )
+        s._write_credentials(self._cred("new"))
+        net.profile.return_value = {
+            "uuid": "other-uuid", "email": "other@example.com",
+            "organizationUuid": self.ORG,
+        }
+
+        for _ in range(2):
+            assert self._collect(s).sentinel == getattr(json_output, sentinel)
+            assert s._read_account_credentials("1", self.EMAIL) == old
+            past_the_plan = s._usage_store.clock() + 600
+            s._usage_store.clock = lambda at=past_the_plan: at
+
+        net.profile.assert_called_once_with("at-new")
 
     _EARLIER, _LATER = 9_999_999_000_000, 9_999_999_008_000
 
