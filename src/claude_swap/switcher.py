@@ -2676,7 +2676,6 @@ class ClaudeAccountSwitcher:
             num: (info.get("email", ""), info.get("organizationUuid", "") or "")
             for num, info in data.get("accounts", {}).items()
         }
-        # No models needed: only fetched_at is read, never scoped-window trust.
         return {
             num: entry.fetched_at
             for num, entry in self._usage_store.entries(identities).items()
@@ -8250,16 +8249,13 @@ class ClaudeAccountSwitcher:
             for num, email, _org_name, org_uuid, _active, _creds, _alias in accounts_info
         }
         info_by_num = {str(info[0]): info for info in accounts_info}
-        # Scoped-window models so the 429-stale trust bound honors per-model
-        # (e.g. Fable) resets, matching the poll planner's window view.
-        _threshold, _weekly_threshold, models = self._poll_policy_inputs()
         sentinels: dict[str, str] = {}
         for num, info in info_by_num.items():
             static = self._static_usage_sentinel(info)
             if static is not None:
                 sentinels[num] = static
 
-        entries = store.entries(identities, models)
+        entries = store.entries(identities)
         # Dead refresh-token lineage: quarantine. Surfacing the sentinel here both
         # drives the "re-login needed" display and (via ``num not in sentinels``
         # below) stops the endless fetch loop that would otherwise 401/429 forever.
@@ -8317,7 +8313,7 @@ class ClaudeAccountSwitcher:
                     expected_fingerprints={num: entry.struck_fingerprint},
                     claims={},
                 )
-                entries = store.entries(identities, models)
+                entries = store.entries(identities)
         requested = [
             num
             for num in info_by_num
@@ -8393,7 +8389,7 @@ class ClaudeAccountSwitcher:
             for num, record in accepted_records.items():
                 if record.sentinel is not None:
                     sentinels[num] = record.sentinel
-            entries = store.entries(identities, models)
+            entries = store.entries(identities)
             # A fetch that just returned invalid_grant advances the strike to the
             # dead threshold. The pre-fetch quarantine scan above couldn't see it,
             # so surface "re-login needed" in *this* pass instead of leaving the
