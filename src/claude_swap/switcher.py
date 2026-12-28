@@ -156,6 +156,10 @@ _FETCH_STAGGER_S = 0.25
 # it always looks.
 _SESSION_LOGIN_RECHECK_S = 60.0
 
+# How long a live login that could not be saved waits for its next try, so
+# that passes a few seconds apart do not repeat a failing profile request.
+_UNSAVED_LOGIN_RETRY_S = 150.0
+
 # Slack allowed between two slots' reset instants before the lockstep
 # heuristic stops calling them the same window. The two slots are read by two
 # separate usage requests (see _FETCH_STAGGER_S), and the endpoint serialises
@@ -814,6 +818,10 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # By refresh-token fingerprint: the profile's answer about a live login,
+        # and when a login that could not be saved is next tried.
+        self._login_owners: dict[str | None, dict] = {}
+        self._unsaved_logins: dict[str | None, float] = {}
         # Fingerprints already logged by `_log_ignored_degraded_login`.
         self._ignored_logins: set[str | None] = set()
 
@@ -2646,7 +2654,7 @@ class ClaudeAccountSwitcher:
         eligible (on-demand callers). ``scheduled=True`` preserves valid
         future plans while still allowing due plans to beat the serve TTL.
         """
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(fetch)
         # No stash sweep: `cswap auto --dry-run` collects through here and
         # must delete nothing.
         return self._collect_usage_entries(
@@ -2751,7 +2759,7 @@ class ClaudeAccountSwitcher:
         account eligible; a set restricts which accounts *may* be fetched
         this pass.
         """
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(fetch)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
         seq_data = self._get_sequence_data() or {}
@@ -7261,7 +7269,9 @@ class ClaudeAccountSwitcher:
             strays = []
         return rows, strays
 
-    def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
+    def _build_accounts_info(
+        self, fetch: set[str] | None = frozenset()
+    ) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
 
         Shared by list_accounts and the usage-aware switch helpers so the active
@@ -7269,6 +7279,10 @@ class ClaudeAccountSwitcher:
         active slot is the one whose login the live store holds
         (:meth:`_active_slot`), and its credentials are that read of the live
         store; every other slot reads its backup copy.
+
+        ``fetch`` is that of the usage pass the rows are for. Unless it is
+        empty, a live login no slot is active for is saved first
+        (:meth:`_save_unplaced_login`).
         """
         data = self._get_sequence_data_migrated() or {}
         current_identity = self._get_current_account()
@@ -7277,6 +7291,8 @@ class ClaudeAccountSwitcher:
         active: ActiveCredentials | None = None
         if current_identity is not None:
             active_num, active = self._active_slot(data, current_identity)
+            if active_num is None and active and (fetch is None or fetch):
+                active_num = self._save_unplaced_login(active)
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # Reset each build; set below only when the active slot's OAuth Keychain
@@ -8125,6 +8141,117 @@ class ClaudeAccountSwitcher:
                 ".credentials.json.", account_num, exc_info=True,
             )
 
+    def _save_unplaced_login(
+        self, active: ActiveCredentials | None = None
+    ) -> str | None:
+        """Save a live login no slot is active for in the slot of the account
+        the server names; that slot, or None when nothing was saved.
+
+        A profile answer that names an organisation is kept. A try that saved
+        nothing is repeated after ``_UNSAVED_LOGIN_RETRY_S``. Nothing is
+        switched.
+        """
+        if (
+            os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+            or (active is None and self._get_current_account() is None)
+        ):
+            return None
+        active = active or self._read_active_credentials()
+        live = active.value or ""
+        if (
+            active.degraded
+            or active.keychain_unavailable
+            or not self._has_oauth_token_pair(live)
+            or oauth.is_oauth_token_expired(
+                oauth.extract_oauth_data(live).get("expiresAt")
+            )
+        ):
+            return None
+        fingerprint = oauth.credential_fingerprint(live)
+        now = self._usage_store.clock()
+        if now < self._unsaved_logins.get(fingerprint, now):
+            return None
+        num = None
+        profile = self._login_owners.get(fingerprint)
+        if not (profile or {}).get("organizationUuid"):
+            profile = oauth.fetch_oauth_profile(oauth.extract_access_token(live))
+        if profile:
+            if profile.get("organizationUuid"):
+                self._login_owners[fingerprint] = profile
+            try:
+                num = self._resync_named_slot(live, profile)
+            except (LockError, CredentialReadError):
+                pass  # a held lock or an unreadable slot: a later try
+            except Exception:
+                self._logger.warning("Saving a new login failed.", exc_info=True)
+        if num is None:
+            self._unsaved_logins[fingerprint] = now + _UNSAVED_LOGIN_RETRY_S
+        return num
+
+    def _resync_named_slot(self, live: str, profile: dict) -> str | None:
+        """Store ``live`` in the one slot that records the uuid and
+        organisation ``profile`` names, asking nothing.
+
+        Returns the slot that holds the login afterwards, else None. Raises
+        :class:`LockError` while a lock is held elsewhere.
+        """
+        uuid, org = profile["uuid"], profile.get("organizationUuid")
+        if self._read_only or not org:
+            return None
+
+        def fitting() -> list[str]:
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            return [
+                num for num, account in accounts.items()
+                if (account.get("uuid") or "").strip() == uuid
+                and account.get("organizationUuid") == org
+            ]
+
+        if not fitting():
+            # Records the uuid on a slot of this email and organisation that
+            # has none. That takes the roster lock, so it runs before it.
+            data = self._get_sequence_data() or {}
+            for num, account in data.get("accounts", {}).items():
+                if not account.get("uuid"):
+                    self._resolved_matches_slot_identity(num, profile)
+            if not fitting():
+                return None
+        with FileLock(self.lock_file), claude_credentials_lock():
+            fits = fitting()
+            if len(fits) != 1:
+                return None
+            num = fits[0]
+            email = self.account_identity(num)["email"]
+            fingerprint = oauth.credential_fingerprint(live)
+            stored = self._read_account_credentials(num, email)
+            if oauth.credential_fingerprint(stored) == fingerprint:
+                return num
+            # A full login does not replace an API key or a setup token.
+            if stored and not self._has_oauth_token_pair(stored):
+                return None
+            # A refused stored login orders nothing, so a newer one in the
+            # slot's session would be dropped for a copy that may be spent.
+            if self._slot_token_dead(num, email):
+                session = self._session_profile_ahead(num, email, org)
+                entry = self._usage_store.entries({num: (email, org)})[num]
+                if session and not entry.token_dead(
+                    stored_fp=oauth.credential_fingerprint(session)
+                ):
+                    return None
+            current = self._read_credentials() or ""
+            if not (
+                self._has_oauth_token_pair(current)
+                and oauth.credential_fingerprint(current) == fingerprint
+            ):
+                return None
+            ahead, stored = self._backup_is_ahead(num, email, current)
+            if ahead:
+                return None
+            self._set_aside_replaced_login(num, email, stored, current)
+            self._write_account_credentials(num, email, current)
+            self._logger.info("Saved a new login in account %s's backup.", num)
+            return num
+
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
     ) -> None:
@@ -8150,6 +8277,8 @@ class ClaudeAccountSwitcher:
         forbidden), while the access token is known-fresh (the usage
         endpoint just accepted it). Definitive verdicts are memoized per
         lineage so a persistent drift state doesn't re-probe every pass.
+        A login of another account, or one the config does not name, goes to
+        :meth:`_resync_named_slot` with the oracle's answer.
 
         :meth:`_save_active_login` calls this before any usage request, for a
         quarantined slot's new login. The probe is then that token's first
@@ -8178,21 +8307,26 @@ class ClaudeAccountSwitcher:
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)
             )
-            if verdict is False:
+            answer = self._login_owners.get(fp)
+            if verdict is False and answer is None:
                 return  # known-foreign lineage; already warned
-            if verdict is not True:
-                resolved = oauth.fetch_oauth_profile(
+            # Only chooses the way; both ways check again under their locks.
+            named = self._live_identity_matches(email, org_uuid)
+            if answer is None and (verdict is not True or not named):
+                answer = oauth.fetch_oauth_profile(
                     oauth.extract_access_token(creds) or ""
                 )
-                if resolved is None:
+                if answer is None:
                     self._logger.debug(
                         "Ownership probe for account %s's drifted live "
                         "credential failed; resync skipped this pass.",
                         account_num,
                     )
                     return
+                self._login_owners[fp] = answer
+            if verdict is not True:
                 match = self._resolved_matches_slot_identity(
-                    account_num, resolved
+                    account_num, answer
                 )
                 if match is None:
                     self._logger.debug(
@@ -8201,6 +8335,7 @@ class ClaudeAccountSwitcher:
                         "resync skipped this pass.",
                         account_num,
                     )
+                    self._login_owners.pop(fp, None)  # too partial to keep
                     return
                 # Key built AFTER the match: an email-path affirmation just
                 # backfilled the slot uuid, and the verdict must live under
@@ -8209,6 +8344,8 @@ class ClaudeAccountSwitcher:
                     self._lineage_key(account_num, email, fp)
                 ] = match
                 if not match:
+                    if self._resync_named_slot(creds, answer) is not None:
+                        return
                     key = (account_num, email, "resync")
                     if key not in self._provenance_warned:
                         self._provenance_warned.add(key)
@@ -8222,6 +8359,9 @@ class ClaudeAccountSwitcher:
                     return
                 self._provenance_warned.discard((account_num, email, "resync"))
             if self._read_only:
+                return
+            if not named:
+                self._resync_named_slot(creds, answer)
                 return
             with (
                 FileLock(self.lock_file),
@@ -9208,7 +9348,7 @@ class ClaudeAccountSwitcher:
 
     def _usage_by_account(self) -> dict[str, dict | str | None]:
         """Map account number → decision-grade usage value for managed accounts."""
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(None)
         entries = self._collect_usage_entries(accounts_info)
         return {num: entry.decision_value() for num, entry in entries.items()}
 
@@ -9560,7 +9700,7 @@ class ClaudeAccountSwitcher:
             self._first_run_setup()
             return None
 
-        accounts_info = self._build_accounts_info()
+        accounts_info = self._build_accounts_info(fetch)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
 
