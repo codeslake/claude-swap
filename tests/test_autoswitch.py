@@ -35,6 +35,7 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.exceptions import ConfigError, LockError, TargetSlotError
 from claude_swap.json_output import (
+    USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
     USAGE_TOKEN_EXPIRED,
     error_envelope,
@@ -46,6 +47,7 @@ from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.tui import data as tui_data
 
 
 class FakeClock:
@@ -10153,3 +10155,101 @@ class TestEndedLoginHeldOutOfSelection:
         (temp_home / ".claude.json").unlink()
         with pytest.raises(ConfigError, match="cswap login"):
             harness.switcher.switch()
+
+
+# id: (settings, "5h pct / 7d pct / days to the weekly reset" per account,
+#      the account the tick takes)
+_PARITY = {
+    "best": ({}, ["95/20/5", "40/40/1", "10/10/3"], "3"),
+    "weekly-first": (
+        {"strategy": "weekly-first"}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "consume-first": (
+        {"strategy": "consume-first"}, ["20/20/5", "40/40/1", "10/10/3"], "2"),
+    "priority": (
+        {"strategy": "priority-consume-first"},
+        ["95/20/5", "10/10/1", "40/40/3"], "3"),
+    "own-line": ({}, ["60/20/5", "40/40/1", "10/10/3"], "3"),
+    "disabled-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "quarantined-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "ended-login-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "just-left": (
+        {"strategy": "consume-first"}, ["20/20/5", "10/10/1", "40/10/3"], "3"),
+    "bar-leaves-nothing": (
+        {"strategy": "consume-first"}, ["20/20/5", "18/10/1", "96/10/3"], "2"),
+    "api-key-last": (
+        {"include_api_key_accounts": True},
+        ["100/20/5", "100/20/1", "api"], "3"),
+    "unreadable-active": (
+        {"unhealthy_ticks": 1}, ["none", "40/40/1", "10/10/3"], "3"),
+    "rate-limited-active": (
+        {"unhealthy_ticks": 1, "strategy": "weekly-first"},
+        ["blind", "40/40/1", "10/10/3"], "2"),
+}
+
+
+@pytest.mark.parametrize("case", _PARITY)
+def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
+    settings, readings, expected = _PARITY[case]
+    h = EngineHarness(temp_home, **settings)
+    for num in (1, 2, 3):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    entries = {}
+    for num, reading in zip("123", readings):
+        if reading == "api":
+            data = h.switcher._get_sequence_data()
+            data["accounts"][num]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
+        elif reading == "none":
+            entries[num] = UsageEntry()
+        elif reading == "blind":
+            entries[num] = UsageEntry(
+                last_good=_usage(30.0), fetched_at=h.clock.now - 3600,
+                age_s=3600.0, last_error="http-429", consecutive_failures=1,
+                trust_extended=True,
+            )
+        else:
+            pct5, pct7, days = map(float, reading.split("/"))
+            reset = _iso_at(h.clock.now + days * 86400)
+            entries[num] = _entry_for(_usage7(pct5, pct7, reset), h.clock.now)
+    h.switcher.set_account_priority("3", 100)
+    state: dict = {}
+    if case == "own-line":
+        h.switcher.set_account_threshold("1", 50)
+    elif case == "disabled-peer":
+        h.switcher.set_account_disabled("3", True)
+    elif case == "quarantined-peer":
+        state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
+    elif case == "ended-login-peer":
+        ended = int((min(time.time(), h.clock.now) - 86400) * 1000)
+        h.switcher._write_account_credentials(
+            "3", "user3@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-3", "refreshToken": "rt-3",
+                "refreshTokenExpiresAt": ended,
+            }}),
+        )
+    elif case in ("just-left", "bar-leaves-nothing"):
+        # Left "2" at what it holds now ("just-left"), or at less, so it has
+        # recovered and the bar lifts once nothing else ranks.
+        state = {
+            "lastSwitchFrom": 2, "lastSwitchTo": "1", "lastSwitchAt": 0,
+            "leftTrigger": "consume-first",
+            "leftHeadroom": 90.0 if case == "just-left" else 50.0,
+            "leftRecoveryAt": h.clock.now + 3600,
+        }
+    (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps(state))
+
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, _note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number,
+        state=tui_data.read_engine_state(h.switcher.backup_dir),
+    )
+    h.tick_with_entries(entries)
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    assert picked == [expected], h.events
+    assert ordered[:1] == picked, ordered

@@ -15,6 +15,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -335,14 +336,12 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """Switch targets ranked by headroom against their own switch lines
-        (best first) — the engine's own ordering."""
-        # Same window set AND the same lines as the engine: autoswitch.model,
-        # each account's own line (its policy threshold, else the session
-        # threshold — `_settings` is what `_set_threshold` replaces), the
-        # weekly line, and the session threshold as the ruler every account is
-        # scored on, so the displayed ranking can never disagree with the
-        # account it picks.
+        """The accounts the engine would switch to, in its own order, then the
+        other switchable ones by headroom against their own switch lines."""
+        # The rows' figures read the same window set and lines as the engine:
+        # autoswitch.model, each account's own line (its policy threshold, else
+        # the session threshold, `_settings` being what `_set_threshold`
+        # replaces) and the weekly line.
         palette = Palette.from_theme(self.app.current_theme)
         settings = self._settings
         models = parse_model_names(settings.model) if settings else ()
@@ -352,6 +351,10 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
+        ordered, note = data.rank_switch_candidates(
+            snap, settings, time.time(), active_number,
+            state=data.read_engine_state(self.app.switcher.backup_dir),
+        )
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
         for acc in candidates:
@@ -400,7 +403,15 @@ class AutoScreen(Screen):
         if not ranked:
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
-        order = [lines[number] for _pct, number in sorted(ranked)]
+        place = {number: i for i, number in enumerate(ordered)}
+        if note:
+            text.append(f"\n  {note}", style=palette.muted)
+        order = [
+            lines[number]
+            for _key, number in sorted(
+                ranked, key=lambda row: (place.get(row[1], len(place)), *row)
+            )
+        ]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
         for row in fit_login(

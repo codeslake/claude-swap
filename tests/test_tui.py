@@ -2486,10 +2486,104 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
-            rows = plain.splitlines()[1:]
+            rows = plain.splitlines()[2:]  # after the title and the heading
             # Ranked last, as an account without a binding window is.
             assert rows[0].endswith("user3@example.com  5h  42% used")
             assert rows[1].endswith("user2@example.com  $$ 95%")
+
+    async def _panel(self, tmp_path, strategy: str, accounts: list) -> list[str]:
+        """The 'Next best' panel's lines."""
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": strategy},
+        }))
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            return app.screen.query_one("#candidates", Static).render().plain.split("\n")
+
+    @staticmethod
+    def _weekly(pct5: float, days: float, pct7: float = 10.0) -> UsageEntry:
+        """A reading whose weekly window resets ``days`` ahead."""
+        entry = make_entry(pct5, pct7)
+        entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+        return entry
+
+    async def test_candidates_list_the_engines_pick_first(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(95.0, 5)),
+                make_account(2, entry=self._weekly(10.0, 4)),  # most room
+                make_account(3, entry=self._weekly(40.0, 1)),  # soonest reset
+                make_account(4, entry=self._weekly(100.0, 2)),
+            ],
+        )
+
+        assert [line.split()[1] for line in lines[1:]] == [
+            f"user{n}@example.com" for n in (3, 2, 4)
+        ]
+        # An account the engine passes over keeps its row as it is.
+        assert lines[3] == "   4  user4@example.com  5h 100% used"
+
+    @pytest.mark.parametrize(
+        "strategy",
+        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+    )
+    async def test_candidates_below_the_line_say_the_engine_stays(
+        self, tmp_path, fake_engine, strategy
+    ):
+        lines = await self._panel(
+            tmp_path, strategy,
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(60.0, 3)),
+                make_account(3, entry=self._weekly(10.0, 0.5, 100.0)),  # spent
+                make_account(4, entry=self._weekly(10.0, 1), disabled=True),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        # By headroom, however soon a weekly window resets.
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in (4, 2, 3)
+        ]
+
+    @pytest.mark.parametrize(
+        ("active", "heading"),
+        [
+            ({"entry": make_entry(95.0)}, "no candidate qualifies"),
+            (
+                {"entry": dataclasses.replace(
+                    make_entry(70.0, age_s=3600), last_error="http-429",
+                    consecutive_failures=1, trust_extended=True,
+                )},
+                "no candidate qualifies on the last readings",
+            ),
+            ({"active": False}, "no managed active account: nothing judged"),
+            (
+                {"kind": "api_key"},
+                "active account is an API key with no quota to watch: "
+                "nothing judged",
+            ),
+        ],
+    )
+    async def test_candidates_say_why_nobody_ranks(
+        self, tmp_path, fake_engine, active, heading
+    ):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, **{"active": True, **active}),
+                make_account(2, entry=make_entry(100.0, age_s=250)),
+            ],
+        )
+
+        assert lines[1] == f"  {heading}"
 
 
 class _ContendedFakeEngine:
