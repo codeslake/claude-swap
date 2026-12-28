@@ -4878,8 +4878,9 @@ class AutoSwitchEngine:
         elif active_capped is not None:
             # A CAP IS NOT A LINE: no strategy, cooldown, hysteresis or
             # no-return bar relaxes it, and "every peer is walled" is no
-            # reason to stay. Its own trigger name for the same reason as
-            # `disabled-active` (`leftTrigger` must not lie); outside the
+            # reason to stay, except for an account at its own limit, which
+            # is paused where it is. Its own trigger name for the same reason
+            # as `disabled-active` (`leftTrigger` must not lie); outside the
             # cooldown and freshness sets, so it leaves now.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
