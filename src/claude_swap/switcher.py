@@ -2411,13 +2411,15 @@ class ClaudeAccountSwitcher:
             )
         consume_lock.release()
 
-    def _move_usage_row(self, old: str, new: str) -> None:
+    def _move_usage_row(
+        self, old: str, new: str, identities: dict[str, tuple[str, str]]
+    ) -> None:
         """Carry a renumbered account's usage row to its new slot. Called after
         the roster commit and best effort, like the old-key cleanup: a failure
         costs the cached reading (the identity guard keeps a stray row from
         being served), never the move."""
         try:
-            self._usage_store.relocate(old, new)
+            self._usage_store.relocate(old, new, identities)
         except Exception as e:
             self._logger.warning(f"Usage row {old} -> {new} not carried: {e}")
 
@@ -2602,8 +2604,6 @@ class ClaudeAccountSwitcher:
             )
             raise
 
-        self._move_usage_row(num_a, num_b)
-
         # Post-commit cleanup, all best-effort: the records already reference
         # the new keys only. A failure here leaks a stale file, never a wrong
         # read — logged loudly because a stale key under a freed slot would
@@ -2645,6 +2645,11 @@ class ClaudeAccountSwitcher:
         if creds_b:
             self._store.delete_previous_backup(num_a, email_b)
         self._discard_staging(staging)
+        # After the cleanup: this can wait for the usage lock, and an interrupt
+        # during that wait must leave no old copy behind.
+        self._move_usage_row(
+            num_a, num_b, {num_a: (email_b, org_b), num_b: (email_a, org_a)}
+        )
 
         self._logger.info(
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
@@ -3477,8 +3482,6 @@ class ClaudeAccountSwitcher:
                 self._logger.error(f"Cleanup after failed move incomplete: {e}")
             raise
 
-        self._move_usage_row(num_src, target)
-
         # Post-commit: clear the old keys, best effort — the records now
         # reference the target slot only. _delete_account_files drops the
         # stale (num_src, email) backups and whatever session profile is
@@ -3498,6 +3501,8 @@ class ClaudeAccountSwitcher:
             # Any .prev retained while overwriting a stale target key holds
             # that stale material, not this account's history.
             self._store.delete_previous_backup(target, email)
+        # After the cleanup, as in the swap.
+        self._move_usage_row(num_src, target, {target: (email, org_uuid)})
 
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
@@ -9234,8 +9239,9 @@ class ClaudeAccountSwitcher:
 
         # Usage rows are keyed by slot. The one that moved takes its row
         # along, and the displaced account's goes.
+        identities = {num: (email, record["organizationUuid"])}
         if migrate_from:
-            self._move_usage_row(migrate_from, num)
+            self._move_usage_row(migrate_from, num, identities)
         if leaving:
             try:
                 keep = set(data["accounts"])
@@ -9281,9 +9287,7 @@ class ClaudeAccountSwitcher:
                     f"Directory mappings of {displaced[1]} not removed: {e}"
                 )
         try:
-            self._usage_store.clear_dead_token(
-                [num], {num: (email, record["organizationUuid"])}
-            )
+            self._usage_store.clear_dead_token([num], identities)
         except Exception as e:
             self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
             try:

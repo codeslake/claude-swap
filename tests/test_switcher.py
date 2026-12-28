@@ -12740,6 +12740,72 @@ _TWO_ORGS = {"1": ("a", "me@x.com", "org-one"), "2": ("b", "me@x.com", "org-two"
 _TWO = {"1": ("a", "a@x.com", ""), "2": ("b", "b@x.com", "")}
 
 
+class TestARenumberedAccountKeepsItsUsageRow:
+
+    @pytest.mark.parametrize("command, args, new", [
+        ("swap_accounts", ("1", "2"), "2"),
+        ("move_account", ("1", "5"), "5"),
+    ])
+    def test_a_renumbered_account_keeps_its_reading_and_backoff(
+        self, temp_home, command, args, new
+    ):
+        switcher = _managing(_TWO)
+        store = switcher._usage_store
+        usage = {"five_hour": {"pct": 30.0}}
+        old = {"1": ("a@x.com", "")}
+        store.record({"1": FetchRecord(usage=usage)}, old)
+        store.record({"1": FetchRecord(error="http-429", retry_after_s=600)}, old)
+
+        getattr(switcher, command)(*args)
+
+        moved = {new: ("a@x.com", "")}
+        assert store.reserve([new], moved, respect_plans=False) == {}
+        assert store.entries(moved)[new].last_good == usage
+
+    def test_an_add_that_moves_an_account_takes_the_row_and_lifts_the_strike(
+        self, temp_home
+    ):
+        switcher = _managing({"1": ("a", "a@x.com", "")})
+        store = switcher._usage_store
+        usage = {"five_hour": {"pct": 30.0}}
+        old = {"1": ("a@x.com", "")}
+        store.record({"1": FetchRecord(usage=usage)}, old)
+        store.record({"1": FetchRecord(error="invalid_grant")}, old)
+
+        switcher.add_account_from_token("sk-ant-oat01-new", "a@x.com", slot=5)
+
+        entry = store.entries({"5": ("a@x.com", "")})["5"]
+        assert entry.last_good == usage
+        assert not entry.token_dead()
+
+    @pytest.mark.parametrize("roster, command, args, leftover", [
+        (_TWO_ORGS, "swap_accounts", ("1", "2"), ".swap-staging-*"),
+        (_TWO, "move_account", ("1", "5"), ".creds-1-*"),
+    ])
+    def test_an_interrupted_row_move_leaves_no_old_copy(
+        self, temp_home, roster, command, args, leftover
+    ):
+        switcher = _managing(roster)
+
+        with patch.object(
+            switcher._usage_store, "relocate", side_effect=KeyboardInterrupt
+        ), pytest.raises(KeyboardInterrupt):
+            getattr(switcher, command)(*args)
+
+        assert not list(switcher.credentials_dir.glob(leftover))
+
+    def test_a_failed_row_move_does_not_fail_the_move(self, temp_home, caplog):
+        switcher = _managing(_TWO)
+
+        with patch.object(
+            switcher._usage_store, "relocate", side_effect=OSError("disk full")
+        ):
+            switcher.move_account("1", "5")
+
+        assert "5" in _rows(switcher)
+        assert "Usage row 1 -> 5 not carried: disk full" in caplog.text
+
+
 class TestAccountListUnderTheLock:
     """remove, add and add-token decide and write from one read, made under
     the lock."""

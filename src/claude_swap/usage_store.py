@@ -1401,19 +1401,28 @@ class UsageStore:
                 mutator(num, rows[num])
             self._write_rows(rows)
 
-    def relocate(self, old: str, new: str) -> None:
-        """Carry slot ``old``'s row to ``new``; when both exist they trade
-        places (a swap). Rows are keyed by slot number, so a renumbered
-        account must take its reading, schedule and marks with it."""
+    def relocate(
+        self, old: str, new: str, identities: dict[str, Identity]
+    ) -> None:
+        """Take the rows of ``old`` and ``new`` out, then give each number of
+        ``identities`` (the map after the renumber) its account's row (reading,
+        schedule and marks): of two, the one last attempted or read."""
+
+        def touched(row: dict) -> float:
+            return max(
+                _num_or_none(row.get("fetchedAt")) or 0.0,
+                _num_or_none(row.get("lastAttemptAt")) or 0.0,
+            )
+
         with self._lock():
             rows = self._read_rows()
-            old_row, new_row = rows.pop(old, None), rows.pop(new, None)
-            if old_row is None and new_row is None:
+            taken = [rows.pop(num) for num in (old, new) if num in rows]
+            if not taken:
                 return
-            if old_row is not None:
-                rows[new] = old_row
-            if new_row is not None:
-                rows[old] = new_row
+            for num, identity in identities.items():
+                own = [row for row in taken if self._matches(row, identity)]
+                if own:
+                    rows[num] = max(own, key=touched)
             self._write_rows(rows)
 
     def prune(self, slots: Iterable[str]) -> list[str]:

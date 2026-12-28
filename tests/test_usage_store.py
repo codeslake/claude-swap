@@ -1107,6 +1107,51 @@ class TestIdentityGuard:
         assert store.entries(IDENT)["2"].last_good == USAGE
 
 
+class TestRelocate:
+    def test_rows_trade_places(self, store):
+        store.record(
+            {"1": FetchRecord(usage=USAGE), "2": FetchRecord(error="timeout")}, IDENT
+        )
+        swapped = {"1": IDENT["2"], "2": IDENT["1"]}
+        store.relocate("1", "2", swapped)
+        entries = store.entries(swapped)
+        assert entries["1"].consecutive_failures == 1
+        assert entries["2"].last_good == USAGE
+
+    def test_one_row_moves_and_no_row_writes_nothing(self, store):
+        moved = {"3": IDENT["1"]}
+        store.relocate("1", "3", moved)
+        assert not store.path.exists()
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.relocate("1", "3", moved)
+        assert store.entries(moved)["3"].last_good == USAGE
+        assert store.entries(IDENT)["1"] == UsageEntry()
+
+    def test_rows_claimed_under_the_new_numbers_stay(self, store, clock):
+        store.record({num: FetchRecord(usage=USAGE) for num in IDENT}, IDENT)
+        swapped = {"1": IDENT["2"], "2": IDENT["1"]}
+        store.reserve(["1", "2"], swapped, respect_plans=False)
+        store.relocate("1", "2", swapped)
+        entries = store.entries(swapped)
+        assert entries["1"].claimed(clock.now) and entries["2"].claimed(clock.now)
+
+    def test_of_an_accounts_two_rows_the_last_touched_stays(self, store, clock):
+        moved = {"3": IDENT["1"]}
+        # A claim just taken under the new number beats the older reading.
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(1)
+        store.reserve(["3"], moved, respect_plans=False)
+        store.relocate("1", "3", moved)
+        entry = store.entries(moved)["3"]
+        assert entry.claimed(clock.now) and entry.last_good is None
+        # A reading that reaches the old number later beats the new one's row.
+        # Adopted, it moves ``fetchedAt`` alone.
+        clock.advance(1)
+        store.adopt({"1": (USAGE, 0.0)}, IDENT)
+        store.relocate("1", "3", moved)
+        assert store.entries(moved)["3"].last_good == USAGE
+
+
 class TestClaims:
     def test_claim_marks_in_flight(self, store, clock):
         claims = store.claim(["1"], IDENT)
