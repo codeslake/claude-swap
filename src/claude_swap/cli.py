@@ -789,7 +789,9 @@ def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
     The stash holds credential bytes a switch or a consume gate did not store
-    in the slot it was working on. Rows normally clear themselves (the next
+    in the slot it was working on, and copies of stored logins a live one
+    replaced (``replaced-stored-login``), which stay until they are purged or
+    their tokens have expired. Other rows normally clear themselves (the next
     gate pass adopts or retires them, and expired or superseded logins are
     dropped by themselves), but two states need a human: a row whose bytes are
     unreadable until a keychain is unlocked or a mode is fixed, and one whose
