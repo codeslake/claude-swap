@@ -1803,12 +1803,11 @@ class SessionManager:
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
-            # NEITHER probe-failure verdict may reach `_cleanup_failed_session`
-            # below: it deletes the Keychain entry and the whole directory, and
-            # running it here would destroy a profile we never managed to look
-            # at — on nothing worse than a 10s timeout on a loaded machine.
+            # NEITHER probe-failure verdict may reach the invalidation below:
+            # it would drop the login of a profile we never managed to look
+            # at, on nothing worse than a 10s timeout on a loaded machine.
             #
-            # But "do not delete" is not "do not proceed". We have just
+            # But "do not drop" is not "do not proceed". We have just
             # bootstrapped from the backup credentials, so the same local
             # artifacts that answer the reuse path answer this one, and a
             # timeout here must not fail a launch that is fine (#224
@@ -1863,13 +1862,21 @@ class SessionManager:
                     f"too loaded for it to answer, then retry."
                 )
             if verdict != "valid":
-                # NEVER UNDER A LIVE CLAUDE, the rule every other
-                # invalidation site in this file already follows. The sweep
-                # deletes the seed and the identity out from under a running
-                # instance, and the marker it leaves makes the next launch
-                # invalidate again.
+                # Only the login: the folder holds the account's history too.
+                # Never under a live claude, as at every other drop.
                 if profile_is_quiescent(session_dir):
-                    self._cleanup_failed_session(session_dir)
+                    try:
+                        self.switcher._invalidate_session_credentials(
+                            account_num, email
+                        )
+                    except OSError as e:
+                        self._logger.warning(
+                            f"Could not remove the login in {session_dir}: {e}"
+                        )
+                    # Marked even where the login is gone: beside a Keychain
+                    # that cannot be read, the kept identity reads as usable
+                    # to a probe that does not answer.
+                    mark_session_stale(session_dir)
                 raise SessionError(
                     f"Session profile for Account-{account_num} ({email}) failed "
                     f"validation. Sign in to that account again: "
@@ -2257,56 +2264,6 @@ class SessionManager:
         except (json.JSONDecodeError, AttributeError):
             return True  # unknown shape — let the refresh attempt decide
 
-    def _cleanup_failed_session(self, session_dir: Path) -> None:
-        # Keychain first: claude may have partially migrated the seed, and the
-        # hashed service name can't be recomputed once the dir is gone. The
-        # stale marker is a sibling, so the sweep below does not take it.
-        delete_macos_keychain_entry(session_dir)
-        # NOT the whole directory. `HISTORY_ITEMS` is the account's own
-        # conversation history, kept per-account unless --share-history says
-        # otherwise, so it is user data and not a cswap-owned copy. A verdict
-        # of "invalid" is reachable from an upstream change alone -- a
-        # `claude auth status --json` that exits non-zero reads as invalid --
-        # and deleting the seed is what stops the profile being reused.
-        for child in session_dir.iterdir():
-            if child.name in HISTORY_ITEMS and not child.is_symlink():
-                continue
-            # THE ONLY COPY, and `_sync_sharing` can write it minutes before
-            # this runs: `_stash_displaced_mcp` refuses to reset a profile's
-            # MCP servers unless this file holds them, so taking it destroys
-            # what that refusal exists to preserve. NOT `is_file()` -- that
-            # swallows the stat error and answers False, deleting the only
-            # copy over a busy mount. A squatting directory survives instead,
-            # warned about by name every launch.
-            if child.name == MCP_DISPLACED_STASH and not child.is_symlink():
-                continue
-            # A broken `.claude.json` that `_bootstrap` kept: the only copy
-            # of the profile's projects and settings.
-            if child.name.startswith(".claude.json.unreadable"):
-                continue
-            # `sessions/` IS THE LIVENESS LEDGER, and `scan_sessions` reads
-            # nothing else. Taking it makes `profile_is_quiescent` answer
-            # True forever for this profile, so every guard that asks "is
-            # anything running against it" -- the removal, the swap, the
-            # move, the purge, and this file's own bootstrap gate -- goes
-            # blind on a profile a claude may still be using.
-            if child.name == "sessions" and not child.is_symlink():
-                continue
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-        # MARK, not clear. The profile survives now, so `_session_validity`
-        # no longer short-circuits on `not session_dir.is_dir()` the way it
-        # did when this removed the whole directory -- and on macOS the seed
-        # is not the only credential material: `delete_macos_keychain_entry`
-        # above swallows a locked keychain, so a later probe TIMEOUT falls to
-        # `_artifacts_say_usable`, where the surviving entry reads as present
-        # and the deleted `.claude.json` reads as "no drift". The marker is
-        # what still says "re-bootstrap, do not reuse"; the next successful
-        # bootstrap clears it.
-        mark_session_stale(session_dir)
-
     # -- validation ------------------------------------------------------
 
     def _session_validity(
@@ -2319,9 +2276,9 @@ class SessionManager:
 
         The last two are both "the PROBE failed, not the profile", and neither
         may share a return value with ``"invalid"`` — the caller that acts on
-        ``"invalid"`` deletes the profile's Keychain entry and rmtree's the
-        directory, and a probe we could not run is not evidence about the
-        profile. They are split because REUSE wants opposite answers:
+        ``"invalid"`` drops the profile's login, and a probe we could not run
+        is not evidence about the profile. They are split because REUSE wants
+        opposite answers:
 
         ``"unknown"`` — the probe ran and did not answer (timeout, output that
         will not parse). Nothing suggests the profile is bad, so reuse leans
@@ -2392,7 +2349,7 @@ class SessionManager:
         out" is not by itself a reason to reuse: credential material must not
         be definitely absent (keychain-aware — claude migrates a macOS
         profile's credential into the keychain and deletes the plaintext seed,
-        while stale invalidation deletes both) and the recorded identity must
+        while an invalidation deletes both) and the recorded identity must
         not have drifted (in-session /login to another account) — which
         requires it to be READABLE, since reuse runs before any bootstrap and
         an unreadable identity would otherwise pass as "no drift". Anything
@@ -2404,7 +2361,7 @@ class SessionManager:
 
         Callers that DESTROY on a negative must use the full verdict instead.
         For them the difference between "invalid" and "could not tell" is the
-        difference between a correct cleanup and deleting a working profile,
+        difference between a correct cleanup and dropping a working login,
         and this boolean cannot express it.
         """
         verdict = self._session_validity(session_dir, email, org_uuid)
