@@ -3160,7 +3160,8 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. A consumed generation is
+        backup only. Nor is one past its own expiry (``invalid_grant``). A
+        consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -3169,7 +3170,8 @@ class ClaudeAccountSwitcher:
         now-current credential on success (ours, or a racing writer's adopted
         newer lineage); ``error`` carries the refresh failure unchanged. Every
         outcome carries ``consumed_fp`` — strike binding must follow the bytes
-        the gate actually POSTed, which may differ from the caller's snapshot.
+        the gate consumed or judged, which may differ from the caller's
+        snapshot.
 
         The caller must NOT hold ``self.lock_file`` (non-reentrant).
         """
@@ -3458,6 +3460,14 @@ class ClaudeAccountSwitcher:
             )
             return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
 
+        if oauth.refresh_token_spent(refresh_input, buffer_ms=0):
+            self._logger.info(
+                "Account %s's stored refresh token is past its own expiry; "
+                "reporting invalid_grant without sending it.", account_num,
+            )
+            self._record_refused_login(account_num, email, org_uuid, consumed_fp)
+            return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
+
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line
         # after it means the process stopped in between, which is the one
@@ -3687,9 +3697,10 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
     ) -> None:
         """Strike the slot in the usage store for a stored login the token
-        endpoint refused, so every surface sees "re-login needed" and
-        auto-switch passes over the slot, whichever caller asked for the
-        refresh and however long the stored access token still has to run.
+        endpoint refused, or one past its own expiry, so every surface sees
+        "re-login needed" and auto-switch passes over the slot, whichever
+        caller asked for the refresh and however long the stored access token
+        still has to run.
 
         Only while the slot still stores the refused login, and not while a
         session runs in its profile: that claude rotates its own copy, so a
@@ -4256,6 +4267,17 @@ class ClaudeAccountSwitcher:
             stored_fp=oauth.credential_fingerprint(profile)
         ):
             return False
+        if entry is not None:
+            # A spent grant heals nothing and would clear an accurate
+            # quarantine; ids naming another slot are another account's login.
+            if oauth.refresh_token_spent(profile):
+                return False
+            ids = pin.login_ids(self, profile)
+            owner = ids and self._slot_for_login_ids(
+                self._get_sequence_data() or {}, *ids
+            )
+            if owner and owner != account_num:
+                return False
         if read_session_identity(session_dir) is None:
             return None
         self._store._write_account_credentials(
@@ -7904,7 +7926,8 @@ class ClaudeAccountSwitcher:
                 if saved_info is None:
                     self._logger.info(
                         "Account %s's renewed session profile was not taken "
-                        "up this pass (incomplete or struck credential, live "
+                        "up this pass (incomplete or struck credential, "
+                        "expired refresh token, another slot's login, live "
                         "session, store busy, or lease lost); the next "
                         "attempt waits for the backoff.",
                         num,
