@@ -903,10 +903,6 @@ class ClaudeAccountSwitcher:
         # _SESSION_LOGIN_RECHECK_S. In-memory only.
         self._session_login_checks: dict[tuple[str, str], tuple[float, bool]] = {}
 
-        # The slot the last login restore put back, for the engine tick that
-        # ran it to report.
-        self._restored_login_to: str | None = None
-
         # Run any pending one-time data migrations (e.g. relocating Windows
         # backup credentials out of Credential Manager into files). Imported
         # lazily to avoid a circular import, and self-contained so it never
@@ -7140,123 +7136,6 @@ class ClaudeAccountSwitcher:
             for gone in data.get("removedAccounts") or []
         )
 
-    def _register_login_as_new_slot(
-        self, data: dict, creds: str, resolved: dict
-    ) -> bool:
-        """Give a /login for an account no slot owns a slot of its own.
-        Called under ``lock_file`` with the roster in hand, from the adopt
-        path. Never moves ``activeAccountNumber``: enrolling a slot is not
-        a switch.
-
-        The credential must still be the live one: a switch that landed
-        while the server was asked has moved the live store on, and a slot
-        holding bytes nothing serves is a phantom. A partial profile names
-        no account, so it registers nothing either, and an account
-        ``remove_account`` recorded stays removed until the user adds it.
-        All three answer True, since a later pass with the same profile
-        would decide the same. A live store that cannot be read does not say
-        which login is live, and a roster that changed during the wait for
-        Claude Code's lock is not the one decided on, so both answer False and
-        the caller keeps the profile.
-        """
-        email = (resolved.get("email") or "").strip()
-        uuid = resolved.get("uuid") or ""
-        if not email or not uuid:
-            self._store._log_detected_login(
-                creds, slot=None, outcome="ignored: partial profile",
-                email=email or None, uuid=uuid or None,
-            )
-            return True
-        org = (resolved.get("organizationUuid") or "").strip()
-        if self._was_removed(data, uuid, org):
-            self._store._log_detected_login(
-                creds, slot=None, outcome="refused: account was removed",
-                email=email, uuid=uuid,
-            )
-            return True
-        with claude_credentials_lock():
-            # ``data`` is written back below, so it is compared again after
-            # the wait.
-            if (self._get_sequence_data() or {}) != data:
-                self._store._log_detected_login(
-                    creds, slot=None,
-                    outcome="refused: account list or backup changed",
-                    email=email, uuid=uuid,
-                )
-                return False
-            with macos_keychain.fresh_reads():
-                live = self._read_active_credentials()
-            if not live.value or live.degraded or live.keychain_unavailable:
-                self._store._log_detected_login(
-                    creds, slot=None, outcome="refused: live unreadable",
-                    email=email, uuid=uuid,
-                )
-                return False
-            if (
-                oauth.credential_fingerprint(live.value)
-                != oauth.credential_fingerprint(creds)
-            ):
-                self._store._log_detected_login(
-                    creds, slot=None, outcome="ignored: live moved on",
-                    email=email, uuid=uuid,
-                )
-                return True
-            num = str(self._get_next_account_number())
-            self._write_account_credentials(num, email, creds)
-            self._store._sync_active_credentials_file_to_adopted_login(
-                creds, slot=num, email=email
-            )
-        data.setdefault("accounts", {})[num] = {
-            "email": email,
-            "uuid": uuid,
-            "organizationUuid": resolved.get("organizationUuid") or "",
-            "organizationName": "",
-            "added": get_timestamp(),
-        }
-        order = data.setdefault("sequence", [])
-        if int(num) not in order:
-            order.append(int(num))
-            order.sort()
-        # Never moves `activeAccountNumber` here either -- same rule as the
-        # other automatic-resync sites: a bare `/login` is
-        # enrolment, not a switch, whatever the active slot currently is.
-        # `current_account_number()` already reads the live identity
-        # directly and needs no help from this bookkeeping field.
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
-        # THE CONFIG A SWITCH WOULD REBUILD, built from the roster row above
-        # and never copied from the live `~/.claude.json`: this path is
-        # reached BECAUSE the live credential does not resolve to the slot the
-        # roster names, so that file may still describe another account, and
-        # both a switch and `_slim_config` would carry it verbatim.
-        # Stored rather than left to the rebuild because `export` treats a
-        # slot with no stored config as broken: a named account raises, a
-        # bulk run skips it.
-        try:
-            self._write_account_config(num, email, json.dumps({
-                "oauthAccount": {
-                    "emailAddress": email,
-                    "accountUuid": uuid,
-                    "organizationUuid": resolved.get("organizationUuid") or None,
-                    "organizationName": None,
-                }
-            }))
-        except OSError as e:
-            self._logger.warning(
-                "Registered Account-%s without a config backup; a switch "
-                "rebuilds one and `export` skips the slot until then: %s",
-                num, e,
-            )
-        self._store._log_detected_login(
-            creds, slot=num, outcome=f"registered as slot {num}",
-            email=email, uuid=uuid,
-        )
-        self._logger.info(
-            "Registered a login as Account-%s (%s): no slot owned it, so it "
-            "was given one. The active account is unchanged.", num, email,
-        )
-        return True
-
     @classmethod
     def _bare_when_contradicted(cls, creds: str, profile: dict) -> str:
         """``creds`` without its stamped ids when the server's ``profile``
@@ -7288,21 +7167,24 @@ class ClaudeAccountSwitcher:
         settled = self._adopt_login_into_owner(account_num, bare, resolved)
         data = self._get_sequence_data() or {}
         owner = self._slot_owning_resolved_identity(data, resolved)
-        if owner and not self._store._live_ids_strippable():
+        # A settled account with no slot loses them too: bare, its login names
+        # no slot, which is right.
+        if not (owner or settled):
+            return settled
+        if not self._store._live_ids_strippable():
             # Retrying could never end: say so once and stop.
-            warned = (owner, "ids-kept", oauth.credential_fingerprint(bare) or "")
+            fp = oauth.credential_fingerprint(bare) or ""
+            warned = (owner or "", "ids-kept", fp)
             if warned not in self._provenance_warned:
                 self._provenance_warned.add(warned)
                 self._logger.info(
-                    "Account-%s's login carries ids the server contradicts, and "
+                    "The login of %s carries ids the server contradicts, and "
                     "this credential store is not one cswap strips: they stay.",
-                    owner,
+                    f"Account-{owner}" if owner else "an account with no slot",
                 )
             return settled
-        if not (
-            owner and self._backup_holds_login(
-                data["accounts"], owner, bare, cached=False
-            )
+        if owner and not self._backup_holds_login(
+            data["accounts"], owner, bare, cached=False
         ):
             return settled
         try:
@@ -7327,12 +7209,15 @@ class ClaudeAccountSwitcher:
 
         Returns whether the question is SETTLED for this lineage. False means
         "could not decide": an unreadable backup, an owner whose own
-        credential is still good, a live login renewed past ``creds``, a
+        credential is still good, a live login renewed past ``creds``, or a
         roster or owner backup that changed during the wait for Claude Code's
-        lock, or a live store a new slot cannot be checked against. The
-        caller keeps the resolved profile, so a later pass retries without a
-        second network probe. Lock contention does not return: it raises, and
-        the caller's handler leaves the profile in place for the same reason.
+        lock. The caller keeps the resolved profile, so a later pass retries
+        without a second network probe. Lock contention does not return: it
+        raises, and the caller's handler leaves the profile in place for the
+        same reason.
+
+        An account no slot has is settled with nothing stored: ``cswap add``
+        is what enrolls it, and a switch sets its login aside first.
         """
 
         # Slot mutations hold this lock, so identity, verdict and write are one
@@ -7350,14 +7235,14 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data() or {}
             owner = self._slot_owning_resolved_identity(data, resolved)
             if not owner:
-                if not self._account_may_have_a_slot(data, resolved):
-                    return self._register_login_as_new_slot(data, creds, resolved)
+                unsure = self._account_may_have_a_slot(data, resolved)
                 self._store._log_detected_login(
                     creds, slot=None,
-                    outcome="refused: no single slot owns it",
+                    outcome="refused: no single slot owns it" if unsure
+                    else "ignored: no slot has this account",
                     email=resolved.get("email"), uuid=resolved.get("uuid"),
                 )
-                return False  # removing the duplicate record settles it
+                return not unsure  # removing the duplicate record settles it
             if owner == account_num:
                 self._store._log_detected_login(
                     creds, slot=owner,
@@ -9908,8 +9793,9 @@ class ClaudeAccountSwitcher:
         if (str(data.get("activeAccountNumber")) == account_num
                 and pin.pinned_identity(self)):
             data["activeAccountNumber"] = None
-        # Claude Code may stay signed in to it, and a login no slot owns is
-        # otherwise given one. A slot with no uuid has nothing to record.
+        # The stash heal reads the record, so this account's set-aside login is
+        # not stored into a slot of the same address that records no uuid.
+        # A slot with no uuid has nothing to record.
         uuid = (account_info.get("uuid") or "").strip()
         if uuid:
             gone = {
@@ -11513,20 +11399,6 @@ class ClaudeAccountSwitcher:
                 # already reads the live identity directly and needs no
                 # help from this bookkeeping field. NOT A LOGIN: no line --
                 # this is the steady state, not a detected login.
-                #
-                # This IS the shape a non-active `/login` settles
-                # into once its own slot's backup has adopted it -- cheap
-                # gate (one roster read, no Keychain/network call) before
-                # the stateless settle below re-derives and re-verifies
-                # everything on its own.
-                roster_active = (self._get_sequence_data() or {}).get(
-                    "activeAccountNumber"
-                )
-                if (
-                    roster_active is not None
-                    and str(roster_active) != str(account_num)
-                ):
-                    self._settle_login_restore()
                 return
             # Read only past the no-drift return: the identity lookup is
             # wasted on either early return above (a partial token pair, or
@@ -11619,8 +11491,8 @@ class ClaudeAccountSwitcher:
                 self._probe_retry_after.pop(lineage, None)
                 if not match:
                     # `resolved` names the account the server says owns these
-                    # bytes; the adopt stores them in that account's slot, or
-                    # gives the account a slot when none owns it.
+                    # bytes; the adopt stores them in that account's slot. An
+                    # account with none keeps them in the live store alone.
                     self._resolved_owners[lineage] = resolved
                     if not may_write:
                         return
@@ -11925,7 +11797,9 @@ class ClaudeAccountSwitcher:
                     return True
         return False
 
-    def _settle_login_restore(self) -> LoginRestoreOutcome:
+    def _settle_login_restore(
+        self, leave: Callable[[str, str, str], bool] | None = None,
+    ) -> LoginRestoreOutcome:
         """Put the live store back on the roster's active account A after a
         ``/login`` of a different managed slot N landed on it and N's own
         backup already holds that login.
@@ -11933,18 +11807,20 @@ class ClaudeAccountSwitcher:
         Every call re-derives the candidate from the roster and the live
         store, so nothing is carried between calls but which account this
         process has seen live (:data:`_SEEN_LIVE`).
-        Called from the collect path (:meth:`_resync_rotated_backup`'s
-        no-drift return), the auto engine's tick (before ``current`` is read
-        and again, directly after its collect pass, since that pass can
-        settle a login itself without moving ``current_account_number()``
-        at all) and :meth:`switch`. Never raises.
+        Called by the live auto engine alone (before its tick reads
+        ``current``, and again after its collect pass, which can store N's
+        login without moving ``current_account_number()``). With auto-switch
+        off, the account signed in to stays in use. Never raises.
 
         Candidate: the live read is not degraded, the roster names an
         active account A, the derived active slot D differs from A, this
         process has seen A live, and the live fingerprint already matches D's
         own backup -- the login is already safely stored, so nothing is lost
-        by overwriting live. A one-shot command that has not seen A live
-        leaves D's login in place, and the roster keeps naming A.
+        by overwriting live. A process that has not seen A live leaves D's
+        login in place, and the roster keeps naming A.
+
+        ``leave(number, email, organizationUuid)`` of A: True keeps D live
+        and forgets that A was seen, so A is not put back later either.
 
         Settle floor: :data:`LOGIN_RESTORE_SETTLE_FLOOR_S` since the live
         store was last written (:meth:`_live_write_time`) -- Claude Code's
@@ -12009,6 +11885,9 @@ class ClaudeAccountSwitcher:
         unseen = "this process has not seen the recorded account live"
         if seen != _account_key(data, a_num):
             return _left(unseen)
+        if leave is not None and leave(*seen):
+            _SEEN_LIVE.pop(str(self.backup_dir), None)
+            return _left("the recorded account is at its line")
 
         # Computed here, ahead of the candidacy check below, so `_transient`
         # has something to bound a
@@ -12257,7 +12136,6 @@ class ClaudeAccountSwitcher:
         self._store._log_detected_login(
             live, slot=d_num, outcome=f"restored: live back on slot {a_num}",
         )
-        self._restored_login_to = a_num
         self._replan_new_active(a_num, a_email, a_account.get("organizationUuid", ""))
         return LoginRestoreOutcome.RESTORED
 
@@ -12730,7 +12608,7 @@ class ClaudeAccountSwitcher:
 
         now = store.clock()
         # The resync under the labelled slot: the profile names the login's
-        # account, and the adopt path stores it or gives it a slot.
+        # account, and the adopt path stores it in the slot that owns it.
         unowned = getattr(self._active_verdict_tls, "unowned", None)
         if unowned is not None and not read_only:
             label_slot, live = unowned
@@ -14969,44 +14847,6 @@ class ClaudeAccountSwitcher:
 
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
-
-        # Settle first. A caller here (notably the pin's 429 handler,
-        # about the account a `/login` just displaced) is asking "should the
-        # fleet move off the account now live" -- but when that live login
-        # is a different managed slot's own, already safely in its backup,
-        # the answer is to put the roster's active account back, not to rank
-        # a switch away from a login that was never a switch target.
-        #
-        # UNLESS the roster's active account A is itself one of THIS call's
-        # own `exclude` -- the caller already knows A is walled (the pin's
-        # 429 handler, about A itself), so restoring exactly the account it
-        # is trying to leave would undo the reason it called at all. Read
-        # before calling settle, not after: settle's own write is not one to
-        # trigger and then ignore.
-        roster_active_before_settle = (
-            self._get_sequence_data() or {}
-        ).get("activeAccountNumber")
-        if (
-            roster_active_before_settle is None
-            or str(roster_active_before_settle) not in excluded_slots
-        ) and self._settle_login_restore() is LoginRestoreOutcome.RESTORED:
-            data = self._get_sequence_data() or {}
-            a_num = data.get("activeAccountNumber")
-            a_email = (
-                (data.get("accounts") or {}).get(str(a_num)) or {}
-            ).get("email", "")
-            to_ref = account_ref(int(a_num), a_email) if a_num is not None else None
-            message = (
-                f"A /login of a different managed account was restored back "
-                f"to Account-{a_num} ({a_email}); nothing else was switched."
-            )
-            if json_output:
-                return self._switch_noop(
-                    strategy=strategy_label, reason="login-restored",
-                    message=message, to_ref=to_ref,
-                )
-            print(dimmed(message))
-            return None
 
         # THE LIVE LOGIN. This decides which slot is being switched AWAY
         # from; the identity file names the PIN after a rotation, so reading

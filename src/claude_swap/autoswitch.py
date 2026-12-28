@@ -4153,17 +4153,24 @@ class AutoSwitchEngine:
                     self._release_live()
 
     def _settle_or_arm_wait(self) -> LoginRestoreOutcome:
-        """Call ``_settle_login_restore()`` and, on WAITING, arm the recheck
-        delay ``_next_delay`` reads. Shared by both of ``_tick_inner``'s own
-        call sites -- before ``current`` is read, and again after the
-        collect pass, whose own resync can settle a login mid-pass without
+        """Call ``_settle_login_restore()``, say a restore, and on WAITING arm
+        the recheck delay ``_next_delay`` reads. Shared by both of
+        ``_tick_inner``'s own call sites: before ``current`` is read, and
+        again after the collect pass, which can store a login mid-pass without
         moving ``current_account_number()`` at all (see the second call
-        site's comment) -- and by ``_next_delay``'s own recheck,
-        once the ordinary cadence is computed.
+        site's comment).
         """
-        settle = self.switcher._settle_login_restore()
-        self._announce_restore()
-        if settle is LoginRestoreOutcome.WAITING:
+        settle = self.switcher._settle_login_restore(leave=self._at_its_line)
+        if settle is LoginRestoreOutcome.RESTORED:
+            self._emit(NoSwitchEvent(
+                reason="login-restored",
+                detail=(
+                    "a sign-in to another managed account was undone: "
+                    f"Account-{self.switcher.current_account_number()} is the "
+                    "live login again"
+                ),
+            ))
+        elif settle is LoginRestoreOutcome.WAITING:
             # Real wall time, not `self.clock()`: the floor is measured
             # against a real filesystem mtime (or Keychain `mdat`), which
             # only the OS's own clock can be compared against -- `self.clock`
@@ -4188,21 +4195,23 @@ class AutoSwitchEngine:
                 self._settle_wait_until = now + LOGIN_RESTORE_RECHECK_MARGIN_S
         return settle
 
-    def _announce_restore(self) -> None:
-        """Say once that a sign-in to another account was undone, whether the
-        engine or its collect pass ran the restore, while that account is
-        still the live one."""
-        num, self.switcher._restored_login_to = (
-            self.switcher._restored_login_to, None,
+    def _at_its_line(self, num: str, email: str, org_uuid: str) -> bool:
+        """Whether ``num``'s stored reading is at or over its own line (its
+        threshold, else the strategy's bar, or its weekly cap), so that putting
+        it back would only have it left again. Reads the store, nothing else;
+        a reading the engine would not decide on is over nothing."""
+        settings = self.settings
+        value = self.switcher._usage_store.entries(
+            {num: (email, org_uuid)}
+        )[num].decision_value(self._models)
+        policies = self.switcher.account_policies()
+        line = self._resolve_thresholds(settings, policies=policies).get(
+            num, proactive_switch_bar_pct(settings.strategy, settings.threshold)
         )
-        if num is not None and num == self.switcher.current_account_number():
-            self._emit(NoSwitchEvent(
-                reason="login-restored",
-                detail=(
-                    "a sign-in to another managed account was undone: "
-                    f"Account-{num} is the live login again"
-                ),
-            ))
+        cap = policies.get(num, AccountPolicy()).weekly_cap
+        return weekly_capped(cap, value) is not None or over_own_threshold(
+            num, {num: value}, settings, self._models, {num: line}
+        )
 
     def _resolve_thresholds(
         self, settings: AutoSwitchSettings | None = None,
@@ -4419,9 +4428,6 @@ class AutoSwitchEngine:
         # Code's own `/login` write is non-atomic); either way this tick
         # decides nothing from a `current` that is about to change or that
         # cannot yet be acted on.
-        # Only what this tick restores is its to report, not what a refresh
-        # or a switch on the same switcher left behind.
-        self.switcher._restored_login_to = None
         self._tick_settled = self._settle_or_arm_wait() in (
             LoginRestoreOutcome.RESTORED, LoginRestoreOutcome.WAITING,
         )
@@ -4646,14 +4652,12 @@ class AutoSwitchEngine:
                 None if taken_back is None else dict(taken_back),
             )[3],
         )
-        # The collect pass above can itself settle a login restore
-        # (`_resync_rotated_backup`'s no-drift return) mid-pass -- if the
-        # live identity moved out from under `current` while collecting,
+        # A `/login` can land during the collect pass above -- if the live
+        # identity moved out from under `current` while collecting,
         # everything gathered above (`headroom`, `active_ref`) is keyed on
         # an account that is no longer live, so this tick decides nothing
         # from it.
         if self.switcher.current_account_number() != current:
-            self._announce_restore()
             self._emit(
                 NoSwitchEvent(
                     reason="active-changed",
@@ -5864,9 +5868,6 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
-            if self.switcher._restored_login_to is not None:  # restored mid-pass
-                self._announce_restore()
-                return TickOutcome.NO_ACTION
             usage = {
                 num: entry.decision_value(self._models)
                 for num, entry in entries.items()
@@ -8452,38 +8453,7 @@ class AutoSwitchEngine:
             # cadence either.
             return min(max(self._settle_wait_until - time.time(), 0.1), interval)
         # ±10% jitter so multiple machines don't synchronize their API hits.
-        delay = self._respect_poll_plan(interval * (0.9 + 0.2 * random.random()))
-        # `_respect_poll_plan`'s own
-        # collect (`usage_entries_by_account` -> `_resync_rotated_backup`'s
-        # no-drift adopt) can itself make a restore pending ON DISK, with
-        # no signal reaching `_settle_wait_until` above -- that check ran
-        # BEFORE this call. Recheck now that the delay is computed, and cap
-        # it the same way an already-armed wait would.
-        #
-        # Stop-gated, same reason `_respect_poll_plan` guards itself just
-        # above (see its own docstring): `run_loop` calls this on the
-        # tick's own thread AFTER `tick()` has returned, so a `stop()`
-        # landing in that gap may already have handed LIVE to a successor
-        # by the time this recheck runs -- performing the write here would
-        # do it for an engine that no longer holds LIVE.
-        if self._stop.is_set():
-            return delay
-        # Guarded the same way `_respect_poll_plan` guards itself: this
-        # runs OUTSIDE `tick()`'s own try, on `run_loop`'s thread AFTER
-        # `tick()` has returned, and `_settle_or_arm_wait`'s pre-try reads
-        # (`_get_sequence_data()` on a torn ``sequence.json``) can raise --
-        # unguarded, that reaches `run_loop`'s catch-all as a second
-        # ErrorEvent for the same tick. Best-effort: the unshortened delay
-        # already computed above is always safe.
-        try:
-            if (
-                self._settle_or_arm_wait() is LoginRestoreOutcome.WAITING
-                and self._settle_wait_until is not None
-            ):
-                delay = min(delay, max(self._settle_wait_until - time.time(), 0.1))
-        except Exception:
-            pass
-        return delay
+        return self._respect_poll_plan(interval * (0.9 + 0.2 * random.random()))
 
     def _respect_poll_plan(self, delay: float) -> float:
         """Shorten a normal-cadence sleep to the store's own next-poll time.

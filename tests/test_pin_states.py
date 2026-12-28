@@ -757,19 +757,19 @@ UNSTORED = DAILY._replace(live=login("9", stamp="9"))
      {"fetch_oauth_profile": 1, "try_fetch_usage_for_account": 4}, 13, (14, 74)),
     (DAILY, switch,
      {"fetch_oauth_profile": 1, "fetch_policy_limits": 1,
-      "probe_oauth_profile_live": 1}, 9, (20, 3)),
+      "probe_oauth_profile_live": 1}, 7, (19, 3)),
     (HELD, list_active,
      {"fetch_plan": 4, "try_fetch_usage_for_account": 4}, 2, (0, 6)),
     (HELD, status, {"try_fetch_usage_for_account": 1}, 2, (1, 1)),
     (HELD, tick, {"try_fetch_usage_for_account": 4}, 12, (2, 62)),
     (HELD, switch,
-     {"fetch_policy_limits": 1, "probe_oauth_profile_live": 1}, 9, (11, 3)),
+     {"fetch_policy_limits": 1, "probe_oauth_profile_live": 1}, 7, (10, 3)),
     (UNSTORED, list_active,
      {"fetch_oauth_profile": 1, "fetch_plan": 4,
       "try_fetch_usage_for_account": 4}, 2, (0, 21)),
     (UNSTORED, status, {"fetch_oauth_profile": 1}, 2, (1, 16)),
     (UNSTORED, tick, {"fetch_oauth_profile": 1}, 3, (1, 33)),
-    (UNSTORED, switch, {"fetch_oauth_profile": 1}, 3, (2, 16)),
+    (UNSTORED, switch, {"fetch_oauth_profile": 1}, 1, (1, 8)),
 ], ids=[
     f"{state}-{command}"
     for state in ("renewed", "held", "unstored")
