@@ -6259,19 +6259,29 @@ class TestDynamicStrategy:
         calls = self._reads(h, entries, entries)
         assert (call(fetch={"1", "2"}) in calls) is fetches
 
-    @pytest.mark.parametrize("strategy, own, pct5, hours", [
-        # 5h of accounts 1 and 2, which reset in 1 and 3 hours. Under dynamic
-        # the model windows stop counting once one of these has room.
-        ("dynamic", None, (100, 100), 1),
-        ("dynamic", None, (99, 100), 1),  # it leaves an account at its line
-        ("dynamic", None, (99, 99), 1),
-        ("dynamic", 80, (85, 100), 1),  # an account's own line
-        ("consume-first", None, (99, 100), 96),
+    @pytest.mark.parametrize("strategy, model, own, pct5, reset5, pct7, hours", [
+        # 5h and 7d of accounts 1 (in use) and 2, and the hours until each 5h
+        # resets. Under dynamic the model windows stop counting once an account
+        # has 5h and 7d room.
+        ("dynamic", "Fable", None, (100, 100), (1, 3), (50, 50), 1),
+        ("dynamic", "Fable", None, (99, 100), (1, 3), (50, 50), 1),  # at line
+        ("dynamic", "Fable", None, (99, 99), (1, 3), (50, 50), 1),
+        ("dynamic", "Fable", 80, (85, 100), (1, 3), (50, 50), 1),  # own line
+        ("consume-first", "Fable", None, (99, 100), (1, 3), (50, 50), 96),
+        # A window under 100 is no bar to a move off a spent account.
+        ("dynamic", None, None, (100, 100), (3, 1), (50, 99), 1),
+        ("dynamic", None, None, (100, 100), (3, 1), (99, 99), 1),
+        # A peer short of the margin has room once its 5h resets.
+        ("dynamic", "Fable", None, (99, 98), (3, 1), (50, 50), 1),
+        # A peer with exactly the margin left is not waited for.
+        ("dynamic", "Fable", None, (100, 100), (3, 1), (50, 97), 1),
+        # The account in use has room again once its 5h resets.
+        ("dynamic", None, None, (99, 100), (1, 3), (50, 50), 1),
     ])
     def test_the_exhausted_wait_names_the_reset_it_waits_for(
-        self, temp_home, strategy, own, pct5, hours
+        self, temp_home, strategy, model, own, pct5, reset5, pct7, hours
     ):
-        h = self._harness(temp_home, model="Fable")
+        h = self._harness(temp_home, model=model)
         h.engine.stop()
         h.settings = replace(h.settings, strategy=strategy)
         h.engine = h._make_engine()
@@ -6283,11 +6293,11 @@ class TestDynamicStrategy:
 
         h.tick_with_usage({
             str(num): {
-                "five_hour": {"pct": pct, "resets_at": at(2 * num - 1)},
-                "seven_day": {"pct": 50.0, "resets_at": at(100)},
+                "five_hour": {"pct": pct, "resets_at": at(reset)},
+                "seven_day": {"pct": week, "resets_at": at(100)},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
             }
-            for num, pct in enumerate(pct5, 1)
+            for num, (pct, reset, week) in enumerate(zip(pct5, reset5, pct7), 1)
         })
         event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == at(hours)

@@ -2308,7 +2308,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.BLOCKED
             self._blocked_wait_long = True
-            earliest = self._earliest_recovery(usage, thresholds)
+            earliest = self._earliest_recovery(usage, thresholds, current)
             if earliest is not None:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
             self._emit(
@@ -3684,7 +3684,7 @@ class AutoSwitchEngine:
 
     def _earliest_recovery(
         self, usage: dict[str, dict | str | None],
-        thresholds: Mapping[str, float],
+        thresholds: Mapping[str, float], current: str,
     ) -> datetime | None:
         """Earliest moment any account becomes usable again (UTC), or None
         when that moment can't be proven.
@@ -3699,27 +3699,34 @@ class AutoSwitchEngine:
         fallback re-check, rather than sleeping toward another account's
         later known reset.
 
-        Under ``dynamic`` a window is spent at the account's own line, where
-        the engine leaves it, and the model windows stop counting as soon as an
-        account has 5h and 7d room, so only those two are waited for."""
-        dynamic = self.settings.strategy == "dynamic"
-        models = () if dynamic else self._models
+        ``dynamic`` has a second way out, and the earlier one counts: 5h and
+        7d alone under the account's line (a peer ``hysteresis_pct`` lower),
+        where `_models_block_all` stops counting the model windows."""
         earliest: float | None = None
         now = self.clock()
         for num, value in usage.items():
             if not isinstance(value, dict):
                 continue
-            line = thresholds[num] if dynamic else 100.0
-            if not any(
-                pct >= line
-                for _, pct, _ in oauth.relevant_windows(value, models)
-            ):
-                continue  # not exhausted — doesn't gate the blocked state
-            usable_at = _limiting_reset_ts(value, models, line)
-            if usable_at is None or usable_at <= now:
-                return None  # blocked with unprovable recovery — don't oversleep
-            if earliest is None or usable_at < earliest:
-                earliest = usable_at
+            ways = [(self._models, 100.0)]
+            if self.settings.strategy == "dynamic":
+                line = thresholds[num]
+                if num != current:
+                    # A peer with exactly the margin left has room.
+                    line = math.nextafter(
+                        line - self.settings.hysteresis_pct, math.inf
+                    )
+                ways.append(((), line))
+            for models, line in ways:
+                if not any(
+                    pct >= line
+                    for _, pct, _ in oauth.relevant_windows(value, models)
+                ):
+                    continue  # not exhausted — doesn't gate the blocked state
+                usable_at = _limiting_reset_ts(value, models, line)
+                if usable_at is None or usable_at <= now:
+                    return None  # unprovable recovery — don't oversleep
+                if earliest is None or usable_at < earliest:
+                    earliest = usable_at
         if earliest is None:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
