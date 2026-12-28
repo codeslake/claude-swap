@@ -28,7 +28,7 @@ from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import engine_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
-from claude_swap.usage_store import UsageEntry
+from claude_swap.usage_store import STALE_OK_S, UsageEntry
 from tests.test_switcher import _TWO_ORGS, _managing
 
 
@@ -317,6 +317,15 @@ class RealRosterSwitcher(FakeSwitcher):
 
     def set_account_weekly_cap(self, identifier: str, cap: float | None, **shown) -> None:
         self.real.set_account_weekly_cap(identifier, cap, **shown)
+
+
+def _capped_week_ended() -> AccountSnapshot:
+    """Account 2: 60% of a week that has ended, under a weekly cap of 50%."""
+    ended = make_entry(10.0, 60.0)
+    ended.last_good["seven_day"]["resets_at"] = _iso_in(-60)
+    return dataclasses.replace(
+        make_account(2, entry=ended), policy=AccountPolicy(weekly_cap=50.0)
+    )
 
 
 def make_app(fake: FakeSwitcher):
@@ -2507,6 +2516,80 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index(
+                "user2@example.com"
+            )
+
+    async def test_candidates_rank_no_window_past_its_reset(
+        self, tmp_path, fake_engine
+    ):
+        ended = make_entry(100.0, 10.0)
+        for window in ended.last_good.values():
+            window["resets_at"] = _iso_in(-60)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(40.0, 10.0)),
+                make_account(3, entry=ended),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index(
+                "user2@example.com"
+            )
+            assert "user3@example.com  5h ?" in plain
+
+    async def test_a_row_shows_no_cap_reached_in_a_week_that_has_ended(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        acc = _capped_week_ended()
+        assert "  cap 50%" in mini_account_text(acc, time.time()).plain
+
+    async def test_candidates_show_no_cap_reached_in_a_week_that_has_ended(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                _capped_week_ended(),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert "(cap 50%)" not in plain
+
+    async def test_candidate_with_a_reading_too_old_to_trust_ranks_last(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(5.0, 5.0, age_s=STALE_OK_S + 1)),
+                make_account(3, entry=make_entry(80.0, 10.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert "user2@example.com  usage unknown" in plain
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )

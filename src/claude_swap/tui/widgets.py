@@ -228,7 +228,8 @@ def _policy_badges(acc: AccountSnapshot, gap: str) -> list[str]:
         badges.append(f"{gap}th {acc.policy.threshold:g}%")
     cap = acc.policy.weekly_cap
     if cap is not None:
-        at = "at " if weekly_capped(cap, acc.usage.last_good) else ""
+        reading = acc.usage.ranking_value(time.time())
+        at = "at " if weekly_capped(cap, reading) else ""
         badges.append(f"{gap}{at}cap {cap:g}%")
     return badges
 

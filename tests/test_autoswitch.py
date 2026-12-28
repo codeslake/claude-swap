@@ -51,7 +51,12 @@ from claude_swap.json_output import (
 )
 from claude_swap.locking import FileLock
 from claude_swap.menubar import should_surface_engine_error
-from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
+from claude_swap.usage_store import (
+    BACKOFF_CAP_S,
+    STALE_OK_S,
+    FetchRecord,
+    UsageEntry,
+)
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.session import mark_session_stale
@@ -766,7 +771,9 @@ class TestDecisionTable:
         assert harness.engine._sleep_until_ts is not None
 
     @pytest.mark.parametrize("offset", [-60.0, 0.0])
-    def test_all_exhausted_ignores_non_future_reset(self, harness, offset):
+    def test_a_full_window_whose_reset_has_come_is_not_exhausted(
+        self, harness, offset
+    ):
         from datetime import datetime, timezone
 
         reset = (
@@ -779,11 +786,54 @@ class TestDecisionTable:
             "2": _usage(100, reset),
             "3": _usage(100, reset),
         })
-        assert outcome is TickOutcome.BLOCKED
-        event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
-        assert event.earliest_reset_at is None
+        assert outcome is TickOutcome.NO_ACTION
+        assert not any(isinstance(e, AllExhaustedEvent) for e in harness.events)
         assert harness.engine._sleep_until_ts is None
-        assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
+        # Handed such a reading unaltered, it still names no time to sleep to.
+        usage = {"2": _usage(100, reset)}
+        assert harness.engine._earliest_recovery(usage, ["2"], {}) is None
+
+
+class TestEndedWindows:
+    """A window past its reset counts as unused."""
+
+    def _reading(self, harness, five: tuple, seven: tuple) -> dict:
+        """``(pct, seconds from now to the reset)`` per window."""
+        return {
+            key: {"pct": pct, "resets_at": _iso_at(harness.clock.now + ahead)}
+            for key, (pct, ahead) in (("five_hour", five), ("seven_day", seven))
+        }
+
+    def test_candidate_with_every_window_ended_is_a_target(self, harness):
+        outcome = harness.tick_with_usage({
+            "1": _usage(95),
+            "2": self._reading(harness, (100, -60), (30, -60)),
+            "3": self._reading(harness, (100, 3600), (20, 86400)),
+        })
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        assert poll.windows["2"] == {"5h": 0.0, "7d": 0.0}
+        assert poll.headroom["2"] == 100.0
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    @pytest.mark.parametrize("five, seven, age_s", [
+        ((100, -60), (20, 86400), 0.0),
+        ((40, -60), (30, -60), 0.0),
+        ((20, -60), (30, 86400), STALE_OK_S + 60),
+    ])
+    def test_active_is_not_left(self, harness, five, seven, age_s):
+        now = harness.clock.now
+        entries = {
+            "1": UsageEntry(
+                last_good=self._reading(harness, five, seven),
+                fetched_at=now - age_s, age_s=age_s, trust_extended=True,
+            ),
+            "2": _entry_for(_usage(10), now),
+            "3": _entry_for(_usage(10), now),
+        }
+        for _ in range(harness.settings.unhealthy_ticks + 1):
+            assert harness.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
 
     @pytest.mark.parametrize("disabled_reset", [1800.0, None])
     def test_the_wait_is_for_an_account_it_can_switch_to(
@@ -8784,11 +8834,11 @@ class TestAllAboveHeadroomDoesNotFlap:
             POS   active reset 400h out, peer back in ~50min  -> SWITCHED
             NEG   active reset 400h out, peer only 60s sooner -> BLOCKED
             DMG-a active reset UNREPORTED, peer back in ~50min-> SWITCHED
-            DMG-b active reset in the PAST, peer back in ~50min-> SWITCHED
+            DMG-b active reset in the PAST, so unused          -> NO_ACTION
 
         POS/NEG must already pass unfixed -- they pin the guard's intended
         behaviour (both controls invariant, per the review's damage table).
-        DMG-a/DMG-b fail against 5c69ad2 because `isfinite` reads the
+        DMG-a fails against 5c69ad2 because `isfinite` reads the
         active's `inf` as "unknown" and holds even though the peer is
         inside the horizon.
         """
@@ -8818,8 +8868,8 @@ class TestAllAboveHeadroomDoesNotFlap:
                 "DMG-b active reset in PAST, peer ~50min out",
                 lambda h: _usage(98.0, self._at(h, -3600.0)),
                 lambda h: self._at(h, 3000.0),
-                TickOutcome.SWITCHED,
-                1,
+                TickOutcome.NO_ACTION,
+                2,
             ),
         ]
         for label, active_row, peer_reset, expected_outcome, expected_active in cases:
@@ -11222,6 +11272,12 @@ _PARITY = {
     # A weekly cap of 50%: no landing on it, and the active account is left.
     "capped-peer": ({}, ["95/20/5", "5/60/1", "70/10/3"], "3"),
     "capped-active": ({}, ["20/60/5", "40/40/1", "10/10/3"], "3"),
+    # 2's week has ended since it was read: it counts as unused.
+    "ended-window": ({}, ["95/20/5", "20/100/-0.01", "50/10/3"], "2"),
+    # At the limit, a peer only throttled since its last reading is reached
+    # on that reading, unless it was at its weekly cap.
+    "throttled-peer": ({}, ["100/20/5", "throttled", "100/10/3"], "2"),
+    "throttled-capped-peer": ({}, ["100/20/5", "throttled", "100/10/3"], None),
 }
 
 
@@ -11246,6 +11302,12 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
             entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
         elif reading == "none":
             entries[num] = UsageEntry()
+        elif reading == "throttled":
+            entries[num] = UsageEntry(
+                last_good=_usage7(10.0, 60.0, _iso_at(h.clock.now + 86400)),
+                fetched_at=h.clock.now - 3600, age_s=3600.0,
+                last_error="http-429", consecutive_failures=1,
+            )
         elif reading == "blind":
             entries[num] = UsageEntry(
                 last_good=_usage(30.0), fetched_at=h.clock.now - 3600,
@@ -11266,9 +11328,9 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         h.switcher.set_account_threshold("1", 50)
     elif case == "disabled-peer":
         h.switcher.set_account_disabled("3", True)
-    elif case in ("capped-peer", "capped-active"):
+    elif case in ("capped-peer", "capped-active", "throttled-capped-peer"):
         h.switcher.set_account_weekly_cap(
-            "2" if case == "capped-peer" else "1", 50.0
+            "1" if case == "capped-active" else "2", 50.0
         )
     elif case == "quarantined-peer":
         state = {"quarantine": {"3": {"reason": "invalid_grant"}}}

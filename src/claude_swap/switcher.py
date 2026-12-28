@@ -2636,11 +2636,10 @@ class ClaudeAccountSwitcher:
     # -- public accessors for the auto-switch engine -----------------------
 
     def usage_by_account(self) -> dict[str, dict | str | None]:
-        """Public wrapper: account number → decision-grade usage value.
+        """Public wrapper: account number → the usage value targets are ranked on.
 
-        Each value is a usage dict (last-good, trusted while ≤
-        ``usage_store.STALE_OK_S`` old), a sentinel string, or ``None``
-        (unknown).
+        Each value is a usage dict (``UsageEntry.ranking_value``), a sentinel
+        string, or ``None`` (unknown).
         """
         return self._usage_by_account()
 
@@ -9347,10 +9346,12 @@ class ClaudeAccountSwitcher:
             )
 
     def _usage_by_account(self) -> dict[str, dict | str | None]:
-        """Map account number → decision-grade usage value for managed accounts."""
+        """Map account number → the usage value switch targets are ranked on
+        (``UsageEntry.ranking_value``) for managed accounts."""
         accounts_info = self._build_accounts_info(None)
         entries = self._collect_usage_entries(accounts_info)
-        return {num: entry.decision_value() for num, entry in entries.items()}
+        now = self._usage_store.clock()
+        return {num: entry.ranking_value(now) for num, entry in entries.items()}
 
     def _warn_inert_models(
         self,
@@ -9591,11 +9592,11 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
     ) -> dict[str, oauth.Availability]:
-        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
-        strategies judge it: on the decision-grade value
+        """Each slot's ``oauth.Availability``, judged on the decision-grade value
         (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
-        names. A sentinel such as "token expired", or a reading too old to act
-        on, leaves the account unknown."""
+        names, a window past its reset counting as unused as it does for the
+        usage-aware switch strategies. A sentinel such as "token expired", or a
+        reading too old to act on, leaves the account unknown."""
         models = self._poll_policy_inputs()[2]
         now = self._usage_store.clock()
         out: dict[str, oauth.Availability] = {}
@@ -10710,7 +10711,9 @@ class ClaudeAccountSwitcher:
         if cap is None:
             return
         entry = self.usage_entries_by_account(fetch=set()).get(account_num)
-        hit = weekly_capped(cap, entry.decision_value() if entry else None)
+        hit = weekly_capped(
+            cap, entry.ranking_value(self._usage_store.clock()) if entry else None
+        )
         if hit is None:
             return
         msg = (

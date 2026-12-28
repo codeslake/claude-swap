@@ -393,7 +393,7 @@ class UsageEntry:
         return True
 
     def decision_value(self) -> dict | str | None:
-        """The ``dict | sentinel | None`` value switch decisions run on.
+        """The ``dict | sentinel | None`` value trusted enough to decide on.
 
         Sentinel wins; else last-good while it is recent enough to trust
         (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness);
@@ -426,6 +426,32 @@ class UsageEntry:
         if soonest is None or soonest <= self.fetched_at + self.age_s:
             return None
         return self.last_good
+
+    def ranking_value(self, now: float) -> dict | str | None:
+        """``decision_value`` for choosing between accounts.
+
+        A window past its reset counts as unused, as
+        ``oauth.account_availability`` has it: its stored figure describes the
+        window that ended. A refusal whose time has come is left out.
+        """
+        value = self.decision_value()
+        if not isinstance(value, dict):
+            return value
+
+        def as_of_now(window):
+            if oauth.window_reset_passed(window, now) and window.get("pct") is not None:
+                return {**window, "pct": 0.0}
+            return window
+
+        result = dict(value)  # ``last_good`` is shared; never edit it
+        for key in ("five_hour", "seven_day"):
+            if key in result:
+                result[key] = as_of_now(result[key])
+        if isinstance(result.get("scoped"), list):
+            result["scoped"] = [as_of_now(s) for s in result["scoped"]]
+        if oauth.window_reset_passed(result.get("rejected"), now):
+            del result["rejected"]
+        return result
 
 
 def _plan_oversleeps_interval(

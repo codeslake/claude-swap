@@ -242,7 +242,7 @@ def rank_switch_candidates(
         return [], "active account is an API key with no quota to watch: nothing judged"
     rules = _engine_rules(_models=parse_model_names(settings.model))
     entries = {num: acc.usage for num, acc in accounts.items()}
-    usage = {num: entry.decision_value() for num, entry in entries.items()}
+    usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
     policies = {num: acc.policy for num, acc in accounts.items()}
     capped, headroom = _apply_weekly_caps(
         usage, _headroom_by_account(usage, rules._models), policies
@@ -302,11 +302,13 @@ def rank_switch_candidates(
             current, usage=usage, thresholds=thresholds, entries=entries,
         )
 
-        def ranked(barred: str | None) -> list[str]:
+        def ranked(
+            barred: str | None, among=oauth_candidates, read=usage, room=headroom
+        ) -> list[str]:
             return rules._rank_candidates(
                 trigger=trigger, consume_first=consume_first,
-                oauth_candidates=oauth_candidates, no_return=barred,
-                usage=usage, headroom=headroom, current=current,
+                oauth_candidates=among, no_return=barred,
+                usage=read, headroom=room, current=current,
                 active_headroom=active_headroom, settings=settings, now=now,
                 thresholds=thresholds,
             )[0]
@@ -314,6 +316,23 @@ def rank_switch_candidates(
         ordered = ranked(no_return)
         if no_return is not None and not ordered and recovered:
             ordered = ranked(None)
+        if trigger == "at-limit":
+            # As the engine does for a spent account: a peer only throttled
+            # since its last reading is judged on it, behind the measured ones.
+            last = {
+                num: value
+                for num in oauth_candidates
+                if usage[num] is None
+                and (value := entries[num].last_resort_value(rules._models))
+                is not None
+            }
+            _, room = _apply_weekly_caps(
+                last, _headroom_by_account(last, rules._models), policies
+            )
+            # No bar: the engine's covers no move off a spent account.
+            ordered += ranked(
+                None, list(last), {**usage, **last}, {**headroom, **room}
+            )
     # The last resort, for an account that has to be left now.
     if (
         not ordered
