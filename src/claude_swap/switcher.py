@@ -4409,8 +4409,8 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. Nor is one past its own expiry (``invalid_grant``). A
-        consumed generation is
+        backup only. Nor is one past its own expiry: it is answered and
+        recorded as a refusal (``invalid_grant``). A consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -5036,7 +5036,12 @@ class ClaudeAccountSwitcher:
                 "Account %s's stored refresh token is past its own expiry; "
                 "reporting invalid_grant without sending it.", account_num,
             )
-            return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
+            struck = self._record_refused_login(
+                account_num, email, org_uuid, consumed_fp
+            )
+            return oauth.RefreshOutcome(
+                None, "invalid_grant", None, consumed_fp, struck=struck
+            )
 
         # Bound before the POST, so that only the check of its answer stands
         # between the spent grant and the try that protects the successor.
@@ -5364,8 +5369,8 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, refused_fp: str | None
     ) -> bool:
         """Strike the slot in the usage store for a stored login the token
-        endpoint refused, whichever caller asked for the refresh. It counts as
-        one refusal. On a row that already has a reading the first one is only
+        endpoint refused, or one past its own expiry, whichever caller asked
+        for the refresh. It counts as one refusal. On a row that already has a reading the first one is only
         doubted: the slot is still fetched and is no switch target until its
         login moves off the refused one, and a second refusal condemns the
         login ("re-login needed"). A usage check that succeeds says nothing:
@@ -6210,7 +6215,7 @@ class ClaudeAccountSwitcher:
             # are another account's login.
             if oauth.refresh_token_spent(profile):
                 return False
-            ids = oauth.login_account_ids(profile)
+            ids = pin.login_ids(self, profile)
             owner = ids and self._slot_for_login_ids(
                 self._get_sequence_data() or {}, *ids
             )

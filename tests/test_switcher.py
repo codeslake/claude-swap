@@ -28450,6 +28450,57 @@ class TestConsumeGate:
         assert row.struck_fingerprint == oauth.credential_fingerprint(self._OLD)
         assert not row.token_dead(stored_fp=new)
 
+    @pytest.mark.parametrize("caller", ["asks-the-gate", "switch-probe"])
+    def test_an_expired_login_strikes_the_slot_without_a_post(
+        self, temp_home: Path, sample_sequence_data: dict, caller
+    ):
+        """Counted as a refusal the server answers: one per call, doubted on a
+        row with a reading until the second, and no switch target either way."""
+        s = self._switcher(sample_sequence_data)
+        data = json.loads(self._OLD)
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
+        spent = json.dumps(data)
+        s._write_account_credentials("1", "test@example.com", spent)
+        s._usage_store.record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 10.0}})},
+            {"1": ("test@example.com", "")},
+        )
+        rows = []
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(oauth, "probe_oauth_profile_live", return_value=False):
+            for _ in range(2):
+                if caller == "asks-the-gate":
+                    assert s.consume_backup_grant(
+                        "1", "test@example.com", spent
+                    ).struck
+                else:
+                    s._probe_target_credential("1", "test@example.com", spent)
+                rows.append(self._row(s))
+
+        post.assert_not_called()
+        old = oauth.credential_fingerprint(spent)
+        assert [r.auth_dead_strikes for r in rows] == [1, 2]
+        assert [r.token_dead(stored_fp=old) for r in rows] == [False, True]
+        assert [r.decision_value() for r in rows] == [None, None]
+
+    def test_a_usage_pass_counts_an_expired_login_once(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The pass holds the row's lease and records the gate's answer."""
+        s = self._switcher(sample_sequence_data)
+        data = json.loads(self._OLD)
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
+        s._write_account_credentials("1", "test@example.com", json.dumps(data))
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(oauth, "request_usage_data",
+                          side_effect=_usage_refused()):
+            s._collect_usage_entries(s._build_accounts_info(), fetch={"1"})
+
+        post.assert_not_called()
+        assert self._row(s).auth_dead_strikes == 1
+
     @pytest.mark.parametrize("error", ["transient", "invalid_client"])
     def test_a_failure_that_is_no_verdict_on_the_login_does_not_strike(
         self, temp_home: Path, sample_sequence_data: dict, error: str
@@ -41840,6 +41891,34 @@ class TestSessionProfileQuarantineRecovery:
         data = json.loads(creds)
         data["claudeAiOauth"].update(fields)
         return json.dumps(data)
+
+    @pytest.mark.parametrize("pinned", ["active", "another"])
+    def test_after_a_pin_the_pinned_ids_do_not_keep_a_renewed_profile_out(
+        self, temp_home: Path, monkeypatch, pinned
+    ):
+        """Under a pin any login can carry the pinned account's ids, so those
+        say nothing about whose login the profile holds. Another slot's ids
+        that no pin explains still do."""
+        old = self._cred("old", -3600)
+        s, _net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        (s.backup_dir / "pin-accounts.json").write_text(
+            json.dumps([[f"{pinned}-uuid", f"{pinned}-org"]])
+        )
+        renewed = self._cred_with(
+            self._cred("new", 7200),
+            accountUuid="active-uuid", organizationUuid="active-org",
+        )
+        self._seed_session(s, renewed)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        stored = json.loads(s._read_account_credentials("2", self.EMAIL))
+        adopted = pinned == "active"
+        assert (entries["2"].sentinel is None) == adopted
+        assert stored["claudeAiOauth"]["refreshToken"] == (
+            "rt-new" if adopted else "rt-old"
+        )
+        assert "accountUuid" not in stored["claudeAiOauth"]
+        assert s._usage_store.entries(self._ident())["2"].token_dead() != adopted
 
     def test_read_only_pass_keeps_the_relogin_sentinel_and_writes_nothing(
         self, temp_home: Path, monkeypatch
