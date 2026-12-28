@@ -60,6 +60,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     ActiveCredentials,
     CredentialStore,
     _active_oauth_keychain_services,
+    _blank_item,
     _credential_object,
     _credential_stamp,
     _drop_stamped_ids,
@@ -1323,11 +1324,22 @@ class ClaudeAccountSwitcher:
     def _read_active_credentials(self) -> ActiveCredentials:
         return self._judge_file_login(self._store._read_active_credentials())
 
+    def _read_active_for_capture(self) -> ActiveCredentials:
+        """:meth:`_read_active_credentials` for a read that stores the answer
+        as an account's login: a blank Keychain item is the answer, not the
+        file's login served in its place."""
+        active = self._read_active_credentials()
+        if _blank_item(active.item_behind):
+            return ActiveCredentials(active.item_behind, False)
+        return active
+
     def _judge_file_login(self, active: ActiveCredentials) -> ActiveCredentials:
         """The store's read, plus one rule that needs the roster: beside a
         blank Keychain item with no sign-in date, the file's login is served
         only where the slot signed in to has no later stored login and the
-        login is not another account's. Else the blank item is the answer.
+        login is not another account's, and once a pin has run here, only
+        where the slot stores the same refresh token. Else the blank item is
+        the answer.
         """
         item = active.item_behind
         if (
@@ -1368,10 +1380,15 @@ class ClaudeAccountSwitcher:
             )
             if unreadable:
                 return False
-            if not backup or (
+            if (
                 oauth.credential_fingerprint(backup)
                 == oauth.credential_fingerprint(login)
             ):
+                return True
+            # After a pin no id vouches for another refresh token.
+            if pin.has_run(self):
+                return False
+            if not backup:
                 return True
             stored_ends = _credential_stamp(backup, "expiresAt")
             ends = _credential_stamp(login, "expiresAt")
@@ -8433,7 +8450,8 @@ class ClaudeAccountSwitcher:
         # <pin>", and the login reaches its slot only through a failover.
         if self._name_is_a_pins(identity):
             self._refuse_degraded_capture()
-            looked_up = self._read_capture_credentials()
+            looked_up = self._read_capture_credentials(
+                self._read_active_for_capture)
             resolved = looked_up and self._login_identity_from_the_oracle(
                 creds=looked_up)
             if not resolved:
@@ -8567,7 +8585,8 @@ class ClaudeAccountSwitcher:
 
         # Read the live login before the lock: the ownership check asks the
         # network.
-        current_creds = self._read_capture_credentials()
+        current_creds = self._read_capture_credentials(
+            self._read_active_for_capture)
         if current_creds is None:
             raise CredentialReadError("Failed to read credentials for current account")
         if not current_creds:
@@ -10596,9 +10615,12 @@ class ClaudeAccountSwitcher:
                         oauth.credential_fingerprint(live) == backup_fp
                     ):
                         try:
-                            self._write_account_credentials(
-                                account_num, email, live
-                            )
+                            if not self._backup_is_ahead(
+                                account_num, email, live, unreadable_stops=True
+                            ):
+                                self._write_account_credentials(
+                                    account_num, email, live
+                                )
                         except Exception:
                             self._logger.warning(
                                 "Backup resync after adopting a rotated "

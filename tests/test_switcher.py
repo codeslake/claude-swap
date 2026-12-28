@@ -42605,3 +42605,100 @@ class TestLoginOnlyInTheCredentialsFile:
         s = self._world(temp_home, block_real_keychain, item=self._blank,
                         file=self._new, backup=self._new)
         assert SessionManager(s)._default_login_signed_out()
+
+    @pytest.mark.parametrize(
+        "signed_in", [None, _FUTURE], ids=["undated", "dated"])
+    def test_add_takes_the_blank_item_and_not_the_file(
+        self, temp_home, block_real_keychain, signed_in
+    ):
+        s = self._world(temp_home, block_real_keychain,
+                        item=self._login("", "", 0, signed_in=signed_in),
+                        file=self._new, backup=self._old)
+        with self._server(), pytest.raises(
+            ConfigError, match="no access or refresh token"
+        ):
+            s.add_account()
+        assert self._stored(s) == "rt-old"
+
+    @pytest.mark.parametrize("rt, signed_in, stored, served", [
+        ("rt-file", None, True, False),
+        ("rt-file", None, False, False),
+        ("rt-old", None, True, True),
+        ("rt-file", _FUTURE, True, True),
+    ], ids=["another-token", "nothing-stored", "same-token", "dated-item"])
+    def test_what_the_file_may_stand_for_once_a_pin_has_run(
+        self, temp_home, block_real_keychain, rt, signed_in, stored, served
+    ):
+        item = self._login("", "", 0, signed_in=signed_in)
+        file = self._login(rt, "sk-file", self._FUTURE)
+        s = self._world(temp_home, block_real_keychain, item=item, file=file,
+                        backup=self._old)
+        (s.backup_dir / "pin-proxy").mkdir()
+        read = s._read_account_credentials_ex
+        with patch.object(
+            s, "_read_account_credentials_ex",
+            side_effect=read if stored else lambda *a: ("", False),
+        ):
+            active = s._read_active_credentials()
+        assert active.value == (file if served else item)
+
+    def test_a_switch_keeps_a_copy_of_the_login_a_pin_left_in_the_file(
+        self, temp_home, block_real_keychain
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._new, backup=self._old)
+        (s.backup_dir / "pin-proxy").mkdir()
+        with self._server():
+            s.switch_to("2", json_output=True)
+        assert self._stored(s) == "rt-old"
+        assert self._stashed(s) == ["rt-new"]
+
+    @pytest.mark.parametrize("pinned", [False, True], ids=["unpinned", "pinned"])
+    def test_a_login_to_a_slot_is_stored_beside_a_blank_item(
+        self, temp_home, block_real_keychain, monkeypatch, pinned
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._new, backup=self._old)
+        if pinned:
+            (s.backup_dir / "pin-proxy").mkdir()
+        monkeypatch.setattr(
+            "claude_swap.signin.require_code_input", lambda: None)
+        signed_in = self._login("rt-signed-in", "sk-signed-in", self._FUTURE)
+        result = SimpleNamespace(
+            email=self._E1, organization_uuid="", organization_name="",
+            account_uuid="uuid-1", credentials=signed_in,
+            config=self._config(self._E1, "uuid-1"),
+        )
+        with self._server(), patch(
+            "claude_swap.signin.run", return_value=result
+        ):
+            s.login_account("1")
+        assert self._stored(s) == "rt-signed-in"
+
+    @pytest.mark.parametrize(
+        "unreadable", [False, True], ids=["later", "unreadable"])
+    def test_a_rotated_login_is_not_stored_over_a_later_one(
+        self, temp_home, block_real_keychain, unreadable
+    ):
+        """Found under the refresh lock: it is served, the slot keeps the
+        later login, or one that could not be read."""
+        rotated = self._login("rt-mid", "sk-mid", self._FUTURE - 3_600_000)
+        s = self._world(temp_home, block_real_keychain, item=rotated,
+                        file=rotated, backup=self._new)
+        s._probe_verdicts[s._lineage_key(
+            "1", self._E1, oauth.credential_fingerprint(rotated))] = True
+        real = s._read_account_credentials_ex
+        reads = []
+
+        def read(*args):
+            reads.append(args)
+            # The first read is the one before the lock.
+            return ("", True) if unreadable and len(reads) > 1 else real(*args)
+
+        with self._server() as post, patch.object(
+            s, "_read_account_credentials_ex", side_effect=read
+        ):
+            record = s._fetch_active_usage("1", self._E1, self._old)
+        post.assert_not_called()
+        assert record.usage == {"five_hour": {"pct": 10}}
+        assert self._stored(s) == "rt-new"
