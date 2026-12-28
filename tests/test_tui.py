@@ -5270,11 +5270,11 @@ class TestAutoScreen:
             assert "c" in screen.active_bindings
             assert "cache-aware off" in summary.render().plain
             await pilot.press("c")
-            assert switch_on(tmp_path, "autoswitch.cacheAware") is True  # the file
+            assert switch_on(tmp_path, "pin.cacheAware") is True  # the file
             assert "cache-aware on" in summary.render().plain
             assert any("\u2014 cache-aware on \u2014" in line.text for line in log.lines)
             await pilot.press("c")
-            assert switch_on(tmp_path, "autoswitch.cacheAware") is False
+            assert switch_on(tmp_path, "pin.cacheAware") is False
             assert "cache-aware off" in summary.render().plain
 
     @pytest.mark.usefixtures("real_pin")
@@ -5318,9 +5318,9 @@ class TestAutoScreen:
             screen = app.screen
             summary = screen.query_one("#auto-summary", Static)
             assert "cache-aware off" in summary.render().plain  # the mount-time value
-            set_switch(tmp_path, "autoswitch.cacheAware", True)  # edited elsewhere
+            set_switch(tmp_path, "pin.cacheAware", True)  # edited elsewhere
             await pilot.press("c")
-            assert switch_on(tmp_path, "autoswitch.cacheAware") is False
+            assert switch_on(tmp_path, "pin.cacheAware") is False
             assert "cache-aware off" in screen.query_one("#auto-summary", Static).render().plain
 
     @pytest.mark.usefixtures("quick_pilot")
