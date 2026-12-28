@@ -8749,6 +8749,21 @@ class TestFreshenRoutesThroughGate:
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == "store-unmirrored"
 
+    @pytest.mark.parametrize(
+        "kind", ["live-store-unreadable", "live-store-current"]
+    )
+    def test_a_live_store_refusal_keeps_its_own_kind(self, temp_home, kind):
+        from claude_swap import oauth as oauth_mod
+
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth_mod.RefreshOutcome(None, kind),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == kind
+
     def test_an_actionable_cause_is_not_hidden_by_a_self_clearing_one(
         self, temp_home
     ):
@@ -10195,6 +10210,10 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         h.seed(num, f"user{num}@example.com")
     h.make_live("user1@example.com", 1)
     h.engine = h._make_engine(dry_run=True)
+    if case == "ended-login-peer":
+        # A login's end is read only from a stamp the size of epoch
+        # milliseconds, and the screen dates it on the engine's clock.
+        h.clock.now = time.time()
     entries = {}
     for num, reading in zip("123", readings):
         if reading == "api":
@@ -10223,7 +10242,7 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
     elif case == "quarantined-peer":
         state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
     elif case == "ended-login-peer":
-        ended = int((min(time.time(), h.clock.now) - 86400) * 1000)
+        ended = int((h.clock.now - 86400) * 1000)
         h.switcher._write_account_credentials(
             "3", "user3@example.com",
             json.dumps({"claudeAiOauth": {

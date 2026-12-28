@@ -53,6 +53,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _credential_object,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
@@ -247,6 +248,15 @@ ERROR_NOTES = {
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
+    ),
+    "live-store-unreadable": (
+        "the live login, or the .claude.json that names its account, could "
+        "not be read; unlock the keychain or fix the file, then retry"
+    ),
+    "live-store-current": (
+        "Claude Code renews this account's live login and the stored one is "
+        "on another refresh token: log in to this account in Claude Code, "
+        "then run `cswap add --slot` with its number"
     ),
     "stash-write-failed": (
         "a refreshed login set aside for this slot could not be written "
@@ -3159,9 +3169,11 @@ class ClaudeAccountSwitcher:
         The body below is the sequence: adopt a stashed successor and re-read
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
-        holds is not POSTed (``live-login``): its successor would reach the
-        backup only. Nor is one past its own expiry (``invalid_grant``). A
-        consumed generation is
+        holds is not POSTed (``live-login``), and neither is a stored grant of
+        the account the live login is (``live-store-current``): the successor
+        would reach the backup only. A live store or live identity that cannot
+        be read defers too (``live-store-unreadable``). Nor is a grant past its
+        own expiry POSTed (``invalid_grant``). A consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -3374,6 +3386,63 @@ class ClaudeAccountSwitcher:
                             refresh_input = profile
                             input_oauth = prof_oauth
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
+
+                # A grant of the account Claude Code is signed in to is its
+                # to renew, since this gate saves a successor to the slot's
+                # backup only. POSTing the grant the live store holds leaves
+                # it on a spent refresh token. Another grant of the same
+                # account may be an older one, and POSTing that risks the token
+                # endpoint's reuse detection revoking the live one with it.
+                live = self._read_live_login()
+                if live is None:
+                    # Same rule as an unreadable backup above. Not
+                    # ``transient``, which the usage collector shows as
+                    # ``refresh-failed`` and the auto engine as "(network?)".
+                    self._logger.info(
+                        "Live credential unreadable; deferring account "
+                        "%s's backup refresh to the next pass.", account_num,
+                    )
+                    return oauth.RefreshOutcome(None, "live-store-unreadable")
+                # With no live refresh token (signed out, or an API key)
+                # there is nothing of Claude Code's to lose.
+                if (oauth.extract_oauth_data(live) or {}).get("refreshToken"):
+                    if oauth.credential_fingerprint(live) == consumed_fp:
+                        # A slot arrives here as inactive with the live
+                        # login's grant when ``~/.claude.json`` names another
+                        # account than the login's, or when a switch activated
+                        # it after this pass decided it was inactive. Its own
+                        # kind: ``cswap run`` carries on with the stored login
+                        # after a failed refresh, which would hand a second
+                        # Claude Code the same grant.
+                        self._logger.info(
+                            "Account %s's stored login is the live login; "
+                            "leaving its renewal to Claude Code.",
+                            account_num,
+                        )
+                        return oauth.RefreshOutcome(
+                            None, "live-login", None, consumed_fp
+                        )
+                    try:
+                        same_account = self._live_login_is_slots(
+                            live, account_num, email, org_uuid,
+                            stored=refresh_input,
+                        )
+                    except ConfigError:
+                        self._logger.info(
+                            "Live identity unreadable while gating account "
+                            "%s's backup refresh; deferring rather than risk "
+                            "consuming a grant it still holds.", account_num,
+                        )
+                        return oauth.RefreshOutcome(
+                            None, "live-store-unreadable"
+                        )
+                    if same_account:
+                        self._logger.info(
+                            "The live login is account %s's on another "
+                            "refresh token; leaving its stored grant "
+                            "unconsumed.", account_num,
+                        )
+                        return oauth.RefreshOutcome(None, "live-store-current")
         except LockError:
             # Nothing consumed yet — a holder (switch, collector, CC) owns
             # the slot; defer cleanly rather than raise through callers
@@ -3430,35 +3499,6 @@ class ClaudeAccountSwitcher:
             # shape: the server just rejected these exact bytes), this
             # never fires and the POST proceeds.
             return oauth.RefreshOutcome(refresh_input, None, None, consumed_fp)
-
-        live_holds = self._live_login_holds(refresh_input)
-        if live_holds is None:
-            # Whether the live login holds this grant cannot be told. Same
-            # rule as an unreadable backup above: defer, nothing consumed.
-            self._logger.info(
-                "Live credential unreadable; deferring account %s's backup "
-                "refresh to the next pass.", account_num,
-            )
-            return oauth.RefreshOutcome(None, "transient")
-        if live_holds:
-            # A grant the live login also holds is Claude Code's to renew.
-            # This gate saves the successor to the slot's backup only, so
-            # POSTing it leaves the live store on a spent refresh token, which
-            # the token endpoint rejects on re-presentation (see
-            # ``_fetch_active_usage``). A slot arrives here as inactive with
-            # the live login's grant when ``~/.claude.json`` names another
-            # account than the one the live credential belongs to, or when a
-            # switch activated it after this pass decided it was inactive.
-            #
-            # Its own kind, not ``transient``: a caller that carries on with
-            # the stored credential after a failed refresh (``cswap run``
-            # seeding a profile) would hand a second Claude Code the same
-            # grant.
-            self._logger.info(
-                "Account %s's stored login is the live login; leaving its "
-                "renewal to Claude Code.", account_num,
-            )
-            return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
 
         if oauth.refresh_token_spent(refresh_input, buffer_ms=0):
             self._logger.info(
@@ -3737,27 +3777,46 @@ class ClaudeAccountSwitcher:
                 account_num, exc_info=True,
             )
 
-    def _live_login_holds(self, credentials: str) -> bool | None:
-        """Whether the live store holds the refresh token in ``credentials``.
+    def _read_live_login(self) -> str | None:
+        """What the live store holds, ``""`` when it holds nothing.
 
-        True on an exact match. False when ``credentials`` carry no refresh
-        token, or the live store was read and holds another credential or
-        none. None when the live store could not be read for certain: a read
-        error, an unreadable Keychain, or a Keychain failure that a fallback
-        file covered, whose bytes may be an older generation than the one
-        Claude Code holds. Never raises.
+        None when it could not be read for certain: a read error, an
+        unreadable Keychain, a Keychain failure that a fallback file covered,
+        whose bytes may be an older generation than the one Claude Code holds,
+        or text that opens a JSON object and does not parse as one (a file
+        caught half written). Never raises.
         """
-        if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
-            return False
         try:
             live = self._read_active_credentials()
         except Exception:
             self._logger.debug("live credential read failed", exc_info=True)
             return None
-        if live.value is None or live.keychain_unavailable or live.degraded:
+        if live.keychain_unavailable or live.degraded:
             return None
-        return bool(live.value) and oauth.credential_fingerprint(
-            live.value
+        value = live.value
+        if (
+            value
+            and value.lstrip().startswith("{")
+            and _credential_object(value) is None
+        ):
+            return None
+        return value
+
+    def _live_login_holds(self, credentials: str) -> bool | None:
+        """Whether the live store holds the refresh token in ``credentials``.
+
+        True on an exact match. False when ``credentials`` carry no refresh
+        token, or the live store was read and holds another credential or
+        none. None when the live store could not be read for certain
+        (``_read_live_login``). Never raises.
+        """
+        if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
+            return False
+        live = self._read_live_login()
+        if live is None:
+            return None
+        return oauth.credential_fingerprint(
+            live
         ) == oauth.credential_fingerprint(credentials)
 
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
@@ -4493,11 +4552,13 @@ class ClaudeAccountSwitcher:
         return identity is not None and identity == (email, org_uuid or "")
 
     def _live_login_is_slots(
-        self, live: str, account_num: str, email: str, org_uuid: str
+        self, live: str, account_num: str, email: str, org_uuid: str, *,
+        stored: str | None = None,
     ) -> bool:
-        """Whether the live store, as just read under the lock, is still slot
+        """Whether the live store, as just read under the lock, is slot
         ``account_num``'s: the locked refresh's check that no switch or
-        sign-in replaced the login since its pre-lock read.
+        sign-in replaced the login since its pre-lock read, and the consume
+        gate's, which passes the slot's ``stored`` login.
 
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
@@ -4507,9 +4568,12 @@ class ClaudeAccountSwitcher:
         would leave an expired login that never moved unrefreshed for as long
         as the label is wrong.
 
-        The config decides (``_live_identity_matches``) when the ids settle
-        nothing: a login without them, an empty or non-OAuth store, a slot
-        with no recorded uuid.
+        When the ids settle nothing (a login without them, an empty or
+        non-OAuth store, a slot with no recorded uuid), the config decides
+        (``_live_identity_matches``). For the gate, a sign-in stamp that
+        ``stored`` shares, and no readable sibling does, says yes first. Else
+        the config and ``_active_slot`` must both name the slot, and an
+        unreadable config raises ``ConfigError``.
         """
         ids = pin.login_ids(self, live)
         if ids:
@@ -4520,7 +4584,25 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
-        return self._live_identity_matches(email, org_uuid)
+        if stored is None:
+            return self._live_identity_matches(email, org_uuid)
+        data = self._get_sequence_data() or {}
+        # ``stored`` is not read again: a sibling's failed Keychain read backs
+        # the Keychain off, and this slot's backup would read as unreadable.
+        live_oauth = oauth.extract_oauth_data(live) or {}
+        if self._live_is_own_newer_generation(
+            str(account_num), {**live_oauth, "expiresAt": math.inf}, stored,
+            data, unreadable_collides=False,
+        ):
+            return True
+        # The raw name: ``_active_slot`` itself ignores it while a pin stands.
+        named = self._identity_triple_of(
+            self._read_json(self._get_claude_config_path(), strict=True)
+        )
+        if named is None or named[:2] != (email, org_uuid):
+            return False
+        slot, _ = self._active_slot(data, named[:2], cached=False, login=live)
+        return slot == str(account_num)
 
     def _is_default_login_from_another_profile(
         self, email: str, org_uuid: str
@@ -4753,7 +4835,7 @@ class ClaudeAccountSwitcher:
 
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True,
-        proof: bool = False,
+        proof: bool = False, login: str | None = None,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -4801,7 +4883,9 @@ class ClaudeAccountSwitcher:
         answer itself licenses no write. The checks made under a lock before
         a credential is written (``_live_login_is_slots``,
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
-        separate from it.
+        separate from it, but for the consume gate's, which asks it under the
+        slot lock. ``login`` is a live login that caller has already read for
+        certain, and is judged without reading the store again.
         """
         pinned = proof or pin.stands(self)
         label_slot = None if pinned else self._find_account_slot(data, *identity)
@@ -4809,7 +4893,8 @@ class ClaudeAccountSwitcher:
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
-            active = self._read_active_credentials()
+            active = (self._read_active_credentials() if login is None
+                      else ActiveCredentials(login, False))
         except Exception:
             self._logger.debug("live credential read failed", exc_info=True)
             return label_slot, None
@@ -10614,6 +10699,7 @@ class ClaudeAccountSwitcher:
         data: dict,
         *,
         reads: dict[str, tuple[str, bool]] | None = None,
+        unreadable_collides: bool = True,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when no identity lookup answered
@@ -10623,9 +10709,11 @@ class ClaudeAccountSwitcher:
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
-        generation. No other slot's backup may sit within that jitter too.
-        A login stamp that cannot be compared refuses, and so does a live
-        login without both an access token and a refresh token.
+        generation. No other slot's backup may sit within that jitter too,
+        and one that cannot be read counts as doing so unless
+        ``unreadable_collides`` is False. A login stamp that cannot be
+        compared refuses, and so does a live login without both an access
+        token and a refresh token.
         """
         if not backup or not live_oauth:
             return False
@@ -10653,7 +10741,7 @@ class ClaudeAccountSwitcher:
                 reads[num] if reads is not None
                 else self._read_account_credentials_ex(num, acct.get("email", ""))
             )
-            if unreadable:
+            if unreadable and unreadable_collides:
                 # Cannot verify counts as a collision, not as an empty slot.
                 return False
             if not other_backup:

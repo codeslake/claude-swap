@@ -13,10 +13,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from claude_swap import oauth, pin, settings, transfer
+from claude_swap import macos_keychain, oauth, pin, settings, transfer
 from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
+from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -723,6 +724,139 @@ def test_a_rotated_login_its_stamp_proves_is_resynced_into_its_own_slot(machine)
             num, f"{who}@example.com", f"org-{who}", live)
 
     assert machine.holders(live) == "1"
+
+
+@pytest.mark.parametrize("who, posts", [("a", 0), ("b", 1)])
+def test_under_a_pin_the_live_accounts_stored_grant_is_not_refreshed(
+    machine, usage, who, posts
+):
+    """A refresh left a newer login, which only the sign-in's stamp ties to a
+    slot, while the config names the pinned account."""
+    machine.stamp_backups()
+    machine.s._write_credentials(login(who, 2, stamp=who))
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    assert usage.call_count == posts
+    assert result.error == (None if posts else "live-store-current")
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_the_stamp_names_a_live_login_that_expires_before_the_stored_one(
+    machine, usage, pinned
+):
+    """The config names B over A's renewed login."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, expires=1_000, stamp="a"))
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_an_unreadable_sibling_does_not_unname_the_live_accounts_slot(
+    machine, usage, monkeypatch, pinned
+):
+    """The config names B over A's renewed login."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    read = machine.s._read_account_credentials_ex
+    monkeypatch.setattr(
+        machine.s, "_read_account_credentials_ex",
+        lambda num, *a, **k: ("", True) if num == "3" else read(num, *a, **k))
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_a_siblings_keychain_failure_does_not_unname_the_live_accounts_slot(
+    machine, usage, monkeypatch, pinned
+):
+    """A failed read backs the Keychain off, so every later one fails too."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.s.platform = Platform.MACOS
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    get = macos_keychain.get_password
+
+    def locked_for_c(service, account, *args, **kwargs):
+        if "c@example.com" in account:
+            raise macos_keychain.KeychainError("locked")
+        return get(service, account, *args, **kwargs)
+
+    monkeypatch.setattr(macos_keychain, "get_password", locked_for_c)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
+    assert machine.s._read_account_credentials_ex(
+        "1", "a@example.com") == ("", True)
+
+
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "never-pinned"])
+def test_a_slot_the_config_does_not_name_reads_no_other_backup(
+    machine, usage, monkeypatch, pinned
+):
+    """The config names B, and B's renewed login is live."""
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    usage.return_value = oauth.RefreshOutcome(login("a", 3, stamp="a"), None)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("b", 2, stamp="b"))
+    read = machine.s._store._read_account_credentials
+    slots = set()
+
+    def recorded(num, *args, **kwargs):
+        slots.add(num)
+        return read(num, *args, **kwargs)
+
+    monkeypatch.setattr(machine.s._store, "_read_account_credentials", recorded)
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_called_once()
+    assert result.error is None
+    assert slots == {"1"}
+
+
+def test_a_relabelled_config_does_not_post_the_live_accounts_grant(
+    temp_home, usage, monkeypatch
+):
+    """The config names B over A's renewed login. The gate judges the login it
+    read, so a second read that fails changes nothing."""
+    machine = Machine()
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+    read = machine.s._read_active_credentials()
+    monkeypatch.setattr(
+        machine.s, "_read_active_credentials",
+        Mock(side_effect=[read, OSError("locked")]))
+
+    result = machine.s.consume_backup_grant(
+        "1", "a@example.com", login("a", stamp="a"))
+
+    usage.assert_not_called()
+    assert result.error == "live-store-current"
 
 
 @pytest.mark.parametrize("live", ["", emptied()], ids=["empty", "emptied"])
