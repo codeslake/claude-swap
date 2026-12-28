@@ -3721,10 +3721,10 @@ class AutoSwitchEngine:
                     pct >= line
                     for _, pct, _ in oauth.relevant_windows(value, models)
                 ):
-                    continue  # not exhausted — doesn't gate the blocked state
+                    continue  # not exhausted: doesn't gate the blocked state
                 usable_at = _limiting_reset_ts(value, models, line)
                 if usable_at is None or usable_at <= now:
-                    return None  # unprovable recovery — don't oversleep
+                    return None  # unprovable recovery: don't oversleep
                 if earliest is None or usable_at < earliest:
                     earliest = usable_at
         if earliest is None:
