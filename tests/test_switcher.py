@@ -34225,7 +34225,8 @@ class TestActiveReloginRecovery:
         assert self._row(s).auth_dead_strikes == 1
 
     @pytest.mark.parametrize("old_ends_in_s", [-3600, 7200],
-                             ids=["ends-sooner", "ends-later"])
+                             ids=["the-refused-one-ends-sooner",
+                                  "the-refused-one-ends-later"])
     def test_one_refusal_saves_a_new_login_on_a_pass_that_claims_nothing(
         self, temp_home: Path, monkeypatch, old_ends_in_s
     ):
