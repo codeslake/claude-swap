@@ -6155,6 +6155,8 @@ class TestPerformSwitchPostDisplay:
             patch.object(switcher, "_write_account_config", side_effect=write_cfg),
             patch.object(switcher, "_read_credentials", side_effect=read_live),
             patch.object(switcher, "_write_credentials", side_effect=write_live),
+            # The double is one live store: no login stands beside it.
+            patch.object(switcher, "_keep_unserved_login", return_value=False),
         ]
         for p in patches:
             p.start()
@@ -22556,11 +22558,11 @@ class TestLoginOnlyInTheCredentialsFile:
     def _config(self, email, uuid):
         return json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": uuid}})
 
-    def _world(self, *, item, file, backup, pin=None):
+    def _world(self, *, item, file, backup, pin=None, platform=Platform.MACOS):
         """Two slots, slot 1 active. ``pin``: None, "standing", or "cleared"
         (a pin has run here and none stands)."""
         s = ClaudeAccountSwitcher()
-        s.platform = Platform.MACOS
+        s.platform = platform
         s._setup_directories()
         at, emails = "2024-01-01T00:00:00Z", {"1": self._E1, "2": self._E2}
         s._write_json(s.sequence_file, {
@@ -23053,3 +23055,199 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self._path.read_bytes() == (
             file if failure == "torn" else file.encode()
         )
+
+    # A live write replaces or deletes both stores, and a read serves one.
+
+    def _places(self, s, rt):
+        """Where refresh token ``rt`` is kept: slot numbers, then "stash" once
+        per entry holding it."""
+        needle = f'"{rt}"'
+        return [
+            num for num, email in (("1", self._E1), ("2", self._E2))
+            if needle in s._read_account_credentials(num, email)
+        ] + [
+            "stash" for entry in s._store._list_unclaimed_credentials()
+            if needle in s._store._read_unclaimed_credential(entry)[0]
+        ]
+
+    def _live_write(self, s, path, renewed_ends=_FUTURE):
+        """A switch, a forced one, or a renewal of slot 1."""
+        with self._server() as post:
+            post.return_value = oauth.RefreshOutcome(
+                self._login("rt-next", "sk-next", renewed_ends), None
+            )
+            if path == "renewal":
+                self._pass(s)
+                return None
+            return s.switch_to("2", json_output=True, force=path == "force")
+
+    def _unserved(self, *, path="switch", uuid="uuid-9", newer=True, **world):
+        """Slot 1's login in the item; one of another sign-in, ending later, in
+        the file alone, which no read serves. ``newer``: the file's sign-in is
+        the later of the two."""
+        ends = self._PAST if path == "renewal" else self._FUTURE - 3_600_000
+        item = self._login("rt-old", "sk-old", ends)
+        day = 86_400_000 if newer else -86_400_000
+        file = self._login("rt-file", "sk-file", self._FUTURE + 1,
+                           signed_in=self._FUTURE + day, uuid=uuid)
+        return self._world(item=item, file=file, backup=item, **world)
+
+    @pytest.mark.parametrize("path", ["switch", "force", "renewal"])
+    @pytest.mark.parametrize("uuid", ["uuid-1", "uuid-2", "uuid-9"])
+    def test_a_login_the_file_alone_holds_is_kept(self, uuid, path):
+        s = self._unserved(path=path, uuid=uuid)
+        self._live_write(s, path)
+        slot = {"uuid-1": ["1"], "uuid-2": ["2"], "uuid-9": []}[uuid]
+        assert self._places(s, "rt-file") == slot + ["stash"]
+        if slot:
+            was = "rt-next" if path == "renewal" else "rt-old"
+            own = "rt-two" if uuid == "uuid-2" else was
+            assert "replaced-stored-login" in [
+                row.get("reason")
+                for entry, row in s._store._list_unclaimed_credentials().items()
+                if own in s._store._read_unclaimed_credential(entry)[0]
+            ]
+        if uuid == "uuid-2" and path != "renewal":
+            assert self._held() == "rt-file"  # the target's newer login goes live
+
+    @pytest.mark.parametrize("path", ["switch", "force", "renewal"])
+    @pytest.mark.parametrize("uuid", ["uuid-1", "uuid-2"])
+    def test_a_login_of_an_earlier_sign_in_does_not_take_the_slot(self, uuid, path):
+        s = self._unserved(path=path, uuid=uuid, newer=False)
+        self._live_write(s, path)
+        assert self._places(s, "rt-file") == ["stash"]
+        assert self._held() == ("rt-next" if path == "renewal" else "rt-two")
+
+    def test_a_slot_without_a_login_takes_the_one_of_the_file(self):
+        s = self._unserved(uuid="uuid-2")
+        s._write_account_credentials("2", self._E2, self._blank)
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-file") == ["2", "stash"]
+        assert self._held() == "rt-file"
+
+    def test_a_slot_whose_read_failed_keeps_its_login(self):
+        s = self._unserved(uuid="uuid-2")
+        real, failed = s._read_account_credentials_ex, [("", True)]
+        with patch.object(
+            s, "_read_account_credentials_ex",
+            side_effect=lambda *a: failed.pop() if failed else real(*a),
+        ):
+            s._keep_unserved_login("1")
+        assert self._places(s, "rt-file") == ["stash"]
+
+    @pytest.mark.parametrize("live_fails", [False, True])
+    @pytest.mark.parametrize(("renewed_ends", "slot"), [
+        pytest.param(_FUTURE + 3_600_000, [], id="file-ends-first"),
+        pytest.param(_FUTURE, ["1"], id="file-ends-last"),
+    ])
+    def test_a_renewal_keeps_its_successor(self, renewed_ends, slot, live_fails):
+        s = self._unserved(path="renewal", uuid="uuid-1")
+        failing = patch.object(s, "_write_credentials",
+                               side_effect=OSError("disk full"))
+        with failing if live_fails else contextlib.nullcontext():
+            self._live_write(s, "renewal", renewed_ends)
+        assert self._places(s, "rt-file") == slot + ["stash"]
+        assert self._places(s, "rt-next") == (["stash"] if slot else ["1"])
+        assert self._held() == ("rt-old" if live_fails else "rt-next")
+
+    @pytest.mark.parametrize(("uuid", "slot"), [("uuid-2", ["2"]), ("uuid-9", [])])
+    def test_an_undated_login_beside_a_blank_item_is_kept(self, uuid, slot):
+        item = self._login("", "", 0, signed_in=None)
+        file = self._login("rt-file", "sk-file", self._FUTURE + 1,
+                           signed_in=None, uuid=uuid)
+        s = self._world(item=item, file=file, backup=self._old)
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-file") == slot + ["stash"]
+
+    @pytest.mark.parametrize("cleared", [True, False])
+    def test_the_item_passed_over_after_a_failed_write_is_kept(self, cleared):
+        mine = self._login("rt-old", "sk-old", self._FUTURE - 3_600_000)
+        s = self._world(item=mine, file=mine, backup=mine)
+        delete = self.kc.delete_password if cleared else KeychainError("locked")
+        with patch("claude_swap.macos_keychain.set_password",
+                   side_effect=KeychainError("locked")), \
+             patch("claude_swap.macos_keychain.delete_password",
+                   side_effect=delete):
+            s._write_credentials(mine)
+        # Claude Code renews into the item, which this process now passes over.
+        self.kc.data[self._KEY] = self._new
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-new") == ["1", "stash"]
+
+    @pytest.mark.parametrize("signed_in", [_FUTURE, None])
+    @pytest.mark.parametrize("ids", [True, False])
+    def test_the_login_of_an_earlier_write_is_not_set_aside(self, ids, signed_in):
+        file = self._login("rt-old", "sk-old", self._FUTURE - 3_600_000,
+                           signed_in=signed_in, ids=ids)
+        new = self._login(*self._LIVE, signed_in=signed_in, ids=ids)
+        s = self._world(item=new, file=file, backup=new)
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-old") == []
+
+    def test_one_login_is_set_aside_once(self):
+        s = self._unserved()
+        file = self.home / ".claude" / ".credentials.json"
+        login = file.read_text()
+        self._live_write(s, "switch")
+        file.write_text(login)
+        with self._server():
+            s.switch_to("1", json_output=True)
+        assert self._places(s, "rt-file") == ["stash"]
+
+    def test_the_file_is_the_one_store_off_macos(self):
+        file = self._login("rt-old", "sk-old", self._FUTURE)
+        s = self._world(item=self._new, file=file, backup=file,
+                        platform=Platform.LINUX)
+        self._live_write(s, "switch")
+        assert self._places(s, "rt-new") == []
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_a_failed_safety_copy_stops_a_switch_that_is_not_forced(self, force):
+        s = self._unserved()
+        file = self.home / ".claude" / ".credentials.json"
+        before = self.kc.data[self._KEY], file.read_text()
+        with patch.object(s._store, "_write_unclaimed_credential",
+                          side_effect=OSError("disk full")):
+            if force:
+                assert self._live_write(s, "force")["warnings"]
+                assert self._held() == "rt-two"
+            else:
+                with pytest.raises(OSError):
+                    self._live_write(s, "switch")
+                assert (self.kc.data[self._KEY], file.read_text()) == before
+
+    def test_forcing_the_login_already_live_keeps_the_files(self):
+        s = self._unserved()
+        with self._server():
+            s.switch_to("1", json_output=True, force=True)
+        assert self._places(s, "rt-file") == ["stash"]
+
+    @pytest.mark.parametrize(("backup_fails", "held"), [
+        (False, "rt-old"), (True, "rt-next"),
+    ])
+    def test_a_renewal_without_a_safety_copy(self, backup_fails, held):
+        """It leaves the live store alone, unless that is the only place left
+        for the successor."""
+        s = self._unserved(path="renewal")
+        failing = patch.object(s._store, "_write_unclaimed_credential",
+                               side_effect=OSError("disk full"))
+        backup = patch.object(s, "_write_account_credentials",
+                              side_effect=OSError("disk full"))
+        with failing, backup if backup_fails else contextlib.nullcontext():
+            self._live_write(s, "renewal")
+        assert self._held() == held
+
+    def test_a_keychain_that_cannot_be_read_does_not_stop_the_write(self):
+        s = self._unserved()
+        with patch("claude_swap.macos_keychain.get_password",
+                   side_effect=KeychainError("locked")):
+            s._keep_unserved_login("1")
+        assert "stash" in self._places(s, "rt-file")
+
+    def test_a_keychain_in_its_cooldown_is_not_asked(self):
+        s = self._unserved()
+        s._keychain_disabled_until = time.monotonic() + 60
+        with patch("claude_swap.macos_keychain.get_password",
+                   wraps=self.kc.get_password) as asked:
+            s._keep_unserved_login("1")
+        assert self._KEY not in [call.args for call in asked.call_args_list]
