@@ -20,6 +20,7 @@ from claude_swap import macos_keychain
 
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ActiveAccountChangedError,
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
@@ -10229,13 +10230,16 @@ class ClaudeAccountSwitcher:
         )
 
     def switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self, identifier: str, json_output: bool = False, force: bool = False,
+        expected_active: str | None = None,
     ) -> dict | None:
         """Switch to specific account.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
         the recovery path for a live login gone stale (e.g. after --import).
+        ``expected_active`` is the slot the caller decided from: if another is
+        in use once the switch holds its locks, ``ActiveAccountChangedError``.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -10354,6 +10358,7 @@ class ClaudeAccountSwitcher:
             emit_output=not json_output,
             force_activate=force,
             provenance=provenance,
+            expected_active=expected_active,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
@@ -11406,6 +11411,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        expected_active: str | None = None,
     ) -> dict:
         """Switch, then re-ask the org-policy question. See the body below.
 
@@ -11427,6 +11433,7 @@ class ClaudeAccountSwitcher:
             emit_output=emit_output,
             force_activate=force_activate,
             provenance=provenance,
+            expected_active=expected_active,
         )
         self._refresh_policy_cache()
         return result
@@ -11437,6 +11444,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        expected_active: str | None = None,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -11579,6 +11587,15 @@ class ClaudeAccountSwitcher:
         # interleaving with Claude Code's own config writes. Everything under
         # here is local I/O — no network while locks are held.
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
+            # A switch takes these locks, so one made while the caller decided
+            # is finished by now or comes after this one.
+            if (
+                expected_active is not None
+                and self.current_account_number() != expected_active
+            ):
+                raise ActiveAccountChangedError(
+                    "the active account changed while this check ran"
+                )
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
