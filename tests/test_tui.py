@@ -192,6 +192,9 @@ class FakeSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         return []
 
+    def ended_login_numbers(self) -> set[str]:
+        return set()
+
     def switch_to(
         self,
         identifier: str,
