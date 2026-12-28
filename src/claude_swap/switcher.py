@@ -12358,19 +12358,28 @@ class ClaudeAccountSwitcher:
         # Claude Code's own lock protocol, owner or not).
         if is_active:
             if not renews:
-                # An expired login a renewing pass could not renew either
-                # says why, as `_fetch_active_usage` does.
+                # An expired or refused login a renewing pass could not renew
+                # either says why, as `_fetch_active_usage` does.
                 held = oauth.extract_oauth_data(creds) or {}
-                if oauth.is_oauth_token_expired(held.get("expiresAt")):
-                    if self._active_read_degraded:
+                expired = oauth.is_oauth_token_expired(held.get("expiresAt"))
+                degraded = self._active_read_degraded
+                unmirrored = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+                if expired:
+                    if degraded:
                         return FetchRecord(sentinel=USAGE_KEYCHAIN_UNAVAILABLE)
-                    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+                    if unmirrored:
                         return FetchRecord(error="store-unmirrored")
-                return self._own_usage_only(
+                record = self._own_usage_only(
                     str(num), email, org_uuid, creds, self._fetch_unrenewed(
                         str(num), email, creds, rejected_fp, last_usage
                     ),
                 )
+                if not expired and record.sentinel == USAGE_TOKEN_EXPIRED:
+                    if degraded:
+                        return FetchRecord(error="http-401")
+                    if unmirrored:
+                        return FetchRecord(error="store-unmirrored")
+                return record
             return self._fetch_active_usage(
                 str(num), email, creds, org_uuid, last_usage
             )
@@ -12440,6 +12449,12 @@ class ClaudeAccountSwitcher:
                 creds = session_creds
             if adopted is not None:
                 session_creds = None
+        elif session_creds and not has_live_session:
+            # A pass that renews nothing adopts nothing: an exited profile
+            # serves only where it is ahead of the backup.
+            session_creds = self._session_profile_ahead(
+                str(num), email, org_uuid, profile=session_creds
+            )
         if session_creds:
             session_oauth = oauth.extract_oauth_data(session_creds)
             if session_oauth and session_oauth.get("accessToken"):

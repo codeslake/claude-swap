@@ -61,6 +61,7 @@ from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import BACKOFF_CAP_S, REFUSAL_BAR_S, SERVE_TTL_S, STALE_OK_S, USAGE_HEADER_5H_PCT, WALL_FALLBACK_S, FetchRecord, UsageEntry, UsageStore
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, Platform
 from claude_swap.process_detection import ClaudeSession
+from claude_swap.session import mark_session_stale
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.menubar import should_surface_engine_error
 from claude_swap.switcher import (
@@ -27465,6 +27466,83 @@ class TestADryRunWritesNoLogin:
             assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
         else:
             assert entry.last_error == "store-unmirrored"
+
+    @pytest.mark.parametrize(
+        "degraded", [True, False], ids=["keychain", "redirected-store"]
+    )
+    @pytest.mark.parametrize(
+        "stamped", [True, False], ids=["refused-before", "refused-now"]
+    )
+    def test_a_refused_active_token_is_not_called_expired(
+        self, temp_home: Path, monkeypatch, degraded: bool, stamped: bool
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": 99_999_999_999_999,
+        }})
+        read = [ActiveCredentials(login, False, False)]
+        monkeypatch.setattr(
+            h.switcher._store, "_read_active_credentials", lambda: read[0]
+        )
+        h.switcher._login_writes = LoginWrites.NONE
+        asked: list[str] = []
+
+        def refused(token, **kwargs):
+            asked.append(token)
+            raise urllib.error.HTTPError("u", 401, "no", None, None)
+
+        with self._server() as posted, patch(
+            "claude_swap.oauth.request_usage_data", refused
+        ):
+            if stamped:
+                # A pass with a clean read puts the refused token on the row.
+                h.switcher.usage_entries_by_account()
+                h.clock.now += 3600
+            # degraded: the Keychain read failed and the plaintext file answered.
+            if degraded:
+                read[0] = ActiveCredentials(login, False, True)
+            else:
+                monkeypatch.setenv(
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+                )
+            entry = h.switcher.usage_entries_by_account()["1"]
+
+        assert posted == []
+        assert asked == ["sk-1"]
+        assert entry.last_error == ("http-401" if degraded else "store-unmirrored")
+
+    @pytest.mark.parametrize("stale", [True, False], ids=["stale", "older"])
+    def test_an_exited_profile_that_is_not_ahead_gives_way_to_the_backup(
+        self, temp_home: Path, stale: bool
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com", expires_at=99_999_999_999_999)
+        h.make_live("a@example.com", 1)
+        profile = h.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": self._EXPIRED,
+        }}))
+        (profile / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "b@example.com", "accountUuid": "uuid-2"},
+        }))
+        if stale:
+            assert mark_session_stale(profile)
+        h.switcher._login_writes = LoginWrites.NONE
+        before = self._logins(h)
+
+        with self._server() as posted:
+            entry = h.switcher.usage_entries_by_account()["2"]
+
+        assert self._logins(h) == before
+        assert posted == []
+        assert entry.sentinel is None
+        assert entry.last_good["five_hour"]["pct"] == 10.0
 
     @pytest.mark.parametrize("renews", [False, True], ids=["cli", "tui"])
     @pytest.mark.parametrize(
