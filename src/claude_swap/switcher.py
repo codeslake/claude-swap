@@ -18509,6 +18509,8 @@ class ClaudeAccountSwitcher:
         successor of a spent ``live``, whose date the refresh lowered. Neither
         case can be told from a new sign-in in ``live``, so the write goes
         ahead.
+        A ``stored`` the server refused gets no copy, but one whose refusal is
+        still doubted does: its refresh token may never have been sent.
         Raises :class:`CredentialWriteError` when the copy cannot be made or
         read back, and the caller then must not write."""
         if not self._has_oauth_token_pair(stored):
@@ -18524,7 +18526,7 @@ class ClaudeAccountSwitcher:
             ends_later
             or newer_login(_refresh_expiry(stored), _refresh_expiry(live))
             or (in_session and not self._has_oauth_token_pair(live))
-        ) or self._stored_login_refused(account_num, email, stored):
+        ) or self._stored_login_refused(account_num, email, stored, doubt=True):
             return
         which, reason, outcome = (
             ("the login in its session profile", "replaced-session-login",
@@ -18548,16 +18550,17 @@ class ClaudeAccountSwitcher:
         )
 
     def _stored_login_refused(
-        self, account_num: str, email: str, backup: str
+        self, account_num: str, email: str, backup: str, *, doubt: bool = False
     ) -> bool:
         """Whether the server refused the slot's stored login, ``backup``, even
-        once."""
+        once, or with ``doubt`` as the collectors judge it
+        (:meth:`_slot_token_dead`)."""
         identity = (email, self.account_identity(account_num)["organizationUuid"])
         row = self._usage_store.entries({account_num: identity})[account_num]
-        # Without the reading, which would have a first refusal doubted.
-        return dataclasses.replace(row, fetched_at=None).token_dead(
-            stored_fp=oauth.credential_fingerprint(backup)
-        )
+        if not doubt:
+            # Without the reading, which would have a first refusal doubted.
+            row = dataclasses.replace(row, fetched_at=None)
+        return row.token_dead(stored_fp=oauth.credential_fingerprint(backup))
 
     def _activate_stored_login(
         self,

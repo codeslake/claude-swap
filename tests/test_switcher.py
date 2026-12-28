@@ -1955,7 +1955,8 @@ class TestActiveSlotFromLogin:
     def test_a_switch_away_replaces_a_stored_login_the_server_refused(
         self, temp_home, sample_sequence_data, live_stamp, stored_stamp, reading
     ):
-        """The new sign-in ends sooner. A refused login is not kept aside."""
+        """The new sign-in ends sooner. A refused login is not kept aside, but
+        one whose refusal is still doubted is."""
         live = self._login(
             "rt-signed-in", expires_at=8_000_000_000_000, stamp=live_stamp
         )
@@ -1977,7 +1978,9 @@ class TestActiveSlotFromLogin:
             s.switch_to("2", json_output=True)
 
         assert self._backup(s, "1") == live
-        assert self._stash_rows(s) == []
+        assert self._stash_rows(s) == (
+            [("replaced-stored-login", "1", refused)] if reading else []
+        )
 
     def test_a_pins_stamp_does_not_rule_out_the_newer_backup(
         self, temp_home, sample_sequence_data, monkeypatch
