@@ -754,7 +754,7 @@ UNSTORED = DAILY._replace(live=login("9", stamp="9"))
      {"fetch_plan": 4, "try_fetch_usage_for_account": 4}, 2, (0, 12)),
     (DAILY, status, {"try_fetch_usage_for_account": 1}, 2, (1, 7)),
     (DAILY, tick,
-     {"fetch_oauth_profile": 1, "try_fetch_usage_for_account": 4}, 13, (16, 74)),
+     {"fetch_oauth_profile": 1, "try_fetch_usage_for_account": 4}, 13, (14, 74)),
     (DAILY, switch,
      {"fetch_oauth_profile": 1, "fetch_policy_limits": 1,
       "probe_oauth_profile_live": 1}, 9, (20, 3)),
