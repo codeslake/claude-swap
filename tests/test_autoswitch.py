@@ -4465,6 +4465,41 @@ class TestALoginNoSlotHoldsIsLeftAlone:
         assert not [e for e in h.events if isinstance(e, SwitchEvent)]
         assert h.events[-1].reason == "unmanaged-active-account"
 
+    def test_under_a_pin_a_new_login_of_an_account_with_a_slot_is_stored_in_it(
+        self, temp_home, monkeypatch,
+    ):
+        """The control: no backup holds the new sign-in and nothing on the
+        machine says whose it is, so the server is asked."""
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
+        h = EngineHarness(temp_home)
+        h.seed(1, "m@example.com")
+        h.seed(2, "n@example.com")
+        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+        self._stand_pin(h)
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-new", "refreshToken": "rt-new",
+                "expiresAt": 99_999_999_999_999,
+                "refreshTokenExpiresAt": 5_000_000_000_000}}))
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "m@example.com",
+                             "accountUuid": "uuid-1"},
+        }))
+
+        with (
+            patch("claude_swap.oauth.try_fetch_usage_for_account",
+                  return_value=oauth.UsageOutcome({"five_hour": {"pct": 1.0}})),
+            patch("claude_swap.oauth.fetch_oauth_profile",
+                  return_value={"uuid": "uuid-2", "email": "n@example.com",
+                                "organizationUuid": ""}),
+        ):
+            h.switcher.usage_entries_by_account()
+
+        stored = h.switcher._read_account_credentials("2", "n@example.com")
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new"
+        assert set(h.switcher._get_sequence_data()["accounts"]) == {"1", "2"}
+
 
 class TestProactiveExcludesStaleUsage:
     """The `proactive` trigger (strategy `best`, above threshold) must refuse
