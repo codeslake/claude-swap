@@ -13725,8 +13725,9 @@ class TestAllAboveHeadroomDoesNotFlap:
             to = str(h.active_number())
             if to != left:
                 moves.append((check, left, week[left], to, week[to]))
-        print("MOVES", strategy, behind, moves)
 
+        due = 3 if (strategy, behind) == ("consume-first", 0) else 2
+        assert len(moves) == due, moves
         assert all(was > now for _, _, was, _, now in moves), moves
 
     def test_a_proactive_move_does_not_lock_out_the_next_one(self, harness):
