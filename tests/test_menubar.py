@@ -1114,8 +1114,6 @@ def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
 
 @pytest.mark.parametrize("reason, message", [
     ("unmanaged-account", "Active account is not managed; run cswap --add-account"),
-    ("login-restored", "A /login of a different managed account was restored "
-                       "back to Account-1 (a@x.com); nothing else was switched."),
 ])
 def test_a_switched_false_request_has_a_neutral_title(
     reason, message

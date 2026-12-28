@@ -4400,65 +4400,107 @@ class TestABareLoginHealsItsSlotThroughTheEngineTick:
         )
 
 
-class TestABareLoginToAnUnownedIdentityGetsItsOwnSlotThroughTheEngineTick:
-    """The `_register_login_as_new_slot` sibling of the healing class above:
-    the oracle resolves the live login to an identity NO slot owns at all
-    (no matching uuid, no matching (email, org) pair anywhere in the
-    roster) -- `_adopt_login_into_slot` registers it a brand-new slot.
+class TestALoginNoSlotHoldsIsLeftAlone:
+    """A ``/login`` as an account no slot has: it gets no slot, it stays the
+    live login, and the engine waits for ``cswap add``."""
 
-    Same rule as the healing arms: a bare ``/login``, no
-    ``cswap add``, no ``cswap switch``, must never move the roster's
-    ``activeAccountNumber``. Creating the slot is enrolment; only a switch
-    activates one, and nobody asked for a switch.
-    """
+    @staticmethod
+    def _stand_pin(h: EngineHarness) -> None:
+        """A pin on slot 1: the config names it whoever is signed in."""
+        folder = h.switcher.backup_dir / "pin-proxy"
+        folder.mkdir()
+        (folder / "pin-identity.json").write_text(json.dumps(
+            {"emailAddress": "m@example.com", "accountUuid": "uuid-1"}))
+        (h.switcher.backup_dir / "settings.json").write_text(json.dumps(
+            {"remoteControl": {"pinnedEmail": "m@example.com",
+                               "pinnedOrganizationUuid": ""}}))
 
-    def _harness(self, temp_home, monkeypatch):
-        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
-        h = EngineHarness(temp_home)
-        h.seed(1, "m@example.com")   # some unrelated account, already active
-        h.seed(2, "n@example.com")   # the slot the CONFIG label claims
-        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
-        return h
-
-    def test_an_unowned_login_gets_its_own_slot_without_moving_active(
-        self, temp_home, monkeypatch,
+    @pytest.mark.parametrize("pinned", [False, True], ids=["no-pin", "pin"])
+    def test_it_gets_no_slot_and_nothing_is_switched(
+        self, temp_home, monkeypatch, pinned,
     ):
-        h = self._harness(temp_home, monkeypatch)
-        assert h.active_number() == 1, "premise: an unrelated account is active"
-
-        # A bare /login: the CONFIG label claims slot 2's identity (so the
-        # engine fetches usage for slot 2), but the server resolves the live
-        # bytes to an account NO slot owns at all -- a personal account, or
-        # one whose uuid/org no longer resolves to anything in the roster.
-        h.make_live("n@example.com", 2)
-
-        def fake_fetch(num, email, creds, is_active=False, **kwargs):
-            return oauth.UsageOutcome({"five_hour": {"pct": 1.0}})
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
+        h = EngineHarness(temp_home)
+        h.seed(1, "m@example.com")
+        h.seed(2, "n@example.com")
+        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+        if pinned:
+            self._stand_pin(h)
+        # The login is another account's, the config still names slot 1.
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "accountUuid": "uuid-new", "expiresAt": 99_999_999_999_999}})
+        # Written as Claude Code writes it: cswap's writer drops the ids.
+        (temp_home / ".claude" / ".credentials.json").write_text(login)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "m@example.com",
+                             "accountUuid": "uuid-1"},
+        }))
+        # A pinned config names the pin whoever is signed in, and a server that
+        # is silent on the first ask leaves the recorded slot, which the
+        # login's ids rule out.
+        new = {"uuid": "uuid-new", "email": "new@example.com",
+               "organizationUuid": ""}
 
         with (
             patch("claude_swap.oauth.try_fetch_usage_for_account",
-                  side_effect=fake_fetch),
+                  return_value=oauth.UsageOutcome({"five_hour": {"pct": 1.0}})),
             patch("claude_swap.oauth.fetch_oauth_profile",
-                  return_value={"uuid": "uuid-new", "email": "new@example.com",
+                  side_effect=([None] if pinned else []) + [new] * 20) as lookup,
+        ):
+            def passes() -> None:
+                h.switcher.usage_entries_by_account()  # a dashboard's pass
+                h.engine.tick()
+                h.clock.advance(3600)  # past every retry hold
+
+            passes()
+            asked = lookup.call_count
+            passes()
+            passes()
+            # The server's answer is kept: later passes ask nothing.
+            assert lookup.call_count == asked
+
+        assert set(h.switcher._get_sequence_data()["accounts"]) == {"1", "2"}
+        assert h.switcher._read_credentials() == login
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert h.events[-1].reason == "unmanaged-active-account"
+
+    def test_under_a_pin_a_new_login_of_an_account_with_a_slot_is_stored_in_it(
+        self, temp_home, monkeypatch,
+    ):
+        """The control: no backup holds the new sign-in and nothing on the
+        machine says whose it is, so the server is asked."""
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
+        h = EngineHarness(temp_home)
+        h.seed(1, "m@example.com")
+        h.seed(2, "n@example.com")
+        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+        self._stand_pin(h)
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-new", "refreshToken": "rt-new",
+                "expiresAt": 99_999_999_999_999,
+                "refreshTokenExpiresAt": 5_000_000_000_000}}))
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "m@example.com",
+                             "accountUuid": "uuid-1"},
+        }))
+
+        with (
+            patch("claude_swap.oauth.try_fetch_usage_for_account",
+                  return_value=oauth.UsageOutcome({"five_hour": {"pct": 1.0}})),
+            patch("claude_swap.oauth.fetch_oauth_profile",
+                  return_value={"uuid": "uuid-2", "email": "n@example.com",
                                 "organizationUuid": ""}),
         ):
-            h.engine.tick()
+            h.switcher.usage_entries_by_account()
 
-        data = h.switcher._get_sequence_data()
-        new_num = next(
-            (num for num, acc in data["accounts"].items()
-             if acc.get("email") == "new@example.com"),
-            None,
-        )
-        assert new_num is not None, "the unowned identity was never given a slot"
-        got_new = h.switcher._read_account_credentials(new_num, "new@example.com")
-        assert json.loads(got_new)["claudeAiOauth"]["refreshToken"] == "rt-live", (
-            f"the new slot did not receive the live login's credential: {got_new!r}"
-        )
-        assert h.active_number() == 1, (
-            "a bare /login to an account no slot owned moved the roster's "
-            "active pointer onto the newly-registered slot"
-        )
+        stored = h.switcher._read_account_credentials("2", "n@example.com")
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new"
+        assert set(h.switcher._get_sequence_data()["accounts"]) == {"1", "2"}
+
 
 class TestProactiveExcludesStaleUsage:
     """The `proactive` trigger (strategy `best`, above threshold) must refuse
@@ -18863,6 +18905,191 @@ class TestDisabledActiveAccount:
         assert harness.active_number() == 1
 
 
+class TestDisabledAccountSwitchedToByHand:
+    """The user's last word counts: `cswap switch` to a disabled account keeps
+    it, `cswap disable` afterwards takes that back."""
+
+    LOW = {"1": _usage(50), "2": _usage(40), "3": _usage(10)}
+    # Slot 2 resets first: no sooner reset elsewhere to leave it for.
+    WEEKLY = {
+        "1": _usage7(10, 10, _R_LATER), "2": _usage7(20, 10, _R_SOON),
+        "3": _usage7(10, 10, _R_LATEST),
+    }
+
+    @staticmethod
+    def _harness(temp_home: Path, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        return h
+
+    @staticmethod
+    def _switch_by_hand(h: EngineHarness, num: str) -> None:
+        h.switcher.switch_to(num, json_output=True, manual_source="cli")
+
+    @staticmethod
+    def _checks(h: EngineHarness, usage: dict) -> list[str]:
+        h.events.clear()
+        for _ in range(2):
+            h.tick_with_usage(usage)
+            h.clock.advance(1000)
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @staticmethod
+    def _left_for(h: EngineHarness) -> list[str]:
+        return [e.trigger for e in h.events if isinstance(e, SwitchEvent)]
+
+    @pytest.mark.parametrize("strategy, reason", [
+        ("dynamic", "below-threshold"),
+        ("consume-first", "already-consuming-soonest"),
+    ])
+    def test_a_switch_to_an_account_disabled_earlier_holds(
+        self, temp_home, strategy, reason
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+
+        reasons = self._checks(h, self.WEEKLY)
+
+        assert h.active_number() == 2
+        assert self._left_for(h) == []
+        assert reasons == [reason] * 2
+
+    def test_priority_consume_first_ranks_it_behind_a_ready_account_anyway(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+
+        h.tick_with_usage(self.WEEKLY)
+
+        assert h.active_number() != 2
+        assert self._left_for(h) != ["disabled-active"]
+
+    def test_already_on_the_disabled_account_in_use_keeps_it(self, temp_home):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("1", True)
+        self._switch_by_hand(h, "1")
+        assert h.state()["lastManualSwitchTo"] == "1"
+        assert "lastActiveAt" not in h.state()
+
+        self._checks(h, self.LOW)
+
+        assert h.active_number() == 1
+        assert self._left_for(h) == []
+
+    @pytest.mark.parametrize("again", [False, True], ids=["disable", "again"])
+    def test_a_disable_after_the_switch_by_hand_takes_it_back(
+        self, temp_home, again
+    ):
+        h = self._harness(temp_home)
+        if again:
+            h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+        h.switcher.set_account_disabled("2", True)
+
+        h.tick_with_usage(self.LOW)
+
+        assert h.active_number() == 3
+        assert self._left_for(h) == ["disabled-active"]
+
+    @pytest.mark.parametrize("disabled", [True, False], ids=["disabled", "enabled"])
+    def test_a_forced_rewrite_of_the_disabled_account_in_use_keeps_it(
+        self, temp_home, disabled
+    ):
+        h = self._harness(temp_home)
+        if disabled:
+            h.switcher.set_account_disabled("1", True)
+
+        h.switcher.switch_to(
+            "1", force=True, json_output=True, manual_source="cli")
+
+        assert h.state().get("lastManualSwitchTo") == ("1" if disabled else None)
+        assert "lastActiveAt" not in h.state()
+
+    @pytest.mark.parametrize(
+        "own_cap, usage, trigger",
+        [(None, _usage(100), "at-limit"), (50, _usage7(10, 60), "weekly-capped")],
+    )
+    def test_kept_by_hand_it_is_still_left_at_its_line(
+        self, temp_home, own_cap, usage, trigger
+    ):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("2", True)
+        if own_cap is not None:
+            h.switcher.set_account_weekly_cap("2", own_cap)
+        self._switch_by_hand(h, "2")
+
+        h.tick_with_usage({**self.LOW, "2": usage})
+
+        assert h.active_number() == 3
+        assert self._left_for(h) == [trigger]
+
+    @pytest.mark.parametrize("act", ["enable", "switch-by-hand"])
+    def test_a_word_said_during_the_check_is_obeyed(self, temp_home, act):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("1", True)
+
+        def said(number, email):
+            if act == "enable":
+                h.switcher.set_account_disabled("1", False)
+            else:
+                self._switch_by_hand(h, "1")
+            return "ok"
+
+        with patch.object(h.engine, "_freshen_target", side_effect=said):
+            outcome = h.tick_with_usage(self.LOW)
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "active-kept"]
+
+    @pytest.mark.parametrize(
+        "parked, usage",
+        [("1", LOW), ("2", {**LOW, "1": _usage(95)})],
+        ids=["away-from-it", "onto-it"],
+    )
+    def test_a_switch_by_hand_elsewhere_during_the_check_is_not_undone(
+        self, temp_home, parked, usage
+    ):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled(parked, True)
+
+        def said(number, email):
+            self._switch_by_hand(h, "2")
+            return "ok"
+
+        with patch.object(h.engine, "_freshen_target", side_effect=said):
+            outcome = h.tick_with_usage(usage)
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "active-changed"]
+        assert "lastSwitchAt" not in h.state()
+        self._checks(h, self.LOW)
+        assert h.active_number() == 2
+        assert self._left_for(h) == []
+
+    def test_a_record_that_cannot_be_written_does_not_fail_the_disable(
+        self, temp_home, caplog
+    ):
+        h = self._harness(temp_home)
+        self._switch_by_hand(h, "2")
+
+        with patch(
+            "claude_swap.autoswitch.atomic_write_json", side_effect=OSError("full")
+        ), caplog.at_level(logging.WARNING, logger="claude-swap"):
+            h.switcher.set_account_disabled("2", True)
+
+        assert h.switcher.is_account_disabled("2")
+        assert "could not take back" in caplog.text
+
+
 class TestDisableMessageMatchesTheNewBehaviour:
     """`cswap disable` must not promise a contract the engine breaks.
 
@@ -18892,6 +19119,7 @@ class TestDisableMessageMatchesTheNewBehaviour:
         assert "next tick" in out, (
             "must say WHEN, or 'auto will move' reads as someday:\n" + out
         )
+        assert "cswap switch 1" in out, "must say how to stay on it:\n" + out
 
     def test_control_disabling_a_NON_active_slot_says_nothing_about_moving(
         self, harness, capsys
@@ -20592,6 +20820,11 @@ class TestSettleWiring:
         h.seed(2, "b@example.com")
         h.set_active(1)
         self._see_a_live(h)
+        return self._sign_in_to_b(h, age_s=age_s)
+
+    @staticmethod
+    def _sign_in_to_b(h: EngineHarness, *, age_s: float = 10.0) -> str:
+        """A ``/login`` of slot 2, already stored in its slot."""
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
             "expiresAt": 99_999_999_999_999}})
@@ -20630,6 +20863,182 @@ class TestSettleWiring:
             ("no-switch", "login-restored")
         ]
 
+    @pytest.mark.parametrize("own, reading, restored", [
+        ({}, (99.0, 10.0), False),
+        ({"threshold": 50}, (60.0, 10.0), False),
+        ({"weekly_cap": 70}, (10.0, 80.0), False),
+        ({}, (60.0, 10.0), True),
+        ({"disabled": True}, (60.0, 10.0), False),
+        ({"disabled": True, "by_hand": True}, (60.0, 10.0), True),
+    ], ids=["strategy-bar", "own-threshold", "weekly-cap", "room", "disabled",
+            "disabled-kept-by-hand"])
+    def test_a_former_account_at_its_line_is_not_put_back(
+        self, temp_home: Path, monkeypatch, own, reading, restored,
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy="dynamic")
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.set_active(1)
+        self._see_a_live(h)
+        if "weekly_cap" in own:
+            h.switcher.set_account_weekly_cap("1", own["weekly_cap"])
+        if "disabled" in own:
+            h.switcher.set_account_disabled("1", True)
+        if "by_hand" in own:
+            h.engine._mutate_state(lambda s: s.update(
+                lastManualSwitchAt=h.clock(), lastManualSwitchTo="1"))
+        held = h.switcher._read_account_credentials("1", "a@example.com")
+
+        def read(five: float, seven: float) -> dict:
+            usage = {"five_hour": {"pct": five}, "seven_day": {"pct": seven}}
+            h.switcher._usage_store.record(
+                {"1": FetchRecord(usage=usage)}, {"1": ("a@example.com", "")})
+            return usage
+
+        usage = {"1": read(*reading)}
+
+        def fetch(num, *args, **kwargs):
+            return oauth.UsageOutcome(usage.get(
+                num, {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}))
+
+        def live() -> str | None:
+            return oauth.credential_fingerprint(h.switcher._read_credentials())
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   side_effect=fetch):
+            if "threshold" in own:
+                h.engine.tick()  # A is held, under no line of its own yet
+                assert h.active_number() == 1 and not [
+                    e for e in h.events if isinstance(e, SwitchEvent)
+                ], "premise: the engine keeps A"
+                h.switcher.set_account_threshold("1", own["threshold"])
+            login = self._sign_in_to_b(h)
+            h.engine.tick()
+            if restored:
+                assert live() == oauth.credential_fingerprint(held)
+                return
+            assert live() == oauth.credential_fingerprint(login)
+            # A's windows have reset: it is still not put back.
+            h.clock.advance(3600)
+            usage["1"] = read(0.0, 0.0)
+            h.engine.tick()
+
+        assert live() == oauth.credential_fingerprint(login)
+        assert len([e for e in h.events if isinstance(e, SwitchEvent)]) <= 1
+        assert "login-restored" not in [
+            getattr(e, "reason", "") for e in h.events]
+
+    @pytest.mark.parametrize("promoted", [False, True], ids=["start", "promotion"])
+    @pytest.mark.parametrize("since", [False, True], ids=["seen-before", "seen-since"])
+    def test_only_what_a_live_engine_saw_is_put_back(
+        self, temp_home: Path, promoted: bool, since: bool,
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        standby = h._make_engine() if promoted else None
+        h.engine.stop()
+        usage = {"1": _usage(10.0), "2": _usage(10.0)}
+        if not since:
+            self._see_a_live(h)  # a dashboard's pass while no engine is live
+        h.engine = standby or h._make_engine()
+        if since:
+            h.tick_with_usage(usage)
+            self._see_a_live(h)
+        held = h.switcher._read_account_credentials("1", "a@example.com")
+        login = self._sign_in_to_b(h)
+
+        h.tick_with_usage(usage)
+
+        assert not h.engine.demoted_from_live and not h.engine.dry_run
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(held if since else login)
+
+    @pytest.mark.parametrize("strategy, model, line, first, later, restored", [
+        ("dynamic", "Fable", None, _model_usage(20.0, 100.0), None, True),
+        ("dynamic", None, None, _usage7(98.0, 10.0, _R_SOON), None, True),
+        ("dynamic", "Fable", None, _model_usage(20.0, 100.0),
+         _model_usage(100.0, 100.0), False),
+        ("dynamic", None, None, _usage7(60.0, 10.0, _R_SOON),
+         _usage7(99.5, 10.0, _R_SOON), False),
+        ("dynamic", None, 50, _usage7(40.0, 10.0, _R_SOON),
+         _usage7(60.0, 10.0, _R_SOON), True),
+        ("consume-first", None, None, _usage7(60.0, 10.0, _R_SOON),
+         _usage7(92.0, 10.0, _R_SOON), False),
+    ], ids=["model-blackout", "primary-at-98", "blackout-then-spent", "held-then-spent",
+            "own-line-since-cleared", "consume-first-over-the-line"])
+    def test_the_former_account_is_judged_by_the_line_it_was_held_by(
+        self, temp_home: Path, monkeypatch, strategy, model, line, first, later,
+        restored,
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy=strategy, model=model)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        if line:
+            h.switcher.set_account_threshold("1", line)
+        other = (
+            _model_usage(20.0, 100.0) if model else _usage7(10.0, 10.0, _R_LATER))
+
+        def fetch(num, *args, **kwargs):
+            return oauth.UsageOutcome(first if num == "1" else other)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   side_effect=fetch):
+            h.engine.tick()
+            assert h.active_number() == 1 and not [
+                e for e in h.events if isinstance(e, SwitchEvent)
+            ], "premise: the engine keeps A"
+            held = h.switcher._read_account_credentials("1", "a@example.com")
+            login = self._sign_in_to_b(h)
+            if line:
+                h.switcher.set_account_threshold("1", None)
+            if later is not None:
+                # Read again while B is the one in use.
+                h.switcher._usage_store.record(
+                    {"1": FetchRecord(usage=later)}, {"1": ("a@example.com", "")})
+            h.events.clear()
+            h.engine.tick()
+
+        # An ordinary switch back to A would hide a refused restore.
+        assert ("login-restored" in [
+            getattr(e, "reason", "") for e in h.events]) is restored
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(held if restored else login)
+
+    def test_a_blackout_is_forgotten_once_another_account_is_judged_in_use(
+        self, temp_home: Path, monkeypatch,
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy="dynamic", model="Fable")
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        spent = _model_usage(20.0, 100.0)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(spent)):
+            h.engine.tick()
+            login = self._sign_in_to_b(h)
+            with monkeypatch.context() as session:  # a `cswap run` session has A
+                session.setattr(
+                    "claude_swap.session.profile_is_quiescent", lambda _d: False)
+                h.engine.tick()  # refused: B is judged in use
+            # B's model window is free again, and the session has ended.
+            h.switcher._usage_store.record(
+                {"2": FetchRecord(usage=_model_usage(20.0, 10.0))},
+                {"2": ("b@example.com", "")})
+            h.engine.tick()
+
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(login)
+
     def test_tick_waits_under_the_floor_and_touches_nothing(
         self, temp_home: Path,
     ):
@@ -20654,9 +21063,8 @@ class TestSettleWiring:
     def test_tick_bails_when_the_collect_pass_itself_moves_the_identity(
         self, temp_home: Path, monkeypatch,
     ):
-        """The collect pass's own `_resync_rotated_backup` no-drift return
-        (call site a) can settle a login mid-pass. Everything gathered by
-        that pass is keyed on the `current` read before it ran, so a tick
+        """A `/login` can land during the collect pass. Everything gathered
+        by that pass is keyed on the `current` read before it ran, so a tick
         that finds the identity moved underneath it must decide nothing
         from that stale snapshot."""
         h = EngineHarness(temp_home)
@@ -20692,17 +21100,15 @@ class TestSettleWiring:
         perform.assert_not_called()
         assert outcome is TickOutcome.NO_ACTION
 
-    @pytest.mark.parametrize("restored_by", ["the-engine", "the-collect"])
     def test_tick_bails_when_the_collects_own_adopt_settles_mid_pass(
-        self, temp_home: Path, monkeypatch, restored_by: str,
+        self, temp_home: Path, monkeypatch,
     ):
-        """Call site (b): the collect pass's own resync can write N's backup
-        mid-pass while `current_account_number()` never moves at all -- the
-        live identity was already N's for the whole tick. The drift check
-        alone (`current_account_number() != current`) cannot see this
-        settle through; only a second `_settle_login_restore()` call, after
-        the collect, catches it. The collect can also run the restore
-        itself."""
+        """The collect pass's own resync can write N's backup mid-pass while
+        `current_account_number()` never moves at all -- the live identity
+        was already N's for the whole tick. The drift check alone
+        (`current_account_number() != current`) cannot see this settle
+        through; only a second `_settle_login_restore()` call, after the
+        collect, catches it."""
         h = EngineHarness(temp_home)
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "z@example.com")  # N's own backup is stale: "rt-2"
@@ -20733,8 +21139,6 @@ class TestSettleWiring:
             h.switcher._write_account_credentials(
                 "2", "z@example.com", login,
             )
-            if restored_by == "the-collect":
-                h.switcher._settle_login_restore()
             return {}, {}, {}
 
         monkeypatch.setattr(h.engine, "_collect_scheduled_usage", _collect_adopts)
@@ -20752,54 +21156,7 @@ class TestSettleWiring:
         ), "the second settle call (after the collect) never restored A"
         # The tick also says why it stood down.
         assert [e.reason for e in h.events if e.kind == "no-switch"] == [
-            "login-restored",
-            *(["active-changed"] if restored_by == "the-collect" else []),
-        ]
-
-    def test_a_restore_in_the_refetch_holds_that_tick(self, temp_home: Path):
-        """consume-first fetches once more before it switches, and that pass
-        can restore too."""
-        h = EngineHarness(temp_home, strategy="consume-first")
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com")
-        h.make_live("a@example.com", 1)
-        stored = {
-            "1": _usage7(20, 20, _R_LATER), "2": _usage7(10, 10, _R_SOON),
-        }
-
-        def collect(fetch=None, **_kwargs):
-            view = stored
-            if fetch == {"1", "2"}:  # the refetch
-                h.make_live("b@example.com", 2)
-                h.switcher._restored_login_to = "2"
-                view = {**stored, "2": _usage7(100, 100, _R_SOON)}
-            return {
-                num: _entry_for(value, h.clock.now)
-                for num, value in view.items()
-            }
-
-        with patch.object(
-            h.switcher, "usage_entries_by_account", side_effect=collect
-        ):
-            outcome = h.engine.tick()
-
-        assert outcome is TickOutcome.NO_ACTION
-        assert [e.reason for e in h.events if e.kind == "no-switch"] == [
             "login-restored"]
-
-    def test_a_restore_a_refresh_made_is_not_announced_by_a_later_tick(
-        self, temp_home: Path,
-    ):
-        h = EngineHarness(temp_home)
-        self._seed_settle_candidate(h)
-        restored = h.switcher._settle_login_restore()
-        assert restored is LoginRestoreOutcome.RESTORED
-
-        h.engine.tick()
-
-        assert "login-restored" not in [
-            e.reason for e in h.events if e.kind == "no-switch"
-        ]
 
     def test_a_hand_switch_after_the_restore_is_not_announced_over(
         self, temp_home: Path, monkeypatch,
@@ -20981,97 +21338,6 @@ class TestSettleWiring:
             "a stopped engine's own write suppression must not survive "
             "onto the next job its thread runs"
         )
-
-    def test_next_delay_rechecks_after_the_polls_own_collect_queues_a_settle(
-        self, temp_home: Path, monkeypatch,
-    ):
-        """`_next_delay` checks `_settle_wait_until`
-        BEFORE calling `_respect_poll_plan` -- but `_respect_poll_plan`'s own
-        collect (`usage_entries_by_account`, whose `_collect_usage_entries`
-        runs `_resync_rotated_backup`'s no-drift adopt) can itself make a
-        restore pending ON DISK, with no signal reaching `_settle_wait_until`
-        set before that call ran. A recheck after the delay is computed must
-        still catch the fresh candidate and cap the sleep near the settle
-        floor, not hand back the ordinary cadence."""
-        h = EngineHarness(temp_home)
-        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
-        h.seed(2, "z@example.com")  # N's own backup starts stale ("rt-2")
-        h.set_active(1)  # A = 1
-        self._see_a_live(h)
-        login = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 99_999_999_999_999}})
-        h.switcher._write_credentials(login)  # fresh write: under the floor
-        (h.temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "z@example.com",
-                              "accountUuid": "uuid-2"},
-        }))
-
-        def _collect_adopts(fetch=None, *, scheduled=False):
-            # The shape `_resync_rotated_backup`'s no-drift return leaves:
-            # N's own backup adopts the live login mid-collect. Attributed:
-            # this is slot 2's own (z@example.com's) login.
-            h.switcher._write_account_credentials(
-                "2", "z@example.com", login,
-            )
-            return {}
-
-        monkeypatch.setattr(h.switcher, "usage_entries_by_account", _collect_adopts)
-        h.engine._settle_wait_until = None
-        delay = h.engine._next_delay(TickOutcome.NO_ACTION)
-        assert delay <= LOGIN_RESTORE_SETTLE_FLOOR_S + LOGIN_RESTORE_RECHECK_MARGIN_S, (
-            "a settle candidate that appeared inside `_respect_poll_plan`'s "
-            "own collect must cap the sleep near the settle floor, not the "
-            "ordinary cadence"
-        )
-        live_now = h.switcher._read_credentials()
-        assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
-            login
-        ), (
-            "the fresh write is still under the settle floor, so this "
-            "recheck must answer WAITING, not perform the restore early"
-        )
-
-    def test_next_delay_never_writes_once_stopped(
-        self, temp_home: Path,
-    ):
-        """`run_loop` calls
-        `_next_delay` on the tick's own thread AFTER `tick()` has returned
-        -- `stop()` (a successor's SIGTERM, or the TUI's toggle) can land
-        in that gap and already have handed LIVE away by the time this
-        recheck runs. Unlike `_respect_poll_plan` just above it (stop-gated
-        for the identical reason), this recheck had no `_stop` check of its
-        own and could still perform the full restore write for an engine
-        that no longer holds LIVE."""
-        h = EngineHarness(temp_home)
-        login = self._seed_settle_candidate(h, age_s=10.0)
-        h.engine._stop.set()
-        h.engine._next_delay(TickOutcome.NO_ACTION)
-        live_now = h.switcher._read_credentials()
-        assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
-            login
-        ), "a stopped engine's delay computation must never perform the restore"
-
-    def test_next_delay_recheck_swallows_a_raise(
-        self, temp_home: Path,
-    ):
-        """The recheck
-        calls `_settle_or_arm_wait` outside any try -- its settle's own
-        pre-try reads (`_get_sequence_data()` on a torn `sequence.json`)
-        can raise, and unguarded that would escape `_next_delay` into
-        `run_loop`'s catch-all as a second ErrorEvent for the same tick.
-        Guarded the same way `_respect_poll_plan` guards itself just above
-        it: best-effort, the unshortened delay already computed stays
-        safe."""
-        h = EngineHarness(temp_home)
-        h.seed(1, "a@example.com")
-        h.set_active(1)
-        with patch.object(
-            h.engine, "_settle_or_arm_wait",
-            side_effect=RuntimeError("torn sequence.json"),
-        ):
-            delay = h.engine._next_delay(TickOutcome.NO_ACTION)  # must not raise
-        assert delay > 0
 
 
 class TestTheDynamicArmsHonourTheOverloadAndRefusalBar:
@@ -27767,40 +28033,6 @@ class TestADryRunWritesNoLogin:
         else:
             assert entry.last_good == {"five_hour": {"pct": 42.0}}
         assert self._logins(h) == before
-
-    def test_a_sign_in_whose_ids_no_slot_has_gets_no_slot(
-        self, temp_home: Path
-    ):
-        """A live pass gives such a sign-in a slot of its own."""
-        h = EngineHarness(temp_home)
-        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
-        h.make_live("a@example.com", 1)
-        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 99_999_999_999_999, "accountUuid": "uuid-9",
-        }}))
-        h.engine.dry_run = True
-        before = self._logins(h)
-
-        with self._server(), patch(
-            "claude_swap.oauth.fetch_oauth_profile",
-            return_value={
-                "uuid": "uuid-9", "email": "i@example.com",
-                "organizationUuid": "",
-            },
-        ) as lookup:
-            h.engine.tick()
-
-            assert self._logins(h) == before
-
-            h.switcher._login_writes = LoginWrites.ALL
-            h.clock.now += 3_600
-            h.switcher.usage_entries_by_account()
-
-        assert h.switcher._get_sequence_data()["accounts"]["2"]["email"] == (
-            "i@example.com"
-        )
-        lookup.assert_called_once()
 
     @staticmethod
     def _strike(h: EngineHarness, num: str, email: str, creds: str) -> None:

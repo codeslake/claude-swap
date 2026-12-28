@@ -1804,11 +1804,12 @@ class CredentialStore:
         the file's ``claudeAiOauth`` (ids dropped, the item's sibling keys kept)
         when the item's fresh locked read has both tokens empty and the file is
         the backup's lineage with a complete unexpired pair and ``barred(fp)``
-        (the engine's quarantine, a host lookup the store may not reach) is
-        false. An item that is an older generation of the file's own login
-        (same lineage, smaller ``expiresAt``) is re-seated the same way: Claude
-        Code refreshed into the file only and would blank the item on the
-        spent token. No POST, no item created, the file only has its mtime stamped.
+        (a host lookup the store may not reach: the engine's quarantine, or a
+        slot that is not the one in use) is false. An item that is an older
+        generation of the file's own login (same lineage, smaller
+        ``expiresAt``) is re-seated the same way: Claude Code refreshed into the
+        file only and would blank the item on the spent token. No POST, no item
+        created, the file only has its mtime stamped.
 
         Once per slot and generation across processes: the fingerprint is
         recorded in ``credentials_dir/.reseated-<slot>`` before the write (no
