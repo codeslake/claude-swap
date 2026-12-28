@@ -96,6 +96,7 @@ from claude_swap.switcher import (
     ClaudeAccountSwitcher,
     LoginRestoreOutcome,
     LoginWrites,
+    forget_seen_live,
 )
 from claude_swap.usage_store import (
     CLOCK_SLACK_S,
@@ -3504,7 +3505,7 @@ class AutoSwitchEngine:
                 got = False
                 self._live_lock_error = exc
             if got:
-                self._live_lock = lock
+                self._hold_live(lock)
             else:
                 self.dry_run = True
                 self.demoted_from_live = True
@@ -3551,6 +3552,9 @@ class AutoSwitchEngine:
         # walled at (its own, or SPENT_HEADROOM_PCT).
         self._bars: dict[str, float] = {}
         self._active_wall = SPENT_HEADROOM_PCT
+        # Slot -> the model windows and the wall a `dynamic` tick last judged it
+        # by while it was in use (`_would_be_left`).
+        self._held_by: dict[str, tuple[tuple[str, ...], float]] = {}
         # Per tick: the vetoed-peer clause `_emit` appends to every NoSwitchEvent,
         # cleared when the tick ends so it never reaches an event outside it.
         self._veto_note = ""
@@ -4053,6 +4057,12 @@ class AutoSwitchEngine:
         """Whether this engine may still write state: LIVE and not stopped."""
         return not (self.dry_run or self.stopped)
 
+    def _hold_live(self, lock: FileLock) -> None:
+        """Become the LIVE engine. A sign-in made while none ran stays in use,
+        so only what is seen live from here on is put back after a sign-in."""
+        self._live_lock = lock
+        forget_seen_live(self.switcher.backup_dir)
+
     def _release_live(self) -> None:
         """Drop the LIVE lock if held; call under ``_stop_lock``. Detached
         first, so a ``stop()`` that interrupts finds no lock. A stopped LIVE
@@ -4118,7 +4128,7 @@ class AutoSwitchEngine:
                 self._live_lock_error = exc
                 self._demotion_announced = False
             return
-        self._live_lock = lock
+        self._hold_live(lock)
         self.dry_run = False
         self.demoted_from_live = False
         # THE FLAG, NOT THE ERRNO. `tick()` retries BEFORE it announces, so
@@ -4225,10 +4235,11 @@ class AutoSwitchEngine:
 
     def _would_be_left(self, num: str, email: str, org_uuid: str) -> bool:
         """Whether putting ``num`` back would only have it left again: it is
-        disabled and not kept by hand, or its stored reading is at or over its
-        own line (its threshold, else the strategy's bar, or its weekly cap).
-        Reads what is stored, nothing else; a reading the engine would not
-        decide on is over nothing."""
+        disabled and not kept by hand, or its stored reading is at its weekly
+        cap or at the line it would be left by. Under `dynamic` that line is the
+        one a tick last held it by (`_held_by`); else its threshold, or the
+        strategy's bar. Reads what is stored, nothing else; a reading the
+        engine would not decide on is over nothing."""
         state = self._read_state()
         if _left_for_being_disabled(
             self.switcher.is_account_disabled(num),
@@ -4241,11 +4252,20 @@ class AutoSwitchEngine:
             {num: (email, org_uuid)}
         )[num].decision_value(self._models)
         policies = self.switcher.account_policies()
+        cap = policies.get(num, AccountPolicy()).weekly_cap
+        if weekly_capped(cap, value) is not None:
+            return True
+        held = self._held_by.get(num) if settings.strategy == "dynamic" else None
+        if held is not None:
+            axis, wall = held
+            room = oauth.account_headroom(
+                value if isinstance(value, dict) else None, axis
+            )
+            return room is not None and room <= wall
         line = self._resolve_thresholds(settings, policies=policies).get(
             num, proactive_switch_bar_pct(settings.strategy, settings.threshold)
         )
-        cap = policies.get(num, AccountPolicy()).weekly_cap
-        return weekly_capped(cap, value) is not None or over_own_threshold(
+        return over_own_threshold(
             num, {num: value}, settings, self._models, {num: line}
         )
 
@@ -4822,6 +4842,10 @@ class AutoSwitchEngine:
         # calling the same helper there is what keeps them on one axis.
         active_headroom = _dynamic_active_headroom(
             settings, self._axis, usage, current, active_headroom, thresholds
+        )
+        self._held_by[current] = (
+            () if active_headroom != raw_active_headroom else self._axis,
+            self._active_wall,
         )
         # Whether the active is at its wall, for a healthy tick's own moves and for
         # a blind active alike. One the user switched to is read widened: where the

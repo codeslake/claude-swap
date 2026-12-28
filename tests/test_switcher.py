@@ -492,6 +492,46 @@ class TestActiveSlotFromLogin:
     def _backup(self, s: ClaudeAccountSwitcher, num: str) -> str:
         return s._read_account_credentials(num, self._EMAILS[num])
 
+    # -- the list names another account than the live login ---------------
+
+    def test_the_login_in_use_is_refilled_though_the_list_names_another(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-2-old", expires_at=1_000, stamp=self._LINE_1)
+        newer = self._login("rt-2-new", stamp=self._LINE_1)
+        s = self._switcher(
+            sample_sequence_data, live, label="2", backups={"2": newer})
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            s.usage_entries_by_account()
+
+        refresh.assert_not_called()
+        assert oauth.credential_fingerprint(
+            s._read_credentials()
+        ) == oauth.credential_fingerprint(newer)
+
+    def test_only_the_live_logins_slot_is_written_past_the_list(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-stored-1")
+        sample_sequence_data["activeAccountNumber"] = 3
+        s = self._switcher(
+            sample_sequence_data, live, slots=("1", "2", "3"))
+
+        assert s._recovery_may_write_live("2", "input", live) is False
+        assert s._recovery_may_write_live("1", "input", live) is True
+        # A login nothing shows to be slot 2's, under a config that names it.
+        s._write_json(s._get_claude_config_path(), self._config("2"))
+        other = self._login("rt-someone")
+        self._write_live(s, other)
+        assert s._recovery_may_write_live("2", "input", other) is False
+
     # -- which slot is active --------------------------------------------
 
     def test_ids_in_the_login_name_the_slot(self, temp_home, sample_sequence_data):

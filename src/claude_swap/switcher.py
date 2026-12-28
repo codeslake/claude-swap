@@ -223,6 +223,12 @@ LOGIN_RESTORE_CLOCK_SKEW_S = 5.0
 _SEEN_LIVE: dict[str, tuple[str, str, str]] = {}
 
 
+def forget_seen_live(backup_dir: Path) -> None:
+    """Drop what this process has seen live in this store (:data:`_SEEN_LIVE`),
+    so no login restore puts it back; the next usage pass records anew."""
+    _SEEN_LIVE.pop(str(backup_dir), None)
+
+
 def _account_key(data: dict, num: str) -> tuple[str, str, str]:
     account = (data.get("accounts") or {}).get(num) or {}
     return (
@@ -7173,8 +7179,9 @@ class ClaudeAccountSwitcher:
         settled = self._adopt_login_into_owner(account_num, bare, resolved)
         data = self._get_sequence_data() or {}
         owner = self._slot_owning_resolved_identity(data, resolved)
-        # A settled account with no slot loses them too: bare, its login names
-        # no slot, which is right.
+        # A settled account with no slot loses them too. Without a pin its bare
+        # login is then read as the account the config names, and that row
+        # shows it as foreign (``_own_usage_only``).
         if not (owner or settled):
             return settled
         if not self._store._live_ids_strippable():
@@ -7639,6 +7646,16 @@ class ClaudeAccountSwitcher:
         return answer is not None and (
             self._find_account_slot(data, answer[0], answer[1]) == num
         )
+
+    def _live_login_proves(self, data: dict, num: str) -> bool:
+        """Whether the login the live store holds, read again here rather than
+        taken from a pass's read, shows by itself that it is slot ``num``'s: by
+        its ids, the slot's backup or its sign-in stamp (``_active_slot``,
+        ``proof``). The config's name does not count, since another host can
+        rewrite it. No request is sent."""
+        return self._active_slot(
+            data, ("", ""), cached=False, proof=True
+        )[0] == num
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
@@ -10054,11 +10071,14 @@ class ClaudeAccountSwitcher:
                         )
                     if not keep_ids:
                         creds = self._store._strip_stamped_ids_from_live(active)
-                    if str(data.get("activeAccountNumber")) == str(num):
-                        creds = self._store._reseat_blank_keychain_login(
-                            active, str(num), email, creds,
-                            barred=lambda fp: self._engine_quarantined(str(num), fp),
-                        )
+                    creds = self._store._reseat_blank_keychain_login(
+                        active, str(num), email, creds,
+                        barred=lambda fp: self._engine_quarantined(str(num), fp)
+                        or not (
+                            str(data.get("activeAccountNumber")) == str(num)
+                            or self._live_login_proves(data, str(num))
+                        ),
+                    )
             else:
                 # Display read cache: this value feeds sentinels, token-status
                 # lines and the usage GET. Nothing writes or POSTs it — the
@@ -10073,15 +10093,18 @@ class ClaudeAccountSwitcher:
     def _recovery_may_write_live(
         self, account_num: str, refresh_input: str, live: str
     ) -> bool:
-        """The live store is the roster's active slot's. A grant refreshed
-        from the live credential goes back where it came from; another
-        slot's backup may not, or the machine changes login with no switch
-        recorded and the roster still naming the old slot."""
+        """The live store is the account in use's: the roster's active slot, or
+        the one whose login it shows now (a sign-in the list does not name).
+        A grant refreshed from the live credential goes back where it came
+        from; another slot's backup may not, or the machine changes login with
+        no switch recorded."""
         if refresh_input == live:
             return True
         data = self._get_sequence_data() or {}
         recorded = data.get("activeAccountNumber")
         if recorded is None or str(recorded) == str(account_num):
+            return True
+        if self._live_login_proves(data, str(account_num)):
             return True
         key = (account_num, "", "not-the-active-slot")
         if key not in self._provenance_warned:
@@ -11016,9 +11039,10 @@ class ClaudeAccountSwitcher:
                     # then keeps the successor alone. A second read that
                     # fails is treated the same way, since the store may hold
                     # a login this pass cannot see: the next pass writes the
-                    # backup's copy through the restore branch above. Without
-                    # a backup copy the write goes ahead unseen: a consumed
-                    # grant's successor must exist somewhere.
+                    # backup's copy through the restore branch above, while
+                    # the slot is still the one in use. Without a backup copy
+                    # the write goes ahead unseen: a consumed grant's
+                    # successor must exist somewhere.
                     replaced = unseen = False
                     try:
                         # _write_credentials can touch ~/.claude.json (via
@@ -11890,7 +11914,7 @@ class ClaudeAccountSwitcher:
         if seen != _account_key(data, a_num):
             return _left(unseen)
         if leave is not None and leave(*seen):
-            _SEEN_LIVE.pop(str(self.backup_dir), None)
+            forget_seen_live(self.backup_dir)
             return _left("the recorded account would be left at once")
 
         # Computed here, ahead of the candidacy check below, so `_transient`
@@ -15706,7 +15730,11 @@ class ClaudeAccountSwitcher:
         if no_login and op["from"] == op["to"]:
             # Likewise a switch, from no account of the list.
             op["from"] = account_ref(None, identity[0])
-        if not (force and op["from"] == op["to"]):  # a forced rewrite is no "already-active"
+        # A forced rewrite is no "already-active", but of a disabled account it
+        # is a switch by hand all the same.
+        if not (force and op["from"] == op["to"]) or self.is_account_disabled(
+            target_account
+        ):
             self._record_manual_switch(manual_source, op["from"], op["to"])
         # Warn, never refuse: the engine moves off a capped account next tick.
         cap_note = self._weekly_cap_note(target_account) if manual_source else None

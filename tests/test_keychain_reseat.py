@@ -147,11 +147,10 @@ def test_a_blank_item_that_lost_its_refresh_stamp_is_reseated_and_the_pass_runs_
         ({"item": _blank()}, "read_only"),
         ({"item": _blank()}, "dry_run"),
         ({"item": _blank()}, "custom_profile"),
-        ({"item": _blank()}, "roster_elsewhere"),
         ({"item": _blank()}, "quarantined"),
     ],
     ids=["item-has-tokens", "absent-item", "other-lineage", "expired", "incomplete-pair",
-         "linux", "read-only", "dry-run", "custom-profile", "roster-elsewhere", "quarantined"],
+         "linux", "read-only", "dry-run", "custom-profile", "quarantined"],
 )
 def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     temp_home: Path, block_real_keychain, no_refresh, monkeypatch, setup, mode,
@@ -163,10 +162,6 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     mtime = live.stat().st_mtime
     if mode == "dry_run":
         s._login_writes = LoginWrites.NONE
-    if mode == "roster_elsewhere":  # the live identity is slot 1, the roster names slot 2
-        data = s._get_sequence_data()
-        data["activeAccountNumber"] = 2
-        s._write_json(s.sequence_file, data)
     if mode == "quarantined":  # the engine barred slot 1's generation (e.g. identity-conflict)
         fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
         (s.backup_dir / "autoswitch_state.json").write_text(
@@ -177,6 +172,20 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
 
     assert block_real_keychain.data == before
     assert live.stat().st_mtime == mtime
+    no_refresh.assert_not_called()
+
+
+def test_the_login_in_use_is_reseated_though_the_list_names_another(
+    temp_home: Path, block_real_keychain, no_refresh,
+):
+    s, _live = _mac(temp_home, block_real_keychain, item=_blank())
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = 2  # the live login is slot 1's
+    s._write_json(s.sequence_file, data)
+
+    s._build_accounts_info()
+
+    assert json.loads(block_real_keychain.data[KEY]) == _reseated(_login())
     no_refresh.assert_not_called()
 
 

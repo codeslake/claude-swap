@@ -18852,6 +18852,20 @@ class TestDisabledAccountSwitchedToByHand:
         assert h.active_number() == 3
         assert self._left_for(h) == ["disabled-active"]
 
+    @pytest.mark.parametrize("disabled", [True, False], ids=["disabled", "enabled"])
+    def test_a_forced_rewrite_of_the_disabled_account_in_use_keeps_it(
+        self, temp_home, disabled
+    ):
+        h = self._harness(temp_home)
+        if disabled:
+            h.switcher.set_account_disabled("1", True)
+
+        h.switcher.switch_to(
+            "1", force=True, json_output=True, manual_source="cli")
+
+        assert h.state().get("lastManualSwitchTo") == ("1" if disabled else None)
+        assert "lastActiveAt" not in h.state()
+
     @pytest.mark.parametrize(
         "own_cap, usage, trigger",
         [(None, _usage(100), "at-limit"), (50, _usage7(10, 60), "weekly-capped")],
@@ -20635,6 +20649,11 @@ class TestSettleWiring:
         h.seed(2, "b@example.com")
         h.set_active(1)
         self._see_a_live(h)
+        return self._sign_in_to_b(h, age_s=age_s)
+
+    @staticmethod
+    def _sign_in_to_b(h: EngineHarness, *, age_s: float = 10.0) -> str:
+        """A ``/login`` of slot 2, already stored in its slot."""
         login = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
             "expiresAt": 99_999_999_999_999}})
@@ -20730,6 +20749,73 @@ class TestSettleWiring:
         assert len([e for e in h.events if isinstance(e, SwitchEvent)]) <= 1
         assert "login-restored" not in [
             getattr(e, "reason", "") for e in h.events]
+
+    @pytest.mark.parametrize("promoted", [False, True], ids=["start", "promotion"])
+    @pytest.mark.parametrize("since", [False, True], ids=["seen-before", "seen-since"])
+    def test_only_what_a_live_engine_saw_is_put_back(
+        self, temp_home: Path, promoted: bool, since: bool,
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        standby = h._make_engine() if promoted else None
+        h.engine.stop()
+        usage = {"1": _usage(10.0), "2": _usage(10.0)}
+        if not since:
+            self._see_a_live(h)  # a dashboard's pass while no engine is live
+        h.engine = standby or h._make_engine()
+        if since:
+            h.tick_with_usage(usage)
+            self._see_a_live(h)
+        held = h.switcher._read_account_credentials("1", "a@example.com")
+        login = self._sign_in_to_b(h)
+
+        h.tick_with_usage(usage)
+
+        assert not h.engine.demoted_from_live and not h.engine.dry_run
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(held if since else login)
+
+    @pytest.mark.parametrize("strategy, model, first, later, restored", [
+        ("dynamic", "Fable", _model_usage(20.0, 100.0), None, True),
+        ("dynamic", None, _usage7(98.0, 10.0, _R_SOON), None, True),
+        ("dynamic", "Fable", _model_usage(20.0, 100.0), _model_usage(100.0, 100.0), False),
+        ("dynamic", None, _usage7(60.0, 10.0, _R_SOON), _usage7(99.5, 10.0, _R_SOON), False),
+    ], ids=["model-blackout", "primary-at-98", "blackout-then-spent", "held-then-spent"])
+    def test_the_former_account_is_judged_by_the_line_it_was_held_by(
+        self, temp_home: Path, monkeypatch, strategy, model, first, later, restored,
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, strategy=strategy, model=model)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        other = (
+            _model_usage(20.0, 100.0) if model else _usage7(10.0, 10.0, _R_LATER))
+
+        def fetch(num, *args, **kwargs):
+            return oauth.UsageOutcome(first if num == "1" else other)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   side_effect=fetch):
+            h.engine.tick()
+            assert h.active_number() == 1 and not [
+                e for e in h.events if isinstance(e, SwitchEvent)
+            ], "premise: the engine keeps A"
+            held = h.switcher._read_account_credentials("1", "a@example.com")
+            login = self._sign_in_to_b(h)
+            if later is not None:
+                # Read again while B is the one in use.
+                h.switcher._usage_store.record(
+                    {"1": FetchRecord(usage=later)}, {"1": ("a@example.com", "")})
+            h.events.clear()
+            h.engine.tick()
+
+        assert oauth.credential_fingerprint(
+            h.switcher._read_credentials()
+        ) == oauth.credential_fingerprint(held if restored else login)
 
     def test_tick_waits_under_the_floor_and_touches_nothing(
         self, temp_home: Path,
