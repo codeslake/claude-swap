@@ -1520,8 +1520,8 @@ class _CandidateDead(Exception):
         self.email = email
         self.confirmed = confirmed
 
-# Adaptive scheduling: the baseline request volume is O(1) per tick — the
-# active account plus every DUE candidate (stalest data first) — instead of
+# Adaptive scheduling: the baseline request volume is the active account plus
+# every DUE candidate (stalest data first), not
 # every account in parallel, and the per-account cadence itself (movement,
 # threshold distance, urgent mode, 429 recovery) lives in poll_policy, is
 # persisted in the usage store by whichever collector fetched, and is shared
@@ -6005,7 +6005,7 @@ class AutoSwitchEngine:
             # Two-phase commit: the provisional pick may have ridden a
             # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — consume-first
             # decides below the threshold, where the collector only escalates
-            # inside the ESCALATION_MARGIN_PCT band (flat-traffic invariant).
+            # inside the ESCALATION_MARGIN_PCT band.
             # A switch is imminent, so spend the fetches now and re-decide on
             # fresh data.
             # reserve() serves just-fetched accounts from the store, so this
@@ -7704,14 +7704,14 @@ class AutoSwitchEngine:
         ] | None = None,
         active_disabled: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
-        """Two-phase usage collection with an O(1) baseline.
+        """Two-phase usage collection with a due-only baseline.
 
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
-        near the band) plus every due candidate (stalest data first —
-        never-fetched, then oldest fetch; a due row has no decision value, so
-        one left queued would drop out of the ranking); everyone else is
-        served from the usage store. Phase B refetches the active account and
+        near the band) plus every due candidate (stalest data first:
+        never-fetched, then oldest fetch; a due row left queued would lose its
+        trust after one more poll interval and drop out of the ranking);
+        everyone else is served from the usage store. Phase B refetches the active account and
         ALL candidates, less those parked at their limit, and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own

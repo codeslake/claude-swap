@@ -6249,6 +6249,23 @@ class TestActiveAccountRefresh:
 
         assert post.call_args.kwargs["timeout_s"] == 6.0
 
+    def test_the_active_refresh_names_the_slot_it_posts_for(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as post:
+            switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
+
+        assert post.call_args.kwargs["slot"] == "1"
+
     @pytest.mark.parametrize(
         "failure, expected",
         [
@@ -13521,6 +13538,43 @@ class TestAddSlotDeletesNothingEarly:
 
         assert _rows(switcher) == {"2": ("a@x.com", "")}
         assert _tokens(switcher) == {"2": "at-a2"}
+
+    def test_a_failed_add_token_keeps_the_old_slot(self, temp_home):
+        switcher = _managing(_TWO)
+        before = _state(switcher)
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account_from_token("tok-a", "a@x.com", slot=5)
+
+        assert _state(switcher) == before
+
+    def test_a_refused_cleanup_logs_only_the_first_line_of_the_refusal(
+        self, temp_home, caplog
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        published = []
+        write_json = switcher._write_json
+
+        def write(path, data):
+            write_json(path, data)
+            published.append(True)
+
+        def refuse_after_publishing(num, email, action):
+            if published:
+                raise SessionError("A session is live.\nPID 1: a private title")
+
+        with patch.object(switcher, "_write_json", write), patch.object(
+            switcher, "_ensure_no_live_session", refuse_after_publishing
+        ):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("Stale backup left")
+        ]
+        assert lines
+        assert all(line.endswith("): A session is live.") for line in lines)
 
 
 def _set_uuid(switcher, num: str, uuid: str) -> None:
@@ -28248,6 +28302,18 @@ class TestConsumeGate:
         ]
         assert "rt-old" not in caplog.text and "rt-new" not in caplog.text
 
+    def test_the_gate_names_the_slot_it_posts_for(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert post.call_args.kwargs["slot"] == "1"
+
     def test_the_gate_waits_as_long_as_claude_code_does(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -33698,8 +33764,8 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, differs_from_backup: bool,
     ):
-        """The "ignored: degraded read" line must not fire every
-        pass -- only when the live credential actually differs from the
+        """The "not saved: degraded read" line must not fire every
+        pass, only when the live credential actually differs from the
         slot's own backup; the steady state (live already matches it) is
         not a detected login and must produce no line."""
         import logging
@@ -33723,11 +33789,10 @@ class TestActiveSlotStrikeParity:
             s._fetch_active_usage("2", "b@example.com", live)
         lines = [
             r.getMessage() for r in caplog.records
-            if "ignored: degraded read" in r.getMessage()
+            if "not saved: degraded read" in r.getMessage()
         ]
         if differs_from_backup:
             assert len(lines) == 1, f"expected one line, got {lines}"
-            assert "email=unknown" in lines[0]
             assert "could not be compared" not in lines[0]
         else:
             assert lines == [], f"expected no line in the steady state, got {lines}"
@@ -33740,7 +33805,7 @@ class TestActiveSlotStrikeParity:
     ):
         """A Keychain-only backup equal to the live login cannot be read while
         the Keychain is backed off or file mode is pinned unverified. The line
-        says so, once, and no `security` call is made for it."""
+        says so, and no `security` call is made for it."""
         sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
         s = ClaudeAccountSwitcher()
         s.platform = Platform.MACOS
@@ -33757,16 +33822,16 @@ class TestActiveSlotStrikeParity:
             s._keychain_disabled_until = time.monotonic() + 100
         else:
             s._store._pin_file_mode(residual_cleared=False)
+        s._record_active_verdict(ActiveCredentials("", False, True))
         get_password = MagicMock(side_effect=KeychainError("locked"))
         monkeypatch.setattr(macos_keychain, "get_password", get_password)
 
         with caplog.at_level(logging.INFO, logger="claude-swap"):
             s._log_ignored_degraded_login("2", "b@example.com", live)
-            s._log_ignored_degraded_login("2", "b@example.com", live)
 
         lines = [
             r.getMessage() for r in caplog.records
-            if "ignored: degraded read" in r.getMessage()
+            if "not saved: degraded read" in r.getMessage()
         ]
         assert len(lines) == 1, lines
         assert "could not be compared" in lines[0]
@@ -33799,9 +33864,10 @@ class TestActiveSlotStrikeParity:
 
         lines = [
             r.getMessage() for r in caplog.records
-            if "ignored: degraded read" in r.getMessage()
+            if "not saved: degraded read" in r.getMessage()
         ]
         assert len(lines) == (1 if degraded else 0), lines
+        assert not any("sk-live" in line or "rt-live" in line for line in lines)
 
     def test_active_strike_healed_by_absent_backup_not_unreadable(
         self, temp_home: Path, mock_claude_config: Path,

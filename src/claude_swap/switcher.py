@@ -1766,19 +1766,18 @@ class ClaudeAccountSwitcher:
     def _log_ignored_degraded_login(
         self, account_num: str, email: str, creds: str
     ) -> None:
-        """`_log_detected_login` for the "would have resynced but degraded"
-        case, when ``creds`` differs from the slot's own backup or cannot be
-        compared with it -- the steady state gets no line. Once per login in
-        this process: every pass sees the same one until the Keychain answers.
+        """Log that a live login which differs from this slot's backup, or
+        cannot be compared with it, is not saved because the read of it was
+        degraded. Once per login in this process: every pass sees the same one
+        until the Keychain answers.
+
         The display cache is enough for a log line and spares a failing
-        Keychain another read. Unattributed either way: the config slot's
-        email/uuid is not this credential's own.
+        Keychain another read.
         """
         fingerprint = oauth.credential_fingerprint(creds)
         if fingerprint in self._ignored_logins:
             return
-        # A failed Keychain read would time an unverified pin out, and later
-        # reads would serve the leftover item.
+        # A failed Keychain read would time this pin out and serve the leftover item.
         if self._store._residual_verdict is False:
             backup, unreadable = "", True
         else:
@@ -1788,10 +1787,11 @@ class ClaudeAccountSwitcher:
         if not unreadable and fingerprint == oauth.credential_fingerprint(backup):
             return
         self._ignored_logins.add(fingerprint)
-        outcome = "ignored: degraded read"
-        if unreadable:
-            outcome += " (could not be compared with the backup)"
-        self._store._log_detected_login(creds, slot=None, outcome=outcome)
+        self._logger.info(
+            "login: account %s, %s not saved: degraded read%s",
+            account_num, _fingerprint_head(fingerprint),
+            " (could not be compared with the backup)" if unreadable else "",
+        )
 
     def _roster_lists(self, account_num: str | int) -> bool:
         """Whether the roster lists the slot. A slot it lacks is fresh: bytes at
@@ -1978,8 +1978,10 @@ class ClaudeAccountSwitcher:
     def _delete_account_files(self, account_num: str, email: str) -> None:
         """Delete all backup files for an account (credentials + config).
 
-        Single chokepoint for every path that removes or displaces a slot
-        (remove_account, add_account/add_token slot overwrite & migration):
+        The delete for every path that removes or displaces a slot
+        (remove_account, add_account/add_token slot overwrite & migration,
+        which call it once the account list no longer names what left; a key
+        the new login took over is cleared in :meth:`_store_slot` instead):
         refuses while a session-mode claude is live against the slot, and
         removes the slot's session profile alongside the backups so a stale
         profile can never outlive its account.
@@ -2070,7 +2072,7 @@ class ClaudeAccountSwitcher:
         self, account_num: str, json_output: bool, warnings: list[str]
     ) -> None:
         """Report a slot automatic selection passed over for its ended login."""
-        reason = f"(login ended, run cswap login {account_num})"
+        reason = f"(login ended, sign in again with cswap login {account_num})"
         if json_output:
             warnings.append(f"Skipped Account-{account_num} {reason}")
         else:
@@ -6300,8 +6302,9 @@ class ClaudeAccountSwitcher:
         profile: str | None,
     ) -> None:
         """Advance a slot's backup to its session profile's generation before
-        swap or move relocates that backup. The caller holds ``self.lock_file``
-        and has passed ``_ensure_no_live_session`` for the slot.
+        swap, move or add relocates or replaces that backup. The caller holds
+        ``self.lock_file`` and has passed ``_ensure_no_live_session`` for the
+        slot.
 
         Swap and move carry the BACKUP to the new slot key. The profile's
         hashed Keychain item cannot follow (its service name hashes the old
@@ -6325,7 +6328,7 @@ class ClaudeAccountSwitcher:
                 "credential has rotated past the stored backup, and it could "
                 "not be adopted into the backup: the profile's identity file "
                 "(.claude.json) could not be read, or a Claude instance started "
-                "against it just now. Relocating the backup would carry a "
+                "against it just now. Going on would carry a "
                 "consumed generation and lose the fresh one. Re-login inside "
                 f"the profile ('cswap run {account_num}', then /login) so its "
                 "identity is rewritten, or, if that run stops at the profile, "
@@ -8728,7 +8731,6 @@ class ClaudeAccountSwitcher:
             ):
                 carried = self._carried_settings(prior)
                 existing_org_name = prior.get("organizationName") or ""
-
 
         record = {
             "email": current_email,
@@ -15039,7 +15041,7 @@ class ClaudeAccountSwitcher:
                     and not self._account_is_rotation_eligible(target)
                 ):
                     reason = console_reason = (
-                        f"(login ended, run cswap login {target})"
+                        f"(login ended, sign in again with cswap login {target})"
                     )
                 elif self._account_is_switchable(target) and dead(target):
                     reason = console_reason = "(credential rejected by the API)"

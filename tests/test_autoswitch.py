@@ -2104,8 +2104,8 @@ class TestIdleHold:
 
 
 class TestAdaptiveScheduler:
-    """End-to-end through the real store: O(1) baseline, escalations,
-    skip-to-reset, movement-based cadence."""
+    """End-to-end through the real store: every due alternate polled,
+    escalations, skip-to-reset, movement-based cadence."""
 
     @pytest.fixture(autouse=True)
     def _no_profile_probe(self):
@@ -2153,8 +2153,8 @@ class TestAdaptiveScheduler:
         h = self._harness(temp_home, monkeypatch)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: active (never fetched) + EVERY due candidate. One per tick left
-        # the rest "usage unreadable" in the ranking while they queued.
+        # t0: active (never fetched) + EVERY due candidate, so none reads
+        # "usage unreadable" in the ranking while it queues.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1, "3": 1}
         # t60, t120: nobody due: everyone served from the store.
@@ -2508,7 +2508,7 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
         h.clock.advance(gap)
-        # This branch polls every due peer, and by now both are due. Push their
+        # Every due peer is polled, and by now both are due. Push their
         # plans out so a fetch of either can only be an escalation.
         h.switcher._usage_store.set_poll_plan(
             {n: (h.clock.now + 600.0, 600.0) for n in ("2", "3")},
@@ -3874,7 +3874,7 @@ class TestAdaptiveScheduler:
         # locked refresh (the fix's whole point); when it fails transiently
         # (network down), the row enters a failure backoff and subsequent
         # ticks surface the expired sentinel statically → idle-hold, with no
-        # candidate slot spent.
+        # candidate polled.
         (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-live", "refreshToken": "rt-live",
@@ -3895,7 +3895,7 @@ class TestAdaptiveScheduler:
             counts.clear()
             # Backoff established → the next tick polls nothing at all: the
             # active row is gated, the sentinel surfaces statically, and no
-            # candidate slot is spent.
+            # candidate is polled.
             assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
         assert counts == {}
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -3922,7 +3922,7 @@ class TestAdaptiveScheduler:
         for _ in range(3):
             self._tick(h, counts, usage)
             h.clock.advance(60)
-        # The alternate slot always went to account 3; 2 is dead weight.
+        # Account 3 was polled; 2 is quarantined and never is.
         assert "2" not in counts
         assert counts["3"] >= 1
 
@@ -3933,7 +3933,7 @@ class TestAdaptiveScheduler:
         h.switcher.set_account_disabled("3", True)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: switchable candidate 2 takes priority for the alternate slot.
+        # t0: a switchable candidate is due, so no disabled account is polled.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1}
         # t60: candidate 2 is not due yet, so disabled account 3 is polled
@@ -3980,7 +3980,7 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """Flat-traffic guard: a below-threshold consume-first tick that ends
-        in a hold (no switch would fire) keeps the O(1) baseline — the
+        in a hold (no switch would fire) polls only what is due: the
         phase-2 escalation is reserved for ticks that would actually switch.
         The fetch-set spy also catches an accidental all-candidates request
         that reserve() would have served from the store without HTTP."""
@@ -4028,9 +4028,9 @@ class TestAdaptiveScheduler:
             "2": _usage7(10, 10, _R_LATER),
             "3": _usage7(10, 10, _R_LATEST),
         }
-        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        self._tick(h, counts, view_a)          # t0: fetches all three
         h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: fetches 3
+        self._tick(h, counts, view_a)          # t60: nobody due
         assert counts == {"1": 1, "2": 1, "3": 1}
         # #2 enters a Retry-After backoff; its stored entry ages past the
         # serve TTL (180s) while staying inside decision trust (300s).
@@ -4141,9 +4141,9 @@ class TestAdaptiveScheduler:
             "2": _usage7(10, 10, _R_LATER),
             "3": _usage7(10, 10, _R_LATEST),
         }
-        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        self._tick(h, counts, view_a)          # t0: fetches all three
         h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: fetches 3
+        self._tick(h, counts, view_a)          # t60: nobody due
         assert counts == {"1": 1, "2": 1, "3": 1}
         # #2's reading is adopted from another machine: 30s old at hand-over
         # (fresher than #2's own t0 fetch, so `adopt` actually replaces it),
@@ -4179,12 +4179,9 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """A live session's refused credential makes #2 a fetch-path sentinel
-        every tick (stamped, no request). A sentinel record moves none of
-        the staleness the picker used to key on, so #2 was the stalest due
-        row forever and #3 never got the one alternate poll per tick. The
-        picker keys on the last attempt instead, which reserve() stamps on
-        every claim, so the no-op pick rotates to the back of the queue and
-        the healthy alternate is polled when due."""
+        every tick (stamped, no request). A sentinel record moves neither its
+        measurement nor its plan, so #2 stays due. Every due alternate is
+        polled in one pass, so the healthy alternate is polled when due."""
         import time
 
         # The picker is strategy-blind. "best" keeps t0 a below-threshold hold; this
@@ -4239,8 +4236,7 @@ class TestAdaptiveScheduler:
         assert counts.get("3", 0) >= 1
         # An idle tick still re-derives the stamped slot at zero request cost,
         # so a rotated credential is noticed on the next tick, not minutes later.
-        # This engine polls every due alternate in one pass, so t0 fetches #3
-        # alongside the rest instead of waiting its turn at t60.
+        # Every due alternate is polled in one pass, so t0 fetches #3 too.
         assert fetch_sets[:3] == [{"1", "2", "3"}, {"2"}, {"2"}]  # t0, t60, t120
 
 
@@ -18957,6 +18953,34 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
+    def test_a_login_of_another_account_outranks_a_busy_slot(
+        self, temp_home
+    ):
+        """A ``foreign-lineage`` refusal needs a login, so the tick names it
+        over another slot's self-clearing ``consume-busy``."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)
+        h.seed(3, "c@example.com", expires_at=1)
+        h.make_live("a@example.com", 1)
+
+        def by_slot(num, *a):
+            return oauth.RefreshOutcome(
+                None, "foreign-lineage" if num == "2" else "consume-busy"
+            )
+
+        with patch.object(
+            h.switcher, "consume_backup_grant", side_effect=by_slot
+        ):
+            h.tick_with_usage({
+                "1": _usage7(95, 95, _R_LATER),   # active, over threshold
+                "2": _usage7(10, 10, _R_SOON),
+                "3": _usage7(10, 10, _R_LATEST),
+            })
+
+        msg = [e for e in h.events if getattr(e, "message", None)][-1].message
+        assert "confirmed another account's" in msg, f"got {msg!r}"
+
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
 
@@ -27342,19 +27366,6 @@ class TestLapsedLoginHeldOutOfRotation:
         assert harness.switcher.ended_login_numbers() == {"2"}
         assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
 
-    def test_the_engine_passes_over_a_lapsed_slot(self, harness):
-        self._login_ends(harness, 2, "b@example.com", -1)
-        outcome = harness.tick_with_usage(
-            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
-        )
-        assert outcome == TickOutcome.SWITCHED
-        assert harness.active_number() == 3
-
-    def test_an_explicit_switch_to_a_lapsed_slot_is_still_accepted(self, harness):
-        self._login_ends(harness, 2, "b@example.com", -1)
-        harness.switcher.switch_to("2")
-        assert harness.active_number() == 2
-
     @pytest.mark.parametrize("strategy", [None, "next-available", "best"])
     def test_manual_rotation_passes_over_a_lapsed_slot(
         self, harness, capsys, strategy
@@ -27365,7 +27376,7 @@ class TestLapsedLoginHeldOutOfRotation:
         }):
             harness.switcher.switch(strategy=strategy)
         assert harness.active_number() == 3
-        assert "run cswap login 2" in capsys.readouterr().out
+        assert "sign in again with cswap login 2" in capsys.readouterr().out
 
     def test_rotation_with_only_lapsed_targets_stays_and_names_login(
         self, harness, capsys
@@ -27404,8 +27415,8 @@ class TestLapsedLoginHeldOutOfRotation:
         harness.switcher.switch()
         assert harness.active_number() == 3
         out = capsys.readouterr().out
-        assert out.count("run cswap login 1") == 1
-        assert out.count("run cswap login 2") == 1
+        assert out.count("sign in again with cswap login 1") == 1
+        assert out.count("sign in again with cswap login 2") == 1
 
     def test_with_no_live_login_an_enabled_lapsed_slot_asks_for_login(
         self, harness, temp_home, capsys
@@ -27418,8 +27429,8 @@ class TestLapsedLoginHeldOutOfRotation:
         with pytest.raises(ConfigError, match="cswap login <number>"):
             harness.switcher.switch()
         out = capsys.readouterr().out
-        assert out.count("run cswap login 2") == 1
-        assert out.count("run cswap login 3") == 1
+        assert out.count("sign in again with cswap login 2") == 1
+        assert out.count("sign in again with cswap login 3") == 1
 
     def test_with_no_live_login_all_disabled_and_lapsed_asks_to_re_enable(
         self, harness, temp_home
@@ -27435,45 +27446,6 @@ class TestLapsedLoginHeldOutOfRotation:
             "cswap enable <num|email>"
         )
 
-    def test_the_engine_still_acts_on_a_live_slot_with_a_stored_end(self, harness):
-        self._login_ends(harness, 1, "a@example.com", -1)
-        self._login_ends(harness, 2, "b@example.com", -1)
-        outcome = harness.tick_with_usage(
-            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
-        )
-        assert outcome is TickOutcome.SWITCHED
-        assert harness.active_number() == 3
-
-    def test_the_model_check_still_reads_a_live_slot_with_a_stored_end(
-        self, temp_home
-    ):
-        h = EngineHarness(temp_home, model="Fable")
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com")
-        h.make_live("a@example.com", 1)
-        self._login_ends(h, 1, "a@example.com", -1)
-        # Only the live account reports the window.
-        h.tick_with_usage({"1": _model_usage(5, 10), "2": _usage(10.0)})
-        assert "config-warning" not in h.kinds()
-
-    def test_ended_slots_add_no_read_of_the_live_login(self, harness):
-        usage = {num: _usage(10.0) for num in ("1", "2", "3")}
-
-        def live_reads() -> int:
-            with patch.object(
-                harness.switcher,
-                "_read_active_credentials",
-                wraps=harness.switcher._read_active_credentials,
-            ) as read:
-                harness.tick_with_usage(usage)
-            return read.call_count
-
-        harness.tick_with_usage(usage)
-        with_none_ended = live_reads()
-        self._login_ends(harness, 2, "b@example.com", -1)
-        self._login_ends(harness, 3, "c@example.com", -1)
-        assert live_reads() <= with_none_ended
-
     @staticmethod
     def _sign_in_again_in_a_session(harness: EngineHarness) -> None:
         """An exited `cswap run` session of slot 2 that signed in again."""
@@ -27488,27 +27460,6 @@ class TestLapsedLoginHeldOutOfRotation:
         (profile / ".claude.json").write_text(json.dumps(
             {"oauthAccount": {"emailAddress": "b@example.com"}}
         ))
-
-    def test_a_login_renewed_in_a_session_makes_the_slot_a_target(
-        self, harness, monkeypatch
-    ):
-        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
-        self._login_ends(harness, 2, "b@example.com", -1)
-        self._sign_in_again_in_a_session(harness)
-        usage = {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
-
-        # The real collection: the poll of slot 2 is what takes the login over.
-        with (
-            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
-            patch(
-                "claude_swap.oauth.try_fetch_usage_for_account",
-                side_effect=lambda num, *a, **k: oauth.UsageOutcome(usage[num]),
-            ),
-        ):
-            outcome = harness.engine.tick()
-
-        assert outcome is TickOutcome.SWITCHED
-        assert harness.active_number() == 2
 
     # A row with a reading has its first refusal doubted: one more poll.
     @pytest.mark.parametrize(("read_before", "asked"), [(False, 1), (True, 2)])
@@ -28430,3 +28381,133 @@ def test_why_a_peer_is_unreadable_says_no_age_for_an_unknown_time(fetched_at, re
         consecutive_failures=1, last_error="timeout",
     )
     assert autoswitch._unreadable_reason({"2": entry}, "2", now) == reason
+
+
+class TestEndedLoginHeldOutOfSelection:
+    """A stored login past its ``refreshTokenExpiresAt`` mints nothing."""
+
+    @staticmethod
+    def _login_ends(harness: EngineHarness, num: int, days: float) -> None:
+        harness.switcher._write_account_credentials(
+            str(num),
+            f"{'abc'[num - 1]}@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}",
+                "refreshToken": f"rt-{num}",
+                "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000),
+            }}),
+        )
+
+    def test_the_engine_still_acts_on_a_live_slot_with_a_stored_end(self, harness):
+        self._login_ends(harness, 1, -1)
+        self._login_ends(harness, 2, -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_the_model_check_still_reads_a_live_slot_with_a_stored_end(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, model="Fable")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._login_ends(h, 1, -1)
+        # Only the live account reports the window.
+        h.tick_with_usage({"1": _model_usage(5, 10), "2": _usage(10.0)})
+        assert "config-warning" not in h.kinds()
+
+    def test_ended_slots_add_no_read_of_the_live_login(self, harness):
+        usage = {num: _usage(10.0) for num in ("1", "2", "3")}
+
+        def live_reads() -> int:
+            with patch.object(
+                harness.switcher,
+                "_read_active_credentials",
+                wraps=harness.switcher._read_active_credentials,
+            ) as read:
+                harness.tick_with_usage(usage)
+            return read.call_count
+
+        harness.tick_with_usage(usage)
+        with_none_ended = live_reads()
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
+        assert live_reads() <= with_none_ended
+
+    def test_a_login_renewed_in_a_session_makes_the_slot_a_target(
+        self, harness, monkeypatch
+    ):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        self._login_ends(harness, 2, -1)
+        renewed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2-new",
+            "refreshToken": "rt-2-new",
+            "expiresAt": int((time.time() + 7200) * 1000),
+            "refreshTokenExpiresAt": int((time.time() + 30 * 86400) * 1000),
+        }})
+        # An exited `cswap run` session of slot 2 that signed in again.
+        profile = harness.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(renewed)
+        (profile / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "b@example.com"}}
+        ))
+        usage = {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+
+        # The real collection: the poll of slot 2 is what takes the login over.
+        with (
+            patch("claude_swap.oauth.fetch_oauth_profile", return_value=None),
+            patch(
+                "claude_swap.oauth.try_fetch_usage_for_account",
+                side_effect=lambda num, *a, **k: oauth.UsageOutcome(usage[num]),
+            ),
+        ):
+            outcome = harness.engine.tick()
+
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
+    def test_the_engine_passes_over_an_ended_slot(self, harness):
+        self._login_ends(harness, 2, -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_with_only_ended_targets_switch_stays_and_says_why(
+        self, harness, capsys, json_output
+    ):
+        self._login_ends(harness, 2, -1)
+        self._login_ends(harness, 3, -1)
+        result = harness.switcher.switch(json_output=json_output)
+        out = capsys.readouterr().out
+        said = "\n".join(result["warnings"]) if json_output else out
+        for num in (2, 3):
+            assert (
+                f"Account-{num} (login ended, sign in again with cswap login {num})"
+                in said
+            )
+        assert harness.active_number() == 1
+
+    def test_an_explicit_switch_to_an_ended_slot_is_still_accepted(self, harness):
+        self._login_ends(harness, 2, -1)
+        harness.switcher.switch_to("2")
+        assert harness.active_number() == 2
+
+    @pytest.mark.parametrize("json_output", [False, True])
+    def test_with_no_live_login_an_ended_preferred_slot_says_why(
+        self, harness, temp_home, capsys, json_output
+    ):
+        self._login_ends(harness, 1, -1)
+        (temp_home / ".claude.json").unlink()
+        result = harness.switcher.switch(json_output=json_output)
+        out = capsys.readouterr().out
+        said = "\n".join(result["warnings"]) if json_output else out
+        assert "Account-1 (login ended, sign in again with cswap login 1)" in said
+        assert harness.active_number() == 2
+

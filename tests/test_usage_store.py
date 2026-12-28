@@ -1631,7 +1631,7 @@ class TestNoPlanSlot:
 
 
 class TestDueCandidate:
-    """The auto engine's one-alternate-per-tick candidate pick."""
+    """Which alternates are due, and in what order: the engine polls every one."""
 
     NOW = 1_000_000.0
 
@@ -2232,7 +2232,7 @@ class TestReserve:
 class TestAttemptLedger:
     """The hourly attempt cap: refuses reserve() outright, in every caller
     mode, once a row already holds ATTEMPTS_PER_HOUR_MAX attempts inside
-    the trailing ATTEMPT_WINDOW_S — independent of backoff/plan state."""
+    the trailing ATTEMPT_WINDOW_S, independent of backoff/plan state."""
 
     def _seed(self, store, num, **fields):
         store.path.parent.mkdir(parents=True, exist_ok=True)
@@ -2261,9 +2261,8 @@ class TestAttemptLedger:
         assert store.reserve(["1"], IDENT, respect_plans=False) == {}
 
     def test_due_candidate_skips_a_row_at_the_attempt_cap(self, store, clock):
-        # due_candidate must not spend the auto engine's one alternate poll on
-        # a row reserve() would then refuse outright — the same waste the
-        # strike check's own docstring calls out for a struck row.
+        # due_candidate must not spend a poll on a row reserve() would then
+        # refuse outright.
         now = clock.now
         self._seed(
             store,
@@ -2276,7 +2275,7 @@ class TestAttemptLedger:
         assert usage_store.due_candidate(["1"], entries, now) is None
 
         # Control: the refusal tracks the trailing window, not something
-        # permanent — once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
+        # permanent: once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
         # exactly one slot frees and the row is picked again.
         window = usage_store.ATTEMPT_WINDOW_S
         oldest = now - (usage_store.ATTEMPTS_PER_HOUR_MAX - 1) * 10

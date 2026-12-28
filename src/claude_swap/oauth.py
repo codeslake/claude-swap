@@ -528,22 +528,12 @@ def try_refresh_oauth_credentials(
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
 
-    ``slot`` is logging only (an account number, when the caller has one) —
+    ``slot`` is logging only (an account number, when the caller has one):
     without it the "Refresh POST for account" line reads None, and the log
     cannot tell which slot's grant was posted.
 
-    ``condemned``, when given, is consulted with ``credentials``'
-    ``credential_fingerprint`` right before the POST: a confirmed
-    ``True`` refuses without sending a single byte over the wire
-    (``"foreign-lineage"``, no strike). This is the ONE place every
-    in-tree caller's refresh POST passes through, so a caller that wants
-    the "never POST another slot's grant" guarantee holds it here rather
-    than re-implementing its own pre-POST check — a second call site that
-    forgot to would otherwise reopen exactly this hole. Never refuses on
-    ``condemned`` returning False OR on no ``condemned`` at all: absence of
-    evidence is not a mismatch (see the module's ``_probe_verdicts``
-    convention), and refusing a refresh this codebase cannot prove is
-    foreign is the very re-login this guard exists to prevent.
+    ``condemned``, when given, is asked about the credential's fingerprint
+    right before the POST; ``True`` refuses with ``"foreign-lineage"``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -757,11 +747,11 @@ def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
     bytes gets invalid_grant. WARNING is a level the default log keeps, so
     that later strike can be traced back to this exchange.
 
-    This module is not told which account it serves, so the line carries the
-    head of the credential fingerprint ("sha256:" and 12 hex digits): the
-    value the usage store writes as ``struckFingerprint``. ``what`` is a
-    status or an exception type name, never a repr: a decode error's repr is
-    the reply body, and a reply body can hold tokens.
+    The line carries the head of the credential fingerprint ("sha256:" and
+    12 hex digits), and the ``struckFingerprint`` the usage store writes
+    begins with it. ``what`` is a status or an exception type name, never a
+    repr: a decode error's repr is the reply body, and a reply body can hold
+    tokens.
     """
     _logger.warning(
         "OAuth refresh for %s got no usable reply (%s). The refresh token "

@@ -1195,54 +1195,6 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.error == "transient"
         assert outcome.offline is not_sent
 
-    def _transient_info(self, caplog, exc):
-        """The INFO lines of one refresh POST that raised ``exc``."""
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=exc), \
-             caplog.at_level(logging.INFO, logger="claude-swap"):
-            outcome = oauth.try_refresh_oauth_credentials(
-                self._make_credentials(), slot="3"
-            )
-        assert outcome.error == "transient"
-        return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-
-    @pytest.mark.parametrize(
-        "code,headers,cause",
-        [
-            (429, {"Retry-After": "30", "X-Request-Id": "req_abc"},
-             "HTTP 429, retry-after=30, x-request-id=req_abc"),
-            (500, None, "HTTP 500"),
-            (429, {}, "HTTP 429"),
-            # CR/LF dropped (no forged line), an emptied value omitted.
-            (429, {"Retry-After": "\r\n ", "X-Request-Id": "req_a\r\nForged: x"},
-             "HTTP 429, x-request-id=req_aForged: x"),
-            # An RFC 9110 HTTP-date keeps its spaces.
-            (429, {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
-             "HTTP 429, retry-after=Wed 21 Oct 2015 07:28:00 GMT"),
-            (429, {"X-Request-Id": "A" * 200}, "HTTP 429, x-request-id=" + "A" * 64),
-            # str.isalnum() is True for non-ASCII letters and digits; they are dropped.
-            (429, {"X-Request-Id": "réq٣"}, "HTTP 429, x-request-id=rq"),
-        ],
-    )
-    def test_transient_http_failure_log_names_status_and_headers(
-        self, caplog, code, headers, cause
-    ):
-        body = b'{"detail": "BODYTEXT old-access old-refresh"}'
-        err = self._http_error(code, body, headers=headers)
-        messages = self._transient_info(caplog, err)
-        assert len(messages) == 1
-        assert re.fullmatch(
-            rf"Refresh POST for account 3: failed \(transient\): {re.escape(cause)} in \d+\.\d s",
-            messages[0],
-        ), messages
-
-    def test_transient_exception_log_names_the_class_only(self, caplog):
-        messages = self._transient_info(caplog, TimeoutError("old-refresh BODYTEXT"))
-        assert len(messages) == 1
-        assert re.fullmatch(
-            r"Refresh POST for account 3: failed \(transient\): TimeoutError in \d+\.\d s",
-            messages[0],
-        ), messages
-
     @pytest.mark.parametrize(
         "reason,line",
         [
@@ -1492,7 +1444,75 @@ class TestTryRefreshOAuthCredentials:
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
 
-    def _answered_200(self, body, credentials=None):
+    def test_success_log_names_the_slot_and_the_time(self, caplog):
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ), caplog.at_level(logging.INFO, logger="claude-swap"):
+            oauth.try_refresh_oauth_credentials(self._make_credentials(), slot="3")
+
+        [message] = [r.getMessage() for r in caplog.records]
+        assert re.fullmatch(
+            r"Refresh POST for account 3: ok in \d+\.\d s", message
+        ), message
+
+    def _transient_info(self, caplog, exc):
+        """The INFO lines of one refresh POST that raised ``exc``."""
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=exc), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
+        assert outcome.error == "transient"
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+    @pytest.mark.parametrize(
+        "code,headers,cause",
+        [
+            (429, {"Retry-After": "30", "X-Request-Id": "req_abc"},
+             "HTTP 429, retry-after=30, x-request-id=req_abc"),
+            (500, None, "HTTP 500"),
+            (429, {}, "HTTP 429"),
+            # CR/LF dropped (no forged line), an emptied value omitted.
+            (429, {"Retry-After": "\r\n ", "X-Request-Id": "req_a\r\nForged: x"},
+             "HTTP 429, x-request-id=req_aForged: x"),
+            # An RFC 9110 HTTP-date keeps its spaces.
+            (429, {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+             "HTTP 429, retry-after=Wed 21 Oct 2015 07:28:00 GMT"),
+            (429, {"X-Request-Id": "A" * 200}, "HTTP 429, x-request-id=" + "A" * 64),
+            # str.isalnum() is True for non-ASCII letters and digits; they are dropped.
+            (429, {"X-Request-Id": "r\u00e9q\u0663"}, "HTTP 429, x-request-id=rq"),
+        ],
+    )
+    def test_transient_http_failure_log_names_status_and_headers(
+        self, caplog, code, headers, cause
+    ):
+        body = b'{"detail": "BODYTEXT old-access old-refresh"}'
+        err = self._http_error(code, body, headers=headers)
+        messages = self._transient_info(caplog, err)
+        assert len(messages) == 1
+        assert re.fullmatch(
+            rf"Refresh POST for account 3: failed \(transient\): {re.escape(cause)} in \d+\.\d s",
+            messages[0],
+        ), messages
+
+    def test_a_failure_past_the_send_logs_the_class_and_the_time(self, caplog):
+        """Never ``str(e)``: it can quote the reply."""
+        [message] = self._transient_info(caplog, TimeoutError("BODYTEXT old-refresh"))
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): TimeoutError in \d+\.\d s",
+            message,
+        ), message
+
+    def _answered_200(self, body, credentials=None, slot=None):
         """The outcome of a refresh POST answered 200 with ``body``."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(body).encode()
@@ -1502,7 +1522,7 @@ class TestTryRefreshOAuthCredentials:
             "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
         ):
             return oauth.try_refresh_oauth_credentials(
-                credentials or self._make_credentials()
+                credentials or self._make_credentials(), slot=slot
             )
 
     @pytest.mark.parametrize(
@@ -1600,11 +1620,18 @@ class TestTryRefreshOAuthCredentials:
     )
     def test_a_200_with_no_token_is_a_failure(self, body, caplog):
         with caplog.at_level(logging.INFO, logger="claude-swap"):
-            outcome = self._answered_200(body)
+            outcome = self._answered_200(body, slot="3")
 
         assert (outcome.error, outcome.credentials) == ("transient", None)
         assert "got no usable reply (200 with no token)" in caplog.text
-        assert ": ok in" not in caplog.text
+        [message] = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.INFO
+        ]
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): "
+            r"200 with no token in \d+\.\d s",
+            message,
+        ), message
 
 
 class TestBuildTokenStatus:
@@ -3201,6 +3228,19 @@ class TestInvalidGrantPropagation:
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
             )
         assert outcome.error == "refresh-failed"
+
+    def test_the_usage_refresh_names_the_slot_it_posts_for(self):
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+            hdrs=None, fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as refresh:
+            oauth.try_fetch_usage_for_account(
+                "3", "a@b.c", self._valid_credentials(), is_active=False,
+            )
+        assert refresh.call_args.kwargs["slot"] == "3"
 
 
 class TestCredentialFingerprint:

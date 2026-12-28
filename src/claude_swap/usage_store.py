@@ -615,36 +615,11 @@ def due_candidates(
 ) -> list[str]:
     """Every due candidate, least recently attempted or measured first.
 
-    Due = past its ``nextPollAt``, not in failure backoff, not held for
-    another machine's reading (``UsageStore.adopt``), and not already at its
-    hourly attempt cap (``ATTEMPTS_PER_HOUR_MAX``, the same count
-    ``_row_eligible`` refuses ``reserve()`` on — picking a capped row here
-    would waste the pass, since ``reserve()`` would then refuse it too).
-    Sentinel accounts (api-key / no credentials) have nothing to fetch. A
-    perpetually failing account can't monopolize the slot: its backoff
-    removes it from the due set between attempts.
-
-    Used by the auto engine to poll each due alternate once per pass: a due
-    row stays decision-trusted for one poll interval past ``nextPollAt``
-    (``UsageStore.entries``), so the pass fetches it before that runs out;
-    one left waiting longer reads no decision value and is dropped from the
-    ranking as unreadable.
-    Poll plans
-    (``nextPollAt``/``pollIntervalS``) are written by whichever collector
-    fetched (see the plan persistence in ``_collect_usage_entries``), so
-    every surface inherits the same adaptive cadence.
-
-    THE STRIKE CHECK IS DELIBERATELY UNBOUND — it asks ``token_dead()`` with no
-    ``stored_fp``, so a strike condemning a generation the slot no longer holds
-    still refuses it. The bound verdict ranges over BOTH stored sources (see
-    ``switcher._entry_token_dead``) and this function can read neither. The
-    entries come from ``_collect_usage_entries``, which has already healed
-    every case it could decide and sentinelled every confirmed-dead one; what
-    reaches here is "could not determine", where that scan relies on this
-    refusal to keep the row out of a fetch. Binding it would not merely drop a
-    guard, it would WASTE the pass: ``_row_eligible`` refuses a struck row
-    under the write lock regardless, so ``reserve`` returns nothing and an
-    alternate poll is spent on a row that cannot be fetched.
+    Due = past its ``nextPollAt``, and not sentinelled, in backoff, held
+    (``UsageStore.adopt``), at its hourly attempt cap or struck: ``reserve()``
+    would refuse it. ``token_dead()`` is asked unbound (no ``stored_fp``), since
+    the collector has already healed or sentinelled what it could decide. The
+    auto engine polls every due alternate once per pass.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -657,7 +632,7 @@ def due_candidates(
         if entry.attempts_in_window >= ATTEMPTS_PER_HOUR_MAX:
             continue  # reserve() would refuse it too; don't waste the pass
         if entry.token_dead():
-            continue  # quarantined; what lifts it is the docstring's business
+            continue  # quarantined
         if entry.in_backoff(now):
             continue
         if entry.held(now):
@@ -672,12 +647,12 @@ def due_candidates(
         # it on every claim) or the last measurement, whichever is later. A
         # fetch-path sentinel -- a live session's expired or refused
         # credential -- records no measurement, plan or backoff, so keyed on
-        # ``fetchedAt`` alone that slot stayed the stalest due row and took
-        # this pick every tick while the other alternates went unpolled;
-        # keyed on the attempt, a no-op pick rotates to the back and only
-        # fills ticks nothing else is due on, where re-deriving it costs no
-        # request. An adopted reading (``adopt``) moves ``fetchedAt`` with no
-        # attempt, hence the later of the two. A never-touched row keys 0.
+        # ``fetchedAt`` alone that slot would stay the stalest due row and
+        # take every one-row pick (``due_candidate``, the disabled accounts)
+        # while the other rows went unpolled; keyed on the attempt, it
+        # rotates to the back. An adopted reading (``adopt``) moves
+        # ``fetchedAt`` with no attempt, hence the later of the two. A
+        # never-touched row keys 0.
         due.append(
             (max(entry.fetched_at or 0.0, entry.last_attempt_at or 0.0), num)
         )
@@ -1323,17 +1298,13 @@ class UsageStore:
             held_until = _num_or_none(row.get("heldUntil"))
             refused_until = _num_or_none(row.get("refusedUntil"))
             # At nextPollAt the entry is due (strict <, as in due_candidate),
-            # but a tick can be minutes away, so its staleness stays
-            # scheduler-chosen until its poll was attempted (lastAttemptAt,
-            # stamped on claim and on record, reaches nextPollAt) or one poll
-            # interval past nextPollAt (at least POST_429_MIN_INTERVAL_S, the
-            # longest tick) has run out. By then the first tick at or after
-            # nextPollAt had its chance, and a row it declined (the hourly
-            # attempt cap) must not keep the unknown-path takeover off for the
-            # rest of TRUST_MAX_AGE_S. A live claim keeps the
-            # trust bridge up: when another collector just won the fetch, this
-            # reader must not flip trusted → unknown (and e.g. count an
-            # unhealthy tick) for the seconds the result is in flight.
+            # but a tick can be minutes away: its staleness stays scheduler-
+            # chosen until the poll was attempted or one poll interval has
+            # passed (at least POST_429_MIN_INTERVAL_S), so a declined row does
+            # not hold off the unknown-path takeover. A live
+            # claim keeps the trust bridge up: when another collector just won
+            # the fetch, this reader must not flip trusted → unknown (and e.g.
+            # count an unhealthy tick) for the seconds the result is in flight.
             #
             # A live hold is deliberate staleness as well: another machine
             # polls this account and hands its readings over, so between two
@@ -1502,9 +1473,9 @@ class UsageStore:
         another machine's reading (:meth:`adopt`), not claimed within
         ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
         attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
-        ``attempts`` ledger, pruned and stamped with ``now`` here on a win —
+        ``attempts`` ledger, pruned and stamped with ``now`` here on a win;
         binds in every caller mode below, forced or scheduled), and then by
-        caller mode —
+        caller mode:
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
