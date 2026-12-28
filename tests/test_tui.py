@@ -5368,6 +5368,7 @@ class TestAutoScreen:
                     break
             assert screen._settings.strategy == "dynamic"
             engine = fake_engine.instances[0]
+            screen._apply_strategy()  # the end of the wait
             assert engine.applied_strategies == ["dynamic"]
             assert engine.wakes == 1  # a forced tick shows the new strategy
             assert "dynamic (session)" in summary.render().plain
@@ -5478,6 +5479,121 @@ class TestAutoScreen:
             assert screen._settings.strategy == "priority-consume-first"
             screen.action_cycle_strategy()
             assert screen._settings.strategy == "best"
+
+    async def test_a_strategy_passed_through_never_reaches_the_engine(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        """Summary, bar and panel follow each press; the engine gets the
+        strategy, the wake and the log line once, after the last press."""
+        from textual.widgets import RichLog, Static
+
+        from claude_swap.autoswitch import PollEvent
+        from claude_swap.tui import autoview
+
+        def settle_after(seconds: float) -> None:
+            monkeypatch.setattr(
+                autoview, "STRATEGY_SETTLE_S", seconds, raising=False
+            )
+
+        settle_after(60.0)  # no timer fires unless the test asks for it
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": "dynamic"},
+        }))
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            screen = app.screen
+            engine = fake_engine.instances[0]
+            summary = screen.query_one("#auto-summary", Static)
+            log = screen.query_one("#event-log", RichLog)
+            ranked: list[str] = []
+            monkeypatch.setattr(
+                screen, "_on_snapshot",
+                lambda snap: ranked.append(screen._settings.strategy),
+            )
+
+            def lines() -> list[str]:
+                return [
+                    line.text.strip() for line in log.lines
+                    if "strategy set to" in line.text
+                ]
+
+            def poll() -> None:  # of the strategy the engine still has
+                screen._on_engine_event(PollEvent(
+                    active=None, headroom={}, threshold=90.0, switch_bar=99.0,
+                    strategy="dynamic",
+                ))
+
+            poll()
+            for strategy in ("best", "consume-first", "dynamic"):  # a round
+                await pilot.press("s")
+                await pilot.pause()
+                plain = summary.render().plain
+                assert f"· {strategy}" in plain
+                assert ("switch at 99%" in plain) == (strategy == "dynamic")
+                poll()
+                assert (engine.applied_strategies, engine.wakes) == ([], 0)
+                assert lines() == []
+            assert ranked == ["best", "consume-first", "dynamic"]
+            screen._apply_strategy()
+            assert (engine.wakes, lines()) == (0, [])  # no net change
+
+            # A press restarts the wait, so the first one's timer never fires.
+            settle_after(0.01)
+            screen.action_cycle_strategy()
+            settle_after(60.0)
+            screen.action_cycle_strategy()
+            await pilot.pause(0.1)
+            assert engine.wakes == 0
+
+            settle_after(0.01)
+            screen.action_cycle_strategy()
+            screen.action_cycle_strategy()
+            for _ in range(100):
+                if engine.wakes:
+                    break
+                await pilot.pause(0.01)
+            assert (engine.applied_strategies, engine.wakes) == (["best"], 1)
+            assert lines() == ["— strategy set to best for this session —"]
+
+            # A threshold step during the wait leaves the engine's strategy.
+            settle_after(60.0)
+            screen.action_cycle_strategy()
+            screen.action_adjust_threshold()
+            screen.action_threshold_step(1)
+            screen.action_adjust_done()
+            assert engine.settings.strategy == "best"
+            screen._apply_strategy()
+            assert (engine.settings.strategy, engine.settings.threshold) == (
+                "consume-first", 91.0
+            )
+
+            # A stopped engine takes it too, and the line is logged once.
+            engine.stop("gone")
+            screen.action_cycle_strategy()
+            screen._apply_strategy()
+            assert engine.settings.strategy == "dynamic"
+            assert len(lines()) == 3
+
+            # A restart during the wait is built with the chosen one.
+            screen.action_cycle_strategy()
+            await pilot.press("l")
+            await pilot.press("y")
+            await settle(pilot)
+            restarted = fake_engine.instances[1]
+            assert restarted.settings.strategy == "best"
+            screen._apply_strategy()
+            assert (restarted.wakes, len(lines())) == (0, 3)
+
+            # Leaving during the wait: the timer goes with the screen.
+            settle_after(0.05)
+            screen.action_cycle_strategy()
+            await app.pop_screen()
+            await pilot.pause(0.2)
+            assert (restarted.applied_strategies, restarted.wakes) == ([], 0)
 
     async def test_threshold_adjust_escape_exits_mode_not_screen(
         self, tmp_path, fake_engine

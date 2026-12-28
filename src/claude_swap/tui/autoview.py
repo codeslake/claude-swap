@@ -25,6 +25,7 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingsMap
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Footer, RichLog, Static
 
 from claude_swap import oauth
@@ -90,6 +91,9 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
 
 
 _STRATEGY_CYCLE = ("best", "consume-first", "dynamic")
+# The wait after the last `s`: a strategy only passed through must not switch
+# accounts.
+STRATEGY_SETTLE_S = 1.0
 
 # Trigger names keyed to WHY the ranking pass never ran -- never "no
 # candidate qualifies", the claim only a real, empty pass earns.
@@ -408,13 +412,16 @@ class AutoScreen(Screen):
         # value the screen reverts to on exit, and the one `view_switches` is
         # asked about, not the session copy.
         self._configured_strategy: str | None = None
+        self._strategy_timer: Timer | None = None
         # The screen's own keys, and the (key, label, group) of each switch
         # last offered.
         self._own_bindings: BindingsMap | None = None
         self._offered: list[tuple] = []
         # The bar the engine's last poll leaves the ACTIVE at (the primary's 99
-        # under `dynamic`, not 97); dropped on a session setting change.
+        # under `dynamic`, not 97), and the strategy that poll ran; dropped on a
+        # threshold change or a switch.
         self._switch_bar: float | None = None
+        self._switch_bar_strategy: str | None = None
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(show_minis=False, id="auto-active-panel")
@@ -600,15 +607,25 @@ class AutoScreen(Screen):
         current = _STRATEGY_CYCLE.index(strategy) if strategy in _STRATEGY_CYCLE else -1
         value = _STRATEGY_CYCLE[(current + 1) % len(_STRATEGY_CYCLE)]
         self._settings = replace(self._settings, strategy=value)
-        self._switch_bar = None
         self.app.threshold_pct = proactive_switch_bar_pct(
             value, self._settings.threshold
         )
-        if self._engine is not None:
-            self._engine.apply_strategy(value)
-            self._engine.wake()  # show a decision under the new strategy now
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()
+        self._on_snapshot(self.app.snapshot)
+        if self._strategy_timer is not None:
+            self._strategy_timer.stop()
+        self._strategy_timer = self.set_timer(
+            STRATEGY_SETTLE_S, self._apply_strategy
+        )
+
+    def _apply_strategy(self) -> None:
+        engine = self._engine
+        value = self._settings.strategy
+        if engine is None or engine.settings.strategy == value:
+            return  # no net change, or an engine restarted with it already
+        engine.apply_strategy(value)
+        engine.wake()  # show a decision under the new strategy now
         self.query_one("#event-log", RichLog).write(
             Text(
                 f"— strategy set to {value} for this session —",
@@ -627,7 +644,12 @@ class AutoScreen(Screen):
             self._settings.strategy, self._settings.threshold
         )
         # The bar shown is the engine's (`_switch_bar`) once a poll has set it.
-        shown = bar if self._switch_bar is None else self._switch_bar
+        shown = bar
+        if (
+            self._switch_bar is not None
+            and self._switch_bar_strategy == self._settings.strategy
+        ):
+            shown = self._switch_bar
         # The field is the bar in force: it prints only when the threshold
         # IS the bar (`shown == threshold`), plus while it is being adjusted
         # (`t` + arrows) -- that is the number being changed.
@@ -716,8 +738,9 @@ class AutoScreen(Screen):
         # live engine, which is worse than a stuck standby, because now the
         # display disagrees with what is actually switching accounts.
         self._update_badge()
-        if isinstance(event, PollEvent) and event.strategy == self._settings.strategy:
+        if isinstance(event, PollEvent):
             self._switch_bar = event.switch_bar
+            self._switch_bar_strategy = event.strategy
             self._update_summary()
         if event.kind == "switch":
             self._switch_bar = None  # the old active's bar; the next poll sets it
