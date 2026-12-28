@@ -30,7 +30,11 @@ from claude_swap.autoswitch import (
 )
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.models import AccountsSnapshot
-from claude_swap.settings import AutoSwitchSettings, parse_model_names
+from claude_swap.settings import (
+    AutoSwitchSettings,
+    engine_settings,
+    parse_model_names,
+)
 from claude_swap.snapshot_source import SnapshotSource
 from claude_swap.switcher import last_seen_note, sentinel_note
 
@@ -222,11 +226,13 @@ def rank_switch_candidates(
 
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
     Not mirrored: a quarantine released for a replaced login, the waits before
-    a move (cooldown, unreadable ticks, idle token), the new reads before one,
-    and the checks as a target is entered (a ``cswap run`` session that is
-    live or unreadable, another account's login in the slot, a failed refresh
-    or switch).
+    a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
+    weekly quota would lapse), the new reads before one, and the checks as a
+    target is entered (a ``cswap run`` session that is live or unreadable,
+    another account's login in the slot, a failed refresh or switch).
     """
+    # ``dynamic`` decides on lines of its own, as the engine does.
+    settings = engine_settings(settings)
     accounts = {acc.number: acc for acc in snap.accounts}
     current = active_number
     if current not in accounts:
@@ -240,7 +246,7 @@ def rank_switch_candidates(
     policies = {num: acc.policy for num, acc in accounts.items()}
     thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
-    consume_first = settings.strategy == "consume-first"
+    consume_first = settings.strategy in ("consume-first", "dynamic")
 
     active_headroom = headroom[current]
     binding = rules._binding(usage[current], settings, thresholds[current])
@@ -290,7 +296,7 @@ def rank_switch_candidates(
         )
         no_return = rules._no_return_account(
             trigger, state, headroom, active_headroom, recovered, settings,
-            current, usage=usage, thresholds=thresholds,
+            current, usage=usage, thresholds=thresholds, entries=entries,
         )
 
         def ranked(barred: str | None) -> list[str]:

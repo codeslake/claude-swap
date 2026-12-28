@@ -38,6 +38,7 @@ from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import (
     AUTOSWITCH_STRATEGIES,
     SETTING_SPECS,
+    engine_settings,
     load_settings,
     parse_model_names,
 )
@@ -98,11 +99,15 @@ class AutoScreen(Screen):
         self._start_live = start_live
         # Session-only adjustments: threshold (t, then arrows) and strategy
         # (s). Never written to settings.json, same memory-only precedent as
-        # the dry-run toggle. ``_configured_*`` are the mount-time file values
-        # (the screen reverts to the threshold on exit); ``_entry_threshold``
-        # is the value when adjust mode was entered (wake/log only on a net
-        # change).
+        # the dry-run toggle. ``_lines`` is the file's settings with those
+        # adjustments, and ``_settings`` what is decided on: ``dynamic`` has
+        # lines of its own, so the others wait in ``_lines``.
+        # ``_configured_*`` are the mount-time values (the screen reverts to
+        # the lines on exit); ``_entry_threshold`` is the value when adjust
+        # mode was entered (wake/log only on a net change).
+        self._lines = None
         self._adjusting = False
+        self._configured_lines: tuple[float, float | None] | None = None
         self._configured_threshold: float | None = None
         self._configured_strategy: str | None = None
         self._entry_threshold: float | None = None
@@ -122,16 +127,18 @@ class AutoScreen(Screen):
 
     def on_mount(self) -> None:
         self.app.set_store_only(True)
-        self._settings = load_settings(self.app.switcher.backup_dir)
+        self._lines = load_settings(self.app.switcher.backup_dir)
+        self._settings = engine_settings(self._lines)
+        self.refresh_bindings()  # `check_action` reads the strategy
         # The bar tick reads app.threshold_pct unless the account has its own.
         # It is loaded once at app startup: sync it so bars and engine agree,
-        # and remember that value: unmount restores it (only the session
-        # adjustment reverts, not this correction).
-        self._configured_threshold = self._settings.threshold
-        self.app.threshold_pct = self._settings.threshold
-        # The weekly line is not session-adjustable, so this is only the same
-        # sync-to-the-file correction; nothing to restore on unmount.
-        self.app.weekly_threshold_pct = self._settings.weekly_threshold
+        # and remember these values: unmount restores them (only the session
+        # adjustments revert, not this correction).
+        self._configured_lines = (
+            self._settings.threshold, self._settings.weekly_threshold,
+        )
+        self._configured_threshold = self._lines.threshold
+        self._sync_app_lines()
         self._configured_strategy = self._settings.strategy
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
@@ -148,8 +155,10 @@ class AutoScreen(Screen):
         # A session threshold must not outlive the engine it steered: unpin
         # the poll planner and put the bar tick back on the file value.
         self.app.switcher.clear_poll_policy_inputs()
-        if self._configured_threshold is not None:
-            self.app.threshold_pct = self._configured_threshold
+        if self._configured_lines is not None:
+            self.app.threshold_pct, self.app.weekly_threshold_pct = (
+                self._configured_lines
+            )
         self.app.set_store_only(False)
 
     def _on_theme_change(self, _theme: str) -> None:
@@ -173,6 +182,8 @@ class AutoScreen(Screen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("threshold_step", "adjust_done") and not self._adjusting:
             return False  # hidden and inert until adjust mode is armed
+        if action == "adjust_threshold" and self._settings is not None:
+            return self._settings.strategy != "dynamic"  # its line is fixed
         return True
 
     def action_adjust_threshold(self) -> None:
@@ -214,24 +225,38 @@ class AutoScreen(Screen):
     def _set_threshold(self, value: float) -> None:
         if value == self._settings.threshold:
             return
+        self._lines = replace(self._lines, threshold=value)
         self._settings = replace(self._settings, threshold=value)
         if self._engine is not None:
             self._engine.apply_threshold(value)
-        self.app.threshold_pct = value
+        self._show_lines()
+
+    def _sync_app_lines(self) -> None:
+        self.app.threshold_pct = self._settings.threshold
+        self.app.weekly_threshold_pct = self._settings.weekly_threshold
+
+    def _show_lines(self) -> None:
+        """Redraw what reads the settings in force."""
+        self._sync_app_lines()
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()
         # The Next best list ranks by the lines in force, so it must follow
         # the session value now rather than at the next snapshot: under a
         # weekly line the order and the 5h rows' "(line N%)" both move.
-        self._on_snapshot(self.app.snapshot)
+        if self.app.snapshot is not None:
+            self._on_snapshot(self.app.snapshot)
 
     # -- strategy -------------------------------------------------------------
 
     def action_cycle_strategy(self) -> None:
         current = AUTOSWITCH_STRATEGIES.index(self._settings.strategy)
         strategy = AUTOSWITCH_STRATEGIES[(current + 1) % len(AUTOSWITCH_STRATEGIES)]
-        self._settings = replace(self._settings, strategy=strategy)
-        self._update_summary()
+        if strategy == "dynamic" and self._adjusting:
+            self._end_adjust()  # its line is fixed
+        self._lines = replace(self._lines, strategy=strategy)
+        self._settings = engine_settings(self._lines)
+        self.refresh_bindings()  # `t` is off under `dynamic`
+        self._show_lines()
         if self._strategy_timer is not None:
             self._strategy_timer.stop()
         self._strategy_timer = self.set_timer(STRATEGY_SETTLE_S, self._apply_strategy)
@@ -239,9 +264,11 @@ class AutoScreen(Screen):
     def _apply_strategy(self) -> None:
         engine = self._engine
         strategy = self._settings.strategy
-        if engine is None or engine.settings.strategy == strategy:
+        if engine is None or (
+            engine.settings.strategy, engine.settings.threshold
+        ) == (strategy, self._settings.threshold):
             return  # no net change, or an engine restarted with it already
-        engine.apply_strategy(strategy)
+        engine.apply_strategy(strategy, self._lines)
         engine.wake()  # show a decision under the new strategy now
         self.query_one("#event-log", RichLog).write(
             Text(
@@ -261,7 +288,10 @@ class AutoScreen(Screen):
             f"threshold {pct_label(self._settings.threshold)}%",
             style=palette.accent if self._adjusting else "",
         )
-        if self._settings.threshold != self._configured_threshold:
+        if (
+            self._settings.strategy != "dynamic"
+            and self._settings.threshold != self._configured_threshold
+        ):
             text.append(" (session)", style=palette.muted)
         text.append(f" · {self._settings.strategy}")
         if self._settings.strategy != self._configured_strategy:

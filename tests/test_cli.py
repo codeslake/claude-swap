@@ -1981,6 +1981,12 @@ class TestAutoCommand:
             handlers[signum](signum, None)
         assert self.FakeEngine.instances[-1].stopped == signum.name
 
+    def test_the_banner_shows_the_lines_dynamic_decides_on(
+        self, temp_home, capsys
+    ):
+        assert self._run(["--strategy", "dynamic"], temp_home) == 0
+        assert "threshold 99%, every" in capsys.readouterr().out
+
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
     def test_loop_mode_mentions_the_account_dialog_setting(
