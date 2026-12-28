@@ -1735,7 +1735,7 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-store-unreadable` the gate not being able to tell.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
-    "stash-write-failed",
+    "stash-write-failed", "identity-unreadable",
     "foreign-lineage",
     "live-login", "live-store-unreadable", "live-store-current",
 )
