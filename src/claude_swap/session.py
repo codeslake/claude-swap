@@ -1587,6 +1587,26 @@ class SessionManager:
                     self._keep_profile_login(
                         session_dir, account_num, email, org_uuid
                     )
+            # A running session may hold this refresh token too, so a launch
+            # that could not seed its profile stops before the post. The
+            # probe is asked once more first, and a session it reports is
+            # joined.
+            if not self._may_seed(session_dir, email, org_uuid):
+                if self._is_session_valid(session_dir, email, org_uuid):
+                    self._resolve_expecting(account_num, identity)
+                    self._sync_sharing(session_dir, share, share_history)
+                    return session_dir, account_num, email
+                # A claude that cannot be started is no reason to end a
+                # session. Another account's profile is told of first.
+                if not session_identity_drifted(
+                    session_dir, email, org_uuid
+                ) and self._session_validity(
+                    session_dir, email, org_uuid
+                ) == "unreachable":
+                    raise self._unverified_error(session_dir, account_num, email)
+                self._refuse_to_reseed_under_a_session(
+                    session_dir, account_num, email, org_uuid
+                )
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
             )
@@ -1774,17 +1794,11 @@ class SessionManager:
                 return session_dir, account_num, email
 
             # Seeding would overwrite another account's login a session is using.
-            if session_identity_drifted(session_dir, email, org_uuid) and (
-                live := scan_live_sessions(session_dir)[0]
-            ):
-                raise SessionError(
-                    f"Account-{account_num} ({email}): a Claude session signed "
-                    "in to another account runs in its session profile (PID "
-                    f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
-                    "profile was changed. Exit it and run this again to sign "
-                    f"the profile in as Account-{account_num}. cswap does not "
-                    "copy the other account's login out: to store that account, "
-                    f"sign in to it with cswap login.{session_details(live)}"
+            if session_identity_drifted(
+                session_dir, email, org_uuid
+            ) and scan_live_sessions(session_dir)[0]:
+                self._refuse_to_reseed_under_a_session(
+                    session_dir, account_num, email, org_uuid
                 )
 
             # SAME RULE AS THE BRANCH ABOVE, and this arm is the one that
@@ -1794,9 +1808,7 @@ class SessionManager:
             # entry and overwrites `.credentials.json`, so under a live
             # claude it costs that instance its session, and the raise below
             # then tells the user the profile was left in place.
-            reseeded = profile_is_quiescent(
-                session_dir
-            ) or self._running_session_has_no_login(session_dir, email, org_uuid)
+            reseeded = self._may_seed(session_dir, email, org_uuid)
             if reseeded:
                 self._keep_profile_login(session_dir, account_num, email, org_uuid)
                 self._bootstrap(session_dir, account_num, email, org_uuid)
@@ -1824,43 +1836,14 @@ class SessionManager:
             ):
                 verdict = "valid"
             if verdict not in ("valid", "unreachable") and not reseeded:
-                # THE GATE'S OWN REASON, or the remedy below is one the user
-                # cannot act on -- so every verdict the GATE blocked lands
-                # here, not just "invalid". `unreachable` is not one: `claude`
-                # could not be spawned, which neither remedy below changes.
-                # An unreadable record makes every gate on this path defer,
-                # and nothing in cswap prunes a record -- so `--add-account`
-                # routes through the same chokepoint and repairs nothing, and
-                # `--remove-account` refuses for the same reason. Only the
-                # file itself.
-                _live, _unreadable = scan_live_sessions(session_dir)
-                if _unreadable:
-                    raise SessionError(
-                        f"Session profile for Account-{account_num} "
-                        f"({email}) could not be launched, and it has "
-                        f"{_unreadable} session record(s) that could not "
-                        f"be read, so it cannot be re-seeded either. "
-                        f"Inspect {session_dir / 'sessions'} and remove or "
-                        f"repair them, then retry."
-                    )
-                if _live:
-                    raise SessionError(
-                        f"Session profile for Account-{account_num} "
-                        f"({email}) could not be launched and a session-mode "
-                        f"Claude instance is live against it (PID "
-                        f"{', '.join(str(s.pid) for s in _live)}), so it "
-                        f"was left in place rather than re-seeded under a "
-                        f"running instance. Exit it, then run this again."
-                        f"{session_details(_live)}"
-                    )
-            if verdict in ("unknown", "unreachable"):
-                raise SessionError(
-                    f"Session profile for Account-{account_num} ({email}) could "
-                    f"not be verified: `claude auth status` did not run or did "
-                    f"not answer in time. The profile is left in place — check "
-                    f"that `claude` is on PATH, and that the machine is not "
-                    f"too loaded for it to answer, then retry."
+                # The session's reason, not the probe's: every verdict the
+                # gate above blocked lands here. `unreachable` is not one:
+                # `claude` could not be spawned, which no remedy here changes.
+                self._refuse_to_reseed_under_a_session(
+                    session_dir, account_num, email, org_uuid
                 )
+            if verdict in ("unknown", "unreachable"):
+                raise self._unverified_error(session_dir, account_num, email)
             if verdict != "valid":
                 # Only the login: the folder holds the account's history too.
                 # Never under a live claude, as at every other drop.
@@ -1885,6 +1868,73 @@ class SessionManager:
         # Lock released here, before any exec.
 
         return session_dir, account_num, email
+
+    def _may_seed(self, session_dir: Path, email: str, org_uuid: str) -> bool:
+        """Whether seeding takes a login from no session: nothing runs in the
+        profile, or what runs holds none."""
+        return profile_is_quiescent(
+            session_dir
+        ) or self._running_session_has_no_login(session_dir, email, org_uuid)
+
+    @staticmethod
+    def _unverified_error(
+        session_dir: Path, account_num: str, email: str
+    ) -> SessionError:
+        """For a probe that did not run or answer. It names what runs, or may
+        run, in the profile, and asks for no session to be ended."""
+        live, unreadable = scan_live_sessions(session_dir)
+        there = session_details(live)
+        if unreadable:
+            there += (
+                f"\n  {unreadable} session record(s) in "
+                f"{session_dir / 'sessions'} could not be read."
+            )
+        return SessionError(
+            f"Session profile for Account-{account_num} ({email}) could "
+            "not be verified: `claude auth status` did not run or did "
+            "not answer in time. The profile is left in place — check "
+            "that `claude` is on PATH, and that the machine is not "
+            f"too loaded for it to answer, then retry.{there}"
+        )
+
+    def _refuse_to_reseed_under_a_session(
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+    ) -> None:
+        """Raise when a Claude session runs, or may run, in a profile that must
+        not be seeded (:meth:`_may_seed`).
+        """
+        if self._may_seed(session_dir, email, org_uuid):
+            return
+        live, unreadable = scan_live_sessions(session_dir)
+        pids = ", ".join(str(s.pid) for s in live)
+        if live and session_identity_drifted(session_dir, email, org_uuid):
+            raise SessionError(
+                f"Account-{account_num} ({email}): a Claude session signed "
+                "in to another account runs in its session profile (PID "
+                f"{pids}), so nothing in the profile was changed. Exit it and "
+                "run this again to sign the profile in as "
+                f"Account-{account_num}. cswap does not copy the other "
+                "account's login out: to store that account, sign in to it "
+                f"with cswap login.{session_details(live)}"
+            )
+        # An unreadable record makes every gate defer, and nothing in cswap
+        # prunes one: only the file itself can be repaired.
+        if unreadable:
+            raise SessionError(
+                f"Session profile for Account-{account_num} ({email}) could "
+                f"not be launched, and it has {unreadable} session record(s) "
+                "that could not be read, so it cannot be re-seeded either. "
+                f"Inspect {session_dir / 'sessions'} and remove or repair "
+                "them, then retry."
+            )
+        if live:
+            raise SessionError(
+                f"Session profile for Account-{account_num} ({email}) could "
+                "not be launched and a session-mode Claude instance is live "
+                f"against it (PID {pids}), so it was left in place rather than "
+                "re-seeded under a running instance. Exit it, then run this "
+                f"again.{session_details(live)}"
+            )
 
     def _running_session_holds(self, session_dir: Path, creds: str) -> bool:
         """Whether a claude runs on the profile with ``creds``' grant."""

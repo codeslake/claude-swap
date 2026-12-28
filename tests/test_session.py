@@ -1173,11 +1173,10 @@ class TestBootstrap:
             sessions = session_mod.scan_live_sessions(session_dir)[0]
             which = session_mod.session_details(sessions)
             assert which and which in str(raised.value)
-        elif case == "holds-the-stored-login":
-            # The session's own grant: it renews it itself.
-            assert token_endpoint.posted == []
         else:
-            assert token_endpoint.posted == ["stored-refresh"]
+            # Its own grant, which it renews itself, or a login the probe did
+            # not confirm: the refusal is ahead of the post.
+            assert token_endpoint.posted == []
         assert profile.read_text() == held
 
     def test_a_kept_config_survives_the_sweep_of_a_rejected_profile(
@@ -1649,6 +1648,12 @@ class TestBootstrap:
         believing. Skipped, they are the record of whatever the profile
         drifted to, readable or not.
         """
+        # A setup token is never refreshed, so no check ahead of the refresh
+        # stops this launch: it reaches the seed arm under the lock.
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL,
+            json.dumps({"claudeAiOauth": {"accessToken": "setup-token"}}),
+        )
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -1952,6 +1957,125 @@ class TestBootstrap:
         manager.setup_session(ACCOUNT_NUM, share=False)
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def _running_profile(
+        self, switcher, monkeypatch, endpoint, record: str, refreshed: bool
+    ) -> Path:
+        """A profile holding the stored login, or the one a session refreshed
+        it to, with a running session or a record that cannot be read."""
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        if record == "running":
+            make_live(session_dir)
+        else:
+            (session_dir / "sessions").mkdir(parents=True)
+            (session_dir / "sessions" / "4242.json").write_text("{")
+        (session_dir / ".claude.json").write_text(CONFIG)
+        login = CREDS
+        if refreshed:
+            login = endpoint.refresh(CREDS).credentials
+            endpoint.posted.clear()
+        (session_dir / ".credentials.json").write_text(login)
+        return session_dir
+
+    @pytest.mark.parametrize("probe", ["cannot-be-spawned", "exits-1"])
+    @pytest.mark.parametrize(
+        ("record", "refreshed"),
+        [("running", True), ("unreadable", False), ("unreadable", True)],
+    )
+    def test_a_live_profile_the_probe_cannot_check_keeps_its_login(
+        self, manager, seeded_switcher, token_endpoint, monkeypatch, record,
+        refreshed, probe,
+    ):
+        """A `claude` that is being updated, or a check that exits 1, says
+        nothing about a running session's login. No refresh token is posted."""
+        session_dir = self._running_profile(
+            seeded_switcher, monkeypatch, token_endpoint, record, refreshed
+        )
+        creds = session_dir / ".credentials.json"
+        login = creds.read_text()
+
+        def failing(cmd, env=None, **kwargs):
+            if probe == "cannot-be-spawned":
+                raise FileNotFoundError("claude")
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+        monkeypatch.setattr(session_mod.subprocess, "run", failing)
+        if probe == "cannot-be-spawned":
+            # Nothing is gained by ending the session: PATH is what to fix.
+            named = f"PID {os.getpid()}" if record == "running" else (
+                r"1 session record\(s\) in .*sessions could not be read"
+            )
+            refusal = rf"(?s)`claude` is on PATH.*{named}"
+        elif record == "running":
+            refusal = rf"live against it \(PID {os.getpid()}\).*Exit it, then"
+        else:
+            refusal = r"record\(s\) that could not be read.*remove or repair"
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        assert token_endpoint.accepts(login)
+        assert creds.read_text() == login
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_a_running_session_is_joined_when_the_probe_answers_a_second_time(
+        self, manager, seeded_switcher, token_endpoint, monkeypatch,
+    ):
+        session_dir = self._running_profile(
+            seeded_switcher, monkeypatch, token_endpoint, "running", True
+        )
+        login = (session_dir / ".credentials.json").read_text()
+        answers = iter([1])
+
+        def probe(cmd, env=None, **kwargs):
+            return SimpleNamespace(
+                returncode=next(answers, 0), stderr="", stdout=json.dumps({
+                    "loggedIn": True, "authMethod": "claude.ai",
+                    "email": ACCOUNT_EMAIL, "orgId": ORG_UUID,
+                }),
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", probe)
+
+        assert manager.setup_session("2", share=False)[0] == session_dir
+
+        assert token_endpoint.posted == []
+        assert (session_dir / ".credentials.json").read_text() == login
+
+    def test_a_session_that_starts_during_the_refresh_keeps_its_login(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        creds = session_dir / ".credentials.json"
+
+        def gate(self, account_num, email, snapshot):
+            make_live(session_dir)
+            creds.write_text(ROTATED_CREDS)
+            return oauth.RefreshOutcome(snapshot, None)
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "consume_backup_grant", gate)
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr=""),
+        )
+
+        with pytest.raises(SessionError, match="live against it"):
+            manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
 
     def test_a_refused_run_has_not_spent_the_running_sessions_token(
         self, manager, seeded_switcher, refresh_rotates, monkeypatch,
