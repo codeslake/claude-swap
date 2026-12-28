@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -919,7 +920,7 @@ class TestStatusJson:
 
 
 class TestRefusedLoginJson:
-    """A bound strike keeps a row out of switch decisions, not out of the export."""
+    """A bound strike keeps a row out of switch decisions, not out of the reports."""
 
     CREDS = json.dumps({"claudeAiOauth": {
         "accessToken": "sk-active", "refreshToken": "rt-active",
@@ -927,7 +928,10 @@ class TestRefusedLoginJson:
     }})
     IDENT = {"1": ("test@example.com", "")}
 
-    def _switcher(self, sample_sequence_data: dict, *, checked_since: bool):
+    def _switcher(
+        self, sample_sequence_data: dict, *, checked_since: bool,
+        reading: dict | None = None, age_s: float = 0.0,
+    ):
         from claude_swap.usage_store import FetchRecord
 
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
@@ -942,21 +946,101 @@ class TestRefusedLoginJson:
             ),
         ]
         if checked_since:
-            records.append(FetchRecord(usage={"five_hour": {"pct": 40.0}}))
+            records.append(
+                FetchRecord(usage=reading or {"five_hour": {"pct": 40.0}})
+            )
+        switcher._usage_store.clock = lambda: time.time() - age_s
         for record in records:
             switcher._usage_store.record({"1": record}, self.IDENT)
+        switcher._usage_store.clock = time.time
         return switcher
 
-    def _payloads(self, switcher) -> tuple[dict, dict]:
+    @contextmanager
+    def _offline(self, switcher, backup: str = ""):
+        """Slot 1 is live on ``CREDS``; every other slot stores ``backup``."""
         with patch.object(switcher, "_read_active_credentials",
                           return_value=ActiveCredentials(self.CREDS, False)), \
-             patch.object(switcher, "_read_account_credentials", return_value=""), \
+             patch.object(switcher, "_read_account_credentials",
+                          return_value=backup), \
              patch("claude_swap.oauth.try_fetch_usage_for_account",
                    return_value=oauth.UsageOutcome(None, error="timeout")):
+            yield
+
+    def _payloads(self, switcher) -> tuple[dict, dict]:
+        with self._offline(switcher):
             listed = switcher.list_accounts(json_output=True, read_only=True)
             status = switcher.status(json_output=True, read_only=True)
         row = next(a for a in listed["accounts"] if a["number"] == 1)
         return listed, {"list": row, "status": status["active"]}
+
+    def _usable_first_views(self, switcher, capsys) -> tuple[list, str]:
+        """``list --usable-first``: the JSON rows and the human text."""
+        with self._offline(switcher):
+            listed = switcher.list_accounts(
+                json_output=True, read_only=True, usable_first=True
+            )
+            capsys.readouterr()
+            switcher.list_accounts(read_only=True, usable_first=True)
+        return listed["accounts"], capsys.readouterr().out
+
+    def test_a_full_window_is_usable_at_its_reset(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        reset = _iso_in(3600)
+        switcher = self._switcher(
+            sample_sequence_data, checked_since=True,
+            reading={"five_hour": {"pct": 100.0, "resets_at": reset}},
+        )
+        _listed, rows = self._payloads(switcher)
+
+        assert rows["list"]["usableAt"] == reset
+        entry = switcher._usage_store.entries(self.IDENT)["1"]
+        assert entry.decision_value() is None
+
+    @pytest.mark.parametrize("checked_since", [True, False])
+    def test_usable_first_judges_a_reading_only_after_a_check(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, capsys, checked_since: bool,
+    ):
+        sample_sequence_data["sequence"] = [2, 1]  # slot 2's usage is unknown
+        switcher = self._switcher(
+            sample_sequence_data, checked_since=checked_since,
+            reading={"five_hour": {"pct": 25.0}}, age_s=200,
+        )
+        rows, human = self._usable_first_views(switcher, capsys)
+
+        order = [1, 2] if checked_since else [2, 1]
+        assert [row["number"] for row in rows] == order
+        emails = {1: "test@example.com", 2: "account2@example.com"}
+        assert sorted(order, key=lambda n: human.index(emails[n])) == order
+        # A current reading carries its age on its last row, not in a heading.
+        assert ("last read" in human) is not checked_since
+        assert ("· 3m ago" in human) is checked_since
+        entry = switcher._usage_store.entries(self.IDENT)["1"]
+        assert entry.decision_value() is None
+
+    def test_a_doubted_row_is_compared_for_duplicate_accounts(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        from claude_swap.usage_store import FetchRecord
+
+        reading = {
+            "five_hour": {"pct": 30.0, "resets_at": _iso_in(3600)},
+            "seven_day": {"pct": 40.0, "resets_at": _iso_in(86400)},
+        }
+        switcher = self._switcher(
+            sample_sequence_data, checked_since=True, reading=reading
+        )
+        switcher._usage_store.record(
+            {"2": FetchRecord(usage=reading)}, {"2": ("account2@example.com", "")}
+        )
+        other = self.CREDS.replace("active", "other")
+        with self._offline(switcher, backup=other):
+            listed = switcher.list_accounts(json_output=True, read_only=True)
+
+        assert "report identical usage" in listed["lockstepUsageWarnings"][0]
 
     def test_a_check_that_succeeds_exports_the_reading(
         self, temp_home: Path, mock_claude_config: Path,

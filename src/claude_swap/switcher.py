@@ -141,6 +141,7 @@ from claude_swap.usage_store import (
     PERMANENT_AUTH_ERRORS,
     UsageEntry,
     UsageStore,
+    as_reported,
     json_decision_value,
     with_sentinel,
 )
@@ -525,7 +526,7 @@ def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str 
     if entry.last_error:
         note = ERROR_NOTES.get(entry.last_error, entry.last_error)
         return f"last read {age} ({note})", None
-    if not entry.fetched_at or entry.decision_value() is None:
+    if not entry.fetched_at or as_reported(entry).decision_value() is None:
         return f"last read {age}", None
     return None, f" · {age}"
 
@@ -13875,8 +13876,8 @@ class ClaudeAccountSwitcher:
         other ``decision_value()`` call in this file (the CLI's
         ``--list``/``--status`` JSON, the lockstep-usage duplicate-account
         heuristic) matches it, except ``_availability_by_slot``, which scopes
-        by the configured models so ``--usable-first`` ranks an account as
-        the engine reads it. A pinned model's scoped window is a property of
+        by the configured models so ``--usable-first`` counts the windows
+        the engine counts. A pinned model's scoped window is a property of
         `cswap auto`'s ``AutoSwitchSettings.model``, which lives on the
         ENGINE, not on ``ClaudeAccountSwitcher``: these callers hold no model
         to scope by. A manual `cswap switch`/`--list`/`--status` shows the
@@ -14154,7 +14155,7 @@ class ClaudeAccountSwitcher:
             entry = entries.get(snum)
             # models=() — see `_usage_by_account`; this compares only the
             # account-wide 5h/7d windows anyway (below), not a scoped one.
-            usage = entry.decision_value() if entry else None
+            usage = as_reported(entry).decision_value() if entry else None
             if not isinstance(usage, dict):
                 continue
             h5 = usage.get("five_hour")
@@ -14193,17 +14194,18 @@ class ClaudeAccountSwitcher:
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
     ) -> dict[str, oauth.Availability]:
-        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
-        strategies judge it: on the decision-grade value
-        (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
-        names, except that under ``dynamic`` a model window binding every
-        account is not a blackout and is dropped, as the engine drops it. A
-        sentinel such as "token expired", or a reading too old to act on,
-        leaves the account unknown."""
+        """Each slot's ``oauth.Availability``, for ``list``: on the
+        decision-grade value (``UsageEntry.decision_value``) and the windows
+        ``autoswitch.model`` names, except that under ``dynamic`` a model
+        window binding every account is not a blackout and is dropped, as the
+        engine drops it. A sentinel such as "token expired", or a reading too
+        old to act on, leaves the account unknown. Unlike a switch strategy, a
+        struck row whose last check was not refused is judged on its reading
+        (``as_reported``)."""
         threshold, weekly_threshold, models = self._poll_policy_inputs()
         now = self._usage_store.clock()
         values = {
-            str(info[0]): entries[str(info[0])].decision_value(models)
+            str(info[0]): as_reported(entries[str(info[0])]).decision_value(models)
             for info in accounts_info
         }
         if models and load_settings(self.backup_dir).strategy == "dynamic":
@@ -14324,9 +14326,9 @@ class ClaudeAccountSwitcher:
 
         ``usable_first`` orders the accounts by when they can serve requests
         (``_usable_first``) and heads each account at a limit with when it is
-        usable again. Both views judge the decision-grade value, so they agree
-        with each other and with the usage-aware switch strategies; the human
-        view still prints an older reading, headed "last read ... ago".
+        usable again. Both views judge ``_availability_by_slot``, so they agree
+        with each other; the human view still prints an older reading, headed
+        "last read ... ago".
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the

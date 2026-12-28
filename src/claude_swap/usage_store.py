@@ -2336,6 +2336,15 @@ def with_sentinel(entry: UsageEntry, sentinel: str | None) -> UsageEntry:
     return replace(entry, sentinel=sentinel)
 
 
+def as_reported(entry: UsageEntry) -> UsageEntry:
+    """``entry`` as a report reads it, never a switch decision: the strike is
+    off unless the last check was itself refused (``PERMANENT_AUTH_ERRORS``).
+    """
+    if entry.last_error in PERMANENT_AUTH_ERRORS:
+        return entry
+    return replace(entry, auth_dead_strikes=0)
+
+
 def json_decision_value(entry: UsageEntry) -> dict | str | None:
     """Decision-grade value for a JSON export (``--list``/``--status``).
 
@@ -2344,13 +2353,7 @@ def json_decision_value(entry: UsageEntry) -> dict | str | None:
     the real measurement: exporting it as "ok" would hand ``cswap
     import-usage`` a fabricated reading to persist as a real lastGood. A
     sentinel still wins and the STALE_OK_S/``trust_extended`` freshness gate
-    still applies, from the entry's own stored reading. A strike is turned off
-    as ``walled`` is, unless the last check was itself refused
-    (``PERMANENT_AUTH_ERRORS``).
+    still applies, from the entry's own stored reading. A strike counts as
+    ``as_reported`` says.
     """
-    refused = entry.last_error in PERMANENT_AUTH_ERRORS
-    return replace(
-        entry,
-        walled=False,
-        auth_dead_strikes=entry.auth_dead_strikes if refused else 0,
-    ).decision_value()
+    return replace(as_reported(entry), walled=False).decision_value()
