@@ -1103,7 +1103,8 @@ def test_after_a_clear_the_stamp_outranks_the_pinned_ids_at_a_switch(
     temp_home, monkeypatch, expires, filed
 ):
     """C's renewed login still carries A's ids, and the config names A. Only
-    the sign-in's stamp says whose it is, and only a newer one is stored."""
+    the sign-in's stamp says whose it is, and only a newer one is stored. The
+    set-aside copy stays only while no slot stores the login."""
     monkeypatch.setattr(LOOKUP, silent)
     machine = Machine()
     machine.pin(file=False, record=False)
@@ -1115,7 +1116,7 @@ def test_after_a_clear_the_stamp_outranks_the_pinned_ids_at_a_switch(
     machine.s.switch_to("2")
 
     assert machine.holders(live) == filed
-    assert token_of(live) in machine.set_aside()
+    assert (token_of(live) in machine.set_aside()) == (not filed)
     assert machine.backup("1")["refreshToken"] == "rt-a-1"
     assert "accountUuid" not in machine.backup("3")
 
