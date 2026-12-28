@@ -18591,9 +18591,16 @@ class ClaudeAccountSwitcher:
     ) -> bool:
         """Whether the server refused the slot's stored login, ``backup``, even
         once, or with ``doubt`` as the collectors judge it
-        (:meth:`_slot_token_dead`)."""
+        (:meth:`_slot_token_dead`). False where the usage cache cannot be read:
+        no refusal is known, and the caller goes on keeping the login."""
         identity = (email, self.account_identity(account_num)["organizationUuid"])
-        row = self._usage_store.entries({account_num: identity})[account_num]
+        try:
+            row = self._usage_store.entries({account_num: identity})[account_num]
+        except Exception as e:
+            self._logger.warning(
+                "Account-%s: the usage cache cannot be read (%s).", account_num, e
+            )
+            return False
         if not doubt:
             # Without the reading, which would have a first refusal doubted.
             row = dataclasses.replace(row, fetched_at=None)

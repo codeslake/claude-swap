@@ -1952,6 +1952,40 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == live
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
+    @pytest.mark.parametrize("live, stored, live_is_stored", [
+        ({"expires_at": 8_000_000_000_000, "stamp": _LINE_1},
+         {"stamp": _LINE_2}, True),
+        ({"expires_at": 9_999_999_999_500, "stamp": _LINE_1 - 60_000},
+         {"stamp": _LINE_1}, True),
+        ({"expires_at": 8_000_000_000_000, "stamp": _LINE_1},
+         {"stamp": _LINE_1}, False),
+    ], ids=["stored-ends-later", "stored-is-dated-later", "stored-is-ahead"])
+    def test_a_damaged_usage_row_does_not_stop_a_switch_away(
+        self, temp_home, sample_sequence_data, live, stored, live_is_stored
+    ):
+        """Where the refusal cannot be read, the login that is not stored in
+        the slot is kept aside."""
+        live = self._login("rt-live", **live)
+        stored = self._login("rt-stored", **stored)
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        s._usage_store.path.parent.mkdir(parents=True, exist_ok=True)
+        s._usage_store.path.write_text(json.dumps({
+            "schemaVersion": 2,
+            "accounts": {"1": {
+                "email": self._EMAILS["1"], "organizationUuid": "",
+                "consecutiveFailures": "damaged",
+            }},
+        }))
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._backup(s, "1") == (live if live_is_stored else stored)
+        assert self._stash_rows(s) == [
+            ("replaced-stored-login", "1", stored) if live_is_stored
+            else ("displaced-live-login", "1", live)
+        ]
+
     @pytest.mark.parametrize("live_stamp, stored_stamp, reading", [
         (None, None, False), (_LINE_2, _LINE_1, False), (None, None, True),
     ], ids=["undated", "refused-one-dated-later", "refused-once-with-a-reading"])
