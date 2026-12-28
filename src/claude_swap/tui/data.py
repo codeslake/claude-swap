@@ -310,12 +310,10 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
     words: only a string that IS a plain duration (``\\d+[dhms]``, optionally
     two of them) gets zero-padded, so a new marker never needs adding here.
 
-    An unknown reset is a fact worth showing, not a reason to go blank: the
-    strategy needs exactly this account activated once to learn it (see
-    autoswitch.py's consume-first probe admission), so hiding the gap read as
-    "nothing to report" when it meant the opposite. ``?`` keeps the same
-    token shape a known reset has (``5h(⟳?):``) so a column of chips still
-    lines up — callers compute width from this string, never a literal.
+    An unknown reset is a fact worth showing, not a reason to go blank: hiding
+    the gap read as "nothing to report" when it meant the opposite. ``?`` keeps
+    the same token shape a known reset has (``5h(⟳?):``) so a column of chips
+    still lines up: callers compute width from this string, never a literal.
 
     The one exception: a 5h window with no reported reset AND no usage
     (``pct == 0``, not merely falsy — ``None`` from a caller that never
@@ -396,7 +394,6 @@ def rank_switch_candidates(
     last_active_at: dict | None = None,
     reasons_out: dict | None = None,
     state: dict | None = None,
-    probe_cooldown: dict[str, float] | None = None,
     overloaded: bool = False,
     hold_out: dict | None = None,
     backoff: dict[str, float] | None = None,
@@ -606,7 +603,6 @@ def rank_switch_candidates(
             reasons=reasons,
             entries=entries,
             thresholds=bars,
-            probe_cooldown=probe_cooldown,
         )
         if not dropped:   # the tick keeps the FIRST pass's readings when its 5h/7d retry empties too (`_rank_candidates`), so the retry's never replace them
             last_pass.update(any_known=any_known, active_reset_ts=reset_ts, waiting_for_recovery=waiting)
@@ -684,7 +680,7 @@ def rank_switch_candidates(
         )
         return recovered, no_return_account(
             models, trigger, state, headroom, active_room, recovered, settings,
-            active_number, thresholds=bars, usage=usage,
+            active_number, thresholds=bars, usage=usage, now=now,
         )
 
     axes = [(models, False, model_headroom, active_headroom)]

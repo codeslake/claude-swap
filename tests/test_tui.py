@@ -1140,9 +1140,8 @@ class TestUsageRows:
         assert "pace" not in row[2]
 
     def test_seven_day_with_no_reported_reset_shows_reset_unknown(self):
-        """The card must name the gap, not go blank, when a probe candidate's
-        weekly reset has never been reported -- the visible half of the
-        unknown-reset feature (the decision log carries the other half)."""
+        """The card must name the gap, not go blank, when a candidate's
+        weekly reset has never been reported."""
         from claude_swap.tui.widgets import usage_rows
 
         now = time.time()
@@ -4632,11 +4631,6 @@ class _FakeEngine:
         self.wakes = 0
         self.overloaded_account = None
         self._stop = threading.Event()
-        # Mirrors AutoSwitchEngine's own cached probe-cooldown attribute
-        # (see its docstring) -- `_candidates_text` reads it straight off
-        # `self._engine`, and a real screen mount reaches that read before
-        # any real tick would populate it.
-        self._last_probe_cooldown: dict[str, float] = {}
         _FakeEngine.instances.append(self)
 
     def run_loop(self) -> int:
@@ -4693,12 +4687,6 @@ class _ContendedFakeEngine:
         # set once the UI has handled the promotion event (`call_from_thread`
         # returns after the callback ran), so a test waits on it, not a pause
         self.promotion_delivered = threading.Event()
-        # Mirrors _FakeEngine's `_last_probe_cooldown` -- the panel reads it
-        # off `self._engine` on every store-only snapshot, so a mount that
-        # reaches that read once this engine is live needs the attribute
-        # here too, or the read raises AttributeError and the candidates
-        # panel is not rebuilt from that snapshot.
-        self._last_probe_cooldown: dict[str, float] = {}
         _ContendedFakeEngine.instances.append(self)
 
     def run_loop(self) -> int:
@@ -5557,7 +5545,7 @@ class TestAutoScreen:
                     break
                 await pilot.pause(0.01)
             assert (engine.applied_strategies, engine.wakes) == (["best"], 1)
-            assert lines() == ["— strategy set to best for this session —"]
+            assert lines() == ["\u2014 strategy set to best for this session \u2014"]
 
             # A threshold step during the wait leaves the engine's strategy.
             settle_after(60.0)
@@ -8892,265 +8880,14 @@ class TestUnswitchableRowsAreListed:
             f"the engine -- panel out:\n{out}"
         )
 
-    def test_the_panel_top_agrees_with_the_engine_on_an_unknown_reset_candidate(
-        self, temp_home
-    ):
-        """The panel takes its order from the engine's own pass
-        (`rank_candidates_pass`, through `_engine_order`): an unknown-reset
-        candidate the engine admits as a probe (`-inf`, first) sorts first
-        here too, not last on its own absent reset (`+inf`), as "a display
-        built from this key can never disagree with the account the engine
-        would switch to" (`consume_first_rank_key`). Same fleet as
-        `TestConsumeFirstProbesAnUnknownReset
-        .test_admits_the_unknown_reset_candidate_ahead_of_a_known_soon_reset`.
-        """
-        from tests.test_autoswitch import EngineHarness, _iso_at
-        from claude_swap.autoswitch import TickOutcome
-        from claude_swap.settings import AutoSwitchSettings
-
-        h = EngineHarness(temp_home, strategy="consume-first")
-        h.seed(1, "a@x.invalid")
-        h.seed(2, "b@x.invalid")
-        h.seed(3, "c@x.invalid")
-        h.make_live("a@x.invalid", 1)
-
-        # Anchored to REAL wall-clock time, not the engine harness's
-        # `FakeClock` (which starts near epoch 1_000_000): the panel reads
-        # `time.time()` directly, and a fixed past ISO date would read as
-        # "reset already elapsed" (== unknown) there while the harness's own
-        # far-future-relative `now` still sees it as a real future reset —
-        # masking exactly the disagreement this test exists to catch.
-        real_now = time.time()
-        later = _iso_at(real_now + 8 * 86400)
-        soon = _iso_at(real_now + 5 * 86400)
-
-        def w7(five_h, seven_d, reset=None):
-            seven: dict = {"pct": seven_d}
-            if reset:
-                seven["resets_at"] = reset
-            return {"five_hour": {"pct": five_h}, "seven_day": seven}
-
-        fleet = {
-            "1": w7(20, 20, later),  # active, known reset
-            "2": w7(10, 10),         # UNKNOWN reset -- never probed
-            "3": w7(10, 10, soon),   # known, soonest of the KNOWN
-        }
-        out = h.tick_with_usage(fleet)
-        assert out is TickOutcome.SWITCHED, f"expected a switch, got {out}"
-        engine_pick = str(h.active_number())
-        assert engine_pick == "2", (
-            f"harness precondition: expected the probe (2), got {engine_pick}"
-        )
-
-        settings = AutoSwitchSettings(strategy="consume-first")
-        rendered = self._render(self._snap(
-            self._acct("1", "a@x.invalid", switchable=True, last_good=fleet["1"]),
-            self._acct("2", "b@x.invalid", switchable=True, last_good=fleet["2"]),
-            self._acct("3", "c@x.invalid", switchable=True, last_good=fleet["3"]),
-        ), active="1", settings=settings)
-        emails = {"2": "b@x.invalid", "3": "c@x.invalid"}
-        positions = {n: rendered.index(e) for n, e in emails.items()}
-        panel_top = min(positions, key=positions.get)
-        assert panel_top == engine_pick, (
-            f"panel top={panel_top!r}, engine picked {engine_pick!r} — "
-            f"panel out:\n{rendered}"
-        )
-
-    def test_the_panel_ranks_a_probe_candidate_on_its_surviving_window_not_its_rolled_one(
-        self,
-    ):
-        """Per-window ruling: a candidate whose 7-day window has
-        rolled keeps its real 5-hour headroom (``_drop_rolled_windows``
-        only removes the rolled window, not the whole reading). The panel's
-        own probe ranking (`select_probe_target`'s pool, ``oauth
-        .account_headroom`` over ``decision_value(rank_models)``) must see
-        that surviving headroom too, or it ranks the rolled candidate as
-        spent (its stale 100% 7-day pct still counted) and probes a
-        genuinely lower-headroom peer instead — disagreeing with the engine,
-        which reads the same dropped value.
-        """
-        from tests.test_autoswitch import _iso_at
-        from claude_swap.settings import AutoSwitchSettings
-
-        real_now = time.time()
-        later = _iso_at(real_now + 8 * 86400)
-        rolled = _iso_at(real_now - 3600)
-
-        active = {
-            "five_hour": {"pct": 20.0}, "seven_day": {"pct": 20.0, "resets_at": later},
-        }
-        # Real 90-point headroom (5h alone survives, 7d's own reset has
-        # elapsed and is dropped). Read raw (undropped) it is only 85 --
-        # still below account "3"'s 87, which would win the probe race on
-        # headroom alone if the roll were not dropped.
-        rolled_window = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {"pct": 15.0, "resets_at": rolled},
-        }
-        # Genuinely 87-point headroom, unmeasured reset -- must lose the
-        # probe race once account "2"'s real (dropped) 90-point headroom is
-        # seen, but WINS it if "2" is read raw (85 < 87).
-        genuinely_lower = {"five_hour": {"pct": 13.0}, "seven_day": {"pct": 13.0}}
-
-        settings = AutoSwitchSettings(strategy="consume-first")
-        rendered = self._render(self._snap(
-            self._acct("1", "a@x.invalid", switchable=True, last_good=active),
-            self._acct("2", "b@x.invalid", switchable=True, last_good=rolled_window),
-            self._acct("3", "c@x.invalid", switchable=True, last_good=genuinely_lower),
-        ), active="1", settings=settings)
-        emails = {"2": "b@x.invalid", "3": "c@x.invalid"}
-        positions = {n: rendered.index(e) for n, e in emails.items()}
-        panel_top = min(positions, key=positions.get)
-        assert panel_top == "2", (
-            f"panel probed {panel_top!r} instead of the rolled-window "
-            f"account with real 5h headroom -- panel out:\n{rendered}"
-        )
-
-    @pytest.mark.parametrize("weekly,top", [(97.0, "2"), (None, "3")])
-    def test_the_panel_probes_by_headroom_against_each_windows_own_line(
-        self, weekly, top
-    ):
-        """The engine's probe pick ranks the unknown-reset pool by line
-        headroom (A: 5h 50 / 7d 88 is 22.9 under W97, B: 5h 84 / 7d 10 is
-        16), so the pass the panel runs must be handed the same lines or it
-        tops "Next best" with B, one point from its 5h line. No weekly line:
-        raw headroom (A 12, B 16) is the line headroom, and A, over its 7d
-        line, is barred."""
-        from tests.test_autoswitch import _iso_at
-        from claude_swap.settings import AutoSwitchSettings
-
-        active = {
-            "five_hour": {"pct": 20.0},
-            "seven_day": {"pct": 20.0, "resets_at": _iso_at(time.time() + 8 * 86400)},
-        }
-        a = {"five_hour": {"pct": 50.0}, "seven_day": {"pct": 88.0}}
-        b = {"five_hour": {"pct": 84.0}, "seven_day": {"pct": 10.0}}
-        settings = AutoSwitchSettings(
-            strategy="consume-first", threshold=85.0, weekly_threshold=weekly,
-            hysteresis_pct=0.0,  # the room bar would bar both: this pins the probe pick itself
-        )
-        rendered = self._render(self._snap(
-            self._acct("1", "a@x.invalid", switchable=True,
-                        usage=UsageEntry(last_good=active, age_s=0.0,
-                                          fetched_at=time.time())),
-            self._acct("2", "b@x.invalid", switchable=True, last_good=a),
-            self._acct("3", "c@x.invalid", switchable=True, last_good=b),
-        ), active="1", settings=settings)
-        emails = {"2": "b@x.invalid", "3": "c@x.invalid"}
-        positions = {n: rendered.index(e) for n, e in emails.items()}
-        panel_top = min(positions, key=positions.get)
-        assert panel_top == top, f"panel top={panel_top!r}, panel out:\n{rendered}"
-
-    def test_the_panel_never_probes_an_account_the_engine_has_put_on_cooldown(
-        self,
-    ):
-        """`_candidates_text` hands the cooldown record the engine cached
-        from its own tick (`AutoSwitchEngine._last_probe_cooldown`) to
-        `_engine_order`, so a candidate the ENGINE is still cooling down
-        from a previous probe (`_perform`'s
-        `probeCooldown[num] = now + PROBE_COOLDOWN_S`, autoswitch.py) does
-        not read as fresh here and jump back to the top of "Next best",
-        pointing at an account the engine
-        will not go to.
-        """
-        from tests.test_autoswitch import _iso_at
-        from claude_swap.settings import AutoSwitchSettings
-
-        class _FakeEngine:
-            def __init__(self, cooldown):
-                self._last_probe_cooldown = cooldown
-
-        real_now = time.time()
-        soon = _iso_at(real_now + 5 * 86400)
-
-        active = {
-            "five_hour": {"pct": 20.0},
-            "seven_day": {"pct": 20.0, "resets_at": _iso_at(real_now + 8 * 86400)},
-        }
-        unknown = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}
-        known_soon = {
-            "five_hour": {"pct": 10.0},
-            "seven_day": {"pct": 10.0, "resets_at": soon},
-        }
-
-        settings = AutoSwitchSettings(strategy="consume-first")
-        engine = _FakeEngine({"2": real_now + 3600})
-        rendered = self._render(self._snap(
-            self._acct("1", "a@x.invalid", switchable=True,
-                        usage=UsageEntry(last_good=active, age_s=0.0,
-                                          fetched_at=real_now)),
-            self._acct("2", "b@x.invalid", switchable=True, last_good=unknown),
-            self._acct("3", "c@x.invalid", switchable=True, last_good=known_soon),
-        ), active="1", settings=settings, engine=engine)
-
-        emails = {"2": "b@x.invalid", "3": "c@x.invalid"}
-        positions = {n: rendered.index(e) for n, e in emails.items()}
-        panel_top = min(positions, key=positions.get)
-        assert panel_top == "3", (
-            f"panel probed a cooling-down account ({panel_top!r}) instead "
-            f"of the known-soon-reset one -- panel out:\n{rendered}"
-        )
-
-    def test_the_panel_survives_a_null_cooldown_left_behind_by_a_switch_to_another_account(
-        self, temp_home
-    ):
-        """`_perform` (autoswitch.py) publishes a FILTERED copy of
-        `state["probeCooldown"]` into `_last_probe_cooldown`. It pops only the
-        account the switch just landed ON, so a corrupted entry for any OTHER
-        account (`{"5": null}`, e.g. from a hand-edited state file) stays in
-        the state, and only that filter keeps it out of the panel's cache.
-        Without it, a switch to a DIFFERENT account would leave the panel's
-        `select_probe_target` call comparing `None > now` for account 5 and
-        raising `TypeError` as soon as 5 has readable headroom and an
-        unmeasured 7-day reset."""
-        from tests.test_autoswitch import EngineHarness, _iso_at
-        from claude_swap.settings import AutoSwitchSettings
-
-        h = EngineHarness(temp_home, strategy="consume-first")
-        h.seed(1, "a@x.invalid")
-        h.seed(2, "b@x.invalid")
-        h.make_live("a@x.invalid", 1)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"5": None}},
-        )
-        # Lands on "2", not "5" -- the pop in `_perform` never reaches "5".
-        h.engine._perform("2", "b@x.invalid", "proactive", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
-        assert h.active_number() == 2
-
-        # The panel reads real wall-clock time (`time.time()`), not the
-        # engine harness's `FakeClock` (near epoch 1_000_000) -- a reset
-        # timestamped off the fake clock would read as already elapsed
-        # (== unknown) to the panel and never reach the comparison this
-        # test exists to exercise.
-        real_now = time.time()
-        known_active = {
-            "five_hour": {"pct": 20.0},
-            "seven_day": {"pct": 20.0, "resets_at": _iso_at(real_now + 8 * 86400)},
-        }
-        unknown_headroom = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}
-
-        settings = AutoSwitchSettings(strategy="consume-first")
-        rendered = self._render(self._snap(
-            self._acct("2", "b@x.invalid", switchable=True, last_good=known_active),
-            self._acct("5", "e@x.invalid", switchable=True,
-                        last_good=unknown_headroom),
-        ), active="2", settings=settings, engine=h.engine)
-        assert "e@x.invalid" in rendered, rendered
-
-    def test_the_panel_never_probes_off_an_active_reset_the_engine_has_stopped_trusting(
+    def test_the_panel_ranks_no_unknown_reset_off_an_active_reset_it_has_stopped_trusting(
         self,
     ):
         """`_engine_order` reads each account's usage through
         `decision_value()`, so once the active account's store row ages past
         `STALE_OK_S` the panel, like the engine's own gate, stops trusting
-        its old known 7-day reset and reads no active reset at all.
-        `select_probe_target`'s ``active_reset_ts is None`` guard
-        (autoswitch.py) exists exactly for that case: with a stale active it
-        must refuse to name any probe target, and the unknown-reset
-        candidate must sort LAST like any
-        other candidate with no reset, never jump to
-        the top on `-inf`.
+        its old known 7-day reset: the unknown-reset candidate sorts last,
+        as any candidate with no reset does.
         """
         from tests.test_autoswitch import _iso_at
         from claude_swap.settings import AutoSwitchSettings
@@ -9308,6 +9045,44 @@ class TestNextBestFollowsTheTick:
     each case built so that the strategy's bare reset or headroom key names
     another one: the panel ranks through the engine's pass, never a key of its
     own."""
+
+    def test_the_panel_names_an_unused_unreported_week_the_tick_takes(
+        self, temp_home
+    ):
+        """Account 2's week is unused with no reset reported: the tick takes it
+        and the panel gives it no reason. Account 3's week is used and has none:
+        it is passed over, and says so. Once 2 reports a reset later than 1's,
+        the panel offers 1 again, as the tick does."""
+        from claude_swap.autoswitch import TickOutcome
+
+        fleet = {
+            "1": _window(40, 100), "2": _window7(10, 0), "3": _window7(10, 10),
+            "4": _window7(10, 10, 150),
+        }
+        h, snap = _harness_and_panel_snapshot(temp_home, {"strategy": "consume-first"}, fleet)
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert str(h.active_number()) == "2"
+        assert _next_best_order(snap, "1", h.settings)[0] == "2"
+        rows = _next_best_text(snap, "1", h.settings).splitlines()
+        named = {n: next(r for r in rows if f"user{n}@example.com" in r) for n in ("2", "3")}
+        assert "reset unknown" not in named["2"], named["2"]
+        assert "reset unknown" in named["3"], named["3"]
+
+        fleet["2"] = _window7(10, 1, 168)
+        snap = AccountsSnapshot(
+            active_number="2",
+            accounts=tuple(
+                make_account(n, active=n == "2", entry=UsageEntry(
+                    last_good=usage, fetched_at=time.time(), age_s=0.0))
+                for n, usage in fleet.items()
+            ),
+            taken_at=0.0,
+        )
+        text = _next_best_text(snap, "2", h.settings, state=h.state())
+        assert text.index("user1@example.com") < text.index("user4@example.com"), text
+        h.clock.advance(h.settings.cooldown_seconds + 1)
+        assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+        assert str(h.active_number()) == "1"
 
     @pytest.mark.parametrize(
         "strategy, fleet, designed",
@@ -9554,65 +9329,20 @@ class TestNextBestFollowsTheTick:
         text = _next_best_text(snap, "1", h.settings if with_settings else None)
         assert "user2@example.com" in text.splitlines()[1]
 
-    def test_an_unknown_reset_peer_without_landing_room_is_not_named_the_probe(
+    def test_an_unknown_reset_peer_without_landing_room_is_not_named_first(
         self, temp_home
     ):
         """Account 2's weekly reset was never reported and it holds 5 points
-        under its line, short of the hysteresis room: the tick bars it before
-        it can be admitted as a probe and switches to 3, which resets sooner
-        than the active. The panel names 3 first, not the probe it never takes."""
+        under its line, short of the hysteresis room: the tick bars it and
+        switches to 3, which resets sooner than the active. The panel names 3
+        first."""
         from claude_swap.autoswitch import TickOutcome
 
         fleet = {"1": _window(40, 100), "2": _window7(85, 0), "3": _window(10, 50)}
         h, snap = _harness_and_panel_snapshot(temp_home, {"strategy": "consume-first"}, fleet)
         assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
-        assert str(h.active_number()) == "3", "the tick probed, or took no pick"
+        assert str(h.active_number()) == "3", "the tick took account 2, or no pick"
         assert _next_best_order(snap, "1", h.settings)[0] == "3"
-
-    @pytest.mark.parametrize(
-        "age_s, hold_s, switched_to",
-        [
-            (5.0, None, "2"),
-            (SERVE_TTL_S + 60.0, None, None),
-            (5.0, 600.0, None),
-        ],
-        ids=["fresh-is-the-probe", "stale-is-refused", "held-is-refused"],
-    )
-    def test_a_probe_source_the_tick_refuses_is_not_named_the_probe(
-        self, temp_home, age_s, hold_s, switched_to
-    ):
-        """Account 2's weekly reset was never reported, and it is the only peer
-        that can be admitted as a probe. A reading older than `SERVE_TTL_S`
-        (still decision-trusted, under `STALE_OK_S`) or held by an adoption is
-        no probe source: the tick refuses it in phase 1, and the phase-2 refetch
-        never runs on an empty pass. The panel follows the tick, from the same
-        entries, and a fresh one is the control that names it."""
-        from claude_swap.autoswitch import TickOutcome
-        from claude_swap.tui.autoview import _REFUSAL_TEXT
-
-        now = time.time()
-        fleet = {"1": _window(40, 100), "2": _window7(10, 0)}
-        h, snap = _harness_and_panel_snapshot(
-            temp_home, {"strategy": "consume-first"}, fleet,
-            entry_kw={"2": {
-                "fetched_at": now - age_s, "age_s": age_s,
-                "held_until": now + hold_s if hold_s else None,
-            }},
-        )
-        outcome = h.tick_with_entries({a.number: a.usage for a in snap.accounts})
-        text = _next_best_text(snap, "1", h.settings)
-        if switched_to:
-            assert outcome is TickOutcome.SWITCHED
-            assert str(h.active_number()) == switched_to
-            assert _next_best_order(snap, "1", h.settings)[0] == switched_to
-            assert not [t for t in _REFUSAL_TEXT.values() if t in text]
-        else:
-            assert outcome is TickOutcome.NO_ACTION
-            event = [e for e in h.events if isinstance(e, NoSwitchEvent)][-1]
-            assert event.reason == "already-consuming-soonest"
-            assert [t for t in _REFUSAL_TEXT.values() if t in text] == [
-                _REFUSAL_TEXT["already-consuming-soonest"]
-            ]
 
     @pytest.mark.parametrize(
         "strategy, fleet, designed",
@@ -11214,7 +10944,7 @@ def test_next_best_leaves_out_an_account_the_engine_holds_for_a_5xx_burst(case):
     if case == "refusal-run-out":
         state, words = {}, "barred after an API refusal"
     engine = SimpleNamespace(
-        _overload_backoff={"2": time.time() + 900}, _last_probe_cooldown=None,
+        _overload_backoff={"2": time.time() + 900},
         overloaded_account=None,
     )
     settings = AutoSwitchSettings(strategy="dynamic")

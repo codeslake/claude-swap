@@ -32,7 +32,6 @@ from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     NO_RESET_FALLBACK_S,
     OVERLOAD_BACKOFF_S,
-    PROBE_COOLDOWN_S,
     SPENT_HEADROOM_PCT,
     AllExhaustedEvent,
     AutoSwitchEngine,
@@ -5450,22 +5449,6 @@ class TestActiveStaleLanding:
             hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
             assert [e.reason for e in hold] == ["no-verified-target"]
 
-    def test_a_probe_pick_an_earlier_tick_left_does_not_name_the_move(
-        self, temp_home
-    ):
-        # `_last_probe_num` is the consume-first pass's side channel, and this
-        # landing ranks without that pass: it must not inherit a pick from a
-        # tick before, which would log the move as "probe".
-        h = self._harness(temp_home)
-        h.engine._last_probe_num = "2"
-        now = h.clock.now
-        outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now), "2": self._read(_usage(10), now),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert switch.trigger == "active-stale"
-
     def test_a_stopped_engine_does_not_read_the_landings(self, temp_home):
         # The landing read POSTs one-time refresh grants, so it is gated like
         # every other fetch: a stop landing after the plan read ends the tick.
@@ -9949,6 +9932,26 @@ class TestDynamicStrategy:
             "dynamic bar, not ('full', '7d')"
         )
 
+    def test_a_dynamic_reset_ordered_move_takes_an_unused_unreported_week_last(
+        self, temp_home
+    ):
+        """White-box, as the test above: the gate is asked with `trigger="dynamic"`."""
+        h = EngineHarness(temp_home, strategy="dynamic")
+        now = h.clock.now
+        usage = {
+            "7": _usage7(5.0, 18.0, _iso_at(now + 650000)),
+            "4": _usage7(0.0, 0.0),                           # unused, unreported
+            "3": _usage7(0.0, 10.0),                          # used, unreported
+            "2": _usage7(5.0, 40.0, _iso_at(now + 500000)),
+        }
+        args = self._args(
+            h, usage=usage, current="7", oauth_candidates=["4", "3", "2"],
+            headroom={"7": 82.0, "4": 100.0, "3": 90.0, "2": 60.0},
+            active_headroom=82.0, trigger="dynamic", strategy="dynamic",
+        )
+        ordered, _, _, _ = h.engine._rank_candidates(**args)
+        assert ordered == ["2", "4"]
+
     def test_CONTROL_the_same_snapshot_under_consume_first_keeps_the_configured_threshold(
         self, temp_home
     ):
@@ -10251,47 +10254,6 @@ class TestDynamicStrategy:
             f"got no_return={no_return!r} — a released bar must also clear "
             "the ranking loop's exclusion, or the proactive arm still "
             "cannot land on #1"
-        )
-
-    def test_fleet_churn_a_probe_departure_does_not_dominance_release(
-        self, temp_home
-    ):
-        """A `probe` departure is a consume-first admission of an
-        unknown-reset candidate, not a headroom-driven move — the same
-        reset-ordering shape `test_fleet_churn_a_reset_driven_departure_
-        does_not_dominance_release` covers for `leftTrigger in
-        CONSUME_FIRST_STRATEGIES`. `_left_account_recovered`'s dominance
-        leg must not re-admit the barred account on bare dominance alone
-        here either, or a probe departure re-arms the bar it was meant to
-        skip and the next tick can ping-pong straight back."""
-        h = EngineHarness(temp_home, strategy="dynamic")
-        now = h.clock.now
-        state = {
-            "lastSwitchFrom": "5",
-            "leftHeadroom": 50.0,
-            "leftRecoveryAt": now + 50000,
-            "leftTrigger": "probe",
-        }
-        usage = {
-            "5": {
-                "five_hour": {"pct": 50.0, "resets_at": _iso_at(now + 50000)},
-                "seven_day": {"pct": 0.0},
-            },
-            "2": {
-                "five_hour": {"pct": 80.0, "resets_at": _iso_at(now + 90000)},
-                "seven_day": {"pct": 0.0},
-            },
-        }
-        headroom = {"5": 50.0, "2": 20.0}
-        recovered_dynamic = h.engine._left_account_recovered(
-            state, usage, headroom, 20.0,
-            AutoSwitchSettings(threshold=90.0, strategy="dynamic"),
-            now, current="2",
-        )
-        assert recovered_dynamic is False, (
-            "dynamic must hold after a probe departure: #5 is "
-            "byte-identical to when we left it, so re-measuring the same "
-            "dominance is not an improvement"
         )
 
     # -- the owner's live acceptance fixture, exact numbers ------------------
@@ -11969,6 +11931,53 @@ class TestConsumeFirstStrategy:
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["reset-unknown"]
 
+    @pytest.mark.parametrize(
+        "second,third_reset,lands_on",
+        [
+            (_usage7(0, 0), _R_LATEST, 2),
+            (_usage7(0, 0), _R_SOON, 3),            # a known sooner reset first
+            (_usage7(0, 10), _R_LATEST, 1),         # used, reset unknown
+            (_usage7(0, 0, _R_PAST), _R_LATEST, 1),
+            ({"five_hour": {"pct": 0}}, _R_LATEST, 1),
+        ],
+    )
+    def test_an_unused_week_with_no_reset_is_taken_after_the_known_ones(
+        self, temp_home, second, third_reset, lands_on
+    ):
+        h = self._harness(temp_home)
+        h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": second,
+            "3": _usage7(10, 10, third_reset),
+        })
+        assert h.active_number() == lands_on
+
+    def test_unused_weeks_are_entered_one_at_a_time(self, temp_home):
+        h = self._harness(temp_home)
+        unused = _usage7(0, 0)
+        active = _usage7(20, 20, _R_SOON)
+        reported = _usage7(5, 5, _R_LATER)
+        walk = []
+        for second in (unused, unused, reported, reported):
+            h.tick_with_usage({"1": active, "2": second, "3": unused})
+            walk.append(h.active_number())
+            h.clock.advance(h.settings.cooldown_seconds + 1)
+        # Held on 2 until it reports, then back to the sooner reset, then 3.
+        assert walk == [2, 2, 1, 3]
+
+    def test_reset_jitter_does_not_lift_the_no_return_bar(self, temp_home):
+        h = self._harness(temp_home)
+        early = _usage7(20, 20, "2024-01-05T00:00:00Z")
+        late = _usage7(5, 5, "2024-01-05T00:00:00.400000Z")
+        spent = _usage7(100, 100, _R_LATEST)
+        h.tick_with_usage({"1": early, "2": _usage7(0, 0), "3": spent})
+        assert h.active_number() == 2
+        # 2 reports the same reset as 1, a fraction of a second either side.
+        for first, second in ((early, late), (late, early)):
+            h.clock.advance(h.settings.cooldown_seconds + 1)
+            h.tick_with_usage({"1": first, "2": second, "3": spent})
+            assert h.active_number() == 2
+
     def _two_phase_tick(
         self, h: EngineHarness, stored: dict, fresh: dict
     ) -> tuple[TickOutcome, list[set]]:
@@ -12166,12 +12175,9 @@ class TestUsageCensusReplay:
         assert h.active_number() == 2
 
 
-class TestConsumeFirstProbesAnUnknownReset:
-    """An account whose weekly reset has never been reported is not a
-    permanent exclusion — it is admitted once, ahead of every known reset,
-    so its very activation is what lets a later poll report one. The owner's
-    order: an account cannot be ranked on a reset the strategy has refused to
-    ever measure."""
+class TestConsumeFirstUnreportedWeek:
+    """A week at 0% with no reset reported is a target after every account
+    known to reset sooner; any other unknown reset is none below the lines."""
 
     def _harness(self, temp_home: Path) -> EngineHarness:
         h = EngineHarness(temp_home, strategy="consume-first")
@@ -12181,338 +12187,99 @@ class TestConsumeFirstProbesAnUnknownReset:
         h.make_live("a@example.com", 1)
         return h
 
-    def test_admits_the_unknown_reset_candidate_ahead_of_a_known_soon_reset(
-        self, temp_home
-    ):
+    def test_the_parsers_leave_an_unused_week_without_a_reset_key(self):
+        api = oauth.build_usage_result({
+            "five_hour": {"utilization": 0.0, "resets_at": None},
+            "seven_day": {"utilization": 0.0, "resets_at": None},
+        })
+        headers = oauth.build_usage_result(oauth.parse_unified_ratelimit_headers({
+            "anthropic-ratelimit-unified-5h-utilization": "0.0",
+            "anthropic-ratelimit-unified-7d-utilization": "0.0",
+        }))
+        assert autoswitch_mod._week_unused_and_unreported(api)
+        assert autoswitch_mod._week_unused_and_unreported(headers)
+        unmeasured = oauth.build_usage_result({
+            "five_hour": {"utilization": 0.0, "resets_at": None},
+            "seven_day": {"utilization": None, "resets_at": None},
+        })
+        for value in (unmeasured, None, "token expired"):
+            assert not autoswitch_mod._week_unused_and_unreported(value)
+
+    def test_an_unused_week_without_room_is_not_a_target(self, temp_home):
         h = self._harness(temp_home)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),  # active, known reset
-            "2": _usage7(10, 10),            # UNKNOWN reset -- never probed
-            "3": _usage7(10, 10, _R_SOON),   # known, soonest of the KNOWN
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 2, (
-            "the unknown-reset candidate must be probed ahead of a known "
-            "reset, however soon that known one is"
-        )
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe"
-
-    @pytest.mark.parametrize(
-        "weekly,picks,trigger",
-        [
-            # 7d 93% is under a 97 weekly line, so the unknown-reset account
-            # is healthy and probed ahead of the known soon reset; with no
-            # weekly line the one 85 line makes it over and it is not.
-            (97.0, 2, "probe"),
-            (None, 3, "consume-first"),
-        ],
-    )
-    def test_the_probe_is_admitted_against_the_candidates_own_line(
-        self, temp_home, weekly, picks, trigger
-    ):
-        h = EngineHarness(
-            temp_home, strategy="consume-first", threshold=85.0,
-            weekly_threshold=weekly, hysteresis_pct=0.0,  # no room bar: not measured here
-        )
-        for num, email in ((1, "a"), (2, "b"), (3, "c")):
-            h.seed(num, f"{email}@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
+        h.tick_with_usage({
             "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(5, 93),             # UNKNOWN reset, 7d under its line
-            "3": _usage7(10, 10, _R_SOON),
+            "2": _usage7(84, 0),             # 6 points under the 90 line
+            "3": _usage7(10, 10, _R_LATEST),
         })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == picks
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == trigger
+        assert h.active_number() == 1
 
-    @pytest.mark.parametrize(
-        "weekly,picks",
-        [
-            # A: 5h 50 / 7d 88 (raw 12, line headroom 22.9 under W97); B: 5h
-            # 84 / 7d 10 (raw 16, line headroom 16, one point from its 5h
-            # line). The probe's key puts -inf in the reset field, so the
-            # pick IS the switch target: raw headroom parks on B.
-            (97.0, 2),
-            # No weekly line: raw headroom IS the line headroom, B wins.
-            (None, 3),
-        ],
-    )
-    def test_the_probe_pick_ranks_headroom_against_each_windows_own_line(
-        self, temp_home, weekly, picks
+    @pytest.mark.parametrize("held", [False, True], ids=["stale", "held"])
+    def test_an_old_reading_of_an_unused_week_holds_the_tick(
+        self, temp_home, held
     ):
-        h = EngineHarness(
-            temp_home, strategy="consume-first", threshold=85.0,
-            weekly_threshold=weekly, hysteresis_pct=0.0,  # no room bar: not measured here
-        )
-        for num, email in ((1, "a"), (2, "b"), (3, "c")):
-            h.seed(num, f"{email}@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(50, 88),   # UNKNOWN reset
-            "3": _usage7(84, 10),   # UNKNOWN reset
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == picks
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe"
-
-    def test_the_probe_pick_is_the_account_the_rank_key_orders_first(
-        self, temp_home
-    ):
-        # T85/W99: A (5h 0 / 7d 98) has 2 points of raw headroom, under the
-        # servable floor, yet 15.86 line headroom against its 99 line; B (5h
-        # 84.5 / 7d 10) has 15.5 of both. The key's first tier is servability,
-        # so it orders B first. Only one probe is admitted per decision, so a
-        # pick on line headroom alone drops B and switches onto A.
-        h = EngineHarness(
-            temp_home, strategy="consume-first", threshold=85.0,
-            weekly_threshold=99.0, hysteresis_pct=0.0,  # no room bar: not measured here
-        )
-        for num, email in ((1, "a"), (2, "b"), (3, "c")):
-            h.seed(num, f"{email}@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(0, 98),     # UNKNOWN reset
-            "3": _usage7(84.5, 10),  # UNKNOWN reset
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 3
-
-    def test_an_unknown_reset_candidate_without_room_is_not_probed(
-        self, temp_home
-    ):
-        # The probe IS a switch onto the account, so upstream's room bar (#504)
-        # holds for it too: 7d 93% under a 97 line leaves 4 points, under the
-        # hysteresis margin of 10. The same fixture is probed with the bar off
-        # above (`weekly=97.0`); here the known soonest reset takes the move.
-        h = EngineHarness(
-            temp_home, strategy="consume-first", threshold=85.0,
-            weekly_threshold=97.0,
-        )
-        for num, email in ((1, "a"), (2, "b"), (3, "c")):
-            h.seed(num, f"{email}@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(5, 93),             # UNKNOWN reset, 4 points of room
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 3
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "consume-first"
-
-    def test_the_probe_key_has_the_loops_shape_among_unservable_peers(
-        self, temp_home
-    ):
-        # Both peers hold 2 points (under the servable floor, over no line
-        # at 99). The probe's key must be the loop's, tight slot included:
-        # one slot short, its servability tier is read against `tight` and
-        # the known soon reset wins.
-        h = EngineHarness(
-            temp_home, strategy="consume-first", threshold=99.0,
-            hysteresis_pct=0.0,  # no room bar: not measured here
-        )
-        for num, email in ((1, "a"), (2, "b"), (3, "c")):
-            h.seed(num, f"{email}@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(98, 10),            # UNKNOWN reset
-            "3": _usage7(98, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 2
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe"
-
-    def test_an_elapsed_reset_is_treated_as_a_probe_candidate(
-        self, temp_home
-    ):
-        # A stale snapshot whose reset has since ELAPSED is not "a fact
-        # already in hand" -- it carries no information about the NEW
-        # window, and nothing about the account's ordinary polling cadence
-        # corrects the stale value on its own; only activating the account
-        # does. Treated the same as a never-reported reset, so it must jump
-        # the queue the same way.
-        h = self._harness(temp_home)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10, _R_PAST),   # elapsed -- IS a probe target
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 2, (
-            f"got {h.active_number()} — an elapsed reset must jump the "
-            "queue the same way a genuinely unmeasured one does"
-        )
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe"
-
-    def test_a_future_reset_at_full_usage_is_never_a_probe_candidate(
-        self, temp_home
-    ):
-        # The control: a reset that has NOT elapsed is a genuinely known
-        # fact, however little headroom the account currently reports, and
-        # must never be admitted past the reset-unknown gate -- admitting
-        # the elapsed case above must not also admit this one.
-        active = _usage7(20.0, 97.0, _R_LATER)
-        usage = {"3": _usage7(20.0, 100.0, _R_LATEST)}
-        target = autoswitch_mod.select_probe_target(
-            usage, ["3"], (), active, {}, 1_000_000.0, 90.0, None
-        )
-        assert target is None, (
-            f"got {target!r} — a future, known reset must never be "
-            "admitted as a probe target"
-        )
-
-    def test_at_most_one_unknown_reset_candidate_is_admitted(self, temp_home):
-        h = EngineHarness(temp_home, strategy="consume-first")
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com")
-        h.seed(4, "d@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),   # unknown reset, 90 pts headroom
-            "4": _usage7(5, 5),     # unknown reset, 95 pts -- wins the tie
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 4, (
-            f"got {h.active_number()} — with two unknown-reset candidates, "
-            "exactly one (most headroom) is admitted, the same tie-break "
-            "the rank key already uses"
-        )
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "probe"
-        assert sw.to_ref == {"number": 4, "email": "d@example.com"}
-
-    def test_at_most_one_unknown_reset_candidate_enters_qualifying(
-        self, temp_home
-    ):
-        """The winner-is-4 assertion above holds even if BOTH unknown-reset
-        candidates were admitted (the sort puts 4 first on `-h` either way),
-        so it measures the tie-break, not the one-at-a-time bound. This
-        measures the bound directly: with two unknown-reset candidates, at
-        most one DISTINCT account is ever passed to `consume_first_rank_key`
-        with `probe=True` -- the two-phase commit re-ranks the same tick more
-        than once, so the same winning account can legitimately be probed
-        twice, but a second, DIFFERENT account must never also be probed."""
-        h = EngineHarness(temp_home, strategy="consume-first")
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com")
-        h.seed(4, "d@example.com")
-        h.make_live("a@example.com", 1)
-        probed_accounts = set()
-        real_key = autoswitch_mod.consume_first_rank_key
-
-        def spy(usage, threshold, now, models=(), **kw):
-            if kw.get("probe"):
-                probed_accounts.add(json.dumps(usage, sort_keys=True))
-            return real_key(usage, threshold, now, models, **kw)
-
-        with patch.object(autoswitch_mod, "consume_first_rank_key", spy):
-            outcome = h.tick_with_usage({
-                "1": _usage7(20, 20, _R_LATER),
-                "2": _usage7(10, 10),   # unknown reset, 90 pts headroom
-                "4": _usage7(5, 5),     # unknown reset, 95 pts
-            })
-        assert outcome is TickOutcome.SWITCHED
-        assert len(probed_accounts) == 1, (
-            f"got {len(probed_accounts)} distinct probe-flagged candidates "
-            "admitted into qualifying, want exactly 1 — two unknown-reset "
-            "candidates must not both be admitted in the same decision"
-        )
-
-    def test_a_probed_account_is_not_reprobed_within_its_cooldown(
-        self, temp_home
-    ):
-        h = self._harness(temp_home)
-        # Seed the state store directly, as if a probe of account 2 landed
-        # just under a cooldown period ago -- the anti-ping-pong record this
-        # feature persists, in the SAME store `lastSwitchFrom`/`leftHeadroom`
-        # already use (see `_perform`).
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"2": h.clock.now + PROBE_COOLDOWN_S - 1}},
-        )
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),          # unknown reset, best headroom --
-                                            # but cooling down
-            "3": _usage7(1, 1, _R_SOON),   # known reset, the only real option
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 3, (
-            f"got {h.active_number()} — a cooling-down unknown-reset "
-            "account must not be reprobed just because its headroom is best"
-        )
-
-    def test_a_held_candidate_is_not_selected_as_the_probe_target(
-        self, temp_home
-    ):
-        """`adopt` backdates an imported reading's ``fetchedAt`` by its own
-        age, so a held row can still read ``fresh()`` for up to 180s minus
-        that age -- but ``_row_eligible`` refuses to fetch anything held,
-        so admitting it here would spend the tick's one probe slot on a
-        candidate that cannot resolve its unmeasured reset until the hold
-        lifts. Same shape as the cooldown case above: the would-be probe
-        target is excluded, so the tick falls through to account 3's own
-        known, sooner reset."""
         h = self._harness(temp_home)
         now = h.clock.now
-        outcome = h.tick_with_entries({
+        entries = {
             "1": UsageEntry(
                 last_good=_usage7(20, 20, _R_LATER), fetched_at=now, age_s=0.0
             ),
             "2": UsageEntry(
-                last_good=_usage7(10, 10),  # unknown reset, best headroom --
-                fetched_at=now,             # fresh, but HELD
-                age_s=0.0,
-                held_until=now + 100.0,
+                last_good=_usage7(0, 0), fetched_at=now - 200.0, age_s=200.0,
+                held_until=now + 100.0 if held else None,
             ),
             "3": UsageEntry(
-                last_good=_usage7(10, 10, _R_SOON), fetched_at=now, age_s=0.0
+                last_good=_usage7(10, 10, _R_LATEST), fetched_at=now, age_s=0.0
             ),
+        }
+        assert SERVE_TTL_S < 200.0 < STALE_OK_S
+        for _ in range(3):
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["stale-usage"] * 3
+
+        # A known sooner reset is taken past it.
+        entries["3"] = UsageEntry(
+            last_good=_usage7(10, 10, _R_SOON), fetched_at=now, age_s=0.0
+        )
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_state_file_with_retired_keys_is_read(self, temp_home):
+        h = self._harness(temp_home)
+        h.switcher._write_json(
+            h.switcher.backup_dir / "autoswitch_state.json",
+            {
+                "probeCooldown": {"2": None},
+                "leftTrigger": "probe",
+                "lastSwitchFrom": "3",
+                "lastSwitchTo": "1",
+                "leftHeadroom": 50.0,
+            },
+        )
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(10, 10, _R_SOON),
+            "3": _usage7(10, 10, _R_LATEST),
         })
         assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 3, (
-            f"got {h.active_number()} — a held unknown-reset account must "
-            "not be picked as the probe target; it cannot be fetched while "
-            "held"
-        )
-
-        # Control: the identical candidate, unheld, IS admitted -- the hold gate
-        # must not also refuse an ordinary fresh candidate.
-        unheld = UsageEntry(
-            last_good=_usage7(10, 10), fetched_at=now, age_s=0.0
-        )
-        assert autoswitch_mod._probe_source_fresh({"2": unheld}, "2", now), (
-            "an unheld, fresh candidate must still be admitted as a probe "
-            "source"
-        )
+        assert h.active_number() == 2
 
     @pytest.mark.parametrize(
         "unknown_pct,known_pct,picks",
         [
             (91.0, 92.0, 2),  # the unknown-reset peer holds more room: it wins on room
-            (92.0, 91.0, 3),  # the known one holds more: the probe's -inf does not leapfrog
+            (92.0, 91.0, 3),  # the known one holds more
             (92.0, 92.0, 3),  # equal room: the known reset breaks the tie
         ],
     )
-    def test_every_account_over_its_lines_ranks_an_unknown_reset_on_room_not_as_a_probe(
+    def test_every_account_over_its_lines_ranks_an_unknown_reset_on_room(
         self, temp_home, unknown_pct, known_pct, picks
     ):
-        """The probe is the below-the-lines case. With the active and every
-        peer over their lines the room ranking owns the pick (upstream
-        order): an unknown reset is an ordinary candidate that sorts last on
-        a room tie, the switch is the plain `proactive` one, and no probe
-        cooldown is armed on the account it lands on."""
+        """With the active and every peer over their lines the room ranking
+        owns the pick: an unknown reset is an ordinary candidate that sorts
+        last on a room tie, and the switch is the plain `proactive` one."""
         h = self._harness(temp_home)
         outcome = h.tick_with_usage({
             "1": {  # active: 5 points of room, over its 90 line
@@ -12532,233 +12299,12 @@ class TestConsumeFirstProbesAnUnknownReset:
         assert h.active_number() == picks
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "proactive"
-        assert h.engine._last_probe_num is None
-        assert not h.state().get("probeCooldown")
-
-    def test_a_probe_switch_records_the_cooldown(self, temp_home):
-        h = self._harness(temp_home)
-        h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert h.active_number() == 2
-        cooldown = h.state().get("probeCooldown", {})
-        assert cooldown.get("2") is not None and cooldown["2"] > h.clock.now, (
-            "a probe switch must record a cooldown for the account it landed on"
-        )
-
-    def test_the_probe_cooldown_read_from_state_is_cached_for_the_panel(
-        self, temp_home
-    ):
-        """`_last_probe_cooldown` is the engine's only side channel the
-        "Next best" panel reads (see its docstring next to the attribute) --
-        without the cache-write in `_tick_inner`, the panel would see `{}`
-        forever while the state file goes on recording real cooldowns, and
-        would re-top a candidate the engine is still cooling down on.
-
-        The fleet below is a NO_ACTION tick (`already-consuming-soonest`):
-        `_perform` is never called, so this assertion can only pass through
-        `_tick_inner`'s own read. A fleet that switches passes even with
-        that read deleted -- `_perform` writes the
-        map through the same filter to `_last_probe_cooldown` again on the
-        SAME tick right afterward (see the note by its own write),
-        which is indistinguishable here from the cache this test means to
-        check."""
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"2": h.clock.now + PROBE_COOLDOWN_S - 1}},
-        )
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_SOON),    # active already resets soonest
-            "2": _usage7(10, 10, _R_LATER),   # cooling down anyway
-            "3": _usage7(10, 10, _R_LATER),
-        })
-        assert outcome is TickOutcome.NO_ACTION, f"got {outcome}"
-        assert h.engine._last_probe_cooldown.get("2") == (
-            h.clock.now + PROBE_COOLDOWN_S - 1
-        ), (
-            f"got {h.engine._last_probe_cooldown!r} — the engine's cached "
-            "view of state's probeCooldown must match what it just read"
-        )
-
-    def test_landing_on_a_cooling_down_account_again_clears_its_cooldown(
-        self, temp_home
-    ):
-        # The other release the owner's wording asks for: "used" is not only
-        # a probe -- ANY switch that lands on the account is itself using
-        # it, so a standing hold from an earlier probe must not survive it.
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"2": h.clock.now + PROBE_COOLDOWN_S - 1}},
-        )
-        h.engine._perform("2", "b@example.com", "proactive", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
-        assert h.active_number() == 2
-        assert "2" not in h.state().get("probeCooldown", {}), (
-            "landing on a cooling-down account again must clear its cooldown"
-        )
-
-    def test_a_probes_own_landing_does_not_clear_the_cooldown_it_just_wrote(
-        self, temp_home
-    ):
-        """`_perform` pops any standing cooldown for the account BEFORE
-        writing a fresh one for a `probe` trigger, in that order in the same
-        call — the release above and the set below it are not a race where
-        the probe's own release could wipe out its own write. Seed a stale
-        cooldown for #2, probe #2 again, and require the record left behind
-        is the FRESH one, not gone."""
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"2": h.clock.now - 1}},  # already elapsed
-        )
-        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
-        assert h.active_number() == 2
-        cooldown = h.state().get("probeCooldown", {})
-        assert cooldown.get("2") == h.clock.now + PROBE_COOLDOWN_S, (
-            f"got {cooldown.get('2')!r} — a probe's own landing must not "
-            "clear the cooldown it just wrote for the same account"
-        )
-
-    def test_the_cached_cooldown_is_refreshed_at_the_same_write(
-        self, temp_home
-    ):
-        """`_perform` writes `state["probeCooldown"]` directly, so it also
-        refreshes `_last_probe_cooldown` (the panel's only view of it). The
-        next tick's own refresh in `_tick_inner` is not enough: a tick
-        returning early on `_in_cooldown` may never reach it, and a stale
-        cache lets the panel name a cooling-down account as its own next
-        probe target for as long as that early return holds."""
-        h = self._harness(temp_home)
-        h.engine._perform("2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number())
-        cooldown = h.state().get("probeCooldown", {})
-        assert h.engine._last_probe_cooldown == cooldown, (
-            f"got {h.engine._last_probe_cooldown!r}, state has {cooldown!r} "
-            "-- the cache must be refreshed at the same write, not only on "
-            "a later tick that reaches `_rank_candidates`"
-        )
-
-    def test_a_probe_switch_backs_off_under_the_concurrent_engine_cooldown(
-        self, temp_home
-    ):
-        """`_perform`'s cooldown gate includes ``"probe"`` in its trigger
-        tuple: a probe is still a consume-first admission and must back off
-        under the same concurrent-engine race (loop + cron --once) an
-        ordinary consume-first switch does. Seed ``lastSwitchAt`` as if a
-        concurrent engine just switched, then probe #2 directly (bypassing
-        `_tick_inner`'s own, earlier cooldown gate, which only ever sees the
-        tick's `trigger` — "consume-first"/"dynamic" — and never learns a
-        candidate will be named "probe" until deep inside `_perform`)."""
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"lastSwitchAt": h.clock.now},
-        )
-        outcome = h.engine._perform(
-            "2", "b@example.com", "probe", (90.0, float("inf")), decided_on=h.switcher.current_account_number()
-        )
-        assert outcome is TickOutcome.NO_ACTION, (
-            f"got {outcome} — a probe switch must back off under the same "
-            "concurrent-engine cooldown an ordinary consume-first switch does"
-        )
-        assert h.active_number() == 1, "must not have switched during cooldown"
-
-    def test_a_dry_run_probe_switch_is_still_named_probe(self, temp_home):
-        """`call_trigger` names the switch "probe" only for the account the
-        ranking admitted for its unknown reset -- `_perform`'s dry-run
-        branch returns before the live-only cooldown/record-writing code,
-        so this is the one place a dry-run engine could silently emit the
-        tick's raw `trigger` ("consume-first") instead of "probe" and never
-        be caught by a live-engine assertion."""
-        h = self._harness(temp_home)
-        h.engine = h._make_engine(dry_run=True)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert switch.dry_run is True
-        assert switch.trigger == "probe", (
-            f"got {switch.trigger!r} — a dry-run probe switch must still be "
-            "named \"probe\", not the tick's raw trigger"
-        )
-        assert h.active_number() == 1  # unchanged: dry-run mutates nothing
-
-    def test_a_non_dict_probe_cooldown_does_not_crash_the_ranking(
-        self, temp_home
-    ):
-        """``_numeric_probe_cooldown`` type-guards the read of
-        ``probeCooldown`` (compare ``leftHeadroom``'s
-        ``isinstance(..., (int, float))`` at the ordinary-departure check,
-        and the explicit ``"leftHeadroom" not in state`` probe). Unguarded, a list
-        survives ``state.get("probeCooldown") or {}`` unchanged (non-empty
-        is truthy), and ``list.get`` does not exist."""
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": ["corrupt"]},
-        )
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED, f"got {outcome}"
-        assert h.active_number() == 2, (
-            "a corrupt probeCooldown must read as no cooldown recorded, "
-            "not crash the tick"
-        )
-
-    def test_a_probe_cooldown_with_a_null_value_does_not_crash_the_ranking(
-        self, temp_home
-    ):
-        """A dict shape passes ``isinstance(..., dict)`` but a ``null``
-        value for one entry still reaches the comparison: ``{"2":
-        null}.get("2", 0.0)`` returns ``None`` (the key exists), and
-        ``None <= now`` raises ``TypeError``."""
-        h = self._harness(temp_home)
-        h.switcher._write_json(
-            h.switcher.backup_dir / "autoswitch_state.json",
-            {"probeCooldown": {"2": None}},
-        )
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED, f"got {outcome}"
-        assert h.active_number() == 2
-
-    def test_probe_switch_names_the_slot_and_that_the_reset_is_unknown(
-        self, temp_home
-    ):
-        h = EngineHarness(temp_home, strategy="consume-first", decision_log=True)
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com")
-        h.seed(3, "c@example.com")
-        h.make_live("a@example.com", 1)
-        outcome = h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": _usage7(10, 10),
-            "3": _usage7(10, 10, _R_SOON),
-        })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 2
-        log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
-        assert "Account-2" in log, log
-        assert "reset unknown" in log, log
-        assert log.rstrip().endswith("(probe)"), log
 
     def test_best_strategy_never_admits_an_unknown_reset_candidate_early(
         self, temp_home
     ):
-        """CONTROL: `best` has no probe concept at all -- an unknown reset
-        must lose to a known candidate with more headroom,
-        and no switch is ever tagged "probe" under this strategy."""
+        """CONTROL: under `best` an unknown reset must lose to a known
+        candidate with more headroom."""
         h = EngineHarness(temp_home, strategy="best")
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
@@ -12774,8 +12320,6 @@ class TestConsumeFirstProbesAnUnknownReset:
             "best ranks by headroom alone; an unknown reset must not move "
             "it ahead of a healthier known one"
         )
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger != "probe", "best has no probe trigger at all"
 
     def test_known_reset_ordering_is_unchanged_with_a_moving_mutant_control(
         self, temp_home, tmp_path_factory, monkeypatch
@@ -12785,7 +12329,7 @@ class TestConsumeFirstProbesAnUnknownReset:
         real ticks (comparing the pure rank-key function against synthetic
         values can report thousands of mismatches, from inputs that diverge
         for reasons no live usage payload could produce), with a
-        mutant that forces every key through the PROBE shape and confirms it
+        mutant that takes the reset out of every key and confirms it
         MOVES the winner -- proof the assertion below can fail.
         """
 
@@ -12809,15 +12353,18 @@ class TestConsumeFirstProbesAnUnknownReset:
 
         assert _tick(temp_home) == 2, "unchanged: soonest known reset still wins"
 
-        # MUTANT: every key call takes the probe (`-inf` reset) shape, as if
-        # the `probe=False` default were lost -- ranking collapses onto
+        # MUTANT: every key call reads no reset, so the ranking collapses onto
         # headroom alone, which must pick account 3 instead.
         real_key = autoswitch_mod.consume_first_rank_key
         monkeypatch.setattr(
             autoswitch_mod,
             "consume_first_rank_key",
             lambda usage, threshold, now, models=(), **kw: real_key(
-                usage, threshold, now, models, probe=True
+                {
+                    k: {f: v for f, v in w.items() if f != "resets_at"}
+                    for k, w in usage.items()
+                },
+                threshold, now, models, **kw
             ),
         )
         mutant_home = tmp_path_factory.mktemp("mutant-home")
@@ -12825,40 +12372,6 @@ class TestConsumeFirstProbesAnUnknownReset:
             "mutant control: ranking on headroom alone must pick account 3 "
             "(most headroom), not merely move off account 2"
         )
-
-    def test_a_stale_probe_candidate_does_not_abort_the_tick(self, temp_home):
-        """A probe candidate is admitted with reset ``-inf``, so it sorts
-        FIRST in ``ordered`` -- the stale-usage gate in ``_tick_inner`` then
-        aborts the whole tick on the first candidate whose store entry is
-        not ``fresh()``. A candidate served from the store past
-        SERVE_TTL_S but inside STALE_OK_S (backoff, or a concurrent
-        poller) is exactly the shape that also lacks ``resets_at``: the
-        two are positively correlated,
-        not an edge case."""
-        h = self._harness(temp_home)
-        now = h.clock.now
-        entries = {
-            "1": UsageEntry(
-                last_good=_usage7(20, 20, _R_LATER), fetched_at=now, age_s=0.0
-            ),
-            # Served from the store: age 200s is < STALE_OK_S (300, decision-
-            # trusted) but > SERVE_TTL_S (180, not `fresh()`) -- and it has
-            # no `resets_at` at all, the reason it is a probe candidate.
-            "2": UsageEntry(
-                last_good=_usage7(10, 10), fetched_at=now - 200.0, age_s=200.0
-            ),
-            "3": UsageEntry(
-                last_good=_usage7(10, 10, _R_SOON), fetched_at=now, age_s=0.0
-            ),
-        }
-        assert SERVE_TTL_S < 200.0 < STALE_OK_S
-        outcome = h.tick_with_entries(entries)
-        assert outcome is TickOutcome.SWITCHED, (
-            f"got {outcome} — a stale probe candidate must not be able to "
-            "abort the tick; the pass must refuse it as a probe source and "
-            "proceed to account 3"
-        )
-        assert h.active_number() == 3
 
 
 class TestWeeklyFirstStrategy:
@@ -19933,8 +19446,7 @@ class TestTheAtLimitEscapeDoesNotLandOnASliver:
         """An unknown return cannot be shown to come back meaningfully sooner
         than the active (`inf >= active - RECOVERY_HYSTERESIS_S`), so the wait
         refuses it. Beside a sliver with a known earlier return it is dropped;
-        alone it leaves the pass waiting. The unknown-reset probe is
-        consume-first's below-the-lines case and is never admitted here."""
+        alone it leaves the pass waiting."""
         now = harness.clock.now
         args = self._args(harness, oauth_candidates=["2", "3"])
         args["usage"] = {
@@ -19953,7 +19465,6 @@ class TestTheAtLimitEscapeDoesNotLandOnASliver:
             f"got {list(ordered)}, waiting={waiting} -- the only peer cannot "
             "name when it returns, so the pass waits on the active's own reset"
         )
-        assert harness.engine._last_probe_num is None
 
     def test_slivers_that_both_pass_the_wait_are_taken_soonest_return_first(
         self, harness
@@ -25375,7 +24886,7 @@ class TestThePrimaryIsSpentToItsWall:
         return fleet
 
     @pytest.mark.parametrize("fable", [(92.0, 95.0), (95.0, 95.0)], ids=["active-roomier", "level"])
-    def test_a_healthy_dynamic_active_is_not_probed_away_from(self, temp_home, fable):
+    def test_a_healthy_dynamic_active_is_not_moved_to_measure_a_reset(self, temp_home, fable):
         """The model window walls both and 2 has no known 7d reset. 1 is healthy on
         its 5h and 7d: nothing moves it to measure 2's reset."""
         h = _xw_harness(temp_home, model="Fable", threshold=90.0)
@@ -25390,19 +24901,7 @@ class TestThePrimaryIsSpentToItsWall:
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
 
-    def test_a_probe_pick_an_earlier_tick_left_does_not_name_a_dynamic_move(self, temp_home):
-        h = _xw_harness(temp_home)
-        h.engine._last_probe_num = "2"
-        usage = {
-            "1": _xw(h, 99.0, 10.0, 4 * _D),
-            "2": _xw(h, 10.0, 10.0, 2 * _D),
-            "3": _xw(h, 100.0, 100.0, 6.9 * _D),
-            "4": _xw(h, 100.0, 100.0, 6.9 * _D),
-        }
-        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
-
-    def test_a_probe_that_cannot_be_landed_on_holds_the_primary(self, temp_home):
+    def test_an_unreported_week_that_cannot_be_landed_on_holds_the_primary(self, temp_home):
         """A `--model` window walls both accounts with room and 2 has no known 7d reset.
         It cannot be landed on: the healthy primary holds."""
         h = _xw_harness(temp_home, model="Fable", threshold=90.0)

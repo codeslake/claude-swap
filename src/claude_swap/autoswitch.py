@@ -183,7 +183,8 @@ PROFILE_RETRY_S = 10 * 60.0
 # (`_left_account_recovered`): the account we left counts as recovered only
 # once its binding reset has moved at least this much nearer. Five minutes is
 # comfortably longer than one poll cycle, so measurement jitter on a reset
-# timestamp cannot release the bar.
+# timestamp cannot release the bar. `no_return_account` asks the same margin of
+# the weekly reset after a move onto an unreported week.
 RECOVERY_HYSTERESIS_S = 300.0
 
 # How near a peer's binding reset must be for the failover release in
@@ -1425,17 +1426,6 @@ def empty_pass_refusal(
         return "all-exhausted"
     return "deliberate-wait" if waiting_for_recovery else "no-qualifying-candidate"
 
-# How long a just-probed account (admitted past the reset-unknown gate
-# specifically to learn its weekly reset) is skipped as a probe target again.
-# One hour: long enough to outlast several ordinary poll ticks so a durably
-# unknown reset is not re-probed every cycle (the ping-pong the owner asked
-# to avoid), short enough that a fleet with few candidates is not locked out
-# of its only unmeasured peer for the better part of a day. Cleared early —
-# see `_perform` — the moment the account is switched to again for any
-# reason, since that is itself a fresh chance to learn its reset.
-PROBE_COOLDOWN_S = 3600.0
-
-
 def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> bool:
     """Does a candidate beat the active by enough to move, every account over
     its own switch lines?
@@ -1793,7 +1783,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # proactive | at-limit | failover | consume-first | priority | alternation
-    # | expiring-window | drain | disabled-active | overloaded | weekly-capped | probe | active-stale
+    # | expiring-window | drain | disabled-active | overloaded | weekly-capped | active-stale
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -1821,12 +1811,6 @@ class SwitchEvent(AutoSwitchEvent):
             else "?"
         )
         prefix = "[dry-run] would switch" if self.dry_run else "Switched"
-        if self.trigger == "probe":
-            # The reason, named in plain words, with the trigger literal
-            # still the LAST parenthesized token on the line -- a decision-log
-            # consumer anchors its trigger match there
-            # (`\(([a-z-]+)\)\s*$`), so anything added must go before it.
-            return f"{prefix} {src} -> {dst} (7d reset unknown) (probe)"
         trigger_label = f"{self.trigger}: {self.detail}" if self.detail else self.trigger
         return f"{prefix} {src} -> {dst} ({trigger_label})"
 
@@ -2049,132 +2033,14 @@ def _perishes_before_active(
     return active_ts is not None and candidate_ts < active_ts
 
 
-def _seven_day_reset_unmeasured(usage: dict | str | None) -> bool:
-    """True only when the weekly reset has never been REPORTED at all —
-    narrower than ``_seven_day_reset_ts``'s ``None``, which also covers a
-    stale snapshot whose ``resets_at`` has since elapsed.
-
-    The elapsed case does not need a separate branch here: a decision value
-    whose own earliest relevant-window reset has already elapsed is null
-    before it ever reaches this function (``UsageEntry.decision_value``), so
-    it already answers True at the ``not isinstance(usage, dict)`` line
-    below, same as a reset that was never reported at all. This predicate
-    only needs to add the ONE case that isn't already null: a present,
-    still-current ``seven_day`` block whose ``resets_at`` key is simply
-    absent from the payload.
-    """
-    if not isinstance(usage, dict):
-        return True
-    window = usage.get("seven_day")
-    if not isinstance(window, dict):
-        return True
-    return _parse_reset_ts(window.get("resets_at")) is None
-
-
-def _probe_source_fresh(entries: dict | None, num: str, now: float) -> bool:
-    """Whether ``num``'s store entry is fresh enough to admit it as a probe
-    target — narrower than ``_tick_inner``'s stale-usage gate (which also
-    accepts ``entry.held(now)``): a probe exists to LEARN an unmeasured
-    weekly reset through a live fetch, and a held row refuses fetching
-    altogether (``_row_eligible``), so admitting one here would spend the
-    tick's one probe slot on a candidate that cannot resolve its reset while
-    the hold lasts. ``entries=None`` (a caller with no store-entry data, e.g.
-    a direct unit-test call) skips the gate
-    rather than refusing every candidate.
-    """
-    if entries is None:
-        return True
-    entry = entries.get(num)
-    return entry is not None and entry.fresh(now) and not entry.held(now)
-
-
-def _numeric_probe_cooldown(raw: object) -> dict[str, float]:
-    """``state["probeCooldown"]``, TYPE-GUARDED to a fresh dict of numeric
-    values only -- every writer of ``self._last_probe_cooldown`` (the
-    panel's only view of this record, see its docstring) must filter
-    through this SAME function: a non-dict survives ``... or {}`` unchanged
-    when it is truthy (a non-empty list has no ``.get``), and a dict with a
-    non-numeric value (``{"2": null}``) passes but raises on the
-    ``probe_cooldown.get(num, 0.0) > now`` comparison in
-    ``select_probe_target`` when that key is read. Returning a fresh dict
-    rather than the input also matters when the caller goes on to mutate
-    the original in place (``_perform``'s ``pop``/``[number] =``): publishing
-    anything but a copy would let that later write mutate a dict the panel's
-    thread is reading.
-    """
+def _week_unused_and_unreported(usage: dict | str | None) -> bool:
+    """A weekly window at 0% with no reset reported for it at all."""
+    window = usage.get("seven_day") if isinstance(usage, dict) else None
     return (
-        {k: v for k, v in raw.items() if isinstance(v, (int, float))}
-        if isinstance(raw, dict)
-        else {}
+        isinstance(window, dict)
+        and window.get("pct") == 0
+        and "resets_at" not in window
     )
-
-
-def select_probe_target(
-    usage: dict[str, dict | str | None],
-    oauth_candidates: Sequence[str],
-    models: Sequence[str],
-    active_usage: dict | str | None,
-    probe_cooldown: dict[str, float] | None,
-    now: float,
-    threshold: float,
-    weekly_threshold: float | None,
-    thresholds: Mapping[str, float] | None = None,
-) -> str | None:
-    """Which account (if any) this fleet admits as this tick's probe
-    target: the readable candidate with the most headroom whose weekly
-    reset is unknown or has already elapsed, and which is not cooling down
-    from a previous probe. The pick is the pool member that
-    ``consume_first_rank_key`` orders first (servability, then line headroom
-    against each window's own line); with one line that is the most raw
-    headroom.
-
-    ONE CALLER: ``_rank_candidates_pass`` calls it, already narrowed to
-    candidates that cleared its own servability/no-return/landing-health/
-    freshness gates, to decide the switch; the "Next best" panel reaches it
-    only through that pass (``tui.autoview._engine_order``). Called on the
-    panel's full candidate list instead, it named a probe the pass had barred
-    for lack of landing room, or sorted an unknown reset last while the
-    engine ranks it first.
-
-    ``active_usage`` (the ACTIVE account's own decision value, not a
-    precomputed timestamp) so the caller can pass what it already has on hand
-    rather than importing this module's private reset-parsing helper. Its
-    weekly reset must be known: an account cannot be ranked on a reset the
-    strategy has refused to ever measure, on either side of the comparison.
-
-    ``thresholds`` maps each account to its own line (``threshold`` is the
-    global one, the ruler); ``None`` reads the global line for every account.
-    """
-    active_reset_ts = _seven_day_reset_ts(active_usage, now)
-    if active_reset_ts is None:
-        return None
-    probe_cooldown = probe_cooldown or {}
-    pool: list[tuple[tuple, str]] = []
-    for num in oauth_candidates:
-        value = usage.get(num)
-        if not _seven_day_reset_unmeasured(value):
-            continue
-        if probe_cooldown.get(num, 0.0) > now:
-            continue
-        # The ranking's own key. Every pool member has an unmeasured reset,
-        # so its reset field is ``inf`` for all of them and the order equals
-        # the ``probe=True`` key's, which is left for the one winner (its
-        # callers read ``probe=True`` as "admitted"). A candidate with no
-        # window reads 0.0 headroom there, so a probe is never refused for it.
-        pool.append((
-            consume_first_rank_key(
-                value,
-                thresholds[num] if thresholds is not None else threshold,
-                now,
-                models,
-                weekly_threshold=weekly_threshold,
-                scale=threshold,
-            ),
-            num,
-        ))
-    if not pool:
-        return None
-    return min(pool, key=lambda t: t[0])[1]
 
 
 def consume_first_rank_key(
@@ -2184,7 +2050,6 @@ def consume_first_rank_key(
     models: Sequence[str] = (),
     *,
     weekly_threshold: float | None = None,
-    probe: bool = False,
     scale: float | None = None,
     tight: bool = False,
 ) -> tuple:
@@ -2196,12 +2061,6 @@ def consume_first_rank_key(
     built from this key agrees with the account the engine picks WHEN the
     engine itself ranks through this key -- not every ``dynamic`` tick does
     (see the TUI panel's own comment on this).
-
-    ``probe=True`` is the one account this tick admitted past the reset-
-    unknown gate specifically to learn its reset — it must sort AHEAD of
-    every known reset in its tier, never behind (an unmeasured window is not
-    evidence it resets last), so its reset field reads ``-inf`` instead of
-    the account's own (absent) reset.
 
     ``threshold`` is the account's own line; ``scale`` is the ruler its line
     headroom is measured on (``lines.binding_window``), so accounts on lines of
@@ -2231,7 +2090,7 @@ def consume_first_rank_key(
         tight,
         0 if h > SPENT_HEADROOM_PCT else 1,
         1 if over else 0,
-        float("-inf") if probe else (reset_ts if reset_ts is not None else float("inf")),
+        reset_ts if reset_ts is not None else float("inf"),
         -lh,
     )
 
@@ -3052,6 +2911,7 @@ def no_return_account(
     # today's exact semantics: one global line for every account. The
     # engine's own tick always passes the resolved map explicitly.
     thresholds: Mapping[str, float] | None = None,
+    now: float | None = None,
 ) -> str | None:
     """The account this engine most recently left, while it is still barred.
 
@@ -3094,6 +2954,11 @@ def no_return_account(
     `recovered` is that gate, computed once per snapshot by
     `_left_account_recovered` and shared with the leaves-nothing retry in
     `_rank` so the two cannot disagree.
+
+    ALSO RELEASED for a reset-ordered move, ``recovered`` or not, after a switch
+    onto a week with no reset reported (``landedUnreported``), once the account
+    left is known to reset more than ``RECOVERY_HYSTERESIS_S`` sooner than the
+    active one (``now`` is what reads those resets).
 
     THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
     rewritten twice for the same reason both times: this function cannot
@@ -3142,6 +3007,19 @@ def no_return_account(
     # account that is not in it bars nothing. The check was a no-op and
     # nothing killed it under mutation.
     barred = str(came_from)
+    if (
+        trigger in CONSUME_FIRST_STRATEGIES
+        and state.get("landedUnreported")
+        and now is not None
+    ):
+        left_reset = _seven_day_reset_ts((usage or {}).get(barred), now)
+        active_reset = _seven_day_reset_ts((usage or {}).get(current), now)
+        if (
+            left_reset is not None
+            and active_reset is not None
+            and left_reset < active_reset - RECOVERY_HYSTERESIS_S
+        ):
+            return None
     if not recovered:
         return barred        # the ratio below burns true on its own; see above
     left_headroom = headroom.get(barred)
@@ -3470,7 +3348,7 @@ def left_account_recovered(
     # new state.
     left_for_reset = (
         settings.strategy == "dynamic"
-        and state.get("leftTrigger") in (*CONSUME_FIRST_STRATEGIES, "probe")
+        and state.get("leftTrigger") in CONSUME_FIRST_STRATEGIES
     )
     active_at_threshold = (
         active_headroom is not None
@@ -3682,17 +3560,6 @@ class AutoSwitchEngine:
         # it. `--once` never reaches that loop, which is why the emit records
         # rather than raises.
         self._consumer_gone = False
-        # `_rank_candidates`'s side channel for its probe pick; see its
-        # docstring. Never read before a tick has ranked at least once.
-        self._last_probe_num: str | None = None
-        # The type-guarded `probeCooldown` this tick read from state (see
-        # `_tick_inner`), cached the same way as `_last_probe_num` so the
-        # "Next best" panel's own `select_probe_target` call can see exactly
-        # the cooldown record the engine ranked against instead of a
-        # hardcoded `None` — a probe the engine is still cooling down from
-        # would otherwise read as fresh to the panel and jump back to the top.
-        self._last_probe_cooldown: dict[str, float] = {}
-
     def _announce_demotion(self) -> None:
         """Say once, on the first tick, that this engine lost the LIVE lock.
 
@@ -4494,7 +4361,6 @@ class AutoSwitchEngine:
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
         self._blackout = False
-        self._last_probe_num = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         # A start ahead of the clock was set by a clock since set back: that
@@ -5758,9 +5624,6 @@ class AutoSwitchEngine:
                 # Its own landing rule, and no no-return bar: the account
                 # this engine left qualifies again only once it has been
                 # read anew, which is what the bar would otherwise ask.
-                # No probe either: clear the pick a consume-first tick left,
-                # or it would name this switch "probe".
-                self._last_probe_num = None
                 landing = dict(
                     oauth_candidates=kw["oauth_candidates"], entries=entries,
                     usage=kw["usage"], settings=settings, now=kw["now"],
@@ -5783,9 +5646,6 @@ class AutoSwitchEngine:
                 # legacy escape/no-return heuristics unnecessary. A recovered
                 # higher tier must be able to reclaim work immediately after
                 # the configured cooldown, even when it is the account we left.
-                # Priority never probes: clear the pick a consume-first tick
-                # left, or it would name this switch "probe".
-                self._last_probe_num = None
                 # The overload and refusal bars are not anti-flap: the API is
                 # failing on that account, so they bind here too, and release
                 # on the same escapes as above.
@@ -5832,6 +5692,7 @@ class AutoSwitchEngine:
                 kw["current"],
                 thresholds=kw["thresholds"],
                 usage=kw["usage"],
+                now=kw["now"],
             )
             ranked = self._rank_candidates(
                 no_return=no_return, overload_backoff=overload_backoff, **kw
@@ -5896,21 +5757,6 @@ class AutoSwitchEngine:
             headroom = _headroom_by_account(usage, self._axis)
             active_headroom = headroom.get(current)
 
-        # The engine's own state, not a fresh read: two-phase commit re-ranks
-        # on later usage but the same tick's cooldown record, so a probe
-        # admitted provisionally and one re-verified on the escalated refetch
-        # can never disagree about which account is in cooldown.
-        #
-        # TYPE-GUARDED like every other state field this file reads back
-        # (`leftHeadroom`'s `isinstance(..., (int, float))`, the explicit
-        # `"leftHeadroom" not in state` probe): a non-dict survives
-        # `... or {}` unchanged when it is truthy (a non-empty list has no
-        # `.get`), and a dict with a non-numeric value (`{"2": null}`)
-        # passes but raises on the comparison below when that key is read.
-        # See `_numeric_probe_cooldown` -- `_perform`'s own write of
-        # `self._last_probe_cooldown` shares this same filter.
-        probe_cooldown = _numeric_probe_cooldown(state.get("probeCooldown"))
-        self._last_probe_cooldown = probe_cooldown
         decided_now = self.clock()
         # Who was admitted on a last reading (`last_resort_value`), and its age.
         unread_ages: dict[str, float] = {}
@@ -5932,7 +5778,6 @@ class AutoSwitchEngine:
                     active_headroom=active_headroom,
                     settings=settings,
                     now=decided_now,
-                    probe_cooldown=probe_cooldown,
                     entries=entries,
                     thresholds=thresholds,
                 )
@@ -6042,7 +5887,6 @@ class AutoSwitchEngine:
                 active_headroom=active_headroom,
                 settings=settings,
                 now=decided_now,
-                probe_cooldown=probe_cooldown,
                 entries=entries,
                 thresholds=thresholds,
             )
@@ -6308,9 +6152,6 @@ class AutoSwitchEngine:
                 scale=_ruler(settings),
             ),
         )
-        # The last `_rank`'s probe pick (see `_rank_candidates`'s docstring
-        # for why this is a side channel rather than a 5th tuple field).
-        probe_num = self._last_probe_num
         transient_failure = False
         systemic = ""
         for num in ordered:
@@ -6319,14 +6160,6 @@ class AutoSwitchEngine:
                 # one-time grant.
                 raise _EngineStopped()
             email = self.switcher.account_email(num)
-            # THE LOGGED TRIGGER, not the tick's classification: every gate
-            # above (cooldown, no-return, landing health) stays keyed on the
-            # real `trigger` ("consume-first"/"dynamic") so this account's
-            # admission is not treated as a different kind of move — only
-            # the switch actually PERFORMED, when it lands on the one
-            # account the ranking admitted for its unknown reset, is named
-            # "probe" for the decision log and the anti-ping-pong record.
-            call_trigger = "probe" if num == probe_num else trigger
             is_priority = priority_mode and num in oauth_candidates
             if trigger in _FRESHEN_GATED_TRIGGERS or is_priority:
                 # The phase-2 refetch is best-effort: the collector refuses
@@ -6382,6 +6215,10 @@ class AutoSwitchEngine:
                     unusable = entry is None or candidate_usage_is_stale(
                         entry, self.clock()
                     )
+                    # An unused week is entered on a fresh reading only: a
+                    # held one may have been used since.
+                    if not unusable and _week_unused_and_unreported(usage.get(num)):
+                        unusable = not entry.fresh(self.clock())
                 if unusable:
                     if trigger in CONSUME_FIRST_STRATEGIES or is_priority:
                         # Sliding to a worse-ranked, later-reset candidate
@@ -6440,7 +6277,7 @@ class AutoSwitchEngine:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform(
-                    num, email, call_trigger, left_snapshot,
+                    num, email, trigger, left_snapshot,
                     switch_detail=detail, logged_trigger=label,
                     decided_on=current,
                 )
@@ -6495,9 +6332,11 @@ class AutoSwitchEngine:
                 continue
             try:
                 return self._perform(
-                    num, email, call_trigger, left_snapshot,
+                    num, email, trigger, left_snapshot,
                     switch_detail=detail, logged_trigger=label,
                     decided_on=current,
+                    landed_unreported=trigger in CONSUME_FIRST_STRATEGIES
+                    and _week_unused_and_unreported(usage.get(num)),
                 )
             except TargetSlotError as exc:
                 self._emit(
@@ -6609,8 +6448,8 @@ class AutoSwitchEngine:
 
         Returns the same four-tuple as ``_rank_candidates``; the last element
         is always False, since this ranking holds and polls rather than
-        waiting on a recovery time. It never probes: an unknown reset sorts
-        last in its tier rather than being excluded.
+        waiting on a recovery time. An unknown reset sorts last in its tier
+        rather than being excluded.
         Static, with a module-level alias below, so the "Next best" panel ranks
         through it without an engine instance.
         """
@@ -6769,7 +6608,6 @@ class AutoSwitchEngine:
         settings: AutoSwitchSettings,
         now: float,
         overload_backoff: dict[str, float] | None = None,
-        probe_cooldown: dict[str, float] | None = None,
         entries: dict | None = None,
         # See `_no_return_account`: optional, defaulting to the global line
         # for every account, so a caller without per-account context behaves
@@ -6778,13 +6616,6 @@ class AutoSwitchEngine:
     ) -> tuple[list[str], bool, float | None, bool]:
         """Rank on the configured model window, and once on 5h/7d alone if
         that leaves nothing AND the model window binds everywhere.
-
-        ``self._last_probe_num`` is set (not returned — this method's 4-tuple
-        contract is what tests calling it directly unpack, and they must
-        not have to learn a 5th field) to the one account this decision
-        admitted past the reset-unknown gate, or ``None``. ``_tick_inner``
-        reads it right after calling this to name the eventual switch
-        "probe" for the decision log; nobody else needs it.
 
         A MODEL WINDOW IS NOT A BLACKOUT — ONLY where it binds everywhere.
         ``self._axis`` folds a pinned model's scoped window into every
@@ -6819,7 +6650,6 @@ class AutoSwitchEngine:
             now=now,
             thresholds=thresholds,
             overload_backoff=overload_backoff,
-            probe_cooldown=probe_cooldown,
             entries=entries,
         )
         # THE PRIMARY PASS RANKS ON `headroom`, WHICH IS ALWAYS MODEL-GATED —
@@ -6833,14 +6663,11 @@ class AutoSwitchEngine:
         # (current)` is that same widened value's PRE-widen input, so this is
         # a no-op for `best`/`consume-first` (never widened) and only changes
         # `dynamic`'s primary pass.
-        probe_out: dict = {}
         ordered, any_known, active_reset_ts, waiting, _axis = self._rank_candidates_pass(
             models=self._axis, headroom=headroom, active_headroom=headroom.get(current),
-            probe_out=probe_out, **kw
+            **kw
         )
-        probe_num = probe_out.get("probe_num")
         if settings.strategy != "dynamic":
-            self._last_probe_num = probe_num
             return ordered, any_known, active_reset_ts, waiting
         result = (ordered, any_known, active_reset_ts, waiting)
         # `dynamic` ONLY. Any strategy with `self._axis` set whose
@@ -6857,18 +6684,14 @@ class AutoSwitchEngine:
             )
         ):
             fallback_headroom = _headroom_by_account(usage, ())
-            fb_probe_out: dict = {}
             fb = self._rank_candidates_pass(
                 models=(),
                 headroom=fallback_headroom,
                 active_headroom=fallback_headroom.get(current),
-                probe_out=fb_probe_out,
                 **kw,
             )
             if fb[0]:
-                self._last_probe_num = fb_probe_out.get("probe_num")
                 return fb[:4]
-        self._last_probe_num = probe_num
         return result
 
     @staticmethod
@@ -6889,8 +6712,6 @@ class AutoSwitchEngine:
         entries: dict | None = None,
         thresholds: Mapping[str, float] | None = None,
         overload_backoff: dict[str, float] | None = None,
-        probe_cooldown: dict[str, float] | None = None,
-        probe_out: dict | None = None,
     ) -> tuple[list[str], bool, float | None, bool, str | None]:
         """Filter and rank OAuth candidates for this tick's trigger, on one
         window set (``models``); pure, no state writes, called at most
@@ -6908,26 +6729,11 @@ class AutoSwitchEngine:
         without an override at the strategy's bar; ``thresholds[num]`` reads it
         at the global threshold.
 
-        ``probe_cooldown`` (account number -> cooldown-until epoch, from the
-        engine's own state file) is the only state this otherwise-pure
-        function reads, mirroring how ``no_return`` already carries a
-        caller-computed decision in rather than reading state itself.
         Pure — no emits, no state writes — so the consume-first two-phase
         commit can run it twice per tick: on the stored snapshot to decide
         provisionally, then on the escalated refetch to re-verify before
         switching. ``_rank_candidates`` (above) is the entry point every
         caller uses; it calls this twice at most (see its docstring).
-
-        ``probe_out``, if given a dict, is written with ``probe_num`` -- the
-        one account (or ``None``) this pass admitted past the reset-unknown
-        gate to learn its reset. A SIDE CHANNEL, not a 6th tuple field: the
-        module-level ``rank_candidates_pass`` alias is called by
-        ``data.rank_switch_candidates`` with a fixed 5-value unpack (no
-        ``probe_out`` given), so the return shape cannot grow without
-        breaking that caller. ``_rank_candidates`` is the only caller that
-        needs ``probe_num``; it passes its own dict and reads it back (see
-        its own docstring for why ``self._last_probe_num`` is a side
-        channel too, rather than part of ITS 4-tuple contract).
 
         ``waiting_for_recovery`` is the one thing the caller cannot re-derive
         without restating four conditions this method already evaluated: an
@@ -7151,17 +6957,6 @@ class AutoSwitchEngine:
             return (-max(h, 0.0), _binding_recovery_ts(usage.get(num), models, now))
 
         qualifying: list[tuple[tuple, str]] = []
-        # Candidates otherwise eligible below but held for reset-unknown --
-        # `select_probe_target` (below, after the loop) picks at most one,
-        # so several unknown-reset peers in one tick never race each other
-        # in. Membership here already carries every filter this loop ran
-        # (servability, no-return, landing-health) PLUS `_probe_source_fresh`:
-        # a probe exists to LEARN an unmeasured weekly reset through a live
-        # fetch, so neither a stale store entry (untrustworthy) nor a held
-        # one (`_row_eligible` refuses to fetch it) may ever enter here —
-        # admitted `-inf`, either would sort first in `ordered` and win a
-        # switch this tick can never actually resolve.
-        probe_candidates: list[str] = []
         key_axis: dict[str, str] = {}  # per candidate, set alongside its key
         tight_seen: set[bool] = set()  # whether each qualifier ranks behind on room
         any_known = False
@@ -7391,8 +7186,6 @@ class AutoSwitchEngine:
                     # a target a few points short of its line while it crosses it
                     # and runs out (measured: 5h 85% under a 90 line, landed on,
                     # 92/93/99% held by cooldown, the session limit hit at 100%).
-                    # ASKED BEFORE THE RESET, so it bars the probe below too: the
-                    # probe is a switch onto the account.
                     if trigger == "consume-first" and room < settings.hysteresis_pct:
                         reasons[num] = "too little room under its line"
                         continue
@@ -7404,36 +7197,12 @@ class AutoSwitchEngine:
                             reasons[num] = "active account's weekly reset unknown"
                             continue
                         if reset_ts is None:
-                            # UNKNOWN IS NOT DISQUALIFIED — this candidate has
-                            # already cleared every other gate above
-                            # (servable, healthy, not the account we just
-                            # left); only its weekly reset is unmeasured, and
-                            # dropping it here forever is exactly what kept
-                            # it unmeasured: the strategy never activates an
-                            # account it never learns a reset from. Held for
-                            # the single pick after the loop rather than
-                            # queued now — a later candidate in this same
-                            # loop may still turn out healthier, and probing
-                            # is capped at one admission per decision.
-                            #
-                            # The probe is consume-first's BELOW-the-lines case
-                            # only. Every account over its lines ranks on room
-                            # above (an unknown reset sorts last on a room tie)
-                            # and the at-limit wait refuses a return it cannot
-                            # name, so neither reaches this arm.
-                            #
-                            # `select_probe_target` re-applies
-                            # `_seven_day_reset_unmeasured` and the cooldown;
-                            # membership here only needs to be fresh enough to
-                            # admit without risking the stale-usage abort
-                            # below.
-                            if _probe_source_fresh(entries, num, now):
-                                probe_candidates.append(num)
-                            # Named even for a probe candidate: the panel reads a reason only
-                            # off a row the pass did not rank, so a probe that wins hides it.
-                            reasons[num] = "weekly reset unknown"
-                            continue
-                        if reset_ts >= active_reset_ts:
+                            # An unused week reports no reset until it is used:
+                            # a target, sorted after every known sooner reset.
+                            if not _week_unused_and_unreported(usage.get(num)):
+                                reasons[num] = "weekly reset unknown"
+                                continue
+                        elif reset_ts >= active_reset_ts:
                             reasons[num] = "weekly reset not sooner"
                             continue
                 elif active_headroom is not None:
@@ -7639,36 +7408,6 @@ class AutoSwitchEngine:
                     tight = True  # behind the roomy ones on room, as a tight forced move is
             qualifying.append((key, num))
             tight_seen.add(tight)
-        # AT MOST ONE PROBE PER DECISION. `select_probe_target` picks the
-        # most LINE headroom among `probe_candidates` (the key's `-lh`, so the
-        # probe is the account the key would order first). The panel reads
-        # this pick off the pass, so it never re-derives the predicate.
-        probe_num = select_probe_target(
-            usage,
-            probe_candidates,
-            models,
-            usage.get(current),
-            probe_cooldown,
-            now,
-            settings.threshold,
-            settings.weekly_threshold,
-            thresholds,
-        )
-        if probe_num is not None:
-            qualifying.append((
-                # The loop's key shape: `tight` is the function's own
-                # leading tier, left at False (a forced move never probes).
-                consume_first_rank_key(
-                    usage.get(probe_num),
-                    thresholds[probe_num],
-                    now,
-                    models,
-                    weekly_threshold=settings.weekly_threshold,
-                    probe=True,
-                    scale=settings.threshold,
-                ),
-                probe_num,
-            ))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying.sort(key=lambda t: t[0])
         ordered = [num for _, num in qualifying]
@@ -7690,8 +7429,6 @@ class AutoSwitchEngine:
             trigger == "at-limit" and by_recovery_axis and not ordered
             and all(headroom.get(n) is not None for n in oauth_candidates)
         )
-        if probe_out is not None:
-            probe_out["probe_num"] = probe_num
         return ordered, any_known, active_reset_ts, waiting, axis
 
     # -- adaptive usage scheduling ---------------------------------------------
@@ -7996,6 +7733,7 @@ class AutoSwitchEngine:
         logged_trigger: str | None = None,
         *,
         decided_on: str,
+        landed_unreported: bool = False,
     ) -> TickOutcome:
         # `decided_on` is the active account this tick judged.
         # `trigger` keys every gate here and the recorded `leftTrigger`;
@@ -8039,12 +7777,8 @@ class AutoSwitchEngine:
             # from the same pass the ranking decided on — the recheck must
             # yield to the wall on the SAME reading the gate above did, or
             # the bypass is undone here under the lock.
-            #
-            # "probe" included: it is a consume-first admission (just of an
-            # unknown-reset candidate), and must back off under the same
-            # concurrent-engine race the ordinary consume-first recheck does.
             if (
-                trigger in (*_COOLDOWN_GATED_TRIGGERS, "probe")
+                trigger in _COOLDOWN_GATED_TRIGGERS
                 and not _cooldown_yields_to_the_wall(
                     self.settings.strategy, left[0], self._active_wall
                 )
@@ -8129,6 +7863,7 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
+            state["landedUnreported"] = landed_unreported
             if trigger == "overloaded" and state["lastSwitchFrom"] is not None:
                 self._overload_backoff[str(state["lastSwitchFrom"])] = (
                     self.clock() + OVERLOAD_BACKOFF_S
@@ -8155,48 +7890,6 @@ class AutoSwitchEngine:
                 last_active_at[str(state["lastSwitchFrom"])] = state["lastSwitchAt"]
             last_active_at[str(number)] = state["lastSwitchAt"]
             state["lastActiveAt"] = last_active_at
-            # ANTI-PING-PONG FOR THE PROBE, in the same store as the rest of
-            # this record. Landing HERE, on this account, is itself "being
-            # used" -- whatever cooldown a past probe of it left standing
-            # has already done its job, so it is released unconditionally.
-            # A probe switch then sets a fresh one, so the very next tick
-            # cannot pick the same still-unknown account right back out via
-            # `select_probe_target` -- released early the same way if
-            # anything (a probe or otherwise) switches to it again before
-            # it elapses.
-            #
-            # TYPE-GUARDED: `setdefault` returns the EXISTING value
-            # unchanged when the key is already present but the wrong shape
-            # (a list from a prior corrupt write), and `list.pop(number,
-            # None)` raises `TypeError` (lists only pop by index) — AFTER
-            # `switch_to` above already succeeded, leaving the account
-            # switched with no `lastSwitchAt`/`lastSwitchFrom`/`leftHeadroom`
-            # recorded at all. Replaced rather than trusted, like every
-            # other state field this method writes back.
-            if not isinstance(state.get("probeCooldown"), dict):
-                state["probeCooldown"] = {}
-            probe_cooldown = state["probeCooldown"]
-            probe_cooldown.pop(number, None)
-            if trigger == "probe":
-                probe_cooldown[number] = self.clock() + PROBE_COOLDOWN_S
-            # Refresh the panel's cache HERE too, not only on the next tick's
-            # `_tick_inner` read: a hand switch (or any other trigger)
-            # that lands on a cooling-down account releases its cooldown on
-            # this same write, and a tick that returns early on `_in_cooldown`
-            # never reaches the other refresh -- leaving the panel naming a
-            # released account as still cooling down, or vice versa.
-            #
-            # TYPE-GUARDED THE SAME WAY as `_tick_inner`'s read
-            # (`_numeric_probe_cooldown`): this method only pops/sets the
-            # ONE account it just switched to, so a non-numeric entry for
-            # any OTHER account (a hand-edited state file) survives
-            # untouched and would otherwise reach the panel's own
-            # `select_probe_target` call and raise on `None > now`. A
-            # filtered COPY, not `probe_cooldown` itself -- that object IS
-            # `state["probeCooldown"]`, so publishing it unfiltered also
-            # handed the panel's thread a dict this method's own next call
-            # (or the next tick's) can go on mutating in place.
-            self._last_probe_cooldown = _numeric_probe_cooldown(probe_cooldown)
             atomic_write_json(self.state_path, state)
 
         warnings = list(result.get("warnings", []))

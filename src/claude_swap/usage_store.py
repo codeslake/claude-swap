@@ -361,9 +361,8 @@ class UsageEntry:
     walled: bool = False
     # The mark's own deadline (epoch seconds), while `walled` -- the synthetic
     # reading `decision_value()` builds keys its `resets_at` on this, not the
-    # poller's own reset, so a reader like autoswitch's
-    # `_seven_day_reset_unmeasured` sees a real deadline rather than "never
-    # reported" and can't pick the walled slot as a last-chance probe target.
+    # poller's own reset, so a reader sees a real deadline rather than "never
+    # reported".
     walled_until: float | None = None
     # The window the mark found binding (``mark_at_limit``): "5h", "7d" or a
     # per-model name; None on a legacy mark or one made with no stored reading.
@@ -815,9 +814,8 @@ def _walled_decision_value(
 
     Starts from the stored ``seven_day`` and ``scoped``: a reader like
     autoswitch's ``_seven_day_reset_ts`` must see the real weekly
-    reset, or a walled 5h-only slot reads as "weekly reset never reported" and
-    becomes eligible as a last-chance probe target despite the wall. Forces
-    ``window``, the one ``mark_at_limit`` found binding, full; with none
+    reset, or a walled 5h-only slot reads as "weekly reset never reported".
+    Forces ``window``, the one ``mark_at_limit`` found binding, full; with none
     recorded (a legacy mark, or no stored reading at the time) it is 5h.
     Either way a reading with no running 5h window marks 7d instead, so such an
     account is never read "5h full". A named window other than 5h forces 7d

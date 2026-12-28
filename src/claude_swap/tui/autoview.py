@@ -851,7 +851,6 @@ class AutoScreen(Screen):
         hold: dict[str, str] = {}   # the engine's own refusal when it picks nobody (`hold_out`)
         ordered, rank_axis, trigger, unmodeled = data.rank_switch_candidates(
             snap, settings, now, active_number,
-            probe_cooldown=engine._last_probe_cooldown if engine is not None else None,
             state=state,
             reasons_out=reasons,
             # The engine's own verdict, from a report no snapshot carries

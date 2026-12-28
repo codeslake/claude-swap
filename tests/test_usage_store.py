@@ -385,7 +385,7 @@ class TestMarkAtLimit:
 
         # five_hour forced full at the mark's own deadline; seven_day kept
         # from the stored reading (a reader like autoswitch's
-        # `_seven_day_reset_unmeasured` must see the real weekly reset, not
+        # `_seven_day_reset_ts` must see the real weekly reset, not
         # "never reported").
         assert store.entries(IDENT)["1"].decision_value() == {
             "five_hour": {"pct": 100.0, "resets_at": iso},
