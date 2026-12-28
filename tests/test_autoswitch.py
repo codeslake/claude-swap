@@ -2762,6 +2762,35 @@ class TestAdaptiveScheduler:
             ),
         )
 
+    def test_an_old_reading_is_taken_when_the_measured_peer_cannot_be(
+        self, temp_home, monkeypatch
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(10),
+            before_refusal=lambda h: self._held_by_a_session(monkeypatch, h, "3"),
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, 1, "at-limit")]
+
+    def test_no_api_key_follows_a_measured_peer_that_qualified(
+        self, temp_home, monkeypatch
+    ):
+        def both_held_beside_an_api_key(h):
+            h.seed(4, "d@example.com")
+            data = h.switcher._get_sequence_data()
+            data["accounts"]["4"]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            for num in ("1", "3"):
+                self._held_by_a_session(monkeypatch, h, num)
+
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(10),
+            before_refusal=both_held_beside_an_api_key,
+            include_api_key_accounts=True,
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+
     @pytest.mark.parametrize(
         "held, lands", [(None, 1), ("1", 3)], ids=["free", "held"]
     )

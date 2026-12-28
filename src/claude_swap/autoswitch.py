@@ -5956,21 +5956,20 @@ class AutoSwitchEngine:
             if (
                 active_headroom is not None
                 and active_headroom <= 0
-                and not ordered
                 and settings.strategy != "priority-consume-first"
             ):
-                # The active is spent and nobody was admitted: a peer this tick
-                # could not read, its check only being throttled, is judged on
-                # its last reading, if that showed room. One it did read was judged
-                # above. For this pass alone, so a hold keeps its reason, wait and
-                # drain latch.
+                # The active is spent: a peer this tick could not read, its check
+                # only being throttled, is judged on its last reading, if that
+                # showed room, and goes behind those admitted above, for when
+                # none of them can be taken. For this pass alone, so a hold keeps
+                # its reason, wait and drain latch.
                 last = dict(usage)
                 last.update(
                     (n, value) for n, entry in entries.items()
                     if (value := entry.last_resort_value(self._models)) is not None
                 )
                 room = _headroom_by_account(last, self._axis)
-                ordered = _admit(
+                unread = _admit(
                     [
                         n for n in _peers_on(last)[3]
                         if usage.get(n) is None and (room.get(n) or 0.0) > 0
@@ -5979,7 +5978,8 @@ class AutoSwitchEngine:
                     room,
                     None if taken_back is None else dict(taken_back),
                 )[0]
-                unread_ages = {n: entries[n].age_s for n in ordered}
+                unread_ages = {n: entries[n].age_s for n in unread}
+                ordered = [*ordered, *unread]
 
         if self._writes and taken_back != latched:
             self._store_drain(latched, taken_back, decided_now)
@@ -6057,8 +6057,8 @@ class AutoSwitchEngine:
         )
         if (
             # Also behind peers ranked on an old reading, for when none of
-            # them can be taken.
-            (not ordered or unread_ages)
+            # them can be taken, unless a measured peer qualified.
+            all(n in unread_ages for n in ordered)
             and api_key_candidates
             and trigger not in (*CONSUME_FIRST_STRATEGIES, "priority")
             and not priority_active_ready
