@@ -17708,13 +17708,17 @@ class TestSwitchMadeDuringATick:
         ] == ["active-changed"]
         assert "lastSwitchAt" not in harness.state()
 
-    @pytest.mark.parametrize("live", [False, None], ids=["dead", "unconfirmed"])
+    @pytest.mark.parametrize(
+        "live", [False, None, "slot"], ids=["dead", "unconfirmed", "slot-fault"]
+    )
     def test_no_target_is_reported_for_it(self, harness, live):
         """The decision is void before the target is asked about."""
         probe = harness.switcher._probe_target_credential
 
         def refused(num, email, creds):
             if num == "2":
+                if live == "slot":
+                    raise TargetSlotError("Account-2's stored login cannot be read")
                 return live, creds, live is None, None
             return probe(num, email, creds)
 
@@ -17736,6 +17740,7 @@ class TestSwitchMadeDuringATick:
         assert [
             e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
         ] == ["active-changed"]
+        assert not [e for e in harness.events if isinstance(e, ErrorEvent)]
         assert not harness.state().get("quarantine")
 
 

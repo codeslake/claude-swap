@@ -15910,6 +15910,10 @@ class ClaudeAccountSwitcher:
                 live_was_stored=relist,
                 expected_active=expected_active,
             )
+        except TargetSlotError:
+            # A target passed over says nothing about a decision already void.
+            self._refuse_a_void_decision(expected_active)
+            raise
         except TargetCredentialDead as exc:
             # A refused target says nothing about a decision already void.
             self._refuse_a_void_decision(expected_active)
