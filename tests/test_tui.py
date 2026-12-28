@@ -3260,6 +3260,27 @@ class TestOrderedAccounts:
             snap, "1", _WARM_ORDER_SETTINGS, state=state
         )
 
+    @pytest.mark.parametrize("taken_back", [False, True])
+    def test_a_disabled_active_switched_to_by_hand_is_not_shown_as_leaving(
+        self, taken_back
+    ):
+        snap = AccountsSnapshot(
+            accounts=[
+                make_account(1, active=True, disabled=True, entry=make_entry(50.0, 20.0)),
+                make_account(2, entry=make_entry(5.0, 5.0)),
+            ],
+            active_number="1", taken_at=0.0,
+        )
+        state = {"lastManualSwitchAt": time.time(), "lastManualSwitchTo": "1"}
+        if taken_back:
+            state["lastManualSwitchTakenBack"] = True
+
+        _, _, trigger, _ = tui_data.rank_switch_candidates(
+            snap, _ORDER_SETTINGS, time.time(), "1", state=state
+        )
+
+        assert (trigger == "disabled-active") is taken_back, trigger
+
     def test_an_unranked_no_plan_slot_sorts_after_an_unswitchable_one(self):
         """A no-plan slot (`oauth_not_allowed_for_organization`) the pass did
         not rank sinks below even an unswitchable slot, on BOTH screens: the

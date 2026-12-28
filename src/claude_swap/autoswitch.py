@@ -1586,6 +1586,13 @@ def _newest_switch(state: Mapping, now: float) -> tuple[str, str] | None:
     return max(entries, key=lambda e: e[0])[1:] if entries else None
 
 
+def _left_for_being_disabled(disabled: bool, by_hand: bool, state: Mapping) -> bool:
+    """Whether the account in use is to be left because it is disabled. The
+    user's last word counts: a switch by hand to it (``by_hand``, as
+    `_newest_switch` reads it) keeps it, until a ``cswap disable`` after it."""
+    return disabled and (not by_hand or "lastManualSwitchTakenBack" in state)
+
+
 def pct_label(value: float) -> str:
     """A percentage for display, as configured: 85.555555 stays itself
     (never a rounded "85.5556") and 99.9 never becomes a lying "100" the
@@ -2462,7 +2469,9 @@ def record_manual_switch(
     (when ``decision_log`` is on) and, for a real move, ``lastActiveAt`` for
     BOTH accounts at the hand's own time, so no dwell or warmth reads the
     engine's stale stamp, and ``lastManualSwitchAt``/``To``, by which
-    `dynamic` keeps a healthy account the user switched to (`_newest_switch`).
+    `dynamic` keeps a healthy account the user switched to (`_newest_switch`)
+    and every strategy a disabled one (`_left_for_being_disabled`); the latter
+    also where it was in use already.
     Not ``lastSwitchTo``/``lastSwitchFrom``/``leftTrigger``: the no-return bar
     is disarmed by a hand switch on purpose.
 
@@ -2482,24 +2491,43 @@ def record_manual_switch(
         backup_dir = switcher.backup_dir
         if load_settings(backup_dir).decision_log:
             decision_logger(backup_dir).info("%s %s", event.ts, event.human())
-        if moved:
+        to = None if not to_ref or to_ref.get("number") is None else str(to_ref["number"])
+        if moved or (to is not None and switcher.is_account_disabled(to)):
             path = backup_dir / STATE_FILENAME
             with FileLock(backup_dir / STATE_LOCK_FILENAME):
                 state = _read_state_file(path)
-                stamps = state.get("lastActiveAt")
-                stamps = dict(stamps) if isinstance(stamps, dict) else {}
                 now = switcher._usage_store.clock()
-                for ref in (from_ref, to_ref):
-                    if ref and ref.get("number") is not None:
-                        stamps[str(ref["number"])] = now
                 state["schemaVersion"] = STATE_SCHEMA_VERSION
-                state["lastActiveAt"] = stamps
-                if to_ref and to_ref.get("number") is not None:
+                if moved:
+                    stamps = state.get("lastActiveAt")
+                    stamps = dict(stamps) if isinstance(stamps, dict) else {}
+                    for ref in (from_ref, to_ref):
+                        if ref and ref.get("number") is not None:
+                            stamps[str(ref["number"])] = now
+                    state["lastActiveAt"] = stamps
+                if to is not None:
                     state["lastManualSwitchAt"] = now
-                    state["lastManualSwitchTo"] = str(to_ref["number"])
+                    state["lastManualSwitchTo"] = to
+                    state.pop("lastManualSwitchTakenBack", None)
                 atomic_write_json(path, state)
     except Exception:  # noqa: BLE001 -- a record must never fail the switch
         _logger.warning("could not record the manual switch", exc_info=True)
+
+
+def take_back_manual_switch(switcher: ClaudeAccountSwitcher, number: str) -> None:
+    """``cswap disable`` after a switch by hand to ``number``: auto-switch
+    leaves it again (`_left_for_being_disabled`). The switch stays on record
+    for `last_engine_switch`. Nothing escapes it: a record must never fail the
+    disable."""
+    try:
+        path = switcher.backup_dir / STATE_FILENAME
+        with FileLock(switcher.backup_dir / STATE_LOCK_FILENAME):
+            state = _read_state_file(path)
+            if state.get("lastManualSwitchTo") == number:
+                state["lastManualSwitchTakenBack"] = True
+                atomic_write_json(path, state)
+    except Exception:  # noqa: BLE001 -- a record must never fail the disable
+        _logger.warning("could not take back the switch by hand", exc_info=True)
 
 
 def record_limit_switch(
@@ -4160,7 +4188,7 @@ class AutoSwitchEngine:
         moving ``current_account_number()`` at all (see the second call
         site's comment).
         """
-        settle = self.switcher._settle_login_restore(leave=self._at_its_line)
+        settle = self.switcher._settle_login_restore(leave=self._would_be_left)
         if settle is LoginRestoreOutcome.RESTORED:
             self._emit(NoSwitchEvent(
                 reason="login-restored",
@@ -4195,11 +4223,19 @@ class AutoSwitchEngine:
                 self._settle_wait_until = now + LOGIN_RESTORE_RECHECK_MARGIN_S
         return settle
 
-    def _at_its_line(self, num: str, email: str, org_uuid: str) -> bool:
-        """Whether ``num``'s stored reading is at or over its own line (its
-        threshold, else the strategy's bar, or its weekly cap), so that putting
-        it back would only have it left again. Reads the store, nothing else;
-        a reading the engine would not decide on is over nothing."""
+    def _would_be_left(self, num: str, email: str, org_uuid: str) -> bool:
+        """Whether putting ``num`` back would only have it left again: it is
+        disabled and not kept by hand, or its stored reading is at or over its
+        own line (its threshold, else the strategy's bar, or its weekly cap).
+        Reads what is stored, nothing else; a reading the engine would not
+        decide on is over nothing."""
+        state = self._read_state()
+        if _left_for_being_disabled(
+            self.switcher.is_account_disabled(num),
+            _newest_switch(state, self.clock()) == (num, "manual"),
+            state,
+        ):
+            return True
         settings = self.settings
         value = self.switcher._usage_store.entries(
             {num: (email, org_uuid)}
@@ -4509,9 +4545,14 @@ class AutoSwitchEngine:
         policies = self.switcher.account_policies()
         thresholds = self._resolve_thresholds(settings, policies=policies)
         active_cap = policies.get(current, AccountPolicy()).weekly_cap
+        # Only a hand record can say "manual", and the tick's clock is read for no other.
+        by_hand = "lastManualSwitchAt" in state and _newest_switch(state, self.clock()) == (current, "manual")
         # One read, so a `disable` landing mid-tick cannot start a move on rows
-        # that were not refreshed for it.
-        active_disabled = self.switcher.is_account_disabled(current)
+        # that were not refreshed for it. False too for a disabled account the
+        # user switched to by hand: it is used like any other.
+        active_disabled = _left_for_being_disabled(
+            self.switcher.is_account_disabled(current), by_hand, state
+        )
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds, active_cap, current)
@@ -4588,8 +4629,6 @@ class AutoSwitchEngine:
         # The burn the walk reads: the saved record, until a live tick has added this
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
-        # Only a hand record can say "manual", and the tick's clock is read for no other.
-        by_hand = "lastManualSwitchAt" in state and _newest_switch(state, self.clock()) == (current, "manual")
         # The drain latch the walks add to; None while no pin keeps live conversations.
         taken_back = None
         if settings.strategy == "dynamic" and _pin_holds_conversations(self.switcher.backup_dir):
@@ -7808,6 +7847,20 @@ class AutoSwitchEngine:
                     NoSwitchEvent(
                         reason="active-changed",
                         detail="the active account changed while this check ran",
+                    )
+                )
+                return TickOutcome.NO_ACTION
+
+            # So does the user's word on a disabled one, said meanwhile.
+            if trigger == "disabled-active" and not _left_for_being_disabled(
+                self.switcher.is_account_disabled(decided_on),
+                _newest_switch(state, self.clock()) == (decided_on, "manual"),
+                state,
+            ):
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-kept",
+                        detail="it was enabled or switched to by hand while this check ran",
                     )
                 )
                 return TickOutcome.NO_ACTION

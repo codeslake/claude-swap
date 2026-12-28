@@ -41,6 +41,7 @@ from claude_swap.autoswitch import (
     _dynamic_active_headroom,
     _headroom_by_account,
     _healthy_peers,
+    _left_for_being_disabled,
     _model_blackout,
     _model_window_binds_everywhere,
     _newest_switch,
@@ -633,8 +634,10 @@ def rank_switch_candidates(
     healthy_peers = _healthy_peers(
         settings, state, entries, active_number, oauth_candidates, now, backoff
     )
-    active_disabled = next(
-        (acc.disabled for acc in snap.accounts if acc.number == active_number), False
+    by_hand = _newest_switch(state, now) == (active_number, "manual")
+    active_disabled = _left_for_being_disabled(
+        next((acc.disabled for acc in snap.accounts if acc.number == active_number), False),
+        by_hand, state,
     )
     must_leave = active_disabled or _capped(active_number) is not None
     if settings.strategy == "dynamic" and _model_blackout(
@@ -642,7 +645,6 @@ def rank_switch_candidates(
     ):
         models = ()  # as the tick's `_axis`
         model_headroom = _headroom_by_account(usage, ())
-    by_hand = _newest_switch(state, now) == (active_number, "manual")
 
     def _walk(peers: list[str], values: dict, headroom: dict) -> list:
         # The engine keeps the latch only while draining is armed, so its key is the switch.

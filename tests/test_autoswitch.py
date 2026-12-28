@@ -18761,6 +18761,150 @@ class TestDisabledActiveAccount:
         assert harness.active_number() == 1
 
 
+class TestDisabledAccountSwitchedToByHand:
+    """The user's last word counts: `cswap switch` to a disabled account keeps
+    it, `cswap disable` afterwards takes that back."""
+
+    LOW = {"1": _usage(50), "2": _usage(40), "3": _usage(10)}
+    # Slot 2 resets first: no sooner reset elsewhere to leave it for.
+    WEEKLY = {
+        "1": _usage7(10, 10, _R_LATER), "2": _usage7(20, 10, _R_SOON),
+        "3": _usage7(10, 10, _R_LATEST),
+    }
+
+    @staticmethod
+    def _harness(temp_home: Path, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        return h
+
+    @staticmethod
+    def _switch_by_hand(h: EngineHarness, num: str) -> None:
+        h.switcher.switch_to(num, json_output=True, manual_source="cli")
+
+    @staticmethod
+    def _checks(h: EngineHarness, usage: dict) -> list[str]:
+        h.events.clear()
+        for _ in range(2):
+            h.tick_with_usage(usage)
+            h.clock.advance(1000)
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @staticmethod
+    def _left_for(h: EngineHarness) -> list[str]:
+        return [e.trigger for e in h.events if isinstance(e, SwitchEvent)]
+
+    @pytest.mark.parametrize("strategy, reason", [
+        ("dynamic", "below-threshold"),
+        ("consume-first", "already-consuming-soonest"),
+    ])
+    def test_a_switch_to_an_account_disabled_earlier_holds(
+        self, temp_home, strategy, reason
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+
+        reasons = self._checks(h, self.WEEKLY)
+
+        assert h.active_number() == 2
+        assert self._left_for(h) == []
+        assert reasons == [reason] * 2
+
+    def test_priority_consume_first_ranks_it_behind_a_ready_account_anyway(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+
+        h.tick_with_usage(self.WEEKLY)
+
+        assert h.active_number() != 2
+        assert self._left_for(h) != ["disabled-active"]
+
+    def test_already_on_the_disabled_account_in_use_keeps_it(self, temp_home):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("1", True)
+        self._switch_by_hand(h, "1")
+        assert h.state()["lastManualSwitchTo"] == "1"
+        assert "lastActiveAt" not in h.state()
+
+        self._checks(h, self.LOW)
+
+        assert h.active_number() == 1
+        assert self._left_for(h) == []
+
+    @pytest.mark.parametrize("again", [False, True], ids=["disable", "again"])
+    def test_a_disable_after_the_switch_by_hand_takes_it_back(
+        self, temp_home, again
+    ):
+        h = self._harness(temp_home)
+        if again:
+            h.switcher.set_account_disabled("2", True)
+        self._switch_by_hand(h, "2")
+        h.switcher.set_account_disabled("2", True)
+
+        h.tick_with_usage(self.LOW)
+
+        assert h.active_number() == 3
+        assert self._left_for(h) == ["disabled-active"]
+
+    @pytest.mark.parametrize(
+        "own_cap, usage, trigger",
+        [(None, _usage(100), "at-limit"), (50, _usage7(10, 60), "weekly-capped")],
+    )
+    def test_kept_by_hand_it_is_still_left_at_its_line(
+        self, temp_home, own_cap, usage, trigger
+    ):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("2", True)
+        if own_cap is not None:
+            h.switcher.set_account_weekly_cap("2", own_cap)
+        self._switch_by_hand(h, "2")
+
+        h.tick_with_usage({**self.LOW, "2": usage})
+
+        assert h.active_number() == 3
+        assert self._left_for(h) == [trigger]
+
+    @pytest.mark.parametrize("act", ["enable", "switch-by-hand"])
+    def test_a_word_said_during_the_check_is_obeyed(self, temp_home, act):
+        h = self._harness(temp_home)
+        h.switcher.set_account_disabled("1", True)
+
+        def said(number, email):
+            if act == "enable":
+                h.switcher.set_account_disabled("1", False)
+            else:
+                self._switch_by_hand(h, "1")
+            return "ok"
+
+        with patch.object(h.engine, "_freshen_target", side_effect=said):
+            outcome = h.tick_with_usage(self.LOW)
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "active-kept"]
+
+    def test_a_record_that_cannot_be_written_does_not_fail_the_disable(
+        self, temp_home, caplog
+    ):
+        h = self._harness(temp_home)
+        self._switch_by_hand(h, "2")
+
+        with patch(
+            "claude_swap.autoswitch.atomic_write_json", side_effect=OSError("full")
+        ), caplog.at_level(logging.WARNING, logger="claude-swap"):
+            h.switcher.set_account_disabled("2", True)
+
+        assert h.switcher.is_account_disabled("2")
+        assert "could not take back" in caplog.text
+
+
 class TestDisableMessageMatchesTheNewBehaviour:
     """`cswap disable` must not promise a contract the engine breaks.
 
@@ -18790,6 +18934,7 @@ class TestDisableMessageMatchesTheNewBehaviour:
         assert "next tick" in out, (
             "must say WHEN, or 'auto will move' reads as someday:\n" + out
         )
+        assert "cswap switch 1" in out, "must say how to stay on it:\n" + out
 
     def test_control_disabling_a_NON_active_slot_says_nothing_about_moving(
         self, harness, capsys
@@ -20533,7 +20678,10 @@ class TestSettleWiring:
         ({"threshold": 50}, (60.0, 10.0), False),
         ({"weekly_cap": 70}, (10.0, 80.0), False),
         ({}, (60.0, 10.0), True),
-    ], ids=["strategy-bar", "own-threshold", "weekly-cap", "room"])
+        ({"disabled": True}, (60.0, 10.0), False),
+        ({"disabled": True, "by_hand": True}, (60.0, 10.0), True),
+    ], ids=["strategy-bar", "own-threshold", "weekly-cap", "room", "disabled",
+            "disabled-kept-by-hand"])
     def test_a_former_account_at_its_line_is_not_put_back(
         self, temp_home: Path, monkeypatch, own, reading, restored,
     ):
@@ -20544,6 +20692,11 @@ class TestSettleWiring:
             h.switcher.set_account_threshold("1", own["threshold"])
         if "weekly_cap" in own:
             h.switcher.set_account_weekly_cap("1", own["weekly_cap"])
+        if "disabled" in own:
+            h.switcher.set_account_disabled("1", True)
+        if "by_hand" in own:
+            h.engine._mutate_state(lambda s: s.update(
+                lastManualSwitchAt=h.clock(), lastManualSwitchTo="1"))
         held = h.switcher._read_account_credentials("1", "a@example.com")
 
         def read(five: float, seven: float) -> dict:

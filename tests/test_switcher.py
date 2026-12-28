@@ -7441,6 +7441,7 @@ class TestActiveAccountRefresh:
         mock_probe.assert_called_once()
         mock_probe2.assert_not_called()   # verdict cached, no re-probe
         assert caplog.text.count("outcome=ignored: no slot has this account") == 1
+        assert "foreign lineage retry" not in caplog.text
 
     def test_an_unreadable_sequence_file_at_the_served_credential_check_never_raises(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict

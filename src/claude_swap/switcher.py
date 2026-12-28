@@ -4154,14 +4154,15 @@ class ClaudeAccountSwitcher:
         bare ``cswap switch`` rotation, and the ``best`` / ``next-available``
         strategies all skip disabled slots. The account stays managed and is
         still a valid explicit ``cswap switch <num|email>`` target, so you can
-        park an account without losing its stored login -- though an engine
-        running may undo that explicit switch on its next tick (below). Re-enabling restores
+        park an account without losing its stored login. Re-enabling restores
         it to rotation in its original sequence position.
 
         Skipping applies to the ACTIVE slot too, not just to candidates: a
         running engine leaves a disabled active on its next tick if another
-        account can take over, under the ``disabled-active`` trigger (see
-        `AutoSwitchEngine._tick_inner`).
+        account can take over, under the ``disabled-active`` trigger. The
+        user's last word counts: after a ``cswap switch`` to the account made
+        since the disable it is not left for being disabled, and disabling it
+        again takes that back (`autoswitch._left_for_being_disabled`).
 
         Raises:
             ConfigError: no accounts are managed yet, or the email is ambiguous.
@@ -4171,7 +4172,13 @@ class ClaudeAccountSwitcher:
             raise ConfigError("No accounts are managed yet")
 
         with FileLock(self.lock_file):
-            taken_out = self._set_disabled_locked(identifier, disabled)
+            account_num, taken_out = self._set_disabled_locked(identifier, disabled)
+        if disabled:
+            # Function-local: autoswitch imports this module at load. Outside
+            # ``lock_file``: the engine takes the state lock first, then it.
+            from claude_swap.autoswitch import take_back_manual_switch
+
+            take_back_manual_switch(self, account_num)
         # With the lock released: the check reads every account's stored login.
         if not taken_out:
             return
@@ -4185,9 +4192,10 @@ class ClaudeAccountSwitcher:
         if all(self._disabled_from_data(data, n) for n in readable):
             warning("  " + self._empty_rotation_advice(bool(readable)))
 
-    def _set_disabled_locked(self, identifier: str, disabled: bool) -> bool:
+    def _set_disabled_locked(self, identifier: str, disabled: bool) -> tuple[str, bool]:
         """Rest of :meth:`set_account_disabled`; the caller holds
-        ``self.lock_file``. True when it took an account out of rotation.
+        ``self.lock_file``. The account's number, and True when it took the
+        account out of rotation.
         """
         # resolve_account migrates org fields and hard-errors on ambiguity.
         account_num, email, _ = self.resolve_account(identifier)
@@ -4198,32 +4206,30 @@ class ClaudeAccountSwitcher:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
 
         verb = "disabled" if disabled else "enabled"
-        if bool(record.get("disabled")) == disabled:
+        changed = bool(record.get("disabled")) != disabled
+        if changed:
+            if disabled:
+                record["disabled"] = True
+            else:
+                record.pop("disabled", None)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+            self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
+            print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
+            if not disabled:
+                print(dimmed("  It is back in the rotation."))
+        else:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return False
 
-        if disabled:
-            record["disabled"] = True
-        else:
-            record.pop("disabled", None)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
-        self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
-
-        print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
-
-        if disabled:
-            active = data.get("activeAccountNumber")
-            if str(active) == account_num:
-                print(dimmed(
-                    "  It is the active account — a running auto-switch will move "
-                    "off it on its next tick if another account can take over "
-                    "(trigger: disabled-active). With auto not running it stays "
-                    "live until you switch away."
-                ))
-        else:
-            print(dimmed("  It is back in the rotation."))
-        return disabled
+        # Said again for one already disabled: it takes back a switch by hand.
+        if disabled and str(data.get("activeAccountNumber")) == account_num:
+            print(dimmed(
+                "  It is the active account. A running auto-switch will move off it "
+                "on its next tick if another account can take over (trigger: "
+                f"disabled-active). To stay on it, run: cswap switch {account_num}. "
+                "With auto not running it stays live until you switch away."
+            ))
+        return account_num, disabled and changed
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
@@ -11420,21 +11426,19 @@ class ClaudeAccountSwitcher:
                 # change, and the memo is here to skip the network probe, not
                 # to make one attempt the only one. The owner is memoized with
                 # the verdict so this costs no probe.
-                profile = (
-                    self._resolved_owners.get(lineage) if may_write else None
-                )
-                settled = profile and self._adopt_login_into_slot(
+                profile = self._resolved_owners.get(lineage)
+                if profile is None:
+                    return  # settled on an earlier pass: nothing is retried
+                if may_write and self._adopt_login_into_slot(
                     account_num, creds, profile
-                )
-                if settled:
+                ):
                     self._resolved_owners.pop(lineage, None)
                 else:
                     # Unsettled: the adopt (if attempted) logged its own
                     # refusal already; this is the retry-pending state itself.
                     self._store._log_detected_login(
                         creds, slot=None, outcome="ignored: foreign lineage retry",
-                        email=(profile or {}).get("email"),
-                        uuid=(profile or {}).get("uuid"),
+                        email=profile.get("email"), uuid=profile.get("uuid"),
                     )
                 return
             if verdict is not True:
@@ -11887,7 +11891,7 @@ class ClaudeAccountSwitcher:
             return _left(unseen)
         if leave is not None and leave(*seen):
             _SEEN_LIVE.pop(str(self.backup_dir), None)
-            return _left("the recorded account is at its line")
+            return _left("the recorded account would be left at once")
 
         # Computed here, ahead of the candidacy check below, so `_transient`
         # has something to bound a
