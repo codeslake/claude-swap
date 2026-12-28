@@ -21,7 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from claude_swap import cli, macos_keychain, update_check
+from claude_swap import cli, credentials, macos_keychain, update_check
 from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
 from claude_swap.exceptions import SwitchError
 from claude_swap.models import Platform
@@ -708,6 +708,20 @@ def test_a_snapshot_pass_reads_the_live_item_live_and_idle_backups_from_the_memo
     assert active_backup_spawns <= 1
     fake_security.reads.clear()
     mac_switcher.switchable_account_numbers()
+    assert fake_security.reads == []
+
+
+def test_the_ended_logins_are_read_from_the_memo(
+    mac_switcher, fake_security, temp_home, monkeypatch
+):
+    _seed_roster(mac_switcher, temp_home, fake_security, slots=3)
+    fake_security.items[("claude-swap", "account-2-u2@example.com")] = json.dumps(
+        {"claudeAiOauth": {"refreshTokenExpiresAt": 1_000_000_000_000}}
+    )
+    mac_switcher.switchable_account_numbers()  # fills the memo
+    monkeypatch.setattr(credentials, "BACKUP_READ_CACHE_TTL_S", 0)  # expired
+    fake_security.reads.clear()
+    assert mac_switcher.ended_login_numbers() == {"2"}
     assert fake_security.reads == []
 
 

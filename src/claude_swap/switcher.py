@@ -2056,6 +2056,7 @@ class ClaudeAccountSwitcher:
         )
         return end is not None and end <= time.time()
 
+    @macos_keychain.memo_reads()
     def ended_login_numbers(self) -> set[str]:
         """Slots whose stored login is past the end it records."""
         data = self._get_sequence_data() or {}

@@ -27335,11 +27335,12 @@ class TestLapsedLoginHeldOutOfRotation:
             }}),
         )
 
-    def test_a_lapsed_slot_is_not_switchable_and_a_later_end_is(self, harness):
+    def test_only_a_passed_end_is_ended_and_the_slot_stays_listed(self, harness):
         self._login_ends(harness, 2, "b@example.com", -1)
         self._login_ends(harness, 3, "c@example.com", 4)
         # Slot 1 records no end at all, which is not an end.
         assert harness.switcher.ended_login_numbers() == {"2"}
+        assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
 
     def test_the_engine_passes_over_a_lapsed_slot(self, harness):
         self._login_ends(harness, 2, "b@example.com", -1)
