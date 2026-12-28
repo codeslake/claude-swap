@@ -12157,6 +12157,8 @@ _PARITY = {
         ["20/60/5", "95/10/3", "api"], "2"),
     # Nobody can serve: to the account at its limit that is back first.
     "capped-active-pause": ({}, ["20/60/5", "20/100/3", "20/100/1"], "3"),
+    # Its cap is on a model window and it reports no other: nothing is measured.
+    "capped-active-model-only": ({}, ["model-only", "20/100/1", "api"], "2"),
     # 2's week has ended since it was read: it counts as unused.
     "ended-window": ({}, ["95/20/5", "20/100/-0.01", "50/10/3"], "2"),
     # At the limit, a peer only throttled since its last reading is reached
@@ -12187,6 +12189,10 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
             entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
         elif reading == "none":
             entries[num] = UsageEntry()
+        elif reading == "model-only":
+            entries[num] = _entry_for(
+                {"scoped": [{"name": "Fable", "pct": 60.0}]}, h.clock.now
+            )
         elif reading == "throttled":
             entries[num] = UsageEntry(
                 last_good=_usage7(10.0, 60.0, _iso_at(h.clock.now + 86400)),

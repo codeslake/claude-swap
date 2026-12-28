@@ -2493,6 +2493,7 @@ class AutoSwitchEngine:
         if (
             trigger in ("at-limit", "weekly-capped")
             and not priority_mode
+            and own is not None
             and own <= 0
         ):
             # The active is spent, capped or not: a peer whose check is only

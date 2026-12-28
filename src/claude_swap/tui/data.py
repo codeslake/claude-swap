@@ -367,8 +367,9 @@ def rank_switch_candidates(
         ordered = ranked(no_return)
         if no_return is not None and not ordered and recovered:
             ordered = ranked(None)
+        own = measured[current]
         if (trigger in ("at-limit", "weekly-capped") and not priority
-                and measured[current] <= 0):
+                and own is not None and own <= 0):
             # As the engine does for a spent account: a peer only throttled
             # since its last reading is judged on it, behind the measured ones.
             last = {
@@ -393,7 +394,8 @@ def rank_switch_candidates(
     ):
         ordered = [n for n in candidates if accounts[n].kind == "api_key"]
     # Nothing can serve; work at its own limit is paused already and stays.
-    if not ordered and trigger == "weekly-capped" and measured[current] > 0:
+    own = measured[current]
+    if not ordered and trigger == "weekly-capped" and (own is None or own > 0):
         ordered = _paused_landings(
             oauth_candidates, capped, headroom, usage, rules._models
         )
