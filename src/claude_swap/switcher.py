@@ -16324,13 +16324,18 @@ class ClaudeAccountSwitcher:
             return None  # nothing to compare, so no backup is read
         # Never the older one: a login behind its own backup is proven too.
         live = held if strict else {**held, "expiresAt": math.inf}
+
+        @functools.cache
+        def read(num: str) -> tuple[str, bool]:
+            email = data["accounts"][num].get("email", "")
+            return self._read_account_credentials_ex(num, email, cached=cached)
+
         for num, acct in data.get("accounts", {}).items():
             if num == skip:
                 continue
             email = acct.get("email", "")
-            backup = self._read_account_credentials(num, email, cached=cached)
             if self._live_is_own_newer_generation(
-                num, live, backup, data, cached=cached,
+                num, live, read(num)[0], data, read=read,
                 unreadable_collides=unreadable_collides,
             ) and not self._confirmed_foreign(num, email, fingerprint):
                 return num
@@ -16343,12 +16348,13 @@ class ClaudeAccountSwitcher:
         backup: str,
         data: dict,
         *,
-        cached: bool = False,
+        read: Callable[[str], tuple[str, bool]] | None = None,
         unreadable_collides: bool = True,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when no identity lookup answered
-        or none was made.
+        or none was made, and takes the other slots' from ``read`` when the
+        caller reads each stored login once.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
@@ -16381,8 +16387,9 @@ class ClaudeAccountSwitcher:
         for num, acct in data.get("accounts", {}).items():
             if num == current_account:
                 continue
-            other_backup, unreadable = self._read_account_credentials_ex(
-                num, acct.get("email", ""), cached=cached
+            other_backup, unreadable = (
+                read(num) if read is not None
+                else self._read_account_credentials_ex(num, acct.get("email", ""))
             )
             if unreadable and unreadable_collides:
                 # Cannot verify counts as a collision, not as an empty slot.
@@ -17152,17 +17159,17 @@ class ClaudeAccountSwitcher:
         lookup, its account ids or, when the ids are absent or not asked, the
         stamps, and that slot's stored lineage differs (otherwise it would be
         ``"foreign-synced"``).
-        Ownership alone never licenses a
-        write — the live bytes could be an older generation, or another
-        machine's (#117). The generation ordering used elsewhere
-        (``expiresAt`` moves forward on every refresh and every login)
-        supplies the missing half: when the live access token was issued
-        after the stored one, the stored refresh token is the consumed
-        predecessor, and keeping it strands the slot (``invalid_grant`` on its
-        next refresh) while its only valid successor sits in the safety copy.
-        That is the shape a rotation under a stale ``~/.claude.json`` label
-        produces (#489): Claude Code rotated the slot's token while the config
-        named another slot, so no collect pass could attribute it.
+        Ownership alone never licenses a write — the live bytes could be an
+        older generation, or another machine's (#117). The generation
+        ordering used elsewhere (``expiresAt`` moves forward on every refresh
+        and every login) supplies the missing half: when the live access
+        token was issued after the stored one, the stored refresh token is the
+        consumed predecessor, and keeping it strands the slot
+        (``invalid_grant`` on its next refresh) while its only valid successor
+        sits in the safety copy. That is the shape a rotation under a stale
+        ``~/.claude.json`` label produces (#489): Claude Code rotated the
+        slot's token while the config named another slot, so no collect pass
+        could attribute it.
 
         Strictly newer and a full token pair only; equal, older, unreadable or
         partial leaves the backup as it was, and so does a stored login with

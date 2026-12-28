@@ -92,6 +92,17 @@ def make_entry(
     )
 
 
+def _spend(pct: float) -> dict:
+    """A monthly budget ``pct`` percent used, with a reset still to come."""
+    return {
+        "used": pct,
+        "limit": 100.0,
+        "pct": pct,
+        "currency": "USD",
+        "resets_at": _iso_in(86400 * 9),
+    }
+
+
 def make_account(
     number: int | str,
     *,
@@ -1565,6 +1576,34 @@ class TestMiniAccountText:
         assert mini_account_text(acc, now, widths=widths).plain.endswith("run: cswap login 3")
         assert "run: cswap login 3" in account_card_text(acc, 100).plain
 
+    @pytest.mark.parametrize(
+        "pct5, pct7, scoped, spent, windows",
+        [
+            (30.0, 50.0, None, 95.0, "5h: 30%  7d: 50%  "),
+            (30.0, None, [("Fable", 100.0)], 95.0, "5h: 30%  Fable:100% (!)  "),
+            (None, None, None, 95.0, ""),
+            (None, None, None, 100.0, ""),
+        ],
+    )
+    def test_spend_percentage_ends_the_usage(self, pct5, pct7, scoped, spent, windows):
+        from claude_swap.tui.widgets import mini_account_text
+
+        entry = make_entry(pct5, pct7, scoped=scoped, spend=_spend(spent))
+        text = mini_account_text(make_account(1, entry=entry), time.time()).plain
+        # Countdowns aside, a row ends on the spend, its reset and amounts.
+        assert re.sub(r"\(⟳[^)]*\)", "", text).partition("]  ")[2] == (
+            f"{windows}$$ {spent:.0f}% · resets 8d 23h  ${spent:.2f} / $100.00"
+        )
+
+    def test_stale_spend_percentage_is_dimmed(self):
+        from claude_swap.tui.widgets import mini_account_text
+        from claude_swap.usage_store import STALE_OK_S
+
+        entry = make_entry(spend=_spend(95.0), age_s=STALE_OK_S + 1)
+        text = mini_account_text(make_account(1, entry=entry), time.time())
+        (style,) = [s.style for s in text.spans if text.plain[s.start:s.end] == "95%"]
+        assert str(style).endswith(" dim")
+
     @pytest.mark.parametrize("show", [True, False])
     def test_org_tag_follows_show_tag(self, show):
         from claude_swap.tui.widgets import account_card_text, mini_account_text
@@ -1683,6 +1722,24 @@ class TestRunAction:
 
 @pytest.mark.asyncio
 class TestDashboard:
+    async def test_mini_line_shows_a_budget_only_account(self, tmp_path):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            mini_part = panel.split("user2@example.com", 1)[1]
+            assert "$$ 95%" in mini_part
+            assert "usage unknown" not in mini_part
+
     async def test_panel_shows_active_full_and_others_mini(self, tmp_path):
         fake = FakeSwitcher(
             [
@@ -6103,6 +6160,30 @@ class TestAutoScreen:
             # `consume-first` admits only a sooner reset (#371), so four peers are "not a candidate"; `weekly-first` acts only at its line,
             # so with the active below it the panel previews nothing and rules nobody out.
             assert plain.count("weekly reset comes later") == (4 if strategy == "consume-first" else 0), plain
+
+    async def test_candidates_show_the_spend_of_a_budget_only_account(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(None, None, spend=_spend(95.0))),
+                make_account(3, entry=make_entry(42.0, 10.0, spend=_spend(60.0))),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = [line for line in plain.splitlines() if "user" in line]
+            # Ranked last, as an account without a binding window is.
+            assert [row.split()[0] for row in rows] == ["3", "2"]
+            assert ":42%" in rows[0]
+            assert rows[1].endswith("$$ 95% · resets 8d 23h")
 
 
 class TestEventText:
