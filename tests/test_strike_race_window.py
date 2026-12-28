@@ -263,7 +263,7 @@ def test_a_transient_retry_does_not_erase_the_doubt(store, clock):
         "the doubt survived the transient AND the pacing that bounds it"
     )
     # DISPLAY IS THE LESSER HALF. A fetch is what moves the stored login off
-    # the refused one, so the row must stay ELIGIBLE — `now` is past the
+    # the refused one, so the row must stay ELIGIBLE. `now` is past the
     # failure backoff so the strike guard is the only thing that can veto.
     assert _row_eligible(store._read_rows()["1"], now=clock.now + 100_000,
                          respect_plans=False), (
