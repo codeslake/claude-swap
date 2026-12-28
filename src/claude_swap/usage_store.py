@@ -229,10 +229,10 @@ RETRY_AFTER_FLOOR_CAP_S = 4500.0
 # A refused grant (``invalid_grant``) never recovers on its own: only a new
 # login, or the live client rotating past the struck generation, replaces it.
 # No timeout or 429 produces it, and each retry with a dead token draws another
-# 401/429. At this many strikes the slot is quarantined until a success, a new
-# credential or a rotation off the struck generation; ``reserve``'s
-# ``struck_ok`` gives a replacement login its attempt. A row with a reading
-# needs a second refusal (``_strike_is_suspected_race``).
+# 401/429. At this many strikes the slot is quarantined until a new credential
+# or a rotation off the struck generation (a success ends only a strike bound to
+# no login); ``reserve``'s ``struck_ok`` gives a replacement login its attempt.
+# A row with a reading needs a second refusal (``_strike_is_suspected_race``).
 AUTH_DEAD_STRIKES = 1
 
 
@@ -242,8 +242,9 @@ def _strike_is_suspected_race(
     """Whether to doubt this row's first strike because the row has a reading.
 
     A concurrent client can rotate a token between cswap's read and its POST,
-    so one retry settles it: a success clears the count, a second strike
-    condemns, a transient failure changes nothing. The reading's age does not
+    so one retry settles it: a login that moved off the refused generation
+    clears the count, a second strike condemns, anything else changes
+    nothing. The reading's age does not
     matter, and an adopted reading newer than the strike says nothing about
     this machine's login. A row with no ``fetchedAt`` gets no doubt. Nor does
     a ``sha256-full:`` strike: that credential has no refresh token, so no
@@ -435,8 +436,8 @@ class UsageEntry:
     ) -> bool:
         """Whether the stored credential's refresh-token lineage is provably dead.
 
-        True once ``invalid_grant`` has recurred ``threshold`` times without an
-        intervening success; a row with a reading needs a second refusal (see
+        True once ``invalid_grant`` has been counted ``threshold`` times against
+        one login; a row with a reading needs a second refusal (see
         ``_strike_is_suspected_race``). Such an account is quarantined: not
         fetched (see ``due_candidate`` and the collector) and surfaced as
         "re-login needed".
@@ -1568,9 +1569,10 @@ class UsageStore:
 
         A late writer whose lease or slot identity was replaced is ignored
         without touching the newer row. Success and failure are mutually
-        exclusive writers: success resets the failure fields, failure never
-        touches ``lastGood``/``fetchedAt``. A supplied success plan commits
-        in the same transaction as its measurement. A sentinel record clears
+        exclusive writers: success resets the failure fields (not a strike bound
+        to a login), failure never touches ``lastGood``/``fetchedAt``. A
+        supplied success plan commits in the same transaction as its
+        measurement. A sentinel record clears
         the claim and persists nothing but the refused credential stamp it
         may carry; a fenced one that sent no request also takes its attempt
         back from the hourly ledger. Unfenced callers
@@ -1651,7 +1653,10 @@ class UsageStore:
                 # collector may fetch before (see _rejection_backoff_until).
                 row["backoffUntil"] = _rejection_backoff_until(rec.usage, now)
                 row["rejectedFingerprint"] = None
-                row["authDeadStrikes"] = 0  # a success proves the token is alive
+                # A reading proves the access token alone: only a login that
+                # moved off the refused generation lifts a bound strike.
+                if not row.get("struckFingerprint"):
+                    row["authDeadStrikes"] = 0
             else:
                 failures = int(row.get("consecutiveFailures") or 0) + 1
                 row["consecutiveFailures"] = failures
@@ -1673,7 +1678,13 @@ class UsageStore:
                 # transient error (429/timeout) leaves it as-is — it is no
                 # evidence either way and must not reset a real dead-token tally.
                 if rec.error in PERMANENT_AUTH_ERRORS:
-                    row["authDeadStrikes"] = int(row.get("authDeadStrikes") or 0) + 1
+                    # A refusal of another login than the struck one is that
+                    # login's first.
+                    bound = row.get("struckFingerprint")
+                    other = bound and rec.struck_fp and bound != rec.struck_fp
+                    row["authDeadStrikes"] = 1 + (
+                        0 if other else int(row.get("authDeadStrikes") or 0)
+                    )
                     # An older build reads a ``struckAt`` on the row as this
                     # strike's time, and a stale one condemns at once there.
                     row.pop("struckAt", None)
@@ -1721,8 +1732,9 @@ class UsageStore:
                                 "Account %s (%s): a refresh answered %s, but "
                                 "this lineage has succeeded before, so this "
                                 "first strike is DOUBTED as a race — the slot "
-                                "keeps being fetched and one retry settles it. "
-                                "No re-login is implied. Strike %s of %s.",
+                                "keeps being fetched and only a second refusal "
+                                "condemns it. No re-login is implied. Strike %s "
+                                "of %s.",
                                 num,
                                 (_ident[0] if _ident else "unknown"),
                                 rec.error,

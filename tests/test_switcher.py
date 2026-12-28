@@ -34775,6 +34775,7 @@ class TestActiveReloginRecovery:
         old = self._cred("old", -3600)
         s, _net = self._quarantined(temp_home, monkeypatch, old)
         if doubted:  # a reading before the refusal
+            s._usage_store.clear_dead_token(["1"], self.IDENT)
             for record in (
                 FetchRecord(usage=self.USAGE),
                 FetchRecord(

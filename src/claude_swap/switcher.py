@@ -5358,9 +5358,10 @@ class ClaudeAccountSwitcher:
         """Strike the slot in the usage store for a stored login the token
         endpoint refused, whichever caller asked for the refresh. It counts as
         one refusal. On a row that already has a reading the first one is only
-        doubted: a later successful usage check clears it (the stored access
-        token may still get one), and a second refusal condemns the login
-        ("re-login needed").
+        doubted: the slot is still fetched and is no switch target until its
+        login moves off the refused one, and a second refusal condemns the
+        login ("re-login needed"). A usage check that succeeds says nothing:
+        the stored access token may still get one.
 
         Only while the slot still stores the refused login, and not while a
         session runs in its profile: that claude rotates its own copy, so a
@@ -12619,8 +12620,8 @@ class ClaudeAccountSwitcher:
         live_slots: set[str] = set()
         # ``relogged`` holds the struck slots that get an attempt all the same,
         # because a new login is waiting to be saved for them
-        # (_active_login_replaced). One refusal is enough there: a fetch that
-        # succeeds clears the strike even when the save did not happen.
+        # (_active_login_replaced). One refusal is enough there: until it is
+        # saved, the stored login is the refused one.
         relogged: set[str] = set()
         session_relogged: set[str] = set()
         for num in info_by_num:

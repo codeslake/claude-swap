@@ -23322,9 +23322,8 @@ class TestPerAccountSwitchThreshold:
 
 class TestLoginRefusedBySessionLaunch:
     """`cswap run` refreshes the stored login before it seeds a profile. A
-    refusal there holds for auto-switch too, until a usage check succeeds, even
-    though the stored access token has not reached its expiry and the last
-    usage reading is fresh."""
+    refusal there holds for auto-switch too, even though the stored access
+    token has not reached its expiry and usage checks still succeed with it."""
 
     FAR = 9_999_999_999_000
     IDENTITIES = {
@@ -23380,6 +23379,42 @@ class TestLoginRefusedBySessionLaunch:
         assert self._target(fleet) == 2
         self._launch(fleet, monkeypatch)
         assert self._target(fleet) == 3
+
+    def test_a_usage_check_that_succeeds_does_not_make_it_a_target(
+        self, fleet, monkeypatch
+    ):
+        used, asked = {"1": 95, "2": 10, "3": 40}, []
+
+        def answer(num, *a, **k):
+            asked.append(num)
+            return oauth.UsageOutcome(_usage(used[num]))
+
+        monkeypatch.setattr(oauth, "try_fetch_usage_for_account", answer)
+        self._launch(fleet, monkeypatch)
+        fleet.clock.advance(400)
+        assert self._target(fleet) == 3
+        assert "2" in asked, "PREMISE: the doubted login was checked"
+
+    def test_the_next_login_refused_gets_its_own_first_doubt(
+        self, fleet, monkeypatch
+    ):
+        self._launch(fleet, monkeypatch)
+        renewed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+            "expiresAt": self.FAR,
+        }})
+        # Written with no pass after it, so the first strike is still there.
+        fleet.switcher._write_account_credentials("2", "b@example.com", renewed)
+        self._launch(fleet, monkeypatch)
+
+        row = fleet.switcher._usage_store.entries(self.IDENTITIES)["2"]
+        assert row.struck_fingerprint == oauth.credential_fingerprint(renewed), (
+            "PREMISE: the second refusal was recorded, for the new login"
+        )
+        assert row.auth_dead_strikes == 1
+        assert not row.token_dead(
+            stored_fp=oauth.credential_fingerprint(renewed)
+        )
 
     def test_a_login_stored_after_the_refusal_is_a_target_at_once(
         self, fleet, monkeypatch
