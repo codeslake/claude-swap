@@ -12630,9 +12630,10 @@ class ClaudeAccountSwitcher:
         # ``clear_dead_token`` further down) are skipped, or a quarantined slot
         # would report stale last-good numbers instead of "re-login needed".
         live_slots: set[str] = set()
-        # ``relogged`` holds the quarantined slots that get an attempt all the
-        # same, because a new login is waiting to be saved for them
-        # (_active_login_replaced).
+        # ``relogged`` holds the struck slots that get an attempt all the same,
+        # because a new login is waiting to be saved for them
+        # (_active_login_replaced). One refusal is enough there: a fetch that
+        # succeeds clears the strike even when the save did not happen.
         relogged: set[str] = set()
         session_relogged: set[str] = set()
         for num in info_by_num:
@@ -12642,9 +12643,9 @@ class ClaudeAccountSwitcher:
             _i = info_by_num[num]
             # Asked without the reading, as a replaced generation heals a
             # strike doubted or not. Asked once: it can cost a backup read.
+            unread = dataclasses.replace(entry, fetched_at=None)
             held = self._entry_token_dead(
-                dataclasses.replace(entry, fetched_at=None),
-                num, _i[1], _i[5], _i[4], self._active_read_degraded,
+                unread, num, _i[1], _i[5], _i[4], self._active_read_degraded,
             )
             dead = held if entry.token_dead() else False
             if dead is False:
@@ -12658,13 +12659,13 @@ class ClaudeAccountSwitcher:
                 entries[num] = store.entries(
                     {num: identities[num]}, models
                 )[num]
-            elif dead:
+            elif held and may_write and self._active_login_replaced(unread, _i):
                 # A struck ACTIVE slot whose live login is another generation
-                # still gets an attempt (_active_login_replaced). Saving it is a
-                # write, so a read-only pass only reports the quarantine.
-                if may_write and self._active_login_replaced(entry, _i):
-                    relogged.add(num)
-                elif (
+                # still gets an attempt, which saves it first. Saving it is a
+                # write, so a read-only pass only reports a quarantine.
+                relogged.add(num)
+            elif dead:
+                if (
                     may_write
                     and (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
@@ -12789,8 +12790,12 @@ class ClaudeAccountSwitcher:
         # fetch path refreshes the token and the sentinel clears itself.
         for num, info in info_by_num.items():
             # A relogged slot's profile lookup is paced by its own claim: with
-            # none this pass it stays quarantined (sentinel set below).
-            if num in sentinels or num in relogged or not info[4]:  # info[4] = is_active
+            # none this pass a quarantined one stays so (sentinel set below).
+            # One whose refusal is still doubted waits for a claim in backoff only.
+            paced = num in relogged and (
+                entries[num].token_dead() or entries[num].in_backoff(now)
+            )
+            if num in sentinels or paced or not info[4]:  # info[4] = is_active
                 continue
             if num in claims:
                 continue  # the fetch path will handle (or sentinel) it now
@@ -12902,9 +12907,11 @@ class ClaudeAccountSwitcher:
                 # (unreadable backup on a struck active slot) — set no
                 # sentinel, see that scan's comment for why.
         # A re-logged slot with no recorded attempt this pass (not due, in
-        # backoff, another collector's lease) is still quarantined.
+        # backoff, another collector's lease) is still quarantined, unless its
+        # one refusal is still doubted.
         for num in struck_ok - accepted:
-            sentinels[num] = USAGE_RELOGIN_REQUIRED
+            if entries[num].token_dead():
+                sentinels[num] = USAGE_RELOGIN_REQUIRED
 
         return {
             num: with_sentinel(entries[num], sentinels.get(num))
@@ -13383,16 +13390,19 @@ class ClaudeAccountSwitcher:
         entry: UsageEntry,
         account_info: tuple[int, str, str, str, bool, str, str],
     ) -> bool:
-        """Whether a quarantined active slot's live login is a usable
-        credential of another generation than the struck one.
+        """Whether a struck active slot's live login is a usable credential of
+        another generation than the struck one.
 
         Logging in again with Claude Code writes the live store only. The slot
         backup is cswap's own copy and keeps the struck generation, so
-        :meth:`_entry_token_dead` keeps holding, and the fetch that would
-        bring the backup up to date is the one the quarantine withholds.
-        Such a slot is offered to ``UsageStore.reserve`` despite its strike,
-        and the fetch that wins the claim saves the new login first
+        :meth:`_entry_token_dead` keeps holding, and once the strike counts,
+        the quarantine withholds the fetch that would bring the backup up to
+        date. Such a slot is offered to ``UsageStore.reserve`` despite its
+        strike, and the fetch that wins the claim saves the new login first
         (:meth:`_save_active_login`).
+
+        ``entry`` comes without its reading, or the refused login itself would
+        answer True.
 
         False for an incomplete live credential, and for one that is expired
         or carries no finite expiry time, which has nothing to verify with;
@@ -13418,9 +13428,9 @@ class ClaudeAccountSwitcher:
         account_info: tuple[int, str, str, str, bool, str, str],
         claim_id: str,
     ) -> bool:
-        """Save a quarantined active slot's new live login as its backup and
-        lift the quarantine. True once the backup holds that login and the
-        strike is cleared under ``claim_id``, the caller's lease on the row.
+        """Save a struck active slot's new live login as its backup and lift
+        the strike. True once the backup holds that login and the strike is
+        cleared under ``claim_id``, the caller's lease on the row.
 
         The write is :meth:`_resync_rotated_backup`'s: the profile endpoint
         must name this slot's account, and the live store is re-read under
@@ -18540,10 +18550,14 @@ class ClaudeAccountSwitcher:
     def _stored_login_refused(
         self, account_num: str, email: str, backup: str
     ) -> bool:
-        """Whether the server refused the slot's stored login, ``backup``."""
+        """Whether the server refused the slot's stored login, ``backup``, even
+        once."""
         identity = (email, self.account_identity(account_num)["organizationUuid"])
         row = self._usage_store.entries({account_num: identity})[account_num]
-        return row.token_dead(stored_fp=oauth.credential_fingerprint(backup))
+        # Without the reading, which would have a first refusal doubted.
+        return dataclasses.replace(row, fetched_at=None).token_dead(
+            stored_fp=oauth.credential_fingerprint(backup)
+        )
 
     def _activate_stored_login(
         self,

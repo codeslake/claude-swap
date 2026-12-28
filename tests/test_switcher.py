@@ -1949,11 +1949,11 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == live
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
-    @pytest.mark.parametrize("live_stamp, stored_stamp", [
-        (None, None), (_LINE_2, _LINE_1),
-    ], ids=["undated", "refused-one-dated-later"])
+    @pytest.mark.parametrize("live_stamp, stored_stamp, reading", [
+        (None, None, False), (_LINE_2, _LINE_1, False), (None, None, True),
+    ], ids=["undated", "refused-one-dated-later", "refused-once-with-a-reading"])
     def test_a_switch_away_replaces_a_stored_login_the_server_refused(
-        self, temp_home, sample_sequence_data, live_stamp, stored_stamp
+        self, temp_home, sample_sequence_data, live_stamp, stored_stamp, reading
     ):
         """The new sign-in ends sooner. A refused login is not kept aside."""
         live = self._login(
@@ -1961,13 +1961,18 @@ class TestActiveSlotFromLogin:
         )
         refused = self._login("rt-refused", stamp=stored_stamp)
         s = self._switcher(sample_sequence_data, live, backups={"1": refused})
+        ident = {"1": (self._EMAILS["1"], "")}
+        if reading:
+            s._usage_store.record({"1": FetchRecord(usage={})}, ident)
         s._usage_store.record(
             {"1": FetchRecord(
                 error="invalid_grant",
                 struck_fp=oauth.credential_fingerprint(refused),
             )},
-            {"1": (self._EMAILS["1"], "")},
+            ident,
         )
+        # A row with a reading still doubts this one refusal.
+        assert s._usage_store.entries(ident)["1"].token_dead() is not reading
         with self._lookup(True):
             s.switch_to("2", json_output=True)
 
@@ -34061,9 +34066,12 @@ class TestActiveReloginRecovery:
             data["refreshTokenExpiresAt"] = login_at
         return json.dumps({"claudeAiOauth": data})
 
-    def _quarantined(self, temp_home, monkeypatch, old, *, fingerprint=True):
+    def _quarantined(
+        self, temp_home, monkeypatch, old, *, fingerprint=True, reading=False
+    ):
         """Slot 1 is the active account and ``old`` (live and backup) was
-        refused. Returns the switcher and one mock per endpoint."""
+        refused. With ``reading`` the row had usage first, so the one refusal
+        is still doubted. Returns the switcher and one mock per endpoint."""
         (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "emailAddress": self.EMAIL, "accountUuid": self.UUID,
             "organizationUuid": self.ORG,
@@ -34079,6 +34087,15 @@ class TestActiveReloginRecovery:
         })
         s._write_account_credentials("1", self.EMAIL, old)
         s._write_credentials(old)
+        if reading:
+            claims = s._usage_store.reserve(
+                ["1"], self.IDENT, respect_plans=False
+            )
+            s._usage_store.record(
+                {"1": FetchRecord(usage=self.USAGE)}, self.IDENT, claims
+            )
+            stale = s._usage_store.clock() + 600  # claimable again
+            s._usage_store.clock = lambda: stale
         claims = s._usage_store.reserve(["1"], self.IDENT, respect_plans=False)
         s._usage_store.record(
             {"1": FetchRecord(
@@ -34137,6 +34154,91 @@ class TestActiveReloginRecovery:
         # Ownership is settled and the backup saved before the usage request.
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
+
+    def test_one_refusal_never_blocks_a_new_login(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", 7200)
+        s, _ = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        assert self._row(s).auth_dead_strikes == 1
+        assert not self._row(s).token_dead()  # premise: still doubted
+
+        new = self._cred("new")
+        s._write_credentials(new)  # Claude Code's /login
+        self._collect(s)
+
+        assert s._read_account_credentials("1", self.EMAIL) == new
+
+    def test_a_save_that_did_not_happen_keeps_the_one_refusal(
+        self, temp_home: Path, monkeypatch
+    ):
+        # The old login ends later than the new one: with the strike gone it
+        # would read as ahead of the new one.
+        old = self._cred("old", 7200)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        new = self._cred("new")
+        s._write_credentials(new)  # Claude Code's /login
+        net.profile.return_value = None
+
+        self._collect(s)
+
+        assert self._row(s).auth_dead_strikes == 1
+        assert s._read_account_credentials("1", self.EMAIL) == old
+
+        net.profile.return_value = {
+            "uuid": self.UUID, "email": self.EMAIL, "organizationUuid": self.ORG,
+        }
+        past_backoff = s._usage_store.clock() + 600
+        s._usage_store.clock = lambda: past_backoff
+        self._collect(s)
+
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert self._row(s).auth_dead_strikes == 0
+
+    def test_a_refused_login_still_live_takes_the_ordinary_retry(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", 7200)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        net.usage.return_value = oauth.UsageOutcome(usage=None, error="http-429")
+
+        assert self._collect(s).sentinel is None
+
+        # No new login to save, so only a successful fetch may clear the strike.
+        assert [c[0] for c in net.mock_calls] == ["usage"]
+        assert self._row(s).auth_dead_strikes == 1
+
+    @pytest.mark.parametrize("fetch", [None, set()], ids=["backoff", "cache-only"])
+    def test_one_refusal_is_not_marked_while_the_new_login_waits(
+        self, temp_home: Path, monkeypatch, fetch
+    ):
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        s._write_credentials(self._cred("new"))
+        strike_time = s._usage_store.clock() - 600
+        s._usage_store.clock = lambda: strike_time
+
+        entry = self._collect(s, fetch=fetch)
+
+        assert entry.sentinel is None and entry.last_good == self.USAGE
+        assert net.mock_calls == []
+        assert self._row(s).auth_dead_strikes == 1
+
+    @pytest.mark.parametrize("old_ends_in_s", [-3600, 7200],
+                             ids=["ends-sooner", "ends-later"])
+    def test_one_refusal_saves_a_new_login_on_a_pass_that_claims_nothing(
+        self, temp_home: Path, monkeypatch, old_ends_in_s
+    ):
+        """Only a backoff makes that login wait for its claim."""
+        old = self._cred("old", old_ends_in_s)
+        s, net = self._quarantined(temp_home, monkeypatch, old, reading=True)
+        new = self._cred("new")
+        s._write_credentials(new)
+
+        assert self._collect(s, fetch=set()).sentinel is None
+
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert [c[0] for c in net.mock_calls] == ["profile"]
 
     _EARLIER, _LATER = 9_999_999_000_000, 9_999_999_008_000
 
