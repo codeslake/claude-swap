@@ -680,6 +680,8 @@ FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
 # resets this close are one.
 RESET_JITTER_S = 5.0
+# Points under every line that count as model room: a reading may dip by one.
+MODEL_ROOM_PCT = 2.0
 
 
 def _unread_since_blind_departure(
@@ -838,16 +840,16 @@ def _paused_landings(
 def _models_block_all(
     usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
     models: tuple[str, ...], thresholds: Mapping[str, float],
-    weekly_threshold: float | None, margin: float,
+    weekly_threshold: float | None,
     policies: Mapping[str, AccountPolicy],
     blocked: Callable[[str], bool],
 ) -> bool:
     """Whether the ``models`` windows are all that leaves no account to work on:
     with them the active account is at a line of its own and no peer has
-    ``margin`` points under each of its lines, without them one of these does.
-    The margin keeps a reading that dips by a point from counting as room, and
-    with them counted a peer ``blocked`` names has none. An account at its
-    weekly cap has no room either way."""
+    ``MODEL_ROOM_PCT`` points under each of its lines, without them one of
+    these accounts is under all of its lines. With them counted a peer
+    ``blocked`` names has no room. An account at its weekly cap has none either
+    way."""
 
     def room_to_work(counted: tuple[str, ...]) -> bool:
         for num in (current, *peers):
@@ -864,8 +866,8 @@ def _models_block_all(
                     policies.get(num, AccountPolicy()).weekly_cap, value
                 )
                 # ``blocked`` reads files: asked last, of a peer with model room.
-                and (num == current
-                     or (room >= margin and not (counted and blocked(num))))
+                and (num == current or not counted
+                     or (room >= MODEL_ROOM_PCT and not blocked(num)))
             ):
                 return True
         return False
@@ -3840,7 +3842,6 @@ class AutoSwitchEngine:
                 self._resolve_thresholds() if thresholds is None
                 else thresholds,
                 self.settings.weekly_threshold,
-                self.settings.hysteresis_pct,
                 self.switcher.account_policies(),
                 lambda num: self._session_blocks_switch(
                     num, self.switcher.account_email(num)
@@ -4147,9 +4148,8 @@ class AutoSwitchEngine:
         than sleeping toward another account's later known reset.
 
         ``dynamic`` has a second way out, and the earlier one counts: 5h and
-        7d alone under the account's lines (a peer ``hysteresis_pct`` lower),
-        where `_models_block_all` stops counting the model windows. A weekly
-        cap holds on both ways."""
+        7d alone under the account's lines, where `_models_block_all` stops
+        counting the model windows. A weekly cap holds on both ways."""
         dynamic = self.settings.strategy == "dynamic"
         if dynamic and thresholds is None:
             thresholds = self._resolve_thresholds(policies=policies)
@@ -4162,14 +4162,11 @@ class AutoSwitchEngine:
                 continue
             cap = policies.get(num, AccountPolicy()).weekly_cap
             capped = [r for _, _, r in over_weekly_cap(cap, value)]
-            margin = 0.0 if num == numbers[0] else self.settings.hysteresis_pct
 
             def own_line(label: str) -> float:
-                line = window_line(
+                return window_line(
                     label, thresholds[num], self.settings.weekly_threshold
                 )
-                # A peer with exactly the margin left has room.
-                return min(line, math.nextafter(line - margin, math.inf))
 
             ways = [(self._models, lambda label: 100.0)]
             if dynamic:

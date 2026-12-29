@@ -186,13 +186,13 @@ def binding_pct(usage: dict | None, models: tuple[str, ...] = ()) -> float | Non
 
 
 def limiting_reset_ts(
-    usage: dict | None, models: tuple[str, ...] = (), line: float = 100.0
+    usage: dict | None, models: tuple[str, ...] = ()
 ) -> float | None:
-    """Epoch when the last of the relevant windows at ``line`` percent or over
-    resets (account usable again)."""
+    """Epoch when the last of the ≥100% relevant windows resets (account
+    usable again)."""
     latest: float | None = None
     for _, pct, resets_at in oauth.relevant_windows(usage, models):
-        if pct < line:
+        if pct < 100.0:
             continue
         ts = parse_reset_ts(resets_at)
         if ts is not None and (latest is None or ts > latest):

@@ -6248,18 +6248,20 @@ class TestDynamicStrategy:
             {"1": 50.0, "2": 50.0}, 50.0, False, h.engine.settings, "2", usage={},
         ) == "1"
 
-    @pytest.mark.parametrize("trigger", ["at-limit", "active-stale"])
+    @pytest.mark.parametrize("trigger", ["at-limit", "failover", "active-stale"])
     def test_a_forced_move_lands_as_consume_first(self, temp_home, trigger):
         h = self._harness(temp_home, n=3, unhealthy_ticks=1)
         now = h.clock.now
         entries = {
-            "1": _entry_for(self._week(h, 100, 100), now),
+            "1": _entry_for(
+                self._week(h, 100, 100) if trigger == "at-limit" else None, now
+            ),
             "2": _entry_for(self._week(h, 50, 10), now),  # resets first
             "3": _entry_for(self._week(h, 10, 50), now),  # most room: best's pick
         }
         if trigger == "active-stale":
             entries["1"] = TestActiveStaleLanding._blind(_usage(70), now)
-        h.tick_with_entries(entries)
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert self._switch(h).trigger == trigger
         assert h.active_number() == 2
 
@@ -6878,17 +6880,52 @@ class TestDynamicStrategy:
         assert "rejected 100% used" in line
         assert "7d 50% used" not in line
 
-    @pytest.mark.parametrize("peer, lands", [
-        (99, "1"), (98, "1"),  # a reading that dips by one does not end it
-        (97, "2"),
+    @pytest.mark.parametrize("margin, peer, lands", [
+        (2.0, 99, "1"), (2.0, 98, "1"),  # a reading that dips by one
+        (2.0, 97, "2"),
+        (10.0, 94, "2"),  # 5 points left, under the margin
+        (0.0, 98, "1"),  # 1 point left
     ])
-    def test_it_ends_when_a_peer_has_the_landing_room(
-        self, temp_home, peer, lands
+    def test_it_ends_when_a_peer_has_two_points_of_model_room(
+        self, temp_home, margin, peer, lands
     ):
-        h = self._harness(temp_home, model="Fable", **self.LINES_99)
+        h = self._harness(
+            temp_home, model="Fable", threshold=99.0, hysteresis_pct=margin
+        )
         h.tick_with_usage({
             "1": self._fable(h, 100, 100), "2": self._fable(h, peer, 200),
         })
+        assert self._live(h) == lands
+        assert self._poll(h).models_full is (lands == "1")
+
+    @pytest.mark.parametrize("settings, one, two", [
+        # 5h of account 1 (in use), and 5h and 7d of account 2.
+        ({"threshold": 99.0}, 100, (20, 90)),  # 9 points left, margin 10
+        (LINES_99, 99, (98, 50)),  # 1 point left, margin 2
+    ])
+    def test_a_peer_short_of_the_margin_is_taken_when_every_model_is_spent(
+        self, temp_home, settings, one, two
+    ):
+        h = self._harness(temp_home, model="Fable", **settings)
+        h.tick_with_usage({
+            "1": {**self._fable(h, 100, 100), "five_hour": {"pct": one}},
+            "2": {
+                **self._fable(h, 100, 10, two[1]),
+                "five_hour": {"pct": two[0]},
+            },
+        })
+        assert self._live(h) == "2"
+        assert "all-exhausted" not in h.kinds()
+
+    @pytest.mark.parametrize("pct7, lands", [(85, "1"), (75, "2")])
+    def test_an_early_move_keeps_the_margin_without_the_model_windows(
+        self, temp_home, pct7, lands
+    ):
+        h = self._harness(temp_home, model="Fable")
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 100, 5, pct7),
+        })
+        assert self._poll(h).models_full is True
         assert self._live(h) == lands
 
     def test_an_account_with_model_room_is_taken_as_before(self, temp_home):
@@ -6970,7 +7007,7 @@ class TestDynamicStrategy:
 
     @pytest.mark.parametrize("weekly, pct7, full", [
         (97.0, 85, True),  # room under the weekly line, none under the threshold
-        (70.0, 65, False),  # room under the threshold, none under the weekly line
+        (70.0, 75, False),  # room under the threshold, none under the weekly line
     ])
     def test_model_room_is_judged_on_the_weekly_line(
         self, temp_home, weekly, pct7, full
@@ -6986,8 +7023,10 @@ class TestDynamicStrategy:
     @pytest.mark.parametrize("settings, one, two", [
         # (5h, hours to its reset) of accounts 1 and 2, whose 7d is at 93.
         ({"weekly_threshold": 97.0}, (92, 1), (100, 3)),
-        # With no landing margin, a peer at its line has no room.
+        # A peer at its line has no room.
         ({"weekly_threshold": 97.0, "hysteresis_pct": 0.0}, (92, 3), (90, 1)),
+        # A peer within the margin of its weekly line waits for its 5h alone.
+        ({"weekly_threshold": 97.0}, (92, 3), (100, 1)),
     ])
     def test_the_exhausted_wait_judges_each_window_on_its_line(
         self, temp_home, settings, one, two
@@ -7120,13 +7159,11 @@ class TestDynamicStrategy:
         # A window under 100 is no bar to a move off a spent account.
         ("dynamic", None, None, (100, 100), (3, 1), (50, 99), 1),
         ("dynamic", None, None, (100, 100), (3, 1), (99, 99), 1),
-        # A peer short of the margin has room once its 5h resets.
-        ("dynamic", "Fable", None, (99, 98), (3, 1), (50, 50), 1),
-        # A peer with exactly the margin left is not waited for.
+        # A peer under its weekly line is not waited for on that window.
         ("dynamic", "Fable", None, (100, 100), (3, 1), (50, 97), 1),
         # The account in use has room again once its 5h resets.
         ("dynamic", None, None, (99, 100), (1, 3), (50, 50), 1),
-        # On its own line alone: the peers' margin is not asked of it.
+        # The account in use waits on its own lines.
         ("dynamic", None, None, (99, 100), (1, 3), (98, 50), 1),
     ])
     def test_the_exhausted_wait_names_the_reset_it_waits_for(
@@ -12173,6 +12210,10 @@ _PARITY = {
     "dynamic-models-full-weekly": (
         {"strategy": "dynamic", "model": "Fable", "weekly_threshold": 97.0},
         ["20/20/5/100", "10/85/0.5/100", "10/95/3/100"], "2"),
+    # The same, where the only peer with room has less than the margin.
+    "dynamic-models-full-short-of-margin": (
+        {"strategy": "dynamic", "model": "Fable", "threshold": 99.0},
+        ["100/20/5/100", "20/90/1/100", "100/10/3/100"], "2"),
     # A weekly cap of 50%: no landing on it, and the active account is left.
     "capped-peer": ({}, ["95/20/5", "5/60/1", "70/10/3"], "3"),
     "capped-active": ({}, ["20/60/5", "40/40/1", "10/10/3"], "3"),

@@ -278,7 +278,7 @@ def decision_models(
         {acc.number: acc.usage.ranking_value(now) for acc in snap.accounts},
         active_number, peers, models,
         _engine_rules()._resolve_thresholds(settings, policies=policies),
-        settings.weekly_threshold, settings.hysteresis_pct, policies,
+        settings.weekly_threshold, policies,
         lambda num: False,
     )
     return () if full else models
