@@ -1831,23 +1831,23 @@ class ClaudeAccountSwitcher:
         sequence records (including aliases, which belong to the account),
         the per-slot credential and config backups, membership in
         ``sequence`` (kept sorted, so rotation and ``cswap list`` order
-        follow the new numbers), ``activeAccountNumber``, each slot's session
-        profile directory (history preserved), and each account's usage row
-        (last reading, poll plan and backoff). Directory mappings key on
-        (email, org) and are unaffected. Auto-switch quarantine entries also
-        key on the slot number and are not moved here: the engine's next pass
-        carries each bar to the slot its account moved to. It releases a bar
-        when no slot, or more than one, can be named as its account's (a dead
-        account is then caught again by freshen-before-activate), or when the
-        stored login has been replaced (for an identity conflict, by one of
-        the slot's own account).
+        follow the new numbers), ``activeAccountNumber``, and each slot's
+        session profile directory (history preserved). Directory mappings key on
+        (email, org) and are unaffected. Usage-cache rows key on the slot
+        number but carry the account identity, so a swapped row fails the
+        identity check and self-heals on the next poll. Auto-switch
+        quarantine entries also key on the slot number and are not moved here:
+        the engine's next pass carries each bar to the slot its account moved
+        to. It releases a bar when no slot, or more than one, can be named as
+        its account's (a dead account is then caught again by
+        freshen-before-activate), or when the stored login has been replaced
+        (for an identity conflict, by one of the slot's own account).
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
         write is the commit point: a failure before it rolls both slots back
         (via durable staged copies when the backup keys overlap), and after
-        it only best-effort work remains: cleanup of stale keys, then the
-        usage row move.
+        it only best-effort cleanup of stale keys remains.
 
         Returns the two resolved slot numbers ``(first_num, second_num)``.
         """
@@ -2094,11 +2094,6 @@ class ClaudeAccountSwitcher:
         if creds_b:
             self._store.delete_previous_backup(num_a, email_b)
         self._discard_staging(staging)
-        # After the cleanup: this can wait for the usage lock, and an interrupt
-        # during that wait must leave no old copy behind.
-        self._move_usage_row(
-            num_a, num_b, {num_a: (email_b, org_b), num_b: (email_a, org_a)}
-        )
 
         self._logger.info(
             f"Swapped slots: {num_a} ({email_a}) <-> {num_b} ({email_b})"
@@ -2428,29 +2423,19 @@ class ClaudeAccountSwitcher:
         )
         return max(99, max_slot)
 
-    def _move_usage_row(
-        self, old: str, new: str, identities: dict[str, tuple[str, str]]
-    ) -> None:
-        """Carry a renumbered account's usage row to its new slot. Called once
-        the account list names the new slot, so a failure is only logged."""
-        try:
-            self._usage_store.relocate(old, new, identities)
-        except Exception as e:
-            self._logger.warning(f"Usage row {old} -> {new} not moved: {e}")
-
     def _relocate_locked(self, num_src: str, target: str) -> None:
         """Move one account from ``num_src`` to the empty slot ``target``.
 
         The caller holds ``self.lock_file``. The one-way counterpart of
         :meth:`_swap_accounts_locked`: everything keyed by the slot number
-        (credential and config backups, session profile, usage row,
-        membership in ``sequence``, kept sorted, and ``activeAccountNumber``)
-        follows the account to its new number, and ``num_src`` is left empty.
-        The caller checks ``target`` is unoccupied; it is re-checked here as
-        an invariant. No rollback is needed: the ``sequence.json`` write is
-        the commit point. Before it the old keys are untouched (strays under
+        (credential and config backups, session profile, membership in
+        ``sequence`` — kept sorted — and ``activeAccountNumber``) follows the
+        account to its new number, and ``num_src`` is left empty. The caller
+        checks ``target`` is unoccupied; it is re-checked here as an
+        invariant. No rollback is needed: the ``sequence.json`` write is the
+        commit point — before it the old keys are untouched (strays under
         the target key are cleaned on failure), after it only best-effort
-        cleanup of the old keys and the usage row move remain.
+        cleanup of the old keys remains.
         """
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(num_src)
@@ -2561,8 +2546,6 @@ class ClaudeAccountSwitcher:
             # Any .prev retained while overwriting a stale target key holds
             # that stale material, not this account's history.
             self._store.delete_previous_backup(target, email)
-        # After the cleanup, as in the swap.
-        self._move_usage_row(num_src, target, {target: (email, org_uuid)})
 
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
@@ -6590,12 +6573,10 @@ class ClaudeAccountSwitcher:
                 self._logger.error(
                     f"Directory mappings of {displaced[1]} not removed: {e}"
                 )
-        identities = {num: (email, record["organizationUuid"])}
-        # Before the clear: the new login lifts a strike the moved row carries.
-        if migrate_from:
-            self._move_usage_row(migrate_from, num, identities)
         try:
-            self._usage_store.clear_dead_token([num], identities)
+            self._usage_store.clear_dead_token(
+                [num], {num: (email, record["organizationUuid"])}
+            )
         except Exception as e:
             self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
             try:
