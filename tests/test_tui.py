@@ -2996,13 +2996,15 @@ class TestAutoScreen:
             assert rows[1].endswith("user2@example.com  $$ 95%")
 
     async def _panel(
-        self, tmp_path, strategy: str, accounts: list, width: int = 100
+        self, tmp_path, strategy: str, accounts: list, width: int = 100,
+        **autoswitch,
     ) -> list[str]:
         """The 'Next best' panel's lines."""
         from textual.widgets import Static
 
         (tmp_path / "settings.json").write_text(json.dumps({
-            "schemaVersion": 1, "autoswitch": {"strategy": strategy},
+            "schemaVersion": 1,
+            "autoswitch": {"strategy": strategy, **autoswitch},
         }))
         app = make_app(FakeSwitcher(accounts, tmp_path))
         async with app.run_test(size=(width, 40)) as pilot:
@@ -3195,6 +3197,23 @@ class TestAutoScreen:
         )
 
         assert lines[1] == f"  {heading}"
+
+    async def test_candidates_say_an_api_key_stays(self, tmp_path, fake_engine):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(
+                    1, active=True, kind="api_key",
+                    entry=make_entry(sentinel=USAGE_API_KEY),
+                ),
+                make_account(2, entry=make_entry(95.0)),
+            ],
+            includeApiKeyAccounts=True,
+        )
+
+        assert lines[1] == (
+            "  staying on the API key until an account is below its switch lines"
+        )
 
 
 class _ContendedFakeEngine:

@@ -12467,6 +12467,16 @@ _PARITY = {
     # on that reading, unless it was at its weekly cap.
     "throttled-peer": ({}, ["100/20/5", "throttled", "100/10/3"], "2"),
     "throttled-capped-peer": ({}, ["100/20/5", "throttled", "100/10/3"], None),
+    # An API key is left only for an account below its switch lines.
+    "api-active-peer-over": (
+        {"include_api_key_accounts": True, "unhealthy_ticks": 1},
+        ["api", "95/20/5", "95/20/1"], None),
+    "api-active-second-key": (
+        {"include_api_key_accounts": True, "unhealthy_ticks": 1},
+        ["api", "100/20/5", "api"], None),
+    "api-active-peer-below": (
+        {"include_api_key_accounts": True, "unhealthy_ticks": 1},
+        ["api", "95/20/5", "40/40/1"], "3"),
 }
 
 
@@ -12560,6 +12570,34 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
     assert picked == ([expected] if expected else []), h.events
     assert not [e for e in h.events if isinstance(e, ErrorEvent)], h.events
     assert ordered[:1] == picked, ordered
+
+
+@pytest.mark.parametrize(
+    "active_pct, expected", [(100.0, ["2", "3"]), (95.0, ["2"])]
+)
+def test_the_screen_puts_an_api_key_behind_for_a_spent_account_only(
+    temp_home: Path, active_pct: float, expected: list[str]
+):
+    h = EngineHarness(temp_home, include_api_key_accounts=True)
+    for num in (1, 2, 3):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    data = h.switcher._get_sequence_data()
+    data["accounts"]["3"]["kind"] = "api_key"
+    h.switcher._write_json(h.switcher.sequence_file, data)
+    entries = {
+        "1": _entry_for(_usage(active_pct), h.clock.now),
+        "2": _entry_for(_usage(40.0), h.clock.now),
+        "3": UsageEntry(sentinel=USAGE_API_KEY),
+    }
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+
+    ordered, _note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state={}
+    )
+
+    assert ordered == expected
 
 
 def _seed_org_twin(h, num, email, org):
