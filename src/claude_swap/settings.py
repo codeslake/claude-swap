@@ -113,9 +113,8 @@ class UiSettings:
     """Appearance preferences (``ui`` section). ``theme`` selects the TUI/CLI
     color theme; ``auto`` follows terminal-background detection. ``org_tag``
     picks when listings draw the ``[org]`` tag: ``on``, ``off``, or ``auto``
-    (only on accounts sharing an email with another managed account).
-    ``rows`` is the form of the TUI's one-line account rows: ``short``, or
-    ``full`` with every window and its reset time."""
+    (only on accounts sharing an email with another managed account). ``rows``
+    is the form of the TUI's one-line account rows."""
 
     theme: str = "auto"
     org_tag: str = "auto"
@@ -280,7 +279,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "ui", "rows", "rows", "choice", choices=("short", "full"),
-            help="TUI account rows: short, or full with every window and its reset time",
+            help="TUI account rows: short, or full with every 5h, 7d and watched "
+            "per-model window with the time to its reset",
         ),
         SettingSpec(
             "run", "shareHistory", "share_history", "bool",

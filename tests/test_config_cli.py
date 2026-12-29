@@ -53,6 +53,7 @@ class TestConfigList:
             "claude.disableAccountDialog",
             "ui.theme",
             "ui.orgTag",
+            "ui.rows",
             "run.shareHistory",
             "updates.check",
             "usage.headerProbe",

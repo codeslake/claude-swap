@@ -275,7 +275,6 @@ class AutoScreen(Screen):
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
         Binding("s", "cycle_strategy", "Strategy"),
-        Binding("ctrl+s", "app.toggle_rows", "Details"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "adjust_done", "Done"),

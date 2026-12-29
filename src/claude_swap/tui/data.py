@@ -144,14 +144,8 @@ def reset_text(window: dict | None, now: float) -> str | None:
 
 
 def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
-    """One window's reading without its percentage, ``7d(⟳3d04h):``, from
-    ``reset_text``'s answer.
-
-    A countdown is written in one width, ``2h04m`` under ten hours and
-    ``3d04h`` from there on, so the figures after it line up. ``?`` stands for
-    an unknown reset, except on a 5h window with nothing used, which has its
-    whole length left.
-    """
+    """``7d(⟳3d04h):`` from ``reset_text``'s answer, in one width. ``?`` is an
+    unknown reset, but an unused 5h window has its whole length left."""
     if not reset:
         return "5h(⟳5h00m):" if label == "5h" and pct == 0 else f"{label}(⟳?):"
     countdown = reset.removeprefix("resets ")

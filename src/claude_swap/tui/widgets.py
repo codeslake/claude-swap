@@ -511,19 +511,14 @@ def aligned_minis(
 
 
 # -- the full form of the one-line rows (``ui.rows``) ---------------------------
-# Columns every row shares: number, address, each window with its reset, then
-# the marks and the login note. The dashboard and "Next best" both draw it.
 
-#: The narrowest the address column is cut to, in display columns.
-NAME_FLOOR = 12
-#: The widest free-text note that widens the figures' column.
-NOTE_CAP = 30
+NAME_FLOOR = 12  # the narrowest the address column is cut to
+NOTE_CAP = 30  # the widest free-text note that widens the figures' column
 SPEND_LABEL = "$$"
 
 
 class Chip(NamedTuple):
-    """One window in a full row: ``7d(⟳3d04h):`` and its figure, or a reading
-    that is one word, without a ``figure``. ``tail`` follows the figure."""
+    """``7d(⟳3d04h):``, its figure and ``tail``; a one-word reading has no figure."""
 
     reading: Text
     figure: Text | None = None
@@ -551,10 +546,8 @@ def _chip_cells(rows: list[dict[str, Chip]], sep: Text) -> list[Text]:
     """Each row's chips as one cell, every window in a column of its own across
     the rows and blank where a row lacks it: 5h, 7d, the others, ``$$`` last."""
     rank = {FIVE_HOUR_LABEL: 0, "7d": 1, SPEND_LABEL: 3}
-    labels = sorted(
-        dict.fromkeys(label for row in rows for label in row),
-        key=lambda label: rank.get(label, 2),
-    )
+    labels = sorted(dict.fromkeys(label for row in rows for label in row),
+                    key=lambda label: rank.get(label, 2))
     columns: dict[str, tuple[int, list[Text]]] = {}
     for label in labels:
         figured = [row[label] for row in rows if label in row and row[label].figure]
@@ -589,17 +582,10 @@ def _chip_cells(rows: list[dict[str, Chip]], sep: Text) -> list[Text]:
     return out
 
 
-def full_bodies(
-    rows: list[tuple[dict[str, Chip], Text | None]], sep: Text
-) -> list[Text]:
-    """Each row's ``(chips, note)`` as its figures cell, ``sep`` between two
-    windows. A note stands in place of the figures and spend alone is the row's
-    whole usage: both start where the first figure does."""
+def full_bodies(rows: list[tuple[dict[str, Chip], Text | None]], sep: Text) -> list[Text]:
+    """Each row's figures cell; a note, or spend alone, stands in its place."""
     alone = [set(chips) == {SPEND_LABEL} for chips, _note in rows]
-    cells = _chip_cells(
-        [{} if note or only else chips for (chips, note), only in zip(rows, alone)],
-        sep,
-    )
+    cells = _chip_cells([{} if note or only else chips for (chips, note), only in zip(rows, alone)], sep)
     return [
         note or (chips[SPEND_LABEL].reading if only else cell)
         for (chips, note), only, cell in zip(rows, alone, cells)
@@ -607,28 +593,17 @@ def full_bodies(
 
 
 def full_rows(
-    rows: list[FullRow],
-    width: int,
-    *,
-    now: float,
-    palette: Palette,
-    login_sep: Text,
-    indent: str = "",
-    cut_notes: bool = False,
+    rows: list[FullRow], width: int, *, now: float, palette: Palette,
+    login_sep: Text, indent: str = "",
 ) -> list[Text] | None:
-    """``rows`` as one grid, in their order, in the first of these that fits
-    ``width``: the login note whole; short; short with the address column cut;
-    no note, with the address column cut. The cut is by what the longest row is
-    over, never below ``NAME_FLOOR``. ``None`` where none fits: the caller draws
-    its short rows. A free-text body never makes the grid wider; it is cut with
-    ``…`` to its row's room, or with ``cut_notes`` to the figures' column."""
+    """``rows`` as one grid, the login note and then the address cut until it
+    fits ``width``, else None. A free-text body never widens the grid: it is cut
+    to its own row's room."""
     number_w = max([2, *(row.number.cell_len for row in rows)])
     name_w = max((row.name.cell_len for row in rows), default=0)
     tag_w = max((row.tag.cell_len for row in rows if row.tag), default=0)
-    body_w = max(
-        (row.body.cell_len for row in rows if not row.free or row.body.cell_len <= NOTE_CAP),
-        default=0,
-    )
+    body_w = max((row.body.cell_len for row in rows
+                  if not row.free or row.body.cell_len <= NOTE_CAP), default=0)
     marks_w = max((row.marks.cell_len for row in rows), default=0)
 
     def line(row: FullRow, form: str | None, name_width: int) -> Text:
@@ -654,8 +629,6 @@ def full_rows(
         body = row.body.copy()
         if row.free:
             limit = width - text.cell_len - tail.cell_len
-            if cut_notes:
-                limit = min(limit, max(body_w, NOTE_CAP))
             body.truncate(max(limit, body_w, NAME_FLOOR), overflow="ellipsis")
         text.append_text(_padded(body, body_w))
         text.append_text(tail)
@@ -801,7 +774,7 @@ def full_minis(
         ))
     return full_rows(
         rows, width, now=now, palette=palette,
-        login_sep=Text(" · ", style=palette.track), cut_notes=True,
+        login_sep=Text(" · ", style=palette.track),
     )
 
 

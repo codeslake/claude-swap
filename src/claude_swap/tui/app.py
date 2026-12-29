@@ -44,7 +44,10 @@ class CswapApp(App):
     # No command palette: actions live in the dashboard's nested menu, in
     # their own context — not in a global searchable list.
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [Binding("ctrl+t", "toggle_theme", "Theme")]
+    BINDINGS = [
+        Binding("ctrl+t", "toggle_theme", "Theme"),
+        Binding("ctrl+s", "toggle_rows", "Details"),
+    ]
 
     POLL_INTERVAL_S = 3.0  # matches the old watch view's recapture cadence
     # Snapshot age stays hidden while polling is healthy (age never exceeds
@@ -56,8 +59,7 @@ class CswapApp(App):
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
-    # The form of the one-line account rows: "short" or "full" (``ui.rows``).
-    rows_form: reactive[str] = reactive("short")
+    rows_form: reactive[str] = reactive("short")  # ``ui.rows``
 
     def __init__(
         self,
@@ -556,7 +558,12 @@ class CswapApp(App):
             set_setting(self.switcher.backup_dir, "ui.rows", self.rows_form)
         except Exception as exc:  # persistence is best-effort; never crash the UI
             self.notify(f"Could not save the row form: {exc}", severity="warning")
-        self.notify(f"Account rows: {self.rows_form}")
+        self.notify("Account rows: " + ("short" if self.rows_form == "short" else "full, where they fit"))
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "toggle_rows":  # only these screens draw the one-line rows
+            return isinstance(self.screen, (DashboardScreen, AutoScreen))
+        return True
 
     def action_toggle_theme(self) -> None:
         order = ("dark", "light", "auto")
