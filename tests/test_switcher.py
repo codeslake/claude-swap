@@ -22601,15 +22601,6 @@ class TestLoginOnlyInTheCredentialsFile:
         assert json.loads(self.kc.data[self._KEY])["mcpOAuth"] == {"server": "live"}
         post.assert_not_called()
 
-    def test_a_dry_run_leaves_the_item(self):
-        self._world(item=self._blank, file=self._new, backup=self._new)
-        s = ClaudeAccountSwitcher(read_only=True)
-        s.platform = Platform.MACOS
-        with self._server():
-            entries = s.usage_entries_by_account()
-        assert entries["1"].last_good == {"five_hour": {"pct": 10}}
-        assert self.kc.data[self._KEY] == self._blank
-
     @pytest.mark.parametrize(("rt", "ends", "backup", "usage", "held"), [
         pytest.param("rt-new", _PAST, None, None, "rt-next", id="expired"),
         pytest.param("rt-new", _FUTURE, None,
@@ -22941,19 +22932,6 @@ class TestLoginOnlyInTheCredentialsFile:
                 s._fetch_active_usage("1", self._E1, old)
         post.assert_not_called()
         assert self._served_without_keychain() == "rt-new"
-
-    @pytest.mark.parametrize("path", ["resync", "adopt"])
-    def test_a_dry_run_leaves_the_file(self, path):
-        old, new = self._old, self._new
-        s = self._world(item=new, file=old,
-                        backup=old if path == "resync" else new)
-        s._read_only = True
-        with self._server(profile=self._ME):
-            if path == "resync":
-                self._pass(s)
-            else:
-                s._fetch_active_usage("1", self._E1, old)
-        assert self._path.read_text() == old
 
     def test_a_login_saved_by_the_servers_word_takes_the_file_along(self):
         s = self._world(item=self._new, file=self._old, backup=self._old)

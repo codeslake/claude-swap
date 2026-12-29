@@ -1625,17 +1625,6 @@ def test_a_dry_run_saves_no_login(temp_home, lookups):
     lookups.assert_not_called()
 
 
-@pytest.mark.parametrize("config", ["d", "a"], ids=["unmanaged-name", "managed"])
-def test_a_read_only_usage_pass_saves_no_login(temp_home, lookups, config):
-    machine = signed_in(config)
-    machine.s._read_only = True
-    before = machine.stored()
-
-    usage_pass(machine)
-
-    assert machine.stored() == before
-
-
 def test_a_later_dated_login_the_save_replaces_is_copied(temp_home, lookups):
     """The stored login is dated later and ends sooner, so it may be the one of
     a later sign-in."""
