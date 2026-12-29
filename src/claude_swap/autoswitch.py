@@ -118,9 +118,6 @@ _logger = logging.getLogger("claude-swap")
 # and foreign-lineage are per-SLOT rather than global, which costs nothing
 # here: this message is only ever emitted when NO candidate freshened, so
 # naming the real cause of a slot that had one beats "(network?)".
-# live-store-unreadable stays until somebody unlocks a keychain or fixes a
-# file, and live-store-current, per-SLOT too, until a login to that account is
-# stored in its slot.
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -129,14 +126,6 @@ _SYSTEMIC_MESSAGES = {
     "stash-unreadable": "a stashed successor is unreadable — unlock the "
                         "keychain or fix the file, then retry; "
                         "`cswap unclaimed` inspects it",
-    "live-store-unreadable": "the live login, or the .claude.json that names "
-                        "its account, could not be read; unlock the keychain "
-                        "or fix the file, then retry",
-    "live-store-current": "Claude Code renews a candidate account's live "
-                        "login and the stored one is on another refresh token: "
-                        "log in to that account in Claude Code, then run "
-                        "`cswap add --slot` with its number (`cswap list` "
-                        "shows which account it is)",
     "stash-write-failed": "a set-aside refreshed login could not be written "
                         "back; fix the storage failure, then retry",
     "foreign-lineage": "a slot's stored login is confirmed another "

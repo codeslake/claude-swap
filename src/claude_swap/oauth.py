@@ -1755,14 +1755,12 @@ def fetch_usage(access_token: str) -> dict | None:
 # Refresh refusals that keep their own kind in the outcome instead of the
 # generic "refresh-failed": each has its own note (``ERROR_NOTES``) and none
 # is a verdict on the token. `consume-busy` is another gate holding the slot;
-# `live-login` is the gate declining a grant the live login also holds,
-# `live-store-current` another grant of the live account, and
-# `live-store-unreadable` the gate not being able to tell.
+# `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
     "stash-write-failed",
     "foreign-lineage",
-    "live-login", "live-store-unreadable", "live-store-current",
+    "live-login",
 )
 
 
