@@ -12580,6 +12580,39 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
     assert ordered[:1] == picked, ordered
 
 
+def test_the_screen_ranks_after_a_move_onto_an_unreported_week(temp_home: Path):
+    """The bar on the account left is lifted by its sooner weekly reset, which
+    the engine reads against its clock."""
+    h = EngineHarness(temp_home, strategy="consume-first")
+    for num in (1, 2):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    sooner = _usage7(20.0, 20.0, _iso_at(h.clock.now + 86400))
+    # "2" has an unused week with no reset reported: the engine moves there.
+    h.tick_with_usage({"1": sooner, "2": _usage7(20.0, 0.0)})
+    assert h.active_number() == 2
+    assert h.state()["landedUnreported"] is True
+
+    h.clock.now += h.settings.cooldown_seconds + 1
+    later = _usage7(20.0, 10.0, _iso_at(h.clock.now + 9 * 86400))
+    entries = {
+        "1": _entry_for(sooner, h.clock.now),
+        "2": _entry_for(later, h.clock.now),
+    }
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number,
+        state=tui_data.read_engine_state(h.switcher.backup_dir),
+    )
+    h.events.clear()
+    h.tick_with_entries(entries)
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    assert picked == ["1"], h.events
+    assert (ordered[:1], note) == (picked, "")
+
+
 @pytest.mark.parametrize(
     "active_pct, expected", [(100.0, ["2", "3"]), (95.0, ["2"])]
 )
