@@ -13019,7 +13019,7 @@ _FOLLOWS = {
 def _who_follows(
     temp_home: Path, strategy: str, settings: dict, own_line: int | None,
     figures: tuple, at_line: tuple, peer_figures: tuple,
-    read_reset_days: float = 1,
+    read_reset_days: float = 1, weekly_cap: float | None = None,
 ) -> tuple[list[str], list[str]]:
     """``(ordered, picked)``: the screen's rows while "1" stays on ``figures``,
     and whom a check takes once it reads ``at_line``. The peers are "2" up, and
@@ -13034,6 +13034,8 @@ def _who_follows(
     h.switcher.set_account_priority("2", 50)
     if own_line:
         h.switcher.set_account_threshold("1", own_line)
+    if weekly_cap:
+        h.switcher.set_account_weekly_cap("1", weekly_cap)
 
     def entry(days: int, pct5, pct7, fable=None) -> UsageEntry:
         usage = _usage7(pct5, pct7, _iso_at(h.clock.now + days * 86400))
@@ -13115,6 +13117,34 @@ def test_next_best_names_who_follows_a_model_window_that_stops_counting(
     )
 
     assert picked == ["2"]
+    assert ordered[:1] == picked, ordered
+
+
+def test_next_best_names_who_follows_when_no_window_is_left_to_count(
+    temp_home: Path
+):
+    """The active account reports a model window alone, and ``dynamic`` stops
+    counting it at its line: the engine then leaves it as unreadable."""
+    ordered, picked = _who_follows(
+        temp_home, "dynamic", {"model": "Fable", "unhealthy_ticks": 1}, None,
+        (None, None, 90), (None, None, 99), ((10, 30, 100), (10, 10, 100)),
+    )
+
+    assert picked == ["2"]
+    assert ordered[:1] == picked, ordered
+
+
+def test_next_best_names_who_follows_an_account_under_a_weekly_cap(
+    temp_home: Path
+):
+    """The window that would reach the line meets the cap first, so followers
+    are ranked as a move off a capped account: by room, not by reset."""
+    ordered, picked = _who_follows(
+        temp_home, "weekly-first", {}, None, (10, 50), (10, 80),
+        ((95, 10), (40, 20), (10, 30)), weekly_cap=80.0,
+    )
+
+    assert picked == ["4"]
     assert ordered[:1] == picked, ordered
 
 

@@ -331,10 +331,11 @@ def _with_active_at_its_line(
     state: dict,
 ) -> AccountsSnapshot:
     """``snap`` with the window binding the active account raised to its line,
-    on the reading, models and lines a tick judges it by.
+    on the reading, models and lines a tick judges it by, or ``snap`` itself
+    where no counted window is left.
 
-    For an account the engine stays on, so it has such a window, under its
-    line, and the raise lowers no figure.
+    For an account the engine stays on, so that window is at most at its line
+    and the raise lowers no figure.
     """
     settings = engine_settings(settings)
     active = next(acc for acc in snap.accounts if acc.number == active_number)
@@ -345,7 +346,10 @@ def _with_active_at_its_line(
         settings, policies={active_number: active.policy}
     )[active_number]
     usage = active.usage.ranking_value(now)
-    label = rules._binding(usage, settings, line).label
+    binding = rules._binding(usage, settings, line)
+    if binding is None:
+        return snap
+    label = binding.label
     pct = window_line(label, line, settings.weekly_threshold)
 
     def raised(window: dict) -> dict:
