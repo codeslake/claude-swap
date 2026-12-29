@@ -163,20 +163,6 @@ _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 LINEAGE_STAMP_JITTER_MS = 5_000
 
 
-def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
-    """Whether ``a_at`` is a NEWER LOGIN than ``b_at``, not a same-lineage rotation.
-
-    Both are ``refreshTokenExpiresAt`` stamps. The server re-mints this field on
-    every refresh of the same lineage, with sub-second jitter (sign arbitrary),
-    so a stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is that jitter,
-    not a later login. Undated on either side is no evidence.
-    """
-    return (
-        a_at is not None
-        and b_at is not None
-        and a_at - b_at > LINEAGE_STAMP_JITTER_MS
-    )
-
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
@@ -2021,9 +2007,9 @@ class CredentialStore:
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token), and for a
     # stored login a live one replaces. Entries are base64 files with a JSON
-    # manifest carrying the classification evidence. The switcher drops those
-    # no login can revive or a slot already holds (a replaced stored login only
-    # the former); `cswap login N` recovers the rest.
+    # manifest carrying the classification evidence; nothing consumes them
+    # automatically — recovery is the documented `cswap login N`, and these
+    # files are forensic material for maintainers.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
     # ``.prev``, which route to the macOS Keychain when it is in use: a failed
@@ -2241,8 +2227,8 @@ class CredentialStore:
 
         ``reuse`` returns the id of an entry that already holds these bytes under
         ``context``'s reason, and writes nothing. One with no manifest row gets
-        the row now. A row with another reason is not reused, since the sweep
-        may drop it.
+        the row now. A row with another reason is not reused, since what
+        retires that one would drop the copy too.
         """
         import hashlib
         import secrets
@@ -2277,20 +2263,9 @@ class CredentialStore:
         self._mutate_stash_manifest(lambda entries: entries.update({entry_id: row}))
         return entry_id
 
-    def _list_unclaimed_credentials(
-        self, rows: dict | None = None
-    ) -> dict[str, dict]:
-        """Manifest entries by id, including orphaned entry files (no metadata).
-
-        A row that is no object carries no metadata either. ``rows`` is a
-        manifest the caller has already read.
-        """
-        if rows is None:
-            rows = self._read_stash_manifest()
-        entries = {
-            entry_id: row if isinstance(row, dict) else {"createdAt": None}
-            for entry_id, row in rows.items()
-        }
+    def _list_unclaimed_credentials(self) -> dict[str, dict]:
+        """Manifest entries by id, including orphaned entry files (no metadata)."""
+        entries = dict(self._read_stash_manifest())
         try:
             for path in self._host.credentials_dir.glob(".unclaimed-*.enc"):
                 entry_id = path.name[len(".unclaimed-"):-len(".enc")]
@@ -2339,7 +2314,7 @@ class CredentialStore:
             return "", False
 
     def _remove_unclaimed_credential(self, entry_id: str) -> None:
-        """Delete a stash entry (bytes + manifest row)."""
+        """Delete a stash entry (bytes + manifest row) after it was adopted."""
         try:
             self._stash_entry_path(entry_id).unlink(missing_ok=True)
         except OSError as e:
