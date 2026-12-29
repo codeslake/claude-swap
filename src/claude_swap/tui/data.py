@@ -14,14 +14,38 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 from claude_swap import oauth, printer, usage_store
+from claude_swap.autoswitch import (
+    STATE_FILENAME,
+    AutoSwitchEngine,
+    _active_reading_blind,
+    _apply_weekly_caps,
+    _headroom_by_account,
+    _models_block_all,
+    _paused_landings,
+    _seven_day_reset_ts,
+)
 from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.lines import (
+    BindingWindow,
+    binding_window,
+    weekly_capped,
+    window_line,
+)
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.settings import (
+    AutoSwitchSettings,
+    engine_settings,
+    parse_model_names,
+)
 from claude_swap.snapshot_source import SnapshotSource
 from claude_swap.switcher import last_seen_note, sentinel_note
 
@@ -124,6 +148,23 @@ def reset_text(window: dict | None, now: float) -> str | None:
     return f"resets {format_duration(remaining)}"
 
 
+def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
+    """``7d(⟳3d04h):`` from ``reset_text``'s answer, in one width. ``?`` is an
+    unknown reset, but an unused 5h window has its whole length left."""
+    if not reset:
+        return "5h(⟳5h00m):" if label == "5h" and pct == 0 else f"{label}(⟳?):"
+    countdown = reset.removeprefix("resets ")
+    if countdown != "now":
+        units = {unit: int(n) for n, unit in re.findall(r"(\d+)([dhms])", countdown)}
+        days, hours = units.get("d", 0), units.get("h", 0)
+        countdown = (
+            f"{days}d{hours:02d}h"
+            if days or hours >= 10
+            else f"{hours}h{units.get('m', 0):02d}m"
+        )
+    return f"{label}(⟳{countdown}):"
+
+
 def reset_clock(window: dict | None, now: float) -> str | None:
     """Absolute local reset time ("20:39" / "Jul 14 09:00"), if known.
 
@@ -178,12 +219,455 @@ def clock_stamp() -> str:
     return time.strftime("%H:%M:%S")
 
 
+# ---------------------------------------------------------------------------
+# The engine's ranking, for the screens
+# ---------------------------------------------------------------------------
+
+
+def _engine_rules(**attributes: object) -> AutoSwitchEngine:
+    """The engine's rules without an engine, which would take locks: only the
+    attributes the called methods read are set."""
+    rules = AutoSwitchEngine.__new__(AutoSwitchEngine)
+    vars(rules).update(attributes)
+    return rules
+
+
+def read_engine_state(backup_dir: Path) -> dict:
+    """The engine's state file as the engine reads it."""
+    return _engine_rules(state_path=backup_dir / STATE_FILENAME)._read_state()
+
+
+STAYING = "active account below its line: staying"
+
+
+def out_of_rotation(snap: AccountsSnapshot, state: dict, now: float) -> dict[str, str]:
+    """Account number to the reason the engine would not switch to it: the
+    first that holds of ``disabled``, ``quarantined`` (in the engine's state
+    file) and ``login ended``."""
+    quarantine = state.get("quarantine")
+    quarantined = quarantine if isinstance(quarantine, dict) else {}
+    reasons: dict[str, str] = {}
+    for acc in snap.accounts:
+        if acc.disabled:
+            reasons[acc.number] = "disabled"
+        elif acc.number in quarantined:
+            reasons[acc.number] = "quarantined"
+        elif acc.login_expires_at is not None and acc.login_expires_at <= now:
+            reasons[acc.number] = "login ended"
+    return reasons
+
+
+def decision_models(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str | None,
+    *,
+    state: dict,
+) -> tuple[str, ...]:
+    """The model windows a tick on these readings counts: none of the watched
+    ones while ``dynamic`` judges them all that leaves no account to work on.
+    ``cswap run`` sessions are not read, so no peer is blocked."""
+    settings = engine_settings(settings)
+    models = parse_model_names(settings.model)
+    if not models or settings.strategy != "dynamic" or active_number is None:
+        return models
+    out = out_of_rotation(snap, state, now)
+    peers = [
+        acc.number for acc in snap.accounts
+        if acc.number != active_number and acc.switchable
+        and acc.number not in out and acc.kind != "api_key"
+    ]
+    policies = {acc.number: acc.policy for acc in snap.accounts}
+    full = _models_block_all(
+        {acc.number: acc.usage.ranking_value(now) for acc in snap.accounts},
+        active_number, peers, models,
+        _engine_rules()._resolve_thresholds(settings, policies=policies),
+        settings.hysteresis_pct, policies, lambda num: False,
+    )
+    return () if full else models
+
+
+def rank_switch_candidates(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str | None,
+    *,
+    state: dict,
+) -> tuple[list[str], str]:
+    """``(ordered, note)``: accounts best first, and the line that says why a
+    tick on these readings and this engine state would switch to nobody.
+
+    With a note of ``""``, ``ordered`` is whom that tick would switch to. With
+    ``STAYING`` it is who would follow: whom the tick would switch to with the
+    active account at its line (empty under ``best``, whose rows go by
+    headroom already). Any other note comes with an empty list.
+    """
+    ordered, note = _rank_tick(snap, settings, now, active_number, state=state)
+    if note != STAYING or settings.strategy == "best":
+        return ordered, note
+    at_line = snap
+    # Twice: ``dynamic`` can stop counting the model window the first one raises.
+    for _ in range(2):
+        at_line = _with_active_at_its_line(
+            at_line, settings, now, active_number, state=state
+        )
+    followers, _note = _rank_tick(at_line, settings, now, active_number, state=state)
+    return followers, STAYING
+
+
+def _with_active_at_its_line(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str,
+    *,
+    state: dict,
+) -> AccountsSnapshot:
+    """``snap`` with the window binding the active account raised to its line,
+    on the reading, models and lines a tick judges it by. ``snap`` itself where
+    a counted window is at its line already, so that the raise lowers no
+    figure, or where none is left.
+    """
+    settings = engine_settings(settings)
+    active = next(acc for acc in snap.accounts if acc.number == active_number)
+    rules = _engine_rules(
+        _models=decision_models(snap, settings, now, active_number, state=state)
+    )
+    line = rules._resolve_thresholds(
+        settings, policies={active_number: active.policy}
+    )[active_number]
+    usage = active.usage.ranking_value(now)
+    binding = rules._binding(usage, settings, line)
+    if binding is None or binding.over:
+        return snap
+    label = binding.label
+    pct = window_line(label, line, settings.weekly_threshold)
+
+    def raised(window: dict) -> dict:
+        window = {**window, "pct": pct}
+        # A reset that has come would have the tick read the window as unused.
+        if oauth.window_reset_passed(window, now):
+            del window["resets_at"]
+        return window
+
+    key = {oauth.FIVE_HOUR_LABEL: "five_hour", "7d": "seven_day"}.get(label)
+    if key:
+        changed = {key: raised(usage[key])}
+    else:  # a per-model window
+        changed = {"scoped": [
+            raised(s)
+            if isinstance(s, dict) and s.get("name") == label
+            and isinstance(s.get("pct"), (int, float))
+            else s
+            for s in usage["scoped"]
+        ]}
+    entry = replace(active.usage, last_good={**usage, **changed})
+    return replace(
+        snap,
+        accounts=tuple(
+            replace(acc, usage=entry) if acc is active else acc
+            for acc in snap.accounts
+        ),
+    )
+
+
+def _rank_tick(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    active_number: str | None,
+    *,
+    state: dict,
+) -> tuple[list[str], str]:
+    """Whom one tick on ``snap`` would switch to, best first, else why nobody.
+
+    Built from the engine's own rules and admitted as ``_tick_inner`` admits.
+    Not mirrored: a quarantine released for a replaced login, the waits before
+    a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
+    weekly quota would lapse, its way back after a ``/login``, and the hold on
+    a disabled account whose login is not saved yet), the new reads before one,
+    a ``cswap run`` session's part in whether ``dynamic`` counts the model
+    windows, and the checks as a target is entered (a ``cswap run`` session
+    that is live or unreadable, another account's login in the slot, a failed
+    refresh or switch).
+    """
+    # ``dynamic`` decides on lines of its own, as the engine does.
+    settings = engine_settings(settings)
+    accounts = {acc.number: acc for acc in snap.accounts}
+    current = active_number
+    if current not in accounts:
+        return [], "no managed active account: nothing judged"
+    leaving = accounts[current].disabled_in_use
+    if (accounts[current].kind == "api_key" and not leaving
+            and not settings.include_api_key_accounts):
+        return [], "active account is an API key with no quota to watch: nothing judged"
+    rules = _engine_rules(
+        _models=decision_models(snap, settings, now, current, state=state)
+    )
+    entries = {num: acc.usage for num, acc in accounts.items()}
+    usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
+    policies = {num: acc.policy for num, acc in accounts.items()}
+    measured = _headroom_by_account(usage, rules._models)
+    capped, headroom = _apply_weekly_caps(usage, measured, policies)
+    thresholds = rules._resolve_thresholds(settings, policies=policies)
+    priority = settings.strategy == "priority-consume-first"
+    consume_first = settings.strategy in ("consume-first", "dynamic")
+
+    active_headroom = headroom[current]
+    binding = rules._binding(usage[current], settings, thresholds[current])
+    below = current not in capped and binding is not None and not binding.over
+    if leaving:
+        trigger = "disabled-active"
+    elif (active_headroom is None or below) and _active_reading_blind(
+        entries[current], now
+    ):
+        trigger = "active-stale"
+    elif active_headroom is None:
+        trigger = "failover"
+    elif current in capped:
+        trigger = "weekly-capped"
+    elif not below:
+        trigger = "at-limit" if active_headroom <= 0 else "proactive"
+    elif priority:
+        trigger = "priority"
+    elif consume_first:
+        trigger = "consume-first"
+    else:
+        return [], STAYING
+
+    switchable = [n for n, a in accounts.items() if a.switchable and not a.disabled]
+    out = out_of_rotation(snap, state, now)
+    candidates = [n for n in switchable if n != current and n not in out]
+    oauth_candidates = [n for n in candidates if accounts[n].kind != "api_key"]
+
+    ordered: list[str] = []
+    if trigger == "active-stale":
+        ordered = rules._rank_verified_landings(
+            oauth_candidates=oauth_candidates, entries=entries, usage=usage,
+            headroom=headroom, settings=settings, now=now,
+            thresholds=thresholds, policies=policies,
+        )
+    elif priority:
+        ordered, _known, _reset = rules._rank_priority_candidates(
+            oauth_candidates=oauth_candidates, usage=usage, headroom=headroom,
+            current=current, active_enabled=current in switchable,
+            settings=settings, now=now, thresholds=thresholds,
+            policies=policies,
+        )
+    # At its cap with no tier to take over, priority moves as any escape does.
+    if (trigger != "active-stale" and not ordered and (not priority or (
+            trigger in ("weekly-capped", "disabled-active") and current in capped))):
+        recovered = rules._left_account_recovered(
+            state, usage, headroom, active_headroom, settings, now, current,
+            thresholds=thresholds, entries=entries,
+        )
+        no_return = rules._no_return_account(
+            trigger, state, headroom, active_headroom, recovered, settings,
+            current, usage=usage, thresholds=thresholds, entries=entries,
+        )
+
+        def ranked(
+            barred: str | None, among=oauth_candidates, read=usage, room=headroom
+        ) -> list[str]:
+            return rules._rank_candidates(
+                trigger=trigger, consume_first=consume_first,
+                oauth_candidates=among, no_return=barred,
+                usage=read, headroom=room, current=current,
+                active_headroom=active_headroom, settings=settings, now=now,
+                thresholds=thresholds,
+            )[0]
+
+        ordered = ranked(no_return)
+        if no_return is not None and not ordered and recovered:
+            ordered = ranked(None)
+        own = measured[current]
+        if (trigger in ("at-limit", "weekly-capped", "disabled-active")
+                and not priority
+                and own is not None and own <= 0):
+            # As the engine does for a spent account: a peer only throttled
+            # since its last reading is judged on it, behind the measured ones.
+            last = {
+                num: value
+                for num in oauth_candidates
+                if usage[num] is None
+                and (value := entries[num].last_resort_value(rules._models))
+                is not None
+            }
+            _, room = _apply_weekly_caps(
+                last, _headroom_by_account(last, rules._models), policies
+            )
+            # No bar: the engine's covers no move off a spent account.
+            ordered += ranked(
+                None, list(last), {**usage, **last}, {**headroom, **room}
+            )
+    if accounts[current].kind == "api_key" and not leaving:
+        # An API key is left only for an account below its switch lines.
+        ordered = [
+            n for n in ordered
+            if rules._priority_ready(usage[n], headroom[n], settings, thresholds[n])
+        ]
+        if not ordered:
+            return [], "staying on the API key until an account is below its switch lines"
+    # The last resort, for an account that has to be left now.
+    elif (
+        not ordered
+        and settings.include_api_key_accounts
+        and trigger in (
+            "proactive", "at-limit", "failover", "weekly-capped", "disabled-active"
+        )
+    ):
+        ordered = [n for n in candidates if accounts[n].kind == "api_key"]
+    # Nothing can serve; work at its own limit is paused already and stays.
+    own = measured[current]
+    if (not ordered and trigger in ("weekly-capped", "disabled-active")
+            and current in capped and (own is None or own > 0)):
+        ordered = _paused_landings(
+            oauth_candidates, capped, headroom, usage, rules._models
+        )
+    if ordered:
+        return ordered, ""
+    # These two move an account that is below its line, so with no one better it stays.
+    if trigger in ("consume-first", "priority"):
+        return [], STAYING
+    if trigger == "active-stale":
+        return [], "no candidate qualifies on the last readings"
+    return [], "no candidate qualifies"
+
+
+def binding_of(
+    acc: AccountSnapshot,
+    settings: AutoSwitchSettings,
+    models: tuple[str, ...],
+    now: float,
+) -> BindingWindow | None:
+    """The window holding ``acc`` back, against its own switch line (else the
+    global one), on the reading and window set the engine ranks by."""
+    line = acc.policy.threshold
+    return binding_window(
+        oauth.relevant_windows(acc.usage.ranking_value(now), models),
+        settings.threshold if line is None else line,
+        settings.weekly_threshold,
+        scale=settings.threshold,
+    )
+
+
+def next_best_order(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    ranked: list[str],
+    *,
+    state: dict,
+) -> list[str]:
+    """Every switchable account but the active one, in the order "Next best"
+    lists them: ``ranked`` (``rank_switch_candidates``) first, then by
+    headroom against their own switch lines. Accounts at their weekly cap
+    follow every other reading: the engine does not land on them. Those out of
+    rotation stand last, together by reason."""
+    settings = engine_settings(settings)
+    models = decision_models(snap, settings, now, snap.active_number, state=state)
+    out = out_of_rotation(snap, state, now)
+    place = {number: i for i, number in enumerate(ranked)}
+
+    def key(acc: AccountSnapshot) -> tuple:
+        if acc.usage.sentinel is not None:
+            room = 998.0
+        elif weekly_capped(acc.policy.weekly_cap, acc.usage.ranking_value(now)):
+            room = 997.0
+        elif (binding := binding_of(acc, settings, models, now)) is None:
+            room = 999.0
+        else:
+            room = -binding.line_headroom
+        return place.get(acc.number, len(place)), out.get(acc.number, ""), room, acc.number
+
+    others = [
+        acc for acc in snap.accounts
+        if acc.number != snap.active_number and acc.switchable
+    ]
+    return [acc.number for acc in sorted(others, key=key)]
+
+
+def ordered_accounts(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    *,
+    state: dict,
+) -> list[str]:
+    """Every account number in the one order the screens list them: the active
+    account, then the order of "Next best", then those that cannot be switched
+    to."""
+    ranked, _note = rank_switch_candidates(
+        snap, settings, now, snap.active_number, state=state
+    )
+    rows = next_best_order(snap, settings, now, ranked, state=state)
+    active = [a.number for a in snap.accounts if a.number == snap.active_number]
+    listed = {*active, *rows}
+    return active + rows + [a.number for a in snap.accounts if a.number not in listed]
+
+
+def order_name(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    ranked: list[str],
+    shown: list[str],
+) -> str:
+    """What the "Next best" rows are sorted by, ``""`` where no one key holds.
+
+    ``ranked`` is whom the engine would switch to, or who would follow; with
+    nobody there, or only API keys, which have no quota to sort by, the rows go
+    by headroom.
+    ``shown`` is those and the rows nothing sets apart, in the order drawn: the
+    name is read off them, since a strategy does not always sort by its own key
+    (accounts all over their lines go by room).
+    """
+    accounts = {acc.number: acc for acc in snap.accounts}
+    if settings.strategy == "best" or all(
+        accounts[n].kind == "api_key" for n in ranked
+    ):
+        return "most headroom"
+    readings = [accounts[n].usage.ranking_value(now) for n in shown]
+
+    def in_order(keys: list) -> bool:
+        return keys == sorted(keys)
+
+    def reset(reading: object) -> float:
+        ts = _seven_day_reset_ts(reading, now)
+        return float("inf") if ts is None else ts
+
+    if settings.strategy == "priority-consume-first":
+        if in_order([
+            (-accounts[n].policy.priority, reset(reading))
+            for n, reading in zip(shown, readings)
+        ]):
+            return "priority"
+    elif in_order([reset(reading) for reading in readings]):
+        return "soonest 7d reset"
+    models = parse_model_names(settings.model)
+    room = [oauth.account_headroom(reading, models) for reading in readings]
+    if in_order([-h for h in room if h is not None]):
+        return "most headroom"
+    return ""
+
+
 __all__ = [
     "ActionResult",
     "SnapshotSource",
+    "binding_of",
+    "chip_label",
+    "decision_models",
+    "next_best_order",
+    "order_name",
+    "ordered_accounts",
     "format_age",
     "format_duration",
     "last_seen_note",
+    "out_of_rotation",
+    "rank_switch_candidates",
+    "read_engine_state",
     "reset_clock",
     "reset_text",
     "run_action",

@@ -6,7 +6,7 @@ and the ``.enc``-wins backup reconciliation that landed in #66. Split out of
 ``switcher.py`` so the switcher reads as account orchestration again.
 
 ``CredentialStore`` is a leaf collaborator: it imports only the OS-primitive and
-path helpers (``macos_keychain``, ``paths``) and never imports ``switcher``. It
+path helpers (``macos_keychain``, ``paths``, ``oauth``), never ``switcher``. It
 reads its live configuration (``platform``, ``_logger``, ``credentials_dir``)
 from a host *view* — a small data-only window onto the switcher that constructs
 it — and must never call a switcher *method* through that host, or storage and
@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.exceptions import (
     CredentialError,
     CredentialReadError,
@@ -156,6 +156,13 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
+# The server re-mints refreshTokenExpiresAt on every refresh of the SAME
+# lineage, with sub-second jitter, so a stamp later by less than this is a
+# rotation, not a newer login. See `_login_over_item` and
+# `_live_is_own_newer_generation` too.
+LINEAGE_STAMP_JITTER_MS = 5_000
+
+
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
@@ -207,11 +214,60 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
+    ``item_behind`` is the Keychain item where ``value`` holds the file's login
+    in its place (``_login_over_item``): Claude Code still reads the item.
     """
 
     value: str | None
     keychain_unavailable: bool
     degraded: bool = False
+    item_behind: str | None = None
+
+
+def _login_over_item(item: str, logger: logging.Logger) -> str | None:
+    """The Keychain ``item`` holding the login of ``.credentials.json`` instead
+    of its own, or None to keep the item. Claude Code can store a refresh in
+    the file alone, and blank both tokens of the item once that is refused.
+    """
+    try:
+        text = get_credentials_path().read_text(encoding="utf-8")
+        data = json.loads(item)
+        held = data["claudeAiOauth"]
+        # Parsed here so that a torn file raises into the log line.
+        login = json.loads(text).get("claudeAiOauth")
+        if not (login and login.get("accessToken") and login.get("refreshToken")):
+            return None
+        signed_in = (
+            oauth.refresh_token_expiry_ms(item),
+            oauth.refresh_token_expiry_ms(text),
+        )
+        dated = None not in signed_in
+        # Two different sign-ins have no order.
+        if dated and abs(signed_in[0] - signed_in[1]) > LINEAGE_STAMP_JITTER_MS:
+            return None
+        ends = oauth.access_token_expiry_ms(text)
+        if ends is None:
+            return None
+        if held.get("accessToken") or held.get("refreshToken"):
+            item_ends = oauth.access_token_expiry_ms(item)
+            if not (dated and item_ends is not None and ends > item_ends):
+                return None
+        # A blank item says nothing about generations. Dated, the two are one
+        # sign-in, so an expired login is still the one to renew.
+        elif not dated and oauth.is_oauth_token_expired(ends):
+            return None
+        # The item's other keys (mcpOAuth) are the live ones.
+        data["claudeAiOauth"] = login
+        return json.dumps(data)
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        # No traceback: the error's text names the cause and no token.
+        logger.debug(
+            "Could not check .credentials.json against the Keychain item, "
+            "which is kept: %s: %s", type(e).__name__, e,
+        )
+        return None
 
 
 # Prefixes of Anthropic OAuth tokens: the access/setup-token and the refresh token.
@@ -782,6 +838,11 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
+        A Keychain item that answers is served, unless the file holds a later
+        login of the same sign-in, or a login beside a blanked item (an
+        expired one only where both are dated): then the file's login is served
+        inside the item's object (:func:`_login_over_item`).
+
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
         nothing else answered (see :func:`_active_oauth_keychain_services`).
@@ -822,6 +883,9 @@ class CredentialStore:
             # which is what makes it self-heal without being erasable.
             self._active_read_failed = keychain_failed
             if val:
+                served = _login_over_item(val, self._host._logger)
+                if served:
+                    return ActiveCredentials(served, False, item_behind=val)
                 return ActiveCredentials(val, False)
         elif self._residual_verdict is False or (
             self._active_read_failed or self._keychain_unreadable
@@ -1941,11 +2005,11 @@ class CredentialStore:
     # Write-only preservation for live credential bytes a switch replaces
     # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
-    # may be the only live copy of some account's refresh token). Entries are
-    # append-only base64 files with a JSON manifest carrying the
-    # classification evidence; nothing consumes them automatically — recovery
-    # is the documented `cswap login N`, and these files are
-    # forensic material for maintainers.
+    # may be the only live copy of some account's refresh token), and for a
+    # stored login a live one replaces. Entries are base64 files with a JSON
+    # manifest carrying the classification evidence; nothing consumes them
+    # automatically. Recovery is the documented `cswap login N`, and these
+    # files are forensic material for maintainers.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
     # ``.prev``, which route to the macOS Keychain when it is in use: a failed
@@ -2151,13 +2215,20 @@ class CredentialStore:
             mutate(entries)
             self._write_stash_manifest(entries)
 
-    def _write_unclaimed_credential(self, credentials: str, context: dict) -> str:
+    def _write_unclaimed_credential(
+        self, credentials: str, context: dict, *, reuse: bool = False
+    ) -> str:
         """Stash a credential of unknown provenance. Returns the entry id.
 
         Raises on any failure — callers use a successful stash as the license
         to overwrite the live store, so a failed one must be loud. The entry
         file is written before the manifest: an entry without manifest metadata
         is recoverable; a manifest row without bytes is not.
+
+        ``reuse`` returns the id of an entry that already holds these bytes under
+        ``context``'s reason, and writes nothing. One with no manifest row gets
+        the row now. A row with another reason is not reused, since what
+        retires that one would drop the copy too.
         """
         import hashlib
         import secrets
@@ -2165,15 +2236,30 @@ class CredentialStore:
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         digest = hashlib.sha256(credentials.encode("utf-8")).hexdigest()[:12]
-        # Nonce keeps ids unique even for identical bytes preserved in the
-        # same second — append-only means no write may ever land on an
-        # existing id.
-        entry_id = f"{ts}-{digest}-{secrets.token_hex(3)}"
-        self._atomic_b64_write(self._stash_entry_path(entry_id), credentials)
         row = {
             "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             **context,
         }
+        entry_id = None
+        if reuse:
+            rows = self._read_stash_manifest()
+            held = self._host.credentials_dir.glob(f".unclaimed-*-{digest}-*.enc")
+            for path in held:
+                held_id = path.name[len(".unclaimed-"):-len(".enc")]
+                if self._read_unclaimed_credential(held_id)[0] != credentials:
+                    continue
+                found = rows.get(held_id)
+                if not isinstance(found, dict):
+                    entry_id = held_id  # its row could not be written before
+                    break
+                if found.get("reason") == context.get("reason"):
+                    return held_id
+        if entry_id is None:
+            # Nonce keeps ids unique even for identical bytes preserved in the
+            # same second — append-only means no write may ever land on an
+            # existing id.
+            entry_id = f"{ts}-{digest}-{secrets.token_hex(3)}"
+            self._atomic_b64_write(self._stash_entry_path(entry_id), credentials)
         self._mutate_stash_manifest(lambda entries: entries.update({entry_id: row}))
         return entry_id
 

@@ -754,7 +754,7 @@ class _HeldEngine:
         self.release.wait(10)
         self.ended = True
 
-    def stop(self):
+    def stop(self, reason="stopped"):
         pass
 
 

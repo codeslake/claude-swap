@@ -37,7 +37,33 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from claude_swap.oauth import FIVE_HOUR_LABEL
+from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL, relevant_windows
+
+
+def over_weekly_cap(
+    cap: float | None, usage: dict | str | None
+) -> list[tuple[str, float, str | None]]:
+    """``(label, pct, resets_at)`` of every window at or past the weekly
+    ``cap``. 7d and every per-model window reported count, whatever
+    ``autoswitch.model`` selects; 5h never does. ``None`` and 100 are no cap."""
+    if cap is None or cap >= 100.0 or not isinstance(usage, dict):
+        return []
+    # Without its ``source``: a header reading short of a per-model window is
+    # not fit to rank, but what it does report still counts toward a cap.
+    return [
+        window
+        for window in relevant_windows({**usage, "source": None}, ("all",))
+        if window[0] not in (FIVE_HOUR_LABEL, REJECTED_LABEL) and window[1] >= cap
+    ]
+
+
+def weekly_capped(
+    cap: float | None, usage: dict | str | None
+) -> tuple[str, float] | None:
+    """``(label, pct)`` of the fullest window :func:`over_weekly_cap` names,
+    else ``None``."""
+    over = over_weekly_cap(cap, usage)
+    return max(over, key=lambda w: w[1])[:2] if over else None
 
 
 def window_line(label: str, threshold: float, weekly_threshold: float | None) -> float:

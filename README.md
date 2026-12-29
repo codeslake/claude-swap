@@ -111,6 +111,7 @@ Claude Code may pause an open session after an account switch. If you want it to
 | `best` (default) | when the active account reaches its threshold | the account with the most quota left |
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
 | `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
+| `dynamic` | at 99%, and earlier only when weekly quota could otherwise lapse | the account whose weekly window resets soonest |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
 
 The weekly ones exist because weekly quota left unused at its reset is lost.
@@ -119,6 +120,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
 - `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
+- `cswap threshold <num|email> <pct> --weekly-cap` keeps auto-switch from taking one account's weekly windows past `<pct>` (50–100; 100 is no cap).
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
 
 **Good to know**
@@ -197,7 +199,9 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows. `Ctrl+S` on the dashboard or the auto view switches the account rows between short and full (every 5h, 7d and watched per-model window with the time to its reset, where the terminal is wide enough) and saves the choice as `ui.rows`.
+
+The account lists show the active account first, then the others in the order of the auto view's "Next best"; the menus that name accounts keep slot order.
 
 `cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine. Only one engine per machine is live: while another one is, the view is on standby, says so, and goes live once that one stops.
 
@@ -233,6 +237,7 @@ cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default
 cswap threshold 2 --unset       # Return account 2 to the global default
 cswap threshold                 # Show the global default and every per-account override
+cswap threshold 2 90 --weekly-cap  # Keep account 2 under 90% of its weekly windows
 cswap priority 2 100            # Use account 2 before lower tiers (priority-consume-first strategy)
 cswap priority 2 --unset        # Return account 2 to tier 0
 cswap priority                  # Show every account's tier
@@ -349,6 +354,7 @@ cswap config set autoswitch.weeklyThreshold 97  # own switch line for the 7-day/
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
 cswap config set claude.disableAccountDialog true  # open Claude Code sessions carry on after a switch (see "auto")
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
+cswap config set ui.rows full             # TUI account rows with reset times (short by default)
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
 cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request

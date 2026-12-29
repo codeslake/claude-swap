@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -1845,8 +1846,8 @@ class TestAutoCommand:
         def run_loop(self):
             return 0
 
-        def stop(self):
-            pass
+        def stop(self, reason="stopped"):
+            self.stopped = reason
 
     @pytest.fixture(autouse=True)
     def _fresh_fake(self, monkeypatch):
@@ -1964,6 +1965,21 @@ class TestAutoCommand:
         assert self._run(argv, temp_home) == 0
         out = capsys.readouterr().out
         assert f"{said} — Ctrl-C" in out
+
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+    def test_sigterm_stops_the_engine_and_says_so(self, temp_home, signum):
+        """Either stop signal gives the engine its own name."""
+        handlers = {}
+        with patch("signal.signal", handlers.__setitem__):
+            self._run([], temp_home)
+            handlers[signum](signum, None)
+        assert self.FakeEngine.instances[-1].stopped == signum.name
+
+    def test_the_banner_shows_the_lines_dynamic_decides_on(
+        self, temp_home, capsys
+    ):
+        assert self._run(["--strategy", "dynamic"], temp_home) == 0
+        assert "threshold 99%, every" in capsys.readouterr().out
 
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
@@ -2153,7 +2169,7 @@ class TestAutoCommand:
         class _Engine:
             dry_run = demoted_from_live = False
 
-            def stop(self):
+            def stop(self, reason="stopped"):
                 stopped.append(True)
 
             def run_loop(self):
@@ -2192,7 +2208,7 @@ class TestAutoCommand:
         class _Engine:
             dry_run = demoted_from_live = False
 
-            def stop(self):
+            def stop(self, reason="stopped"):
                 pass
 
             def run_loop(self):
@@ -2227,7 +2243,7 @@ class TestAutoCommand:
         class _Engine:
             dry_run = demoted_from_live = False
 
-            def stop(self):
+            def stop(self, reason="stopped"):
                 pass
 
             def run_loop(self):
@@ -2259,7 +2275,7 @@ class TestAutoCommand:
             def __init__(self, switcher, settings, on_event, **kwargs):
                 self.on_event = on_event
 
-            def stop(self):
+            def stop(self, reason="stopped"):
                 pass
 
             def run_loop(self):
@@ -2325,7 +2341,7 @@ class TestAutoCommand:
         class _Engine:
             dry_run = demoted_from_live = False
 
-            def stop(self):
+            def stop(self, reason="stopped"):
                 pass
 
             def tick(self):

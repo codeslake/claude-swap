@@ -43,7 +43,7 @@ SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
 CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
-    "best", "weekly-first", "consume-first", "priority-consume-first",
+    "best", "weekly-first", "consume-first", "priority-consume-first", "dynamic",
 )
 
 _logger = logging.getLogger("claude-swap")
@@ -67,9 +67,10 @@ class AutoSwitchSettings:
     re-triggers next tick) and beat the active account by at least
     ``hysteresis_pct`` points of headroom measured against those lines, so two
     accounts hovering at the line never ping-pong while a strictly better
-    account is always taken. Under the ``consume-first`` strategy
-    ``hysteresis_pct`` is instead the room a landing needs: that many points
-    left under each of the target's own lines (``lines.line_room``).
+    account is always taken. Under the ``consume-first`` and ``dynamic``
+    strategies ``hysteresis_pct`` is instead the room a landing needs: that
+    many points left under each of the target's own lines
+    (``lines.line_room``). ``dynamic`` has fixed lines (``engine_settings``).
     """
 
     threshold: float = 90.0
@@ -81,6 +82,7 @@ class AutoSwitchSettings:
     hysteresis_pct: float = 10.0
     strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
+    decision_log: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
@@ -91,15 +93,32 @@ class AutoSwitchSettings:
     model: str | None = None
 
 
+def engine_settings(settings: AutoSwitchSettings) -> AutoSwitchSettings:
+    """The settings the engine decides on.
+
+    ``dynamic`` spends every window up to 99% (an account's own threshold
+    replaces that) and lands an early move 2 points under it, whatever the
+    stored lines and margin say. Applied by whoever uses the settings, not on
+    load, so ``--strategy`` over a stored ``dynamic`` keeps the stored lines.
+    """
+    if settings.strategy != "dynamic":
+        return settings
+    return dataclasses.replace(
+        settings, threshold=99.0, weekly_threshold=None, hysteresis_pct=2.0
+    )
+
+
 @dataclass(frozen=True)
 class UiSettings:
     """Appearance preferences (``ui`` section). ``theme`` selects the TUI/CLI
     color theme; ``auto`` follows terminal-background detection. ``org_tag``
     picks when listings draw the ``[org]`` tag: ``on``, ``off``, or ``auto``
-    (only on accounts sharing an email with another managed account)."""
+    (only on accounts sharing an email with another managed account). ``rows``
+    is the form of the TUI's one-line account rows."""
 
     theme: str = "auto"
     org_tag: str = "auto"
+    rows: str = "short"
 
 
 @dataclass(frozen=True)
@@ -235,6 +254,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Allow rotating onto managed API-key accounts (bill per token)",
         ),
         SettingSpec(
+            "autoswitch", "decisionLog", "decision_log", "bool",
+            help="Record why each tick switched or did not, to its own log file",
+        ),
+        SettingSpec(
             "autoswitch", "unhealthyTicks", "unhealthy_ticks", "int", 1, 100,
             help="Consecutive failed polls before an account is unhealthy",
         ),
@@ -253,6 +276,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
             help="Show the [org] tag beside accounts; auto only where accounts share an email",
+        ),
+        SettingSpec(
+            "ui", "rows", "rows", "choice", choices=("short", "full"),
+            help="TUI account rows: short, or full with every 5h, 7d and watched "
+            "per-model window with the time to its reset",
         ),
         SettingSpec(
             "run", "shareHistory", "share_history", "bool",
@@ -474,8 +502,8 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        # remoteControl: another tool's section, which may read keys cswap does not.
-        if name in ("schemaVersion", "remoteControl"):
+        # remoteControl, pin: other tools' sections, which may read keys cswap does not.
+        if name in ("schemaVersion", "remoteControl", "pin"):
             continue
         known = _SECTION_KEYS.get(name)
         if known is None:
@@ -671,7 +699,8 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
     if not isinstance(section, dict):
         return default
     fields = {}
-    for spec in (SETTING_SPECS["ui.theme"], SETTING_SPECS["ui.orgTag"]):
+    for dotted in ("ui.theme", "ui.orgTag", "ui.rows"):
+        spec = SETTING_SPECS[dotted]
         value = section.get(spec.json_key, spec.default)
         if value not in spec.choices:
             _logger.warning(

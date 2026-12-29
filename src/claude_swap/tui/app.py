@@ -20,8 +20,15 @@ from textual.worker import WorkerState
 from claude_swap import printer
 from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
-from claude_swap.settings import load_settings, load_ui_settings, set_setting
+from claude_swap.settings import (
+    AutoSwitchSettings,
+    engine_settings,
+    load_settings,
+    load_ui_settings,
+    set_setting,
+)
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.tui import data
 from claude_swap.tui.autoview import AutoScreen
 from claude_swap.tui.dashboard import DashboardScreen, WatchScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
@@ -37,7 +44,10 @@ class CswapApp(App):
     # No command palette: actions live in the dashboard's nested menu, in
     # their own context — not in a global searchable list.
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [Binding("ctrl+t", "toggle_theme", "Theme")]
+    BINDINGS = [
+        Binding("ctrl+t", "toggle_theme", "Theme"),
+        Binding("ctrl+s", "toggle_rows", "Details"),
+    ]
 
     POLL_INTERVAL_S = 3.0  # matches the old watch view's recapture cadence
     # Snapshot age stays hidden while polling is healthy (age never exceeds
@@ -49,6 +59,7 @@ class CswapApp(App):
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
+    rows_form: reactive[str] = reactive("short")  # ``ui.rows``
 
     def __init__(
         self,
@@ -75,16 +86,22 @@ class CswapApp(App):
         # everywhere: the threshold on the 5h row, the weekly line (when
         # set) on the 7d and per-model rows. An account's own threshold goes
         # before the global one. Missing/invalid settings fall back to the default.
+        # What the account lists are ordered by.
+        self.auto_settings = AutoSwitchSettings()
         try:
-            loaded = load_settings(switcher.backup_dir)
+            loaded = engine_settings(load_settings(switcher.backup_dir))
+            self.auto_settings = loaded
             self.threshold_pct: float | None = loaded.threshold
             self.weekly_threshold_pct: float | None = loaded.weekly_threshold
         except Exception:
             self.threshold_pct = None
             self.weekly_threshold_pct = None
+        # (snapshot, settings, account numbers): see `account_order`.
+        self._ordered: tuple | None = None
         try:
             ui = load_ui_settings(switcher.backup_dir)
             self._theme_name, self.org_tag = ui.theme, ui.org_tag
+            self.set_reactive(CswapApp.rows_form, ui.rows)
         except Exception:
             self._theme_name, self.org_tag = "auto", "auto"
 
@@ -105,6 +122,21 @@ class CswapApp(App):
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
         self._tick()
+
+    def account_order(self, snap: AccountsSnapshot) -> list[str]:
+        """The order every account list shows ``snap`` in. The engine's state
+        file is read once per snapshot, whatever repaints."""
+        if (
+            self._ordered is None
+            or self._ordered[0] is not snap
+            or self._ordered[1] is not self.auto_settings
+        ):
+            order = data.ordered_accounts(
+                snap, self.auto_settings, time.time(),
+                state=data.read_engine_state(self.switcher.backup_dir),
+            )
+            self._ordered = (snap, self.auto_settings, order)
+        return self._ordered[2]
 
     # -- snapshot poll loop ---------------------------------------------------
 
@@ -322,6 +354,17 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
+    def do_set_account_weekly_cap(
+        self, acc: AccountSnapshot, cap: float | None
+    ) -> None:
+        """``acc`` is the account as the picked line showed it."""
+        self._start_action(
+            f"Weekly cap for account {acc.number}",
+            partial(
+                self.switcher.set_account_weekly_cap, acc.number, cap, shown=acc.row
+            ),
+        )
+
     def confirm_remove(self, acc: AccountSnapshot) -> None:
         """``acc`` is the account as the picked line showed it."""
         number = acc.number
@@ -507,6 +550,20 @@ class CswapApp(App):
             set_setting(self.switcher.backup_dir, "ui.theme", name)
         except Exception as exc:  # persistence is best-effort; never crash the UI
             self.notify(f"Could not save theme: {exc}", severity="warning")
+
+    def action_toggle_rows(self) -> None:
+        """Swap the account lists between short and full rows, and save it."""
+        self.rows_form = "full" if self.rows_form == "short" else "short"
+        try:
+            set_setting(self.switcher.backup_dir, "ui.rows", self.rows_form)
+        except Exception as exc:  # persistence is best-effort; never crash the UI
+            self.notify(f"Could not save the row form: {exc}", severity="warning")
+        self.notify("Account rows: " + ("short" if self.rows_form == "short" else "full, where they fit"))
+
+    def check_action(self, action: str, parameters: tuple) -> bool | None:
+        if action == "toggle_rows":  # only these screens draw the one-line rows
+            return isinstance(self.screen, (DashboardScreen, AutoScreen))
+        return True
 
     def action_toggle_theme(self) -> None:
         order = ("dark", "light", "auto")

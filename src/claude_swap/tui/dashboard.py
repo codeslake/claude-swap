@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
 FLASH_S = 1.5  # how long a just-refreshed row stays highlighted
 
-# (label, action_id), plus the account a remove line was drawn from
+# (label, action_id), plus the account a remove or cap line was drawn from
 MenuEntries = list[tuple[str, str] | tuple[str, str, AccountSnapshot]]
 
 _BACK = ("← back", "back")
@@ -61,7 +61,7 @@ class DashboardScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(id="accounts-panel")
-        yield Static("", id="menu-title")
+        yield Static("", id="menu-title", markup=False)  # titles name accounts
         yield ListView(id="menu")
         yield Footer()
 
@@ -80,6 +80,7 @@ class DashboardScreen(Screen):
             ("Auto-switch view", "auto"),
             ("Add account…", "add-menu"),
             ("Disable / enable account…", "disable-menu"),
+            ("Weekly cap…", "cap-menu"),
             ("Remove account…", "remove-menu"),
             ("Theme…", "theme-menu"),
             ("Quit", "quit"),
@@ -93,15 +94,16 @@ class DashboardScreen(Screen):
             _BACK,
         ]
 
+    def _account_label(self, acc: AccountSnapshot) -> str:
+        """An account as the remove and cap menus name it."""
+        name = f"{acc.alias} ({acc.email})" if acc.alias else acc.email
+        tag = f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""
+        return f"{acc.number}  {name}{tag}"
+
     def _remove_entries(self) -> MenuEntries:
         snap = self.app.snapshot
         entries: MenuEntries = [
-            (
-                f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
-                + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
-                f"remove:{acc.number}",
-                acc,
-            )
+            (self._account_label(acc), f"remove:{acc.number}", acc)
             for acc in (snap.accounts if snap else ())
         ]
         entries.append(_BACK)
@@ -119,6 +121,27 @@ class DashboardScreen(Screen):
             entries.append(
                 (f"{acc.number}  {name}{state}   {action}", f"disable:{acc.number}")
             )
+        entries.append(_BACK)
+        return entries
+
+    def _cap_entries(self) -> MenuEntries:
+        """One row per account with its weekly cap."""
+        snap = self.app.snapshot
+        entries: MenuEntries = []
+        for acc in (snap.accounts if snap else ()):
+            cap = acc.policy.weekly_cap
+            state = "none" if cap is None else f"{cap:g}%"
+            label = f"{self._account_label(acc)}   {state}"
+            entries.append((label, f"cap:{acc.number}", acc))
+        entries.append(_BACK)
+        return entries
+
+    def _cap_value_entries(self, acc: AccountSnapshot) -> MenuEntries:
+        entries: MenuEntries = [("no cap", f"set-cap:{acc.number}:none", acc)]
+        entries += [
+            (f"{pct}%", f"set-cap:{acc.number}:{pct}", acc)
+            for pct in (60, 70, 80, 85, 90, 95)
+        ]
         entries.append(_BACK)
         return entries
 
@@ -192,6 +215,19 @@ class DashboardScreen(Screen):
             number = action_id.split(":", 1)[1]
             app.do_toggle_disabled(number)
             await self._pop_menu()
+        elif action_id == "cap-menu":
+            await self._push_menu("weekly cap", self._cap_entries())
+        elif action_id.startswith("cap:"):
+            await self._push_menu(
+                self._account_label(account), self._cap_value_entries(account)
+            )
+        elif action_id.startswith("set-cap:"):
+            value = action_id.rsplit(":", 1)[1]
+            app.do_set_account_weekly_cap(
+                account, None if value == "none" else float(value)
+            )
+            await self._pop_menu()
+            await self._pop_menu()
         else:
             actions[action_id]()
 
@@ -238,40 +274,46 @@ class AccountListScreen(Screen):
         if snap is None:
             return
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts]
+        numbers = self.app.account_order(snap)
+        by_number = {acc.number: acc for acc in snap.accounts}
+        accounts = [by_number[number] for number in numbers]
         if numbers != self._numbers:
             first_build = not self._numbers
-            previous = listview.index
+            previous = (  # the account under the cursor, not its row
+                None if listview.index is None else self._numbers[listview.index]
+            )
+            scrolled = listview.scroll_y
+            # Nothing is highlighted until the index is set below, so a key
+            # pressed during the rebuild switches nothing.
             await listview.clear()
-            await listview.extend(AccountItem(acc) for acc in snap.accounts)
+            await listview.extend(AccountItem(acc) for acc in accounts)
             self._numbers = numbers
             listview.index = (
                 self._index_after_build(snap, first_build, previous)
                 if numbers
                 else None
             )
+            if listview.index is None:  # no cursor to follow: stay put
+                self.call_after_refresh(
+                    listview.scroll_to, y=scrolled, animate=False
+                )
         else:
-            for item, acc in zip(listview.query(AccountItem), snap.accounts):
+            for item, acc in zip(listview.query(AccountItem), accounts):
                 item.set_account(acc)
         self._flash_updated(snap, listview)
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous: str | None
     ) -> int | None:
         """Where the cursor lands after the list is (re)built."""
         if first_build:
             return self._active_index(snap)
-        return min(previous or 0, len(snap.accounts) - 1)
+        # The top when the account under the cursor is gone.
+        return self._numbers.index(previous) if previous in self._numbers else 0
 
     def _active_index(self, snap: AccountsSnapshot) -> int:
-        return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
-            0,
-        )
+        number = snap.active_number
+        return self._numbers.index(number) if number in self._numbers else 0
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -374,7 +416,7 @@ class WatchScreen(AccountListScreen):
         return True
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous: str | None
     ) -> int | None:
         if not self._selecting:
             return None  # monitor mode: no cursor at all

@@ -18,6 +18,8 @@ from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    ACCOUNT_WEEKLY_CAP_MAX,
+    ACCOUNT_WEEKLY_CAP_MIN,
 )
 from claude_swap.printer import (
     abbreviate_path,
@@ -789,10 +791,12 @@ def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
     The stash holds credential bytes a switch or a consume gate did not store
-    in the slot it was working on. Rows normally clear themselves (the next
-    gate pass adopts or retires them), but two states need a human: a row whose
-    bytes are unreadable until a keychain is unlocked or a mode is fixed, and
-    one whose metadata was lost, which no pass can ever adopt. ``--json`` lists
+    in the slot it was working on, and copies of stored logins a live one
+    replaced (``replaced-stored-login``), which stay until they are purged.
+    Other rows normally clear themselves (the next gate pass adopts or retires
+    them), but two states need a human: a row whose bytes are unreadable until
+    a keychain is unlocked or a mode is fixed, and one whose metadata was lost,
+    which no pass can ever adopt. ``--json`` lists
     only bare ids, so without this there is nothing to look at and nothing to
     drop short of hand-editing the manifest.
     """
@@ -1180,7 +1184,7 @@ Examples:
 
 
 def _threshold_command(argv: list[str]) -> None:
-    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
+    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset] [--weekly-cap]`.
 
     With no arguments, prints the global `autoswitch.threshold` and every
     per-account override. Otherwise sets (or, with --unset, removes) one
@@ -1188,8 +1192,8 @@ def _threshold_command(argv: list[str]) -> None:
     for the same reason as `alias`: the main parser's required
     mutually-exclusive group cannot hold a positional subcommand.
 
-    The value is validated inside `set_account_threshold`, before any file is
-    touched, so a rejected value leaves `sequence.json` byte-identical.
+    The value is validated inside the setter, before any file is touched, so a
+    rejected value leaves `sequence.json` byte-identical.
     """
     parser = argparse.ArgumentParser(
         prog="cswap threshold",
@@ -1205,9 +1209,11 @@ Examples:
   cswap threshold 2 85
   cswap threshold user@example.com 99.9
   cswap threshold 2 --unset           # back to the global default
+  cswap threshold 2 90 --weekly-cap   # never past 90% of a weekly window
   cswap threshold                     # list the global default and overrides
 
 Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
+With --weekly-cap: {ACCOUNT_WEEKLY_CAP_MIN:g}-{ACCOUNT_WEEKLY_CAP_MAX:g}, where {ACCOUNT_WEEKLY_CAP_MAX:g} is no cap.
         """,
     )
     parser.add_argument(
@@ -1228,6 +1234,10 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
     parser.add_argument(
         "--unset", action="store_true", help="Remove the account's override"
     )
+    parser.add_argument(
+        "--weekly-cap", action="store_true",
+        help="Set or unset the ceiling on the account's weekly windows instead",
+    )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
@@ -1246,11 +1256,14 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
             _print_threshold_table(switcher)
             return
 
-        switcher.set_account_threshold(
-            args.account, None if args.unset else args.threshold
+        setter = (
+            switcher.set_account_weekly_cap
+            if args.weekly_cap
+            else switcher.set_account_threshold
         )
+        setter(args.account, None if args.unset else args.threshold)
     except ValueError as e:
-        # normalize_account_threshold's message; it always names the range.
+        # The validator's message; it always names the range.
         error(f"Error: {e}")
         sys.exit(1)
     except ClaudeSwitchError as e:
@@ -1262,7 +1275,7 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
 
 
 def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
-    """Print the global switch-away threshold and every per-account override.
+    """Print the global switch-away threshold, the overrides and the weekly caps.
 
     The global line is printed unconditionally: an operator reading a list of
     overrides needs to know what the accounts *without* one are using.
@@ -1273,19 +1286,20 @@ def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
     print(bolded("Switch-away thresholds:"))
     print(f"  {dimmed('global default')}  {default:g}%")
 
-    rows = sorted(
-        (
-            (num, policy.threshold)
-            for num, policy in switcher.account_policies().items()
-            if policy.threshold is not None
-        ),
+    policies = sorted(
+        switcher.account_policies().items(),
         key=lambda row: (not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0),
     )
+    rows = [(n, p.threshold) for n, p in policies if p.threshold is not None]
     if not rows:
         print(dimmed("  No per-account overrides set"))
-        return
     for num, value in rows:
         print(f"  Account-{num}  {value:g}%")
+    caps = [(n, p.weekly_cap) for n, p in policies if p.weekly_cap is not None]
+    if caps:
+        print(bolded("Weekly caps:"))
+        for num, value in caps:
+            print(f"  Account-{num}  {value:g}%")
 
 
 def _priority_command(argv: list[str]) -> None:
@@ -1440,8 +1454,10 @@ Defaults live in settings.json in the backup root; flags override them.
             "'weekly-first' (switch at the threshold like best, onto the "
             "account whose weekly window resets soonest), "
             "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest), or 'priority-consume-first' (highest account "
-            "priority, then soonest weekly reset; only targets below all switch lines)"
+            "resets soonest), 'priority-consume-first' (highest account "
+            "priority, then soonest weekly reset; only targets below all switch lines), "
+            "or 'dynamic' (consume-first at a fixed 99%% line, moving early only "
+            "when weekly quota could otherwise lapse)"
         ),
     )
     parser.add_argument(
@@ -1466,6 +1482,7 @@ Defaults live in settings.json in the backup root; flags override them.
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
         account_dialog_hint_due,
+        engine_settings,
         load_settings,
         merged_with_cli,
     )
@@ -1507,7 +1524,8 @@ Defaults live in settings.json in the backup root; flags override them.
                 error("Error: Do not run this script as root (unless running in a container)")
                 sys.exit(1)
 
-        settings = merged_with_cli(load_settings(switcher.backup_dir), args)
+        # As the engine decides on them, so the banner below shows the same.
+        settings = engine_settings(merged_with_cli(load_settings(switcher.backup_dir), args))
         engine = AutoSwitchEngine(
             switcher,
             settings,
@@ -1527,7 +1545,7 @@ Defaults live in settings.json in the backup root; flags override them.
 
         def _stop(signum):
             stopped_by.append(signum)
-            engine.stop()
+            engine.stop(signum.name)
 
         def _interrupt(*_):
             # ESCALATE. `stop()` again would do nothing. Restoring the default
@@ -2253,6 +2271,7 @@ Commands:
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
   %(prog)s threshold <num|email> <pct>  set one account's switch-away point
+  %(prog)s threshold <num|email> <pct> --weekly-cap  cap its weekly windows
   %(prog)s threshold <num|email> --unset  clear it (use the global default)
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)

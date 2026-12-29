@@ -17,6 +17,7 @@ from claude_swap.settings import (
     CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
     SETTING_SPECS,
     atomic_write_json,
+    engine_settings,
     AutoSwitchSettings,
     ClaudeSettings,
     RunSettings,
@@ -205,6 +206,17 @@ class TestUiSettings:
         raw = {"ui": {"orgTag": "on", "theme": "purple"}}
         settings_path(tmp_path).write_text(json.dumps(raw))
         assert load_ui_settings(tmp_path) == UiSettings(org_tag="on")
+
+    def test_rows_defaults_short_round_trips_and_ignores_bad_values(
+        self, tmp_path: Path
+    ):
+        assert load_ui_settings(tmp_path).rows == "short"
+        assert set_setting(tmp_path, "ui.rows", "full") == "full"
+        assert load_ui_settings(tmp_path).rows == "full"
+        with pytest.raises(ConfigError, match="short, full"):
+            set_setting(tmp_path, "ui.rows", "wide")
+        settings_path(tmp_path).write_text(json.dumps({"ui": {"rows": "wide"}}))
+        assert load_ui_settings(tmp_path).rows == "short"
 
 
 class TestRunSettings:
@@ -625,6 +637,17 @@ class TestMergedWithCli:
     def test_strategy_override(self):
         merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="consume-first"))
         assert merged.strategy == "consume-first"
+
+    def test_dynamic_lines_apply_to_the_merged_strategy_only(self):
+        stored = AutoSwitchSettings(
+            strategy="dynamic", threshold=80.0, weekly_threshold=95.0
+        )
+        assert engine_settings(stored) == AutoSwitchSettings(
+            strategy="dynamic", threshold=99.0, hysteresis_pct=2.0
+        )
+        flagged = merged_with_cli(stored, _args(strategy="best"))
+        assert engine_settings(flagged) is flagged
+        assert (flagged.threshold, flagged.weekly_threshold) == (80.0, 95.0)
 
 
 class TestAtomicWriteThroughSymlink:

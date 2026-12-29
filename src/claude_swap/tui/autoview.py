@@ -15,14 +15,18 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
+from itertools import product
 from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
+from textual.timer import Timer
 from textual.widgets import Footer, RichLog, Static
 
 from claude_swap import oauth
@@ -31,16 +35,32 @@ from claude_swap.autoswitch import (
     AutoSwitchEvent,
     pct_label,
 )
-from claude_swap.lines import binding_window
+from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+from claude_swap.lines import weekly_capped
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
+from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL
+from claude_swap.poll_policy import NO_PLAN_ERROR
+from claude_swap.settings import (
+    AUTOSWITCH_STRATEGIES,
+    SETTING_SPECS,
+    AutoSwitchSettings,
+    engine_settings,
+    load_settings,
+    parse_model_names,
+)
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import (
+    SPEND_LABEL,
     AccountsPanel,
+    Chip,
+    FullRow,
     fit_login,
+    full_bodies,
+    full_rows,
     login_segment,
+    spend_chip,
     spend_mini,
 )
 
@@ -54,6 +74,8 @@ _EVENT_ROLES = {
     "all-exhausted": "sev_crit",
 }
 _QUIET_KINDS = {"poll", "no-switch", "sleep", "account-unquarantined"}
+# The wait after the last `s`: a strategy only passed through must not switch accounts.
+STRATEGY_SETTLE_S = 1.0
 
 
 def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Text:
@@ -69,10 +91,194 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
     return text
 
 
+def _candidate_chips(
+    acc: AccountSnapshot, configured: set[str], now: float, palette: Palette
+) -> dict[str, Chip]:
+    """A full "Next best" row's windows: 5h, 7d, the models auto-switch watches
+    and any other at its limit. All of them where the row would else be empty."""
+    last_good = acc.usage.last_good
+    if acc.usage.sentinel is not None or not isinstance(last_good, dict):
+        return {}
+
+    def passed(window: tuple) -> bool:
+        return window[0] != REJECTED_LABEL and oauth.window_reset_passed(
+            {"resets_at": window[2]}, now
+        )
+
+    # Without its ``source``: a header reading short of a window is not fit to
+    # rank, but its figures are still figures.
+    windows = oauth.relevant_windows({**last_good, "source": None}, ("all",))
+    spend = spend_chip(acc, now, palette)
+    kept = [
+        window for window in windows
+        if window[0] in (FIVE_HOUR_LABEL, "7d", REJECTED_LABEL)
+        or window[0].lower() in configured or "all" in configured
+        or (window[1] >= 100 and not passed(window))
+    ]
+    chips = {}
+    for window in kept or ([] if spend else windows):
+        label, pct, resets_at = window
+        if passed(window):
+            # Ranked as unused, but not a reading: shown as unknown.
+            chips[label] = Chip(Text(f"{label} ?", style=palette.muted))
+            continue
+        reset = data.reset_text({"resets_at": resets_at}, now)
+        chips[label] = Chip(
+            Text(data.chip_label(label, reset, pct), style=palette.muted),
+            Text(f"{pct:.0f}%", style=palette.severity(pct)),
+        )
+    if spend:
+        chips[SPEND_LABEL] = spend
+    return chips
+
+
+def _candidate_note(
+    acc: AccountSnapshot,
+    settings: AutoSwitchSettings,
+    models: tuple[str, ...],
+    out: str | None,
+    ranked: bool,
+    now: float,
+    palette: Palette,
+) -> tuple[Text, bool]:
+    """A full "Next best" row's one note, empty for none, and whether the row is
+    set apart from the others, which a line's name does not do, nor an old
+    reading still trusted to rank by. A ``ranked`` row, one the engine would
+    switch to, is not said to be at its line: the engine can still take it,
+    though it may well be at it."""
+
+    def muted(words: str, apart: bool = True) -> tuple[Text, bool]:
+        return Text(words, style=palette.muted), apart
+
+    def warn(words: str, apart: bool = True) -> tuple[Text, bool]:
+        return Text(words, style=palette.sev_warn), apart
+
+    usage = acc.usage
+    if usage.sentinel == USAGE_RELOGIN_REQUIRED:
+        return Text(), True  # the command that repairs it ends the row
+    if out:
+        return muted("auto-swap off" if out == "disabled" else out)
+    if usage.sentinel is not None:
+        return Text(), True
+    if usage.last_error == NO_PLAN_ERROR:
+        return warn("no active plan")
+    reading = usage.ranking_value(now)
+    cap = acc.policy.weekly_cap
+    if weekly_capped(cap, reading):
+        return warn(f"limit {cap:g}% reached")
+    for label, pct, _resets_at in oauth.relevant_windows(reading, models):
+        if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
+            return muted(f"{label} limit reached")
+    binding = data.binding_of(acc, settings, models, now)
+    if binding is not None and binding.over and not ranked:
+        if settings.strategy == "dynamic":
+            return muted("no headroom left")
+        return muted(f"limit {pct_label(binding.line)}% reached")
+    if usage.consecutive_failures and usage.last_good:
+        return warn("usage out of date", apart=binding is None)
+    # A line that is not the header's is named.
+    if binding is not None and (
+        settings.weekly_threshold is not None or acc.policy.threshold is not None
+    ):
+        return muted(f"limit {pct_label(binding.line)}%", apart=False)
+    return Text(), binding is None  # no reading is no place in the order
+
+
+def _full_candidates(
+    accs: list[AccountSnapshot],
+    ranked: list[str],
+    out: dict[str, str],
+    settings: AutoSwitchSettings,
+    models: tuple[str, ...],
+    now: float,
+    width: int,
+    palette: Palette,
+    *,
+    staying: bool = False,
+) -> tuple[list[Text], list[str]] | None:
+    """``accs`` as full "Next best" rows in their order, and the numbers of
+    those the heading is read off: whom ``ranked`` names, and rows nothing sets
+    apart. ``staying``: those in ``ranked`` would only follow, so their rows
+    read as any other. None where ``width`` has no room for the rows."""
+    taken = [] if staying else ranked
+    configured = {name.lower() for name in parse_model_names(settings.model)}
+    usage = []
+    for acc in accs:
+        chips = _candidate_chips(acc, configured, now, palette)
+        words = None
+        if acc.usage.sentinel is not None:
+            words = data.sentinel_label(acc.usage.sentinel, acc.number)
+        elif acc.usage.last_error == NO_PLAN_ERROR and acc.number not in taken:
+            chips = {}  # its note stands for the figures
+        elif not chips:
+            words = "usage unknown"
+        usage.append(
+            (chips, None if words is None else Text(words, style=palette.muted))
+        )
+    bodies = full_bodies(usage, Text(" · ", style=palette.muted))
+    rows, plain = [], []
+    for acc, body, (_chips, words) in zip(accs, bodies, usage):
+        note, apart = _candidate_note(
+            acc, settings, models, out.get(acc.number), acc.number in taken,
+            now, palette,
+        )
+        if acc.number in ranked or not apart:
+            plain.append(acc.number)
+        marks = [note] if note else []
+        if acc.cloud_pinned:
+            marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
+        rows.append(FullRow(
+            acc, Text(acc.number, style=palette.foreground),
+            Text(acc.email, style=palette.foreground), body,
+            Text(" · ", style=palette.muted).join(marks),
+            free=words is not None,
+        ))
+    lines = full_rows(
+        rows, width, now=now, palette=palette, login_sep=Text("  "), indent="  "
+    )
+    return None if lines is None else (lines, plain)
+
+
+def _aligned(
+    rows: list[Text], parts: list[tuple[Text, Text, Text]], budget: int
+) -> list[Text]:
+    """``rows`` with their usage at one column and the percentages under each
+    other. ``parts`` holds each row's ``(name, window label, what follows)``.
+    The name and label widths are the pair that lines up the most rows, the
+    narrowest on a tie. A row that does not fit them stays as it is."""
+
+    def spaces(column, label_width, row, name, label, rest) -> tuple[int, int] | None:
+        """The spaces after ``row``'s name and label in these widths, or None."""
+        if name.cell_len > column or label.cell_len > label_width:
+            return None
+        # "%" goes to the same place after every label, a spend's included.
+        fill = label_width - label.cell_len + 4 - rest.plain.index("%") if label else 0
+        gaps = column - name.cell_len, max(fill, 0)
+        return gaps if cell_len(row.plain.strip("\n")) + sum(gaps) <= budget else None
+
+    lines = [(row, *part) for row, part in zip(rows, parts)]
+    names = {name.cell_len for name, _label, _rest in parts}
+    labels = {label.cell_len for _name, label, _rest in parts}
+    best = max(
+        sorted(product(names, labels)),
+        key=lambda pair: sum(spaces(*pair, *line) is not None for line in lines),
+    )
+    aligned = []
+    for row, name, label, rest in lines:
+        if gaps := spaces(*best, row, name, label, rest):
+            start, end = len(name), len(name) + len(label)
+            row = Text.assemble(
+                row[:start], " " * gaps[0], row[start:end], " " * gaps[1], row[end:]
+            )
+        aligned.append(row)
+    return aligned
+
+
 class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
+        Binding("s", "cycle_strategy", "Strategy"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
         Binding("enter", "adjust_done", "Done"),
@@ -86,14 +292,21 @@ class AutoScreen(Screen):
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
         self._start_live = start_live
-        # Session-only threshold adjustment (t, then arrows). Never written
-        # to settings.json — same memory-only precedent as the dry-run
-        # toggle. ``_configured_threshold`` is the mount-time file value the
-        # screen reverts to on exit; ``_entry_threshold`` is the value when
-        # adjust mode was entered (wake/log only on a net change).
+        # Session-only adjustments: threshold (t, then arrows) and strategy
+        # (s). Never written to settings.json, same memory-only precedent as
+        # the dry-run toggle. ``_lines`` is the file's settings with those
+        # adjustments, and ``_settings`` what is decided on: ``dynamic`` has
+        # lines of its own, so the others wait in ``_lines``.
+        # ``_configured_*`` are the mount-time values (the screen reverts to
+        # the lines on exit); ``_entry_threshold`` is the value when adjust
+        # mode was entered (wake/log only on a net change).
+        self._lines = None
         self._adjusting = False
+        self._configured_lines: tuple[float, float | None] | None = None
         self._configured_threshold: float | None = None
+        self._configured_strategy: str | None = None
         self._entry_threshold: float | None = None
+        self._strategy_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         yield AccountsPanel(show_minis=False, id="auto-active-panel")
@@ -109,20 +322,30 @@ class AutoScreen(Screen):
 
     def on_mount(self) -> None:
         self.app.set_store_only(True)
-        self._settings = load_settings(self.app.switcher.backup_dir)
+        self._lines = load_settings(self.app.switcher.backup_dir)
+        self._settings = engine_settings(self._lines)
+        self.refresh_bindings()  # `check_action` reads the strategy
         # The bar tick reads app.threshold_pct unless the account has its own.
         # It is loaded once at app startup: sync it so bars and engine agree,
-        # and remember that value: unmount restores it (only the session
-        # adjustment reverts, not this correction).
-        self._configured_threshold = self._settings.threshold
-        self.app.threshold_pct = self._settings.threshold
-        # The weekly line is not session-adjustable, so this is only the same
-        # sync-to-the-file correction; nothing to restore on unmount.
-        self.app.weekly_threshold_pct = self._settings.weekly_threshold
+        # and remember these values: unmount restores them (only the session
+        # adjustments revert, not this correction).
+        self._configured_lines = (
+            self._settings.threshold, self._settings.weekly_threshold,
+        )
+        self._configured_threshold = self._lines.threshold
+        self._sync_app_lines()
+        self._configured_strategy = self._settings.strategy
+        # The account lists rank by the file's settings; this view's session
+        # adjustments stay on it.
+        self.app.auto_settings = self._settings
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
+        self.watch(
+            self.app, "rows_form",
+            lambda _form: self._on_snapshot(self.app.snapshot), init=False,
+        )
         # LIVE only for `cswap tui --auto`: the flag is the consent, for that
         # launch alone. No saved setting does this, since one confirmed "Go
         # live" would then make every later menu visit switch accounts unasked.
@@ -130,12 +353,14 @@ class AutoScreen(Screen):
 
     def on_unmount(self) -> None:
         if self._engine is not None:
-            self._engine.stop()
+            self._engine.stop("view closed")
         # A session threshold must not outlive the engine it steered: unpin
         # the poll planner and put the bar tick back on the file value.
         self.app.switcher.clear_poll_policy_inputs()
-        if self._configured_threshold is not None:
-            self.app.threshold_pct = self._configured_threshold
+        if self._configured_lines is not None:
+            self.app.threshold_pct, self.app.weekly_threshold_pct = (
+                self._configured_lines
+            )
         self.app.set_store_only(False)
 
     def _on_theme_change(self, _theme: str) -> None:
@@ -144,6 +369,13 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def on_resize(self) -> None:
+        # The list is laid out to the box's width, known once the layout is. The
+        # screen may have been left by then, its widgets gone with it.
+        self.call_after_refresh(
+            lambda: self.is_running and self._on_snapshot(self.app.snapshot)
+        )
 
     def _on_refresh_status(self, _status: str) -> None:
         self._update_summary()
@@ -159,6 +391,8 @@ class AutoScreen(Screen):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         if action in ("threshold_step", "adjust_done") and not self._adjusting:
             return False  # hidden and inert until adjust mode is armed
+        if action == "adjust_threshold" and self._settings is not None:
+            return self._settings.strategy != "dynamic"  # its line is fixed
         return True
 
     def action_adjust_threshold(self) -> None:
@@ -200,16 +434,57 @@ class AutoScreen(Screen):
     def _set_threshold(self, value: float) -> None:
         if value == self._settings.threshold:
             return
+        self._lines = replace(self._lines, threshold=value)
         self._settings = replace(self._settings, threshold=value)
         if self._engine is not None:
             self._engine.apply_threshold(value)
-        self.app.threshold_pct = value
+        self._show_lines()
+
+    def _sync_app_lines(self) -> None:
+        self.app.threshold_pct = self._settings.threshold
+        self.app.weekly_threshold_pct = self._settings.weekly_threshold
+
+    def _show_lines(self) -> None:
+        """Redraw what reads the settings in force."""
+        self._sync_app_lines()
         self.query_one("#auto-active-panel", AccountsPanel).refresh()
         self._update_summary()
         # The Next best list ranks by the lines in force, so it must follow
         # the session value now rather than at the next snapshot: under a
         # weekly line the order and the 5h rows' "(line N%)" both move.
-        self._on_snapshot(self.app.snapshot)
+        if self.app.snapshot is not None:
+            self._on_snapshot(self.app.snapshot)
+
+    # -- strategy -------------------------------------------------------------
+
+    def action_cycle_strategy(self) -> None:
+        current = AUTOSWITCH_STRATEGIES.index(self._settings.strategy)
+        strategy = AUTOSWITCH_STRATEGIES[(current + 1) % len(AUTOSWITCH_STRATEGIES)]
+        if strategy == "dynamic" and self._adjusting:
+            self._end_adjust()  # its line is fixed
+        self._lines = replace(self._lines, strategy=strategy)
+        self._settings = engine_settings(self._lines)
+        self.refresh_bindings()  # `t` is off under `dynamic`
+        self._show_lines()
+        if self._strategy_timer is not None:
+            self._strategy_timer.stop()
+        self._strategy_timer = self.set_timer(STRATEGY_SETTLE_S, self._apply_strategy)
+
+    def _apply_strategy(self) -> None:
+        engine = self._engine
+        strategy = self._settings.strategy
+        if engine is None or (
+            engine.settings.strategy, engine.settings.threshold
+        ) == (strategy, self._settings.threshold):
+            return  # no net change, or an engine restarted with it already
+        engine.apply_strategy(strategy, self._lines)
+        engine.wake()  # show a decision under the new strategy now
+        self.query_one("#event-log", RichLog).write(
+            Text(
+                f"— strategy set to {strategy} for this session —",
+                style=Palette.from_theme(self.app.current_theme).muted,
+            )
+        )
 
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
@@ -222,7 +497,13 @@ class AutoScreen(Screen):
             f"threshold {pct_label(self._settings.threshold)}%",
             style=palette.accent if self._adjusting else "",
         )
-        if self._settings.threshold != self._configured_threshold:
+        if (
+            self._settings.strategy != "dynamic"
+            and self._settings.threshold != self._configured_threshold
+        ):
+            text.append(" (session)", style=palette.muted)
+        text.append(f" · {self._settings.strategy}")
+        if self._settings.strategy != self._configured_strategy:
             text.append(" (session)", style=palette.muted)
         if self._settings.weekly_threshold is not None:
             text.append(
@@ -308,7 +589,7 @@ class AutoScreen(Screen):
 
     def _restart_engine(self, *, dry_run: bool) -> None:
         if self._engine is not None:
-            self._engine.stop()
+            self._engine.stop("switched to dry-run" if dry_run else "switched to LIVE")
         self._start_engine(dry_run=dry_run)
 
     def _update_badge(self) -> None:
@@ -335,36 +616,66 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """Switch targets ranked by headroom against their own switch lines
-        (best first) — the engine's own ordering."""
-        # Same window set AND the same lines as the engine: autoswitch.model,
-        # each account's own line (its policy threshold, else the session
-        # threshold — `_settings` is what `_set_threshold` replaces), the
-        # weekly line, and the session threshold as the ruler every account is
-        # scored on, so the displayed ranking can never disagree with the
-        # account it picks.
+        """The accounts the engine would switch to, or while it stays those
+        that would follow, in its own order, then the other switchable ones
+        (``data.next_best_order``). In the short form those out of rotation
+        stand under a heading for each reason; the full form (``ui.rows``) says
+        it on each row."""
+        # The rows' figures read the same window set and lines as the engine:
+        # autoswitch.model, each account's own line (its policy threshold, else
+        # the session threshold, `_settings` being what `_set_threshold`
+        # replaces) and the weekly line.
         palette = Palette.from_theme(self.app.current_theme)
         settings = self._settings
-        models = parse_model_names(settings.model) if settings else ()
-        threshold = settings.threshold if settings else 90.0
-        weekly = settings.weekly_threshold if settings else None
-        candidates = [
-            acc for acc in snap.accounts
-            if acc.number != active_number and acc.switchable
+        weekly = settings.weekly_threshold
+        now = time.time()
+        state = data.read_engine_state(self.app.switcher.backup_dir)
+        ordered, note = data.rank_switch_candidates(
+            snap, settings, now, active_number, state=state
+        )
+        out = data.out_of_rotation(snap, state, now)
+        models = data.decision_models(
+            snap, settings, now, active_number, state=state
+        )
+        by_number = {acc.number: acc for acc in snap.accounts}
+        order = [
+            by_number[number]
+            for number in data.next_best_order(
+                snap, settings, now, ordered, state=state
+            )
         ]
-        ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
-        lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
-        for acc in candidates:
-            line = (
-                acc.policy.threshold if acc.policy.threshold is not None else threshold
+
+        text = Text()
+        text.append("Next best", style=palette.muted)
+        if not order:
+            text.append("\n  no other switchable accounts", style=palette.muted)
+            return text
+        # The box has no width before its first layout; its CSS padding is 2 a side.
+        budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
+        full = None
+        if self.app.rows_form == "full":
+            full = _full_candidates(
+                order, ordered, out, settings, models, now, budget, palette,
+                staying=note == data.STAYING,
             )
-            binding = binding_window(
-                oauth.relevant_windows(acc.usage.last_good, models),
-                line,
-                weekly,
-                scale=threshold,
-            )
-            head, entry = Text(), Text()
+        if full is not None:
+            lines, plain = full
+            if key := data.order_name(snap, settings, now, ordered, plain):
+                text.append(f" ({key})", style=palette.muted)
+            if note:
+                text.append(f"\n  {note}", style=palette.muted)
+            for line in lines:
+                text.append("\n")
+                text.append_text(line)
+            return text
+
+        if note:
+            text.append(f"\n  {note}", style=palette.muted)
+        # (acc, name, window label, what follows it)
+        short: list[tuple[AccountSnapshot, Text, Text, Text]] = []
+        for acc in order:
+            binding = data.binding_of(acc, settings, models, now)
+            head, label, entry = Text(), Text(), Text()
             head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
             head.append(acc.email, style=palette.foreground)
             if acc.usage.sentinel is not None:
@@ -372,43 +683,56 @@ class AutoScreen(Screen):
                     f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
                     style=palette.muted,
                 )
-                ranked.append((998.0, acc.number))
-            elif binding is None:
-                entry.append("  ")
-                entry.append_text(
-                    spend_mini(acc, palette)
-                    or Text("usage unknown", style=palette.muted)
+            elif hit := weekly_capped(
+                acc.policy.weekly_cap, acc.usage.ranking_value(now)
+            ):
+                window, pct = hit
+                style = palette.severity(pct)
+                label.append(f"  {window}", style=style)
+                entry.append(f" {pct:3.0f}% used", style=style)
+                entry.append(
+                    f" (cap {acc.policy.weekly_cap:g}%)", style=palette.muted
                 )
-                ranked.append((999.0, acc.number))
+            elif binding is None:
+                spend = spend_mini(acc, palette)
+                if spend is None:
+                    entry.append("  ")
+                    entry.append("usage unknown", style=palette.muted)
+                else:  # "$$" stands where a window's label does
+                    label.append("  ")
+                    label.append_text(spend[:2])
+                    entry.append_text(spend[2:])
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
                 # judged against.
-                entry.append(
-                    f"  {binding.label} {binding.pct:3.0f}% used",
-                    style=palette.severity(binding.pct),
-                )
+                if oauth.window_reset_passed({"resets_at": binding.resets_at}, now):
+                    # Ranked as unused, but not a reading: shown as unknown.
+                    # With no "%" to line up, it is all after an empty label.
+                    entry.append(f"  {binding.label} ?", style=palette.muted)
+                else:
+                    style = palette.severity(binding.pct)
+                    label.append(f"  {binding.label}", style=style)
+                    entry.append(f" {binding.pct:3.0f}% used", style=style)
                 if weekly is not None or acc.policy.threshold is not None:
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
-                ranked.append((-binding.line_headroom, acc.number))
-            lines[acc.number] = (acc, head, entry)
-
-        text = Text()
-        text.append("Next best", style=palette.muted)
-        if not ranked:
-            text.append("\n  no other switchable accounts", style=palette.muted)
-            return text
-        order = [lines[number] for _pct, number in sorted(ranked)]
-        # The box has no width before its first layout; its CSS padding is 2 a side.
-        budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
-        for row in fit_login(
+            short.append((acc, head, label, entry))
+        rows = fit_login(
             lambda login: [
-                Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))
-                for acc, head, tail in order
+                Text.assemble(head, label, tail, Text(login_segment(acc, login), style=palette.muted))
+                for acc, head, label, tail in short
             ],
             budget,
-        ):
+        )
+        # Padded after the login form is chosen: padding never costs a note.
+        rows = _aligned(rows, [part for _acc, *part in short], budget)
+        heading = ""
+        for (acc, *_part), row in zip(short, rows):
+            reason = out.get(acc.number, "")
+            if reason != heading:
+                heading = reason
+                text.append(f"\n  {reason}:", style=palette.muted)
             text.append(row)
         return text
