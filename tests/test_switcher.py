@@ -21710,8 +21710,11 @@ class TestLoginOnlyTheCredentialsFileHolds:
         return self.switcher()._read_account_credentials(num, f"{num}@example.com")
 
     def strike(self, num: str) -> None:
+        """A refusal of the stored login, old enough that its backoff is over."""
         fp = oauth.credential_fingerprint(self.stored(num))
-        self.switcher()._usage_store.record(
+        store = self.switcher()._usage_store
+        store.clock = lambda: time.time() - 3600
+        store.record(
             {num: FetchRecord(error="invalid_grant", struck_fp=fp)},
             {num: (f"{num}@example.com", f"org-{num}")})
 
@@ -21745,7 +21748,9 @@ class TestLoginOnlyTheCredentialsFileHolds:
 
         if path == "check":
             self.switcher().usage_entries_by_account()
-            assert self.kc.data[self.ITEM] == item
+            # A blank item gets the file's login once the usage read takes it.
+            assert self.kc.data[self.ITEM] == (
+                new if case == "emptied-item" else item)
             assert self.switcher()._get_sequence_data()["activeAccountNumber"] == 1
         else:  # to the account signed in to, or away from the one in use
             target = (
