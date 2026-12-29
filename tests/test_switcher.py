@@ -20372,10 +20372,10 @@ class TestPollPolicyInputsCarryTheWeeklyLine:
         os.utime(path, (later, later))
         assert switcher._poll_policy_inputs() == (85.0, 99.0, ("Fable",))
 
-        # `dynamic` has lines of its own, which `cswap list` draws.
+        # `dynamic` polls by the same lines, which `cswap list` draws.
         set_setting(switcher.backup_dir, "autoswitch.strategy", "dynamic")
         os.utime(path, (later + 5, later + 5))
-        assert switcher._poll_policy_inputs() == (99.0, None, ("Fable",))
+        assert switcher._poll_policy_inputs() == (85.0, 99.0, ("Fable",))
         set_setting(switcher.backup_dir, "autoswitch.strategy", "best")
         os.utime(path, (later + 10, later + 10))
 

@@ -41,11 +41,7 @@ from claude_swap.lines import (
     window_line,
 )
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.settings import (
-    AutoSwitchSettings,
-    engine_settings,
-    parse_model_names,
-)
+from claude_swap.settings import AutoSwitchSettings, parse_model_names
 from claude_swap.snapshot_source import SnapshotSource
 from claude_swap.switcher import last_seen_note, sentinel_note
 
@@ -268,7 +264,6 @@ def decision_models(
     """The model windows a tick on these readings counts: none of the watched
     ones while ``dynamic`` judges them all that leaves no account to work on.
     ``cswap run`` sessions are not read, so no peer is blocked."""
-    settings = engine_settings(settings)
     models = parse_model_names(settings.model)
     if not models or settings.strategy != "dynamic" or active_number is None:
         return models
@@ -283,7 +278,8 @@ def decision_models(
         {acc.number: acc.usage.ranking_value(now) for acc in snap.accounts},
         active_number, peers, models,
         _engine_rules()._resolve_thresholds(settings, policies=policies),
-        settings.hysteresis_pct, policies, lambda num: False,
+        settings.weekly_threshold, settings.hysteresis_pct, policies,
+        lambda num: False,
     )
     return () if full else models
 
@@ -330,7 +326,6 @@ def _with_active_at_its_line(
     a counted window is at its line already, so that the raise lowers no
     figure, or where none is left.
     """
-    settings = engine_settings(settings)
     active = next(acc for acc in snap.accounts if acc.number == active_number)
     rules = _engine_rules(
         _models=decision_models(snap, settings, now, active_number, state=state)
@@ -385,16 +380,14 @@ def _rank_tick(
 
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
     Not mirrored: a quarantine released for a replaced login, the waits before
-    a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
-    weekly quota would lapse, its way back after a ``/login``, and the hold on
-    a disabled account whose login is not saved yet), the new reads before one,
+    a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while
+    work goes on, its way back after a ``/login``, and the hold on a disabled
+    account whose login is not saved yet), the new reads before one,
     a ``cswap run`` session's part in whether ``dynamic`` counts the model
     windows, and the checks as a target is entered (a ``cswap run`` session
     that is live or unreadable, another account's login in the slot, a failed
     refresh or switch).
     """
-    # ``dynamic`` decides on lines of its own, as the engine does.
-    settings = engine_settings(settings)
     accounts = {acc.number: acc for acc in snap.accounts}
     current = active_number
     if current not in accounts:
@@ -566,7 +559,6 @@ def next_best_order(
     headroom against their own switch lines. Accounts at their weekly cap
     follow every other reading: the engine does not land on them. Those out of
     rotation stand last, together by reason."""
-    settings = engine_settings(settings)
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}

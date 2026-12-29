@@ -78,6 +78,7 @@ from claude_swap.lines import (
 from claude_swap.locking import FileLock
 from claude_swap.logging_config import decision_logger
 from claude_swap.models import AccountPolicy
+from claude_swap.pace import WEEKLY_PERIOD_S
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -86,10 +87,10 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
-    engine_settings,
     log_unrecognized_keys,
     parse_model_names,
 )
+from claude_swap.subscription import identity_key
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -669,11 +670,13 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
-# ``dynamic``'s test before an early move (`_quota_would_lapse`), and the burn
-# it is measured against (`_observe_burn`).
-LAPSE_MARGIN = 0.5
-BURN_WINDOW_S = 3 * 3600.0
-BURN_MIN_SPAN_S = 600.0
+# ``dynamic`` moves early once the account in use has shown no use for this long:
+# a prompt cache lives an hour (Claude Code 2.1.358 logs its cache writes on a
+# subscription login as 1-hour ones, ``ephemeral_1h_input_tokens``), so by then
+# the move throws none away.
+PAUSE_S = 3600.0
+# The load ``_may_lapse`` counts on: half of what all accounts in rotation hold.
+FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
 # resets this close are one.
 RESET_JITTER_S = 5.0
@@ -690,75 +693,37 @@ def _unread_since_blind_departure(
     return left is None or left.consecutive_failures > 0
 
 
-def _observe_burn(
-    raw: object, levels: Mapping[str, float], now: float
-) -> tuple[dict, float]:
-    """Add this tick's weekly percents (by account number) to the burn record
-    ``raw``. Returns the new record and the burn: weekly points per second, all
-    accounts together, from the rises over the last ``BURN_WINDOW_S``, or 0
-    while the record covers less than ``BURN_MIN_SPAN_S``. A record that is
-    malformed, from the future or older than the window starts afresh, and so
-    does an account whose level was last seen by a tick longer ago than that.
-
-    Two limits: points are counted alike on every plan, so plans of different
-    sizes are judged roughly (``LAPSE_MARGIN`` allows a factor of two), and
-    readings are whole percents.
-    """
+def _observe_use(
+    raw: object, account: str, pcts: Mapping[str, float], now: float
+) -> dict:
+    """The record of the account in use after a look at it: its percents by
+    window, and ``since`` when one of them last changed (a window that is not
+    there reads as 0). Without a usable record of this account nothing shows a
+    pause, so one starts now."""
     try:
-        since, at = float(raw["since"]), float(raw["at"])
-        seen = {str(n): [float(v), float(t)] for n, (v, t) in raw["levels"].items()}
-        rises = [[float(t), float(p)] for t, p in raw["rises"]]
+        since, last = float(raw["since"]), raw["levels"]
+        if (
+            raw["account"] == account
+            and since <= now
+            and all(pcts.get(w, 0) == last.get(w, 0) for w in {*pcts, *last})
+        ):
+            return {"account": account, "levels": dict(pcts), "since": since}
     except (AttributeError, KeyError, TypeError, ValueError):
-        at = -math.inf
-    if not 0 <= now - at <= BURN_WINDOW_S:
-        since, seen, rises = now, {}, []
-    for num, pct in levels.items():
-        last, read_at = seen.get(num, (None, now))
-        if now - read_at > BURN_WINDOW_S:
-            last = None
-        if last is not None and pct > last:
-            rises.append([now, pct - last])
-        # A fall of up to a point is jitter; a larger one is a window reset.
-        if last is None or pct > last or pct < last - 1:
-            last = pct
-        seen[num] = [last, now]
-    rises = [[t, p] for t, p in rises if now - t <= BURN_WINDOW_S]
-    record = {"since": since, "at": now, "levels": seen, "rises": rises}
-    covered = now - since
-    if covered < BURN_MIN_SPAN_S:
-        return record, 0.0
-    return record, sum(p for _, p in rises) / min(BURN_WINDOW_S, covered)
+        pass
+    return {"account": account, "levels": dict(pcts), "since": now}
 
 
-def _quota_would_lapse(
-    current: str, resets: Mapping[str, float], targets: Sequence[str],
-    usage: dict, thresholds: Mapping[str, float], burn: float, now: float,
-    *, chosen: bool = False,
+def _may_lapse(
+    value: dict | str | None, line: float, accounts: int, now: float
 ) -> bool:
-    """Whether staying on ``current`` could leave weekly quota unspent.
-
-    ``resets`` holds each account's weekly reset, ``targets`` the sooner ones
-    that can be landed on now. Staying spends ``current`` first: its quota plus
-    all due by a target's reset is compared with ``LAPSE_MARGIN`` of the burn.
-
-    For an account ``chosen`` by hand only the sooner ones' quota counts, and
-    with no burn measured nothing does.
-    """
-    if chosen and not burn:
-        return False
-
-    def unspent(num: str) -> float:
-        value = usage.get(num)
-        pcts = _window_pcts(value if isinstance(value, dict) else None)
-        return thresholds[num] - pcts.get("7d", 0.0)
-
-    return any(
-        (0.0 if chosen else unspent(current))
-        + sum(max(0.0, unspent(n)) for n, r in resets.items()
-              if r <= resets[num] + RESET_JITTER_S)
-        > LAPSE_MARGIN * burn * (resets[num] - now)
-        for num in targets
-    )
+    """Whether an account that waits longer could lose weekly quota: its reset
+    is nearer than the time its quota up to ``line`` takes when the work fills
+    ``FLEET_LOAD`` of all ``accounts``. Plans are counted alike."""
+    reset = _seven_day_reset_ts(value, now)
+    pcts = _window_pcts(value if isinstance(value, dict) else None)
+    left = (line - pcts.get("7d", 0.0)) / 100.0
+    need = left * WEEKLY_PERIOD_S / (FLEET_LOAD * accounts)
+    return reset is not None and reset - now < need
 
 
 class ThresholdMap(dict):
@@ -872,30 +837,38 @@ def _paused_landings(
 
 def _models_block_all(
     usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
-    models: tuple[str, ...], thresholds: Mapping[str, float], margin: float,
+    models: tuple[str, ...], thresholds: Mapping[str, float],
+    weekly_threshold: float | None, margin: float,
     policies: Mapping[str, AccountPolicy],
     blocked: Callable[[str], bool],
 ) -> bool:
     """Whether the ``models`` windows are all that leaves no account to work on:
-    with them the active account is at its line and no peer has ``margin``
-    points under its own, without them one of these does. The margin keeps a
-    reading that dips by a point from counting as room, and with them counted a
-    peer ``blocked`` names has none. An account at its weekly cap has no room
-    either way."""
+    with them the active account is at a line of its own and no peer has
+    ``margin`` points under each of its lines, without them one of these does.
+    The margin keeps a reading that dips by a point from counting as room, and
+    with them counted a peer ``blocked`` names has none. An account at its
+    weekly cap has no room either way."""
 
     def room_to_work(counted: tuple[str, ...]) -> bool:
-        read = {num: usage.get(num) for num in (current, *peers)}
-        _, headroom = _apply_weekly_caps(
-            read, _headroom_by_account(read, counted), policies
-        )
-        return any(
-            h is not None
-            and (room := h - (100.0 - thresholds[num])) > 0
-            # ``blocked`` reads files: asked last, of a peer with model room.
-            and (num == current
-                 or (room >= margin and not (counted and blocked(num))))
-            for num, h in headroom.items()
-        )
+        for num in (current, *peers):
+            value = usage.get(num)
+            value = value if isinstance(value, dict) else None
+            room = line_room(
+                oauth.relevant_windows(value, counted),
+                thresholds[num], weekly_threshold,
+            )
+            if (
+                room is not None
+                and room > 0
+                and not weekly_capped(
+                    policies.get(num, AccountPolicy()).weekly_cap, value
+                )
+                # ``blocked`` reads files: asked last, of a peer with model room.
+                and (num == current
+                     or (room >= margin and not (counted and blocked(num))))
+            ):
+                return True
+        return False
 
     return not room_to_work(models) and room_to_work(())
 
@@ -1021,8 +994,6 @@ class AutoSwitchEngine:
         clock: Callable[[], float] = time.time,
     ):
         self.switcher = switcher
-        # ``dynamic`` decides on lines of its own, whoever built the settings.
-        settings = engine_settings(settings)
         self.settings = settings
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
@@ -1086,8 +1057,8 @@ class AutoSwitchEngine:
         # and the recorded account: written at a later check.
         self._unrecorded_login: tuple[str, str | None] | None = None
         self._unhealthy_ticks = 0
-        # A dry run's own burn record (`_measure_burn`).
-        self._dry_burn: dict | None = None
+        # A dry run's own record of the account in use (`_pause`).
+        self._dry_use: dict | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -1741,28 +1712,28 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
-    def _measure_burn(self, usage: dict[str, dict | str | None]) -> float:
-        """This tick's burn (``_observe_burn``), kept in the state file so that
-        a new engine per tick measures too. A dry run writes nothing: it keeps
-        its own record, seeded once from the file."""
-        levels = {
-            num: pct
-            for num, value in usage.items()
-            if isinstance(value, dict)
-            and (pct := _window_pcts(value).get("7d")) is not None
-        }
-        record = self._dry_burn if self.dry_run else None
-        if record is None:
-            record = self._read_state().get("burn")
-        record, burn = _observe_burn(record, levels, self.clock())
+    def _pause(self, entry: UsageEntry | None) -> float:
+        """Seconds for which no 5-hour or 7-day reading of the account in use has
+        changed, up to when this one was taken; 0 on an old one. Kept in the
+        state file, so that a restarted engine knows it too; a dry run writes
+        nothing and keeps its own record, seeded once from the file."""
+        value = entry.decision_value() if entry and entry.identity else None
+        if not isinstance(value, dict):
+            return 0.0
+        now, pcts = self.clock(), _window_pcts(value)
+        # A standby that was promoted is no longer a dry run: the file again.
+        stored = (self.dry_run and self._dry_use) or self._read_state().get("use")
+        use = _observe_use(stored, identity_key(*entry.identity), pcts, now)
         if self.dry_run:
-            self._dry_burn = record
-        else:
+            self._dry_use = use
+        elif use != stored:
             try:
-                self._mutate_state(lambda state: state.update(burn=record))
+                self._mutate_state(lambda state: state.update(use=use))
             except (OSError, LockError) as exc:
-                _logger.warning("Could not record the burn rate: %s", exc)
-        return burn
+                _logger.warning("Could not record the account in use: %s", exc)
+        if entry.age_s > STALE_OK_S:
+            return 0.0
+        return entry.fetched_at - use["since"]
 
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
@@ -1904,8 +1875,9 @@ class AutoSwitchEngine:
             )
         )
 
-        # Measured on every such tick, whatever it goes on to decide.
-        burn = self._measure_burn(usage) if dynamic else 0.0
+        # Looked at on every such tick, whatever it goes on to decide.
+        if dynamic:
+            self._pause(entries.get(current))
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
@@ -1934,7 +1906,7 @@ class AutoSwitchEngine:
         # A switch and ``cswap add`` write the recorded account and a `/login`
         # in Claude Code does not.
         recorded = self.switcher.recorded_account_number()
-        unsaved = chosen = False
+        unsaved = chosen = cache_lost = False
         # ``dynamic`` keeps a choice made by hand: not the account the engine
         # last landed on or accepted. With ``returnAfterLogin`` off a `/login`
         # is such a choice.
@@ -2018,7 +1990,7 @@ class AutoSwitchEngine:
                     # No way back: the strategy goes on from the new login.
                     if watched:
                         # The prompt cache is lost: ``dynamic`` moves at once.
-                        burn = 0.0
+                        cache_lost = True
                     accepted = self._accept_login(current, recorded)
                     # A `/login` before the next check is still seen.
                     self._agreed_account = current if accepted else None
@@ -2428,30 +2400,34 @@ class AutoSwitchEngine:
             return self._stay_blind(active_binding, active_entry)
 
         def _can_wait() -> bool:
-            """``dynamic`` only: hold an early move while no weekly quota would
-            lapse, since each move rewrites the prompt cache. An active account
-            that reached a line by the refetch does not wait."""
+            """``dynamic`` only: hold an early move while work goes on, since it
+            throws away a warm prompt cache, unless a sooner account could lose
+            quota by it. An active account that reached a line by the refetch does
+            not wait. Nor does one whose prompt cache a failed way back after a
+            ``/login`` has lost. An account chosen by hand is held through both
+            that and a pause."""
             if not (dynamic and trigger == "consume-first" and ordered):
                 return False
             binding = self._binding(usage.get(current), settings, thresholds[current])
             if binding is not None and binding.over:
                 return False
-            resets = {
-                num: reset
-                for num in oauth_candidates
-                if (reset := _seven_day_reset_ts(usage.get(num), decided_now))
-            }
-            # Quota past a weekly cap is never spent, so it cannot lapse.
-            spendable = {
-                num: min(
-                    thresholds[num],
-                    policies.get(num, AccountPolicy()).weekly_cap or 100.0,
+            if not chosen and (
+                cache_lost or self._pause(entries.get(current)) >= PAUSE_S
+            ):
+                return False
+            if any(
+                _may_lapse(
+                    usage.get(num),
+                    # Quota past a weekly cap is never spent, so it cannot lapse.
+                    min(
+                        window_line(
+                            "7d", thresholds[num], settings.weekly_threshold
+                        ),
+                        policies.get(num, AccountPolicy()).weekly_cap or 100.0,
+                    ),
+                    len(oauth_candidates) + 1, decided_now,
                 )
-                for num in (current, *resets)
-            }
-            if _quota_would_lapse(
-                current, resets, ordered, usage, spendable, burn, decided_now,
-                chosen=chosen,
+                for num in ordered
             ):
                 return False
             self._emit(NoSwitchEvent(
@@ -2461,8 +2437,8 @@ class AutoSwitchEngine:
                     + (
                         "the active account was chosen by hand: kept while "
                         "no weekly quota would lapse" if chosen else
-                        "its weekly quota still fits before then at the "
-                        "measured burn"
+                        "there is time to spend it; moving once the account in "
+                        "use is idle for an hour, or that reset gets near"
                     )
                 ),
             ))
@@ -3863,6 +3839,7 @@ class AutoSwitchEngine:
                 usage, current, peers, self._models,
                 self._resolve_thresholds() if thresholds is None
                 else thresholds,
+                self.settings.weekly_threshold,
                 self.settings.hysteresis_pct,
                 self.switcher.account_policies(),
                 lambda num: self._session_blocks_switch(
@@ -4170,7 +4147,7 @@ class AutoSwitchEngine:
         than sleeping toward another account's later known reset.
 
         ``dynamic`` has a second way out, and the earlier one counts: 5h and
-        7d alone under the account's line (a peer ``hysteresis_pct`` lower),
+        7d alone under the account's lines (a peer ``hysteresis_pct`` lower),
         where `_models_block_all` stops counting the model windows. A weekly
         cap holds on both ways."""
         dynamic = self.settings.strategy == "dynamic"
@@ -4185,25 +4162,27 @@ class AutoSwitchEngine:
                 continue
             cap = policies.get(num, AccountPolicy()).weekly_cap
             capped = [r for _, _, r in over_weekly_cap(cap, value)]
-            ways = [(self._models, 100.0)]
-            if dynamic:
-                line = thresholds[num]
-                if num != numbers[0]:
-                    # A peer with exactly the margin left has room.
-                    line = math.nextafter(
-                        line - self.settings.hysteresis_pct, math.inf
-                    )
-                ways.append(((), line))
-            for models, line in ways:
-                if not capped and not any(
-                    pct >= line
-                    for _, pct, _ in oauth.relevant_windows(value, models)
-                ):
-                    continue  # not exhausted: doesn't gate the blocked state
-                resets = (
-                    _limiting_reset_ts(value, models, line),
-                    *map(_parse_reset_ts, capped),
+            margin = 0.0 if num == numbers[0] else self.settings.hysteresis_pct
+
+            def own_line(label: str) -> float:
+                line = window_line(
+                    label, thresholds[num], self.settings.weekly_threshold
                 )
+                # A peer with exactly the margin left has room.
+                return min(line, math.nextafter(line - margin, math.inf))
+
+            ways = [(self._models, lambda label: 100.0)]
+            if dynamic:
+                ways.append(((), own_line))
+            for models, line_of in ways:
+                full = [
+                    _parse_reset_ts(resets_at)
+                    for label, pct, resets_at in oauth.relevant_windows(value, models)
+                    if pct >= line_of(label)
+                ]
+                if not capped and not full:
+                    continue  # not exhausted: doesn't gate the blocked state
+                resets = (*full, *map(_parse_reset_ts, capped))
                 usable_at = max((ts for ts in resets if ts is not None), default=None)
                 if usable_at is None or usable_at <= now:
                     return None  # unprovable recovery: don't oversleep
@@ -4286,27 +4265,10 @@ class AutoSwitchEngine:
             self._decision_models,
         )
 
-    def apply_strategy(self, strategy: str, lines: AutoSwitchSettings) -> None:
-        """Session override from the TUI: the strategy the next tick picks by,
-        on the switch lines and margin of ``lines``, or on its own under
-        ``dynamic``. The poll cadence follows the lines, so it is pinned again
-        when they change."""
-        before = self.settings
-        self.settings = engine_settings(replace(
-            before,
-            strategy=strategy,
-            threshold=lines.threshold,
-            weekly_threshold=lines.weekly_threshold,
-            hysteresis_pct=lines.hysteresis_pct,
-        ))
-        if (self.settings.threshold, self.settings.weekly_threshold) != (
-            before.threshold, before.weekly_threshold
-        ):
-            self.switcher.set_poll_policy_inputs(
-                self._min_effective_threshold(),
-                self.settings.weekly_threshold,
-                self._models,
-            )
+    def apply_strategy(self, strategy: str) -> None:
+        """Session override from the TUI: the strategy the next tick picks by.
+        No re-pin: the poll cadence does not depend on it."""
+        self.settings = replace(self.settings, strategy=strategy)
 
     def _next_delay(self, outcome: TickOutcome) -> float:
         interval = self.settings.interval_seconds

@@ -32,7 +32,7 @@ from claude_swap.json_output import (
 )
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.poll_policy import NO_PLAN_ERROR
-from claude_swap.settings import AutoSwitchSettings, engine_settings
+from claude_swap.settings import AutoSwitchSettings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 from claude_swap.tui.autoview import _full_candidates
@@ -2107,10 +2107,8 @@ class _FakeEngine:
         self.settings = dataclasses.replace(self.settings, threshold=threshold)
         self.applied_thresholds.append(threshold)
 
-    def apply_strategy(self, strategy: str, lines) -> None:
-        self.settings = engine_settings(
-            dataclasses.replace(lines, strategy=strategy)
-        )
+    def apply_strategy(self, strategy: str) -> None:
+        self.settings = dataclasses.replace(self.settings, strategy=strategy)
 
     def wake(self) -> None:
         self.wakes += 1
@@ -2277,31 +2275,6 @@ class TestAutoScreen:
             assert app.threshold_pct == 90.0
             assert fake._poll_inputs_override is None
 
-    async def test_dynamic_shows_its_own_line_and_has_no_adjust(
-        self, tmp_path, fake_engine
-    ):
-        (tmp_path / "settings.json").write_text(json.dumps({
-            "schemaVersion": 1, "autoswitch": {
-                "strategy": "dynamic", "threshold": 85, "weeklyThreshold": 97,
-            },
-        }))
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        assert (app.threshold_pct, app.weekly_threshold_pct) == (99.0, None)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            from textual.widgets import Static
-
-            assert "t" not in app.screen.active_bindings
-            await pilot.press("t", "right")
-            await pilot.pause()
-            summary = app.screen.query_one("#auto-summary", Static).render().plain
-            assert "threshold 99%" in summary
-            assert "session" not in summary and "weekly" not in summary
-            assert fake_engine.instances[0].applied_thresholds == []
-
     async def test_threshold_adjust_escape_exits_mode_not_screen(
         self, tmp_path, fake_engine
     ):
@@ -2381,14 +2354,13 @@ class TestAutoScreen:
             await self._open(pilot)
             summary = app.screen.query_one("#auto-summary", Static)
             engine = fake_engine.instances[0]
-            assert f"99% · {configured} · poll" in summary.render().plain
+            assert f"90% · {configured} · poll" in summary.render().plain
             screen = app.screen
             for strategy in AUTOSWITCH_STRATEGIES:  # a full round
                 await pilot.press("s")
                 await pilot.pause()
                 mark = "" if strategy == configured else " (session)"
-                line = 99 if strategy == "dynamic" else 90  # its line is fixed
-                assert f"{line}% · {strategy}{mark} · poll" in summary.render().plain
+                assert f"90% · {strategy}{mark} · poll" in summary.render().plain
                 assert engine.wakes == 0
                 assert engine.settings.strategy == configured
             screen._apply_strategy()
@@ -2427,22 +2399,13 @@ class TestAutoScreen:
             assert fake_engine.instances[1].settings.strategy == AUTOSWITCH_STRATEGIES[4]
             assert (tmp_path / "settings.json").read_text() == saved
 
-    async def test_strategy_key_brings_dynamics_lines_and_gives_the_others_back(
-        self, tmp_path, fake_engine, monkeypatch
+    async def test_the_threshold_key_works_under_dynamic(
+        self, tmp_path, fake_engine
     ):
         from textual.widgets import Static
 
-        from claude_swap.tui import autoview
-
-        monkeypatch.setattr(autoview, "STRATEGY_SETTLE_S", 60.0)
-        # `dynamic` is next, and `best` comes after it.
         (tmp_path / "settings.json").write_text(json.dumps({
-            "schemaVersion": 1,
-            "autoswitch": {
-                "strategy": "priority-consume-first",
-                "threshold": 70,
-                "weeklyThreshold": 80,
-            },
+            "schemaVersion": 1, "autoswitch": {"strategy": "dynamic"},
         }))
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -2450,56 +2413,13 @@ class TestAutoScreen:
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open(pilot)
-            screen = app.screen
-            summary = screen.query_one("#auto-summary", Static)
-            engine = fake_engine.instances[0]
-
-            def shown() -> str:
-                return summary.render().plain
-
-            def engine_lines() -> tuple:
-                return engine.settings.threshold, engine.settings.weekly_threshold
-
-            await pilot.press("t")
-            await pilot.press("s")  # out of the adjust mode, into `dynamic`
-            await pilot.pause()
-            assert not screen._adjusting
-            assert "99% · dynamic (session) · poll" in shown()
-            assert (app.threshold_pct, app.weekly_threshold_pct) == (99.0, None)
+            summary = app.screen.query_one("#auto-summary", Static)
+            assert "90% · dynamic · poll" in summary.render().plain
             await pilot.press("t", "left")
             await pilot.pause()
-            assert not screen._adjusting  # its line is fixed
-            assert "99% · dynamic" in shown()
-            screen._apply_strategy()
-            assert engine_lines() == (99.0, None)
-
-            await pilot.press("s")
-            await pilot.pause()
-            assert "70% · best (session) · weekly 80% · poll" in shown()
-            assert (app.threshold_pct, app.weekly_threshold_pct) == (70.0, 80.0)
-            screen._apply_strategy()
-            assert engine_lines() == (70.0, 80.0)
-            await pilot.press("t", "left")
-            await pilot.pause()
-            assert screen._adjusting
-            assert "69% (session) · best" in shown()
-
-            # A threshold set for the session is back after `dynamic`.
-            for _ in range(4):
-                await pilot.press("s")
-            await pilot.pause()
-            screen._apply_strategy()
-            assert engine_lines() == (99.0, None)
-            await pilot.press("s")
-            await pilot.pause()
-            screen._apply_strategy()
-            assert engine_lines() == (69.0, 80.0)
-
-            await pilot.press("s", "s", "s", "s")
-            await pilot.pause()
-            await pilot.press("escape")
-            await pilot.pause()
-            assert (app.threshold_pct, app.weekly_threshold_pct) == (70.0, 80.0)
+            assert "89% (session) · dynamic · poll" in summary.render().plain
+            assert fake_engine.instances[0].settings.threshold == 89.0
+            assert app.threshold_pct == 89.0
 
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
@@ -3301,7 +3221,10 @@ class TestAutoScreen:
 
         from tests.test_autoswitch import EngineHarness, _entry_for, _iso_at, _usage7
 
-        h = EngineHarness(temp_home, strategy="dynamic", model="Fable")
+        h = EngineHarness(
+            temp_home, strategy="dynamic", model="Fable",
+            threshold=99.0, hysteresis_pct=2.0,  # as `_rows_settings` writes
+        )
         h.clock.now = time.time()  # the screens read the real clock
         for number in range(1, 5):
             h.seed(number, f"user{number}@example.com")
@@ -3882,6 +3805,9 @@ def _ten_accounts() -> list[AccountSnapshot]:
 
 
 def _rows_settings(tmp_path, rows="full", strategy="dynamic", **autoswitch) -> None:
+    if strategy == "dynamic":
+        # The fleets here sit at a 99% line with 2 points of landing room.
+        autoswitch = {"threshold": 99, "hysteresisPct": 2, **autoswitch}
     (tmp_path / "settings.json").write_text(json.dumps({
         "schemaVersion": 1,
         "autoswitch": {"strategy": strategy, "model": "Fable", **autoswitch},
