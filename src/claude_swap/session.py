@@ -1593,12 +1593,9 @@ class SessionManager:
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
             dropped = False
-            login_unreadable = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 try:
                     self.switcher._invalidate_session_credentials(account_num, email)
-                except CredentialReadError:
-                    login_unreadable = True  # no copy can be made: always seed over it
                 except OSError as e:
                     # The mark stays, so the next run tries again.
                     raise SessionError(
@@ -1606,16 +1603,8 @@ class SessionManager:
                         f"session profile could not be removed ({e}); check the "
                         "permissions on the folder, then run this again."
                     ) from e
-                except ClaudeSwitchError as e:
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): the login in its "
-                        "session profile could not be copied or removed, so it "
-                        f"was left there: {e}. Fix that and run this again."
-                    ) from e
                 dropped = True
-            if not login_unreadable and self._is_session_valid(
-                session_dir, email, org_uuid
-            ):
+            if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
                 # peer `cswap run` can bootstrap while we wait — and its
@@ -1655,8 +1644,6 @@ class SessionManager:
                 session_dir, account_num, email, org_uuid
             )
             self._bootstrap(session_dir, account_num, email, org_uuid, dropped)
-            if login_unreadable:
-                clear_session_stale(session_dir)
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
@@ -1686,7 +1673,7 @@ class SessionManager:
                 # Only the login: the folder holds the account's history too.
                 try:
                     self.switcher._invalidate_session_credentials(account_num, email)
-                except (ClaudeSwitchError, OSError) as e:
+                except OSError as e:
                     self._logger.warning(
                         f"Could not remove the login in {session_dir}: {e}"
                     )

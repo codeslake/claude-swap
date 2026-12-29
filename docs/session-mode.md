@@ -88,8 +88,6 @@ A session refreshes its own copy of the account's token while it runs. After it 
 
 While a session profile's `.claude.json` cannot be read, cswap leaves the login in that profile alone: a `cswap run` that would have to set the profile up again stops, and a usage check does not refresh the account's stored login. When that login is the stored one, or is provably no newer and nothing runs there, the profile is set up again and both go ahead. `cswap login N` gets past it too once no session runs there (for an account added from a token, `cswap add-token` with a new token).
 
-When a new stored login replaces the profile's, a profile login that may be the only copy is first saved to `cswap unclaimed`: one that no slot stores and that is dated or ends later than the login stored for its account, or whose account has none stored. A login that cannot be saved stays in the profile and `cswap run` stops until that is fixed. A login that cannot be read does not stop the run, which starts from the stored one.
-
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 
 ## Usage
