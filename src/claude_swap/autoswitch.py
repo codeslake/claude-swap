@@ -3889,7 +3889,8 @@ class AutoSwitchEngine:
             # while this check ran stands.
             try:
                 result = self.switcher.switch_to(
-                    number, json_output=True, expected_active=decided_for
+                    number, json_output=True, expected_active=decided_for,
+                    leaving_disabled=trigger == "disabled-active",
                 )
             except ActiveAccountChangedError as exc:
                 self._emit(

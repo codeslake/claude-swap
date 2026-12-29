@@ -12633,6 +12633,28 @@ class TestDisabledWhileInUse:
         assert harness.active_number() == 1
         assert not switcher.was_disabled_in_use("1")
 
+    def test_a_mark_that_goes_before_the_locks_keeps_it(self, harness):
+        switcher = harness.switcher
+        switcher.set_account_disabled("1", True)
+        prefetch = switcher._prefetch_live_identity
+        pending = ["1"]
+
+        # The switch by hand, after the engine's last look at the mark.
+        def switched_by_hand():
+            if pending:
+                switcher.switch_to(pending.pop(), json_output=True)
+            return prefetch()
+
+        with patch.object(
+            switcher, "_prefetch_live_identity", side_effect=switched_by_hand
+        ):
+            outcome = harness.tick_with_usage(self.LOW)
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
+        assert self._reasons(harness) == ["active-changed"]
+        assert "lastSwitchAt" not in harness.state()
+
     @pytest.mark.parametrize(
         "in_use, said",
         [(50, "no-qualifying-candidate"), (100, "all-exhausted")],

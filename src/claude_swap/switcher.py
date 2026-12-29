@@ -10125,7 +10125,7 @@ class ClaudeAccountSwitcher:
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False,
-        expected_active: str | None = None,
+        expected_active: str | None = None, leaving_disabled: bool = False,
     ) -> dict | None:
         """Switch to specific account.
 
@@ -10134,6 +10134,8 @@ class ClaudeAccountSwitcher:
         the recovery path for a live login gone stale (e.g. after --import).
         ``expected_active`` is the slot the caller decided from: if another is
         in use once the switch holds its locks, ``ActiveAccountChangedError``.
+        ``leaving_disabled`` says that slot is left for being disabled while in
+        use: the same error if its mark is gone by then.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -10272,6 +10274,7 @@ class ClaudeAccountSwitcher:
             force_activate=force,
             provenance=provenance,
             expected_active=expected_active,
+            leaving_disabled=leaving_disabled,
         )
         warnings: list[str] = []
         self._warn_weekly_cap(target_account, json_output, warnings)
@@ -11217,6 +11220,7 @@ class ClaudeAccountSwitcher:
         force_activate: bool = False,
         provenance: dict | None = None,
         expected_active: str | None = None,
+        leaving_disabled: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -11346,12 +11350,14 @@ class ClaudeAccountSwitcher:
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             # A switch takes these locks, so one made while the caller decided
             # is finished by now or comes after this one.
-            if (
-                expected_active is not None
-                and self.current_account_number() != expected_active
+            if expected_active is not None and (
+                self.current_account_number() != expected_active
+                or (leaving_disabled
+                    and not self.was_disabled_in_use(expected_active))
             ):
                 raise ActiveAccountChangedError(
-                    "the active account changed while this check ran"
+                    "the active account or its disabled mark changed while "
+                    "this check ran"
                 )
             data = self._get_sequence_data()
             # A switch ends every mark. Saved only by the write that records
