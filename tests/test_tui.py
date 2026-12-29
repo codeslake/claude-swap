@@ -3242,11 +3242,18 @@ class TestAutoScreen:
         assert lines[3] == "   4  user4@example.com  5h 100% used"
 
     @pytest.mark.parametrize(
-        "strategy",
-        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+        ("strategy", "order"),
+        [
+            ("best", (5, 2, 3)),
+            # Who would follow first: "5" has more room than "2", and its
+            # weekly window resets later. "3" is spent.
+            ("weekly-first", (2, 5, 3)),
+            ("consume-first", (2, 5, 3)),
+            ("priority-consume-first", (2, 5, 3)),
+        ],
     )
     async def test_candidates_below_the_line_say_the_engine_stays(
-        self, tmp_path, fake_engine, strategy
+        self, tmp_path, fake_engine, strategy, order
     ):
         lines = await self._panel(
             tmp_path, strategy,
@@ -3255,16 +3262,95 @@ class TestAutoScreen:
                 make_account(2, entry=self._weekly(60.0, 3)),
                 make_account(3, entry=self._weekly(10.0, 0.5, 100.0)),  # spent
                 make_account(4, entry=self._weekly(10.0, 1), disabled=True),
+                make_account(5, entry=self._weekly(10.0, 4)),
             ],
         )
 
         assert lines[1] == "  active account below its line: staying"
-        # By headroom, however soon a weekly window resets; the disabled
-        # account last, under its reason.
         assert [line.split()[1] if "@" in line else line for line in lines[2:]] == [
-            "user2@example.com", "user3@example.com",
+            *(f"user{n}@example.com" for n in order),
             "  disabled:", "user4@example.com",
         ]
+
+    async def test_candidates_go_by_headroom_when_nobody_would_follow(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=self._weekly(20.0, 2)),
+                make_account(2, entry=self._weekly(100.0, 1)),
+                make_account(3, entry=self._weekly(10.0, 3), disabled=True),
+                make_account(4, entry=self._weekly(10.0, 0.5, 100.0)),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        # However soon a weekly window resets.
+        assert [line.split()[1] if "@" in line else line for line in lines[2:]] == [
+            "user2@example.com", "user4@example.com",
+            "  disabled:", "user3@example.com",
+        ]
+
+    @pytest.mark.parametrize(
+        "peers, spent",
+        [
+            # (7d pct, days to its reset, own switch line): the soonest reset,
+            # the most headroom, one over its own line.
+            (((90, 2, None), (10, 4, None), (60, 3, 50)), {"4"}),
+            # All over their lines: whoever follows is still said to be.
+            (((80, 2, 50), (60, 4, 50), (70, 3, 50)), {"2", "3", "4"}),
+        ],
+        ids=["one-over-its-line", "all-over-their-lines"],
+    )
+    async def test_staying_lists_begin_with_whom_the_engine_takes_at_the_line(
+        self, tmp_path, temp_home, fake_engine, peers, spent
+    ):
+        from unittest.mock import patch
+
+        from tests.test_autoswitch import EngineHarness, _entry_for, _iso_at, _usage7
+
+        h = EngineHarness(temp_home, strategy="dynamic", model="Fable")
+        h.clock.now = time.time()  # the screens read the real clock
+        for number in range(1, 5):
+            h.seed(number, f"user{number}@example.com")
+        h.make_live("user1@example.com", 1)
+        h.engine = h._make_engine(dry_run=True)
+        for number, (_pct, _days, line) in enumerate(peers, 2):
+            if line is not None:
+                h.switcher.set_account_threshold(str(number), line)
+
+        def entry(pct7: float, days: float) -> UsageEntry:
+            reset = _iso_at(h.clock.now + days * 86400)
+            return _entry_for(_usage7(10, pct7, reset), h.clock.now)
+
+        entries = {
+            str(number): entry(pct, days)
+            for number, (pct, days, _line) in enumerate(peers, 2)
+        }
+        entries["1"] = entry(50, 1)
+        with patch.object(
+            h.switcher, "_collect_usage_entries", return_value=entries
+        ):
+            accounts = list(h.switcher.accounts_snapshot(fetch=set()).accounts)
+        h.tick_with_entries(entries)
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
+        h.tick_with_entries({**entries, "1": entry(99, 1)})
+        (taken,) = [
+            str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)
+        ]
+        _rows_settings(tmp_path)
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        rows = {row.split()[0]: row for row in best if "@" in row}
+        assert next(iter(rows)) == taken, best
+        assert best[0] == (
+            "Next best (soonest 7d reset)" if len(spent) == 1
+            else "Next best (most headroom)"
+        )
+        assert {n for n, row in rows.items() if "no headroom left" in row} == spent
+        assert [row.split()[0] for row in dashboard] == list(rows), dashboard
 
     async def test_candidates_out_of_rotation_stand_last_under_their_reason(
         self, tmp_path, fake_engine

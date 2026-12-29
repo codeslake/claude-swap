@@ -193,10 +193,14 @@ def _full_candidates(
     now: float,
     width: int,
     palette: Palette,
+    *,
+    staying: bool = False,
 ) -> tuple[list[Text], list[str]] | None:
     """``accs`` as full "Next best" rows in their order, and the numbers of
     those the heading is read off: whom ``ranked`` names, and rows nothing sets
-    apart. None where ``width`` has no room for the rows."""
+    apart. ``staying``: those in ``ranked`` would only follow, so their rows
+    read as any other. None where ``width`` has no room for the rows."""
+    taken = [] if staying else ranked
     configured = {name.lower() for name in parse_model_names(settings.model)}
     usage = []
     for acc in accs:
@@ -204,7 +208,7 @@ def _full_candidates(
         words = None
         if acc.usage.sentinel is not None:
             words = data.sentinel_label(acc.usage.sentinel, acc.number)
-        elif acc.usage.last_error == NO_PLAN_ERROR and acc.number not in ranked:
+        elif acc.usage.last_error == NO_PLAN_ERROR and acc.number not in taken:
             chips = {}  # its note stands for the figures
         elif not chips:
             words = "usage unknown"
@@ -215,7 +219,7 @@ def _full_candidates(
     rows, plain = [], []
     for acc, body, (_chips, words) in zip(accs, bodies, usage):
         note, apart = _candidate_note(
-            acc, settings, models, out.get(acc.number), acc.number in ranked,
+            acc, settings, models, out.get(acc.number), acc.number in taken,
             now, palette,
         )
         if acc.number in ranked or not apart:
@@ -612,10 +616,11 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """The accounts the engine would switch to, in its own order, then the
-        other switchable ones (``data.next_best_order``). In the short form
-        those out of rotation stand under a heading for each reason; the full
-        form (``ui.rows``) says it on each row."""
+        """The accounts the engine would switch to, or while it stays those
+        that would follow, in its own order, then the other switchable ones
+        (``data.next_best_order``). In the short form those out of rotation
+        stand under a heading for each reason; the full form (``ui.rows``) says
+        it on each row."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`
@@ -650,7 +655,8 @@ class AutoScreen(Screen):
         full = None
         if self.app.rows_form == "full":
             full = _full_candidates(
-                order, ordered, out, settings, models, now, budget, palette
+                order, ordered, out, settings, models, now, budget, palette,
+                staying=note == data.STAYING,
             )
         if full is not None:
             lines, plain = full

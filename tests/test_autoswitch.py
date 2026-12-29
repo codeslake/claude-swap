@@ -12560,7 +12560,7 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
 
     with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
         snap = h.switcher.accounts_snapshot(fetch=set())
-    ordered, _note = tui_data.rank_switch_candidates(
+    ordered, note = tui_data.rank_switch_candidates(
         snap, h.settings, h.clock.now, snap.active_number,
         state=tui_data.read_engine_state(h.switcher.backup_dir),
     )
@@ -12568,6 +12568,14 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
 
     picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
     assert picked == ([expected] if expected else []), h.events
+    if note == tui_data.STAYING:
+        # The screen names who would follow: take "1" to its 99% line.
+        usage = {**entries["1"].last_good, "five_hour": {"pct": 99.0}}
+        h.tick_with_entries({**entries, "1": _entry_for(usage, h.clock.now)})
+        picked = [
+            str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)
+        ]
+        assert picked, h.events
     assert not [e for e in h.events if isinstance(e, ErrorEvent)], h.events
     assert ordered[:1] == picked, ordered
 
@@ -12994,3 +13002,118 @@ class TestAStateStampFromAClockSetBack:
         harness.clock.advance(IDLE_HOLD_MAX_S + 1)
         harness.tick_with_usage(held)
         assert harness.engine._unhealthy_ticks == 1
+
+
+# id: (settings, the active account's own line, its (5h, 7d, Fable) figures as
+#      they are, and with it at its line)
+_FOLLOWS = {
+    "5h": ({}, None, (50, 20), (90, 20)),
+    "7d": ({}, None, (20, 50), (20, 90)),
+    "own-line": ({"weekly_threshold": 95}, 70, (60, 20), (70, 20)),
+    "weekly-line": ({"weekly_threshold": 95}, 70, (20, 60), (20, 95)),
+    "model-binds-without-a-5h-figure": (
+        {"model": "Fable"}, None, (None, 10, 50), (None, 10, 90)),
+}
+
+
+def _who_follows(
+    temp_home: Path, strategy: str, settings: dict, own_line: int | None,
+    figures: tuple, at_line: tuple, peer_figures: tuple,
+    read_reset_days: float = 1,
+) -> tuple[list[str], list[str]]:
+    """``(ordered, picked)``: the screen's rows while "1" stays on ``figures``,
+    and whom a check takes once it reads ``at_line``. The peers are "2" up, and
+    the weekly resets run in number order. ``read_reset_days`` is how far ahead
+    the reset of the ``figures`` reading is."""
+    h = EngineHarness(temp_home, strategy=strategy, **settings)
+    for num in range(1, len(peer_figures) + 2):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    h.switcher.set_account_priority("1", 100)
+    h.switcher.set_account_priority("2", 50)
+    if own_line:
+        h.switcher.set_account_threshold("1", own_line)
+
+    def entry(days: int, pct5, pct7, fable=None) -> UsageEntry:
+        usage = _usage7(pct5, pct7, _iso_at(h.clock.now + days * 86400))
+        if fable is not None:
+            usage["scoped"] = [{"name": "Fable", "pct": fable}]
+        return _entry_for(usage, h.clock.now)
+
+    peers = {str(num): entry(num, *pcts) for num, pcts in enumerate(peer_figures, 2)}
+    entries = {"1": entry(read_reset_days, *figures), **peers}
+
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state={},
+    )
+    assert note == tui_data.STAYING
+    h.tick_with_entries(entries)
+    assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
+    h.tick_with_entries({"1": entry(1, *at_line), **peers})
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    return ordered, picked
+
+
+@pytest.mark.parametrize("case", _FOLLOWS)
+@pytest.mark.parametrize(
+    ("strategy", "expected"),
+    [("best", "4"), ("weekly-first", "3"), ("consume-first", "3"),
+     ("priority-consume-first", "3")],
+)
+def test_next_best_names_who_follows(
+    temp_home: Path, strategy: str, expected: str, case: str
+):
+    """While the engine stays, the first row is whom a check takes once the
+    active account is at its line. Under ``best`` the rows go by headroom."""
+    # Headroom 4, 3, 2. "2" is over its line.
+    ordered, picked = _who_follows(
+        temp_home, strategy, *_FOLLOWS[case], ((95, 10), (40, 20), (10, 30))
+    )
+
+    assert picked == [expected]
+    assert ordered[:1] == ([] if strategy == "best" else picked), ordered
+
+
+@pytest.mark.parametrize("strategy", ["consume-first", "weekly-first"])
+def test_next_best_names_who_follows_a_model_window(temp_home: Path, strategy: str):
+    """A per-model window binds the active account under a weekly line, and each
+    peer is over one of its lines with a few points left."""
+    ordered, picked = _who_follows(
+        temp_home, strategy, {"model": "Fable", "weekly_threshold": 97}, None,
+        (10, 20, 80), (10, 20, 97), ((10, 98), (94, 10)),
+    )
+
+    assert picked == ["3"]
+    assert ordered[:1] == picked, ordered
+
+
+def test_next_best_names_who_follows_without_a_full_model_window(temp_home: Path):
+    """Under ``dynamic`` a model window that is full on every account is not
+    counted, so another window has to reach the line."""
+    # "3" has more room than "2", and its weekly window resets later.
+    ordered, picked = _who_follows(
+        temp_home, "dynamic", {"model": "Fable"}, None,
+        (10, 20, 99), (10, 99, 99), ((10, 30, 100), (10, 10, 100)),
+    )
+
+    assert picked == ["2"]
+    assert ordered[:1] == picked, ordered
+
+
+@pytest.mark.parametrize("strategy", ["weekly-first", "consume-first"])
+def test_next_best_names_who_follows_a_week_that_has_reset(
+    temp_home: Path, strategy: str
+):
+    """A reading from before the active account's reset counts as unused, and
+    raised to the line it still counts."""
+    ordered, picked = _who_follows(
+        temp_home, strategy, {}, None, (None, 60), (None, 90),
+        ((95, 10), (40, 20), (10, 30)), read_reset_days=-0.01,
+    )
+
+    assert picked == ["3"]
+    assert ordered[:1] == picked, ordered
