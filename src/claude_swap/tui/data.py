@@ -279,9 +279,10 @@ def rank_switch_candidates(
     Not mirrored: a quarantine released for a replaced login, the waits before
     a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
     weekly quota would lapse, and its way back after a ``/login``), the new
-    reads before one, and the checks as a target is entered (a ``cswap run``
-    session that is live or unreadable, another account's login in the slot,
-    a failed refresh or switch).
+    reads before one, a ``cswap run`` session's part in whether ``dynamic``
+    counts the model windows, and the checks as a target is entered (a ``cswap
+    run`` session that is live or unreadable, another account's login in the
+    slot, a failed refresh or switch).
     """
     # ``dynamic`` decides on lines of its own, as the engine does.
     settings = engine_settings(settings)
