@@ -1952,6 +1952,7 @@ class AutoSwitchEngine:
         # prompt cache on the recorded one.
         recorded = self.switcher.recorded_account_number() if dynamic else None
         go_back = unsaved = chosen = False
+        self._in_step = dynamic and self._in_step
         if dynamic and current == recorded:
             self._in_step = True
             # Chosen by hand: not the account the engine last landed on or

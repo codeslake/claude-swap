@@ -6712,21 +6712,20 @@ class TestDynamicStrategy:
         event = self._switch(h)
         assert (event.trigger, event.dry_run) == (trigger, True)
 
-    @pytest.mark.parametrize(
-        "strategy", ["best", "weekly-first", "consume-first"]
-    )
+    @pytest.mark.parametrize("strategy", ["best", "weekly-first", "consume-first"])
     def test_other_strategies_stay_on_the_new_login(self, temp_home, strategy):
         h = self._on_1(temp_home)
-        h.engine.stop()
-        h.settings = replace(h.settings, strategy=strategy)
-        h.engine = h._make_engine()
+        h.engine.apply_strategy(strategy, h.settings)
         usage = self._fleet(h, {"2": self._week(h, 50, 5)})
         h.tick_with_usage(usage)
         h.events.clear()
-        self._login(h, 2)
+        self._login(h, 3)
         h.tick_with_usage(usage)
-        assert self._live(h) == "2"
+        assert self._live(h) == "3"
         assert "switch" not in h.kinds()
+        h.engine.apply_strategy("dynamic", h.settings)
+        h.tick_with_usage(self._fleet(h))  # 3 resets first: nothing to leave for
+        assert self._live(h) == "3"
 
     @pytest.mark.parametrize(
         "per_hour, pct7, chosen_moves, engine_moves",
