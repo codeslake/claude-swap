@@ -15,12 +15,13 @@ import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap.autoswitch import AutoSwitchEngine
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     USAGE_FOREIGN_CREDENTIAL,
@@ -55,7 +56,8 @@ from claude_swap.paths import (
 )
 from claude_swap.pin import PIN_DIRNAME, PIN_IDENTITY_FILENAME
 from claude_swap.session import SessionManager, keychain_service_name, mark_session_stale
-from claude_swap.settings import set_setting, settings_path
+from claude_swap.session import session_dir_for
+from claude_swap.settings import AutoSwitchSettings, set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials, CredentialStore
 from claude_swap.process_detection import ClaudeSession
 from claude_swap.switcher import (
@@ -1049,27 +1051,24 @@ class TestActiveSlotFromLogin:
 
     _TEXT_END = {"stamp": _SIGN_IN + 300, "expires_at": "9999999999000"}
 
-    @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass, kept", [
-        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN},
-         False, False, True),
-        ({"expires_at": 9_999_999_999_500}, {}, False, False, False),
-        ({"expires_at": 9_999_999_999_500}, {"stamp": _SIGN_IN},
-         False, False, False),
+    @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass", [
+        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False, False),
+        ({"expires_at": 9_999_999_999_500}, {}, False, False),
+        ({"expires_at": 9_999_999_999_500}, {"stamp": _SIGN_IN}, False, False),
         ({"stamp": _SIGN_IN},
-         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"},
-         False, False, True),
-        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False, True),
-        ({"stamp": _SIGN_IN}, _TEXT_END, False, False, False),
-        ({"stamp": _SIGN_IN}, _TEXT_END, False, True, False),
-        ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False, True),
-        ({"expires_at": None}, {}, False, False, False),
+         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False, False),
+        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
+        ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False),
+        ({"expires_at": None}, {}, False, False),
         ({"stamp": _SIGN_IN},
          {"stamp": _SIGN_IN + 86_400_000, "expires_at": 7_000_000_000_000},
-         False, False, True),
+         False, False),
         ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
-         {"stamp": _SIGN_IN}, False, False, True),
+         {"stamp": _SIGN_IN}, False, False),
         ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
-         {"stamp": _SIGN_IN}, False, True, True),
+         {"stamp": _SIGN_IN}, False, True),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "one-sign-in-date-and-the-live-login-ends-later",
@@ -1081,11 +1080,9 @@ class TestActiveSlotFromLogin:
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,
-        usage_pass, kept,
+        usage_pass,
     ):
-        """The live login ends sooner than the stored one unless it says.
-        A safety copy of the stored one is ``kept`` where it ends or is dated
-        later."""
+        """The live login ends sooner than the stored one unless it says."""
         live = self._login("rt-live", **{"expires_at": 8_000_000_000_000} | live)
         stored = self._login("rt-stored", **stored)
         s = self._switcher(sample_sequence_data, live, backups={"1": stored})
@@ -1103,205 +1100,14 @@ class TestActiveSlotFromLogin:
                 s.switch_to("2", json_output=True)
 
         assert self._backup(s, "1") == live
-        assert self._stash_rows(s) == (
-            [("replaced-stored-login", "1", stored)] if kept else []
-        )
-
-    #: A stored login that ends later than the live one, which is dated later,
-    #: and one that is dated later and ends sooner.
-    _REPLACED = {
-        "stored-ends-later": (
-            {"stamp": _SIGN_IN + 86_400_000, "expires_at": 8_000_000_000_000},
-            {"stamp": _SIGN_IN},
-        ),
-        "stored-is-dated-later": (
-            {"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
-            {"stamp": _SIGN_IN},
-        ),
-    }
-
-    def _replacing(self, sample_sequence_data, shape):
-        live, stored = self._REPLACED[shape]
-        live = self._login("rt-live", **live)
-        stored = self._login("rt-stored", **stored)
-        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
-        return s, live, stored
-
-    def _store_the_live_login(self, s, usage_pass):
-        with self._lookup(True), patch(
-            "claude_swap.oauth.try_fetch_usage_for_account",
-            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
-        ):
-            if usage_pass:
-                s.usage_entries_by_account()
-            else:
-                s.switch_to("2", json_output=True)
-
-    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
-        "switch", "usage-pass",
-    ])
-    @pytest.mark.parametrize("shape", list(_REPLACED))
-    def test_a_replaced_stored_login_is_kept(
-        self, temp_home, sample_sequence_data, shape, usage_pass
-    ):
-        s, live, stored = self._replacing(sample_sequence_data, shape)
-
-        self._store_the_live_login(s, usage_pass)
-
-        assert self._backup(s, "1") == live
-        assert self._stash_rows(s) == [("replaced-stored-login", "1", stored)]
-        [row] = s._store._list_unclaimed_credentials().values()
-        assert row["fingerprint"] == oauth.credential_fingerprint(stored)
-
-    @pytest.mark.parametrize("copy_fails", [False, True], ids=[
-        "copied", "copy-fails",
-    ])
-    def test_a_login_replaced_in_another_slot_is_kept(
-        self, temp_home, sample_sequence_data, copy_fails
-    ):
-        """The config names slot 1 and the live login is slot 3's, so the
-        switch stores it there."""
-        live, stored = self._REPLACED["stored-is-dated-later"]
-        live = self._login("rt-live", **live)
-        stored = self._login("rt-stored", **stored)
-        s = self._switcher(
-            sample_sequence_data, live, slots=("1", "2", "3"),
-            backups={"3": stored},
-        )
-        write = s._store._write_unclaimed_credential
-
-        def copy(credentials, context, **kwargs):
-            if copy_fails and credentials == stored:
-                raise OSError("disk full")
-            return write(credentials, context, **kwargs)
-
-        with patch(
-            "claude_swap.oauth.fetch_oauth_profile",
-            return_value={
-                "uuid": "uuid-3", "email": self._EMAILS["3"],
-                "organizationUuid": "",
-            },
-        ), patch.object(s._store, "_write_unclaimed_credential", copy):
-            s.switch_to("2", json_output=True)
-
-        assert self._backup(s, "3") == (stored if copy_fails else live)
-        assert sorted(self._stash_rows(s)) == [("foreign", "1", live)] + (
-            [] if copy_fails else [("replaced-stored-login", "3", stored)]
-        )
-        assert s._get_sequence_data()["activeAccountNumber"] == 2
-
-    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
-        "switch", "usage-pass",
-    ])
-    @pytest.mark.parametrize("held", ["foreign", "no-row"])
-    def test_a_login_the_stash_already_holds_is_still_copied(
-        self, temp_home, sample_sequence_data, held, usage_pass
-    ):
-        """A row of another reason is not the copy. Bytes whose row could not
-        be written get the copy's row."""
-        s, live, stored = self._replacing(
-            sample_sequence_data, "stored-ends-later"
-        )
-        s._store._write_unclaimed_credential(
-            stored, {"reason": "foreign", "configSlot": "1"}
-        )
-        if held == "no-row":  # its row could not be written
-            s._store._mutate_stash_manifest(lambda rows: rows.clear())
-
-        self._store_the_live_login(s, usage_pass)
-
-        assert self._backup(s, "1") == live
-        copy = ("replaced-stored-login", "1", stored)
-        assert self._stash_rows(s) == (
-            [("foreign", "1", stored), copy] if held == "foreign" else [copy]
-        )
-
-    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
-        "switch", "usage-pass",
-    ])
-    @pytest.mark.parametrize("shape", list(_REPLACED))
-    def test_a_stored_login_that_cannot_be_copied_is_not_replaced(
-        self, temp_home, sample_sequence_data, shape, usage_pass, caplog
-    ):
-        s, live, stored = self._replacing(sample_sequence_data, shape)
-        failed = contextlib.nullcontext() if usage_pass else pytest.raises(
-            OSError, match="disk full"
-        )
-
-        with patch.object(
-            s._store, "_write_unclaimed_credential",
-            side_effect=OSError("disk full"),
-        ), failed:
-            self._store_the_live_login(s, usage_pass)
-
-        assert (s._read_credentials(), self._backup(s, "1")) == (live, stored)
-        assert s._get_sequence_data()["activeAccountNumber"] == 1
-        if usage_pass:
-            assert "Backup resync for account 1 failed" in caplog.text
-
-    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
-        "switch", "usage-pass",
-    ])
-    @pytest.mark.parametrize("shape", list(_REPLACED))
-    def test_a_refused_stored_login_is_replaced_without_a_copy(
-        self, temp_home, sample_sequence_data, shape, usage_pass
-    ):
-        s, live, stored = self._replacing(sample_sequence_data, shape)
-        s._record_refused_login(
-            "1", self._EMAILS["1"], "", oauth.credential_fingerprint(stored)
-        )
-        # A usage pass takes up the new login once the row's backoff is over.
-        after_backoff = s._usage_store.clock() + 600
-        s._usage_store.clock = lambda: after_backoff
-
-        self._store_the_live_login(s, usage_pass)
-
-        assert self._backup(s, "1") == live
         assert self._stash_rows(s) == []
 
-    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
-        "switch", "usage-pass",
-    ])
-    @pytest.mark.parametrize("live_stamp, stored_stamp", [
-        (_SIGN_IN + 300, _SIGN_IN),
-        (_SIGN_IN - 300, _SIGN_IN),
-        (None, _SIGN_IN),
-        (True, _SIGN_IN),
-        (_SIGN_IN, float("nan")),
-    ], ids=[
-        "dates-within-the-jitter", "stored-dated-later-within-the-jitter",
-        "a-live-login-without-a-date", "a-bool-date", "a-nan-date",
-    ])
-    def test_an_ordinary_rotation_keeps_no_copy(
-        self, temp_home, sample_sequence_data, live_stamp, stored_stamp,
-        usage_pass,
-    ):
-        """The live login ends later, as after a renewal by Claude Code."""
-        live = self._login(
-            "rt-live", expires_at=9_999_999_999_500, stamp=live_stamp
-        )
-        s = self._switcher(sample_sequence_data, live, backups={
-            "1": self._login("rt-stored", stamp=stored_stamp),
-        })
-
-        self._store_the_live_login(s, usage_pass)
-
-        assert self._backup(s, "1") == live
-        assert self._stash_rows(s) == []
-
-    @pytest.mark.parametrize("shape", [None, *_REPLACED])
     def test_a_damaged_usage_cache_does_not_stop_a_switch_from_a_newer_login(
-        self, temp_home, sample_sequence_data, shape
+        self, temp_home, sample_sequence_data
     ):
-        """Where the refusal cannot be read, the copy is made."""
-        if shape:
-            s, live, stored = self._replacing(sample_sequence_data, shape)
-        else:
-            live = self._login("rt-live")
-            stored = self._login("rt-stored", expires_at=8_000_000_000_000)
-            s = self._switcher(
-                sample_sequence_data, live, backups={"1": stored}
-            )
+        live = self._login("rt-live")
+        stored = self._login("rt-stored", expires_at=8_000_000_000_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
         with self._lookup(True), patch.object(
             s._usage_store, "entries", side_effect=ValueError("damaged cache"),
         ):
@@ -1309,32 +1115,6 @@ class TestActiveSlotFromLogin:
 
         assert self._backup(s, "1") == live
         assert s._get_sequence_data()["activeAccountNumber"] == 2
-        assert self._stash_rows(s) == (
-            [("replaced-stored-login", "1", stored)] if shape else []
-        )
-
-    @pytest.mark.parametrize("failing", ["_write_account_credentials",
-                                         "_write_stash_manifest"])
-    def test_a_repeated_usage_pass_keeps_one_copy(
-        self, temp_home, sample_sequence_data, failing
-    ):
-        s, live, stored = self._replacing(
-            sample_sequence_data, "stored-ends-later"
-        )
-        target = s if failing == "_write_account_credentials" else s._store
-        now = s._usage_store.clock()
-
-        with patch.object(target, failing, side_effect=OSError("disk full")):
-            for later in (0, 600):  # past the row's poll interval
-                s._usage_store.clock = lambda: now + later
-                self._store_the_live_login(s, usage_pass=True)
-
-        assert [
-            s._store._read_unclaimed_credential(i)[0]
-            for i in s._store._list_unclaimed_credentials()
-        ] == [stored]
-        # A copy whose manifest row cannot be written lets nothing be replaced.
-        assert self._backup(s, "1") == stored
 
     def test_a_usage_pass_leaves_the_newer_stored_login(
         self, temp_home, sample_sequence_data
@@ -5740,37 +5520,6 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with(     # lineage continuity restored
             "1", "test@example.com", self._CC_ROTATED
         )
-
-    def test_adopting_a_cc_rotation_copies_a_later_dated_stored_login_first(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
-    ):
-        """The sign-in date can tell neither way which login still works, so
-        the stored one is kept in ``cswap unclaimed`` before the write."""
-        def dated(login, signed_in):
-            body = json.loads(login)["claudeAiOauth"]
-            body["refreshTokenExpiresAt"] = signed_in
-            return json.dumps({"claudeAiOauth": body})
-
-        self._CC_ROTATED = dated(self._CC_ROTATED, 9_000_000_000_000)
-        self._EXPIRED = stored = dated(self._EXPIRED, 9_000_000_100_000)
-        switcher = self._switcher(sample_sequence_data)
-        switcher._probe_verdicts[
-            switcher._lineage_key(
-                "1", "test@example.com",
-                oauth.credential_fingerprint(self._CC_ROTATED),
-            )
-        ] = True
-        switcher._write_account_credentials("1", "test@example.com", stored)
-        _, _, write_backup, _, _ = self._adopt_pass(switcher)
-
-        write_backup.assert_called_once_with(
-            "1", "test@example.com", self._CC_ROTATED
-        )
-        rows = switcher._store._list_unclaimed_credentials()
-        assert [
-            (row["reason"], switcher._store._read_unclaimed_credential(key)[0])
-            for key, row in rows.items()
-        ] == [("replaced-stored-login", stored)]
 
     def test_adopting_a_known_foreign_credential_defers(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -21390,19 +21139,17 @@ class TestSwitchSkipsRejectedLogins:
 
 
 class TestLoginOnlyInTheCredentialsFile:
-    """macOS: a refresh can land only in ``.credentials.json`` while the
-    Keychain item keeps the spent pair, or has both tokens blanked."""
+    """macOS: a refresh can reach ``.credentials.json`` and not the Keychain."""
 
     _FUTURE = 9999999999000
-    _E1, _E2 = "a@example.com", "b@example.com"
+    _E1, _E2 = "account1@example.com", "account2@example.com"
     _KEY = ("Claude Code-credentials", macos_keychain.keychain_account_name())
 
     @staticmethod
-    def _login(rt, at, exp, signed_in=_FUTURE, uuid="uuid-1", ids=True, **siblings):
+    def _login(rt, at, exp, signed_in=_FUTURE, uuid="uuid-1", **siblings):
         body = {"accessToken": at, "refreshToken": rt, "expiresAt": exp,
-                "refreshTokenExpiresAt": signed_in}
-        if ids:
-            body["accountUuid"] = uuid
+                "refreshTokenExpiresAt": signed_in,
+                **({"accountUuid": uuid} if uuid else {})}
         return json.dumps({"claudeAiOauth": body, **siblings})
 
     _PAST = 1_000_000_000_000
@@ -21410,39 +21157,35 @@ class TestLoginOnlyInTheCredentialsFile:
     _LIVE = ("rt-new", "sk-new", _FUTURE)
     _EMPTIED = ("", "", 0)
     _ME = {"uuid": "uuid-1", "email": _E1, "organizationUuid": None}
+    _NEXT = oauth.RefreshOutcome(_login("rt-next", "sk-next", _FUTURE + 1), None)
+    _401 = oauth.UsageOutcome(None, error="http-401")
     _old = property(lambda self: self._login(*self._SPENT))
     _new = property(lambda self: self._login(*self._LIVE))
     _blank = property(lambda self: self._login(*self._EMPTIED))
 
     @pytest.fixture(autouse=True)
-    def _machine(self, temp_home, block_real_keychain):
+    def _machine(self, temp_home, block_real_keychain, sample_sequence_data):
         self.home, self.kc = temp_home, block_real_keychain
+        self.file = temp_home / ".claude" / ".credentials.json"
+        self.roster = sample_sequence_data
 
     def _config(self, email, uuid):
         return json.dumps({"oauthAccount": {"emailAddress": email, "accountUuid": uuid}})
 
     def _world(self, *, item, file, backup, pin=None):
-        """Two slots, slot 1 active. ``pin``: None, "standing", or "cleared"
-        (a pin has run here and none stands)."""
+        """Slot 1 is active. A "cleared" ``pin`` has run here; none stands."""
         s = ClaudeAccountSwitcher()
         s.platform = Platform.MACOS
         s._setup_directories()
-        at, emails = "2024-01-01T00:00:00Z", {"1": self._E1, "2": self._E2}
-        s._write_json(s.sequence_file, {
-            "activeAccountNumber": 1, "lastUpdated": at, "sequence": [1, 2],
-            "accounts": {n: {"email": e, "uuid": f"uuid-{n}", "added": at}
-                         for n, e in emails.items()},
-        })
+        s._write_json(s.sequence_file, self.roster)
         (self.home / ".claude.json").write_text(self._config(self._E1, "uuid-1"))
         two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
-        for num, login in (("1", backup), ("2", two)):
-            s._write_account_credentials(num, emails[num], login)
-            config = self._config(emails[num], f"uuid-{num}")
-            s._write_account_config(num, emails[num], config)
+        for num, email, login in (("1", self._E1, backup), ("2", self._E2, two)):
+            s._write_account_credentials(num, email, login)
+            config = self._config(email, f"uuid-{num}")
+            s._write_account_config(num, email, config)
         self.kc.data[self._KEY] = item
-        (self.home / ".claude" / ".credentials.json").write_bytes(
-            file if isinstance(file, bytes) else file.encode()
-        )
+        self.file.write_bytes(file if isinstance(file, bytes) else file.encode())
         if pin:
             memo = s.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
             memo.parent.mkdir()
@@ -21465,20 +21208,16 @@ class TestLoginOnlyInTheCredentialsFile:
         return s._fetch_active_usage("1", self._E1, active.value)
 
     @contextlib.contextmanager
-    def _server(self, usage=None, during=None, profile=None):
+    def _server(self, usage=None, during=lambda: None, profile=None):
         """The endpoints: usage accepts, the token endpoint records the POST."""
         def fetch(*args, **kwargs):
-            if during is not None:
-                during()
+            during()
             return usage or oauth.UsageOutcome({"five_hour": {"pct": 10}})
 
-        refused = oauth.RefreshOutcome(None, "invalid_grant")
-        with patch("claude_swap.oauth.try_fetch_usage_for_account",
-                   side_effect=fetch), \
-             patch("claude_swap.oauth.fetch_oauth_profile",
-                   return_value=profile), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   return_value=refused) as post:
+        post = MagicMock(return_value=oauth.RefreshOutcome(None, "invalid_grant"))
+        with patch.multiple(oauth, try_refresh_oauth_credentials=post,
+                            try_fetch_usage_for_account=MagicMock(side_effect=fetch),
+                            fetch_oauth_profile=MagicMock(return_value=profile)):
             yield post
 
     @pytest.mark.parametrize("path", ["pass", "switch"])
@@ -21500,21 +21239,15 @@ class TestLoginOnlyInTheCredentialsFile:
 
     @pytest.mark.parametrize(("rt", "ends", "backup", "usage", "held"), [
         pytest.param("rt-new", _PAST, None, None, "rt-next", id="expired"),
-        pytest.param("rt-new", _FUTURE, None,
-                     oauth.UsageOutcome(None, error="http-401"), "rt-next",
-                     id="refused"),
+        pytest.param("rt-new", _FUTURE, None, _401, "rt-next", id="refused"),
         pytest.param("rt-old", _PAST, "_new", None, "rt-new", id="expired-and-older"),
     ])
-    def test_a_dead_login_of_the_file_is_renewed_or_restored(
-        self, rt, ends, backup, usage, held
-    ):
+    def test_a_dead_login_is_renewed_or_restored(self, rt, ends, backup, usage, held):
         file = self._login(rt, "sk-file", ends)
-        s = self._world(item=self._blank, file=file,
-                        backup=getattr(self, backup) if backup else file)
+        backup = getattr(self, backup) if backup else file
+        s = self._world(item=self._blank, file=file, backup=backup)
         with self._server(usage=usage) as post:
-            post.return_value = oauth.RefreshOutcome(
-                self._login("rt-next", "sk-next", self._FUTURE + 3_600_000), None
-            )
+            post.return_value = self._NEXT
             self._pass(s)
         assert post.call_count == (held == "rt-next")
         assert self._held() == self._stored(s) == held
@@ -21536,8 +21269,7 @@ class TestLoginOnlyInTheCredentialsFile:
         pytest.param(_EMPTIED, ("", "sk-new", _FUTURE), id="file-without-a-pair"),
         pytest.param((*_SPENT, 0), (*_LIVE, 0), id="date-of-0"),
         pytest.param((*_SPENT, 10**9), (*_LIVE, 10**9), id="date-in-seconds"),
-        pytest.param(("rt-old", "sk-old", _FUTURE), ("rt-new", "sk-new", _PAST),
-                     id="older-file"),
+        pytest.param((*_SPENT[:2], _FUTURE), (*_LIVE[:2], _PAST), id="older-file"),
         pytest.param('{"mcpOAuth": {}}', _LIVE, id="item-without-a-login-object"),
     ])
     def test_the_item_stays(self, item, file):
@@ -21549,7 +21281,7 @@ class TestLoginOnlyInTheCredentialsFile:
     def test_an_unreadable_file_keeps_the_item(self, caplog, file):
         s = self._world(item=self._blank, file=file or b"", backup=self._old)
         if file is None:
-            (self.home / ".claude" / ".credentials.json").unlink()
+            self.file.unlink()
         caplog.set_level(logging.DEBUG, logger="claude-swap")
         assert s._read_active_credentials().value == self._blank
         assert ("check .credentials.json" in caplog.text) == (file is not None)
@@ -21576,9 +21308,7 @@ class TestLoginOnlyInTheCredentialsFile:
         ("cleared", "pass", None, _FUTURE),
         ("cleared", "add", _FUTURE, _PAST + 1),  # expired: stored with no lookup
     ])
-    def test_another_accounts_file_does_not_stand_in_for_a_blank_item(
-        self, pin, path, signed_in, ends
-    ):
+    def test_another_accounts_file_is_not_used(self, pin, path, signed_in, ends):
         item = self._login("", "", 0, signed_in=signed_in)
         two = self._login("rt-two", "sk-two", ends, uuid="uuid-2")
         s = self._world(item=item, file=two, backup=self._old, pin=pin)
@@ -21613,9 +21343,7 @@ class TestLoginOnlyInTheCredentialsFile:
         ("standing", _FUTURE, ("rt-file", "sk", _FUTURE), "_old", True),
         ("unreadable", None, ("rt-file", "sk", _FUTURE), "_new", False),
     ])
-    def test_the_roster_judges_a_blank_item(
-        self, pin, signed_in, login, stored, served
-    ):
+    def test_roster_judges_a_blank_item(self, pin, signed_in, login, stored, served):
         item = self._login("", "", 0, signed_in=signed_in)
         file = self._login(*login)
         s = self._world(item=item, file=file, backup=getattr(self, stored),
@@ -21628,9 +21356,45 @@ class TestLoginOnlyInTheCredentialsFile:
         assert reads.call_count == 1
         assert active.value == (file if served else item)
 
-    def test_a_custom_profile_is_written_and_the_default_item_is_not(
-        self, monkeypatch
+    def test_a_strike_is_judged_on_the_login_the_switcher_serves(self):
+        file = self._login("rt-old", "sk", self._FUTURE - 3_600_000)
+        item = self._login("", "", 0, signed_in=None)
+        s = self._world(item=item, file=file, backup=self._new)
+        fp = oauth.credential_fingerprint(file)
+        strike = FetchRecord(error="invalid_grant", struck_fp=fp)
+        s._usage_store.record({"1": strike}, {"1": (self._E1, "")})
+        assert s._slot_token_dead("1", self._E1) is False
+
+    @pytest.mark.parametrize("renewed", [False, True])  # in the session profile
+    @pytest.mark.parametrize("preset", [False, True])
+    def test_run_gives_claude_code_the_login_of_the_file(
+        self, monkeypatch, preset, renewed
     ):
+        # The stored login has the file's refresh token, not its access token.
+        stored = self._login("rt-new", "sk-stored", self._FUTURE)
+        s = self._world(item=self._blank, file=self._new, backup=stored)
+        profile = session_dir_for(s.backup_dir, "1", self._E1)
+        if renewed:
+            profile.mkdir(parents=True)
+            later = self._login("rt-later", "sk-later", self._FUTURE)
+            (profile / ".credentials.json").write_text(later)
+            status = {"loggedIn": True, "authMethod": "claude.ai", "email": self._E1}
+            probe = MagicMock(return_value=MagicMock(returncode=0, stdout=json.dumps(status)))
+            monkeypatch.setattr("claude_swap.session.subprocess.run", probe)
+        if preset:
+            monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(self.home / "other"))
+        monkeypatch.setattr("claude_swap.session.shutil.which", lambda name, **_: name)
+        manager = SessionManager(s)
+        with self._server() as post, pytest.raises(SystemExit), \
+             patch.object(manager, "_exec", side_effect=SystemExit) as launch:
+            manager.run("1", [])
+        used = launch.call_args.kwargs["env"].get("CLAUDE_CONFIG_DIR")
+        assert used == (str(profile) if renewed else None)
+        assert self._held() == ("" if renewed else "rt-new")
+        assert manager.sessions_dir.exists() == renewed
+        post.assert_not_called()
+
+    def test_a_custom_profile_is_written_not_the_default_item(self, monkeypatch):
         s = self._world(item=self._blank, file=self._new, backup=self._new)
         profile = self.home / ".claude"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
@@ -21643,22 +21407,18 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self.kc.data[self._KEY] == self._blank
 
     @pytest.mark.parametrize("case", [
-        "usage-refused", "backup-of-another-lineage", "file-moved",
-        "another-account",
+        "usage-refused", "backup-of-another-lineage", "file-moved", "another-account"
     ])
     def test_the_item_is_not_written(self, case):
-        login = self._login(*self._LIVE, ids=False)
-        s = self._world(
-            item=self._blank, file=login,
-            backup=self._old if case == "backup-of-another-lineage" else login,
-        )
-        usage = during = None
+        login = self._login(*self._LIVE, uuid=None)
+        backup = self._old if case == "backup-of-another-lineage" else login
+        s = self._world(item=self._blank, file=login, backup=backup)
+        usage, during = None, lambda: None
         if case == "usage-refused":
             usage = oauth.UsageOutcome(None, error="http-500")
         elif case == "file-moved":
-            moved = self._login("rt-new", "sk-moved", self._FUTURE, ids=False)
-            path = self.home / ".claude" / ".credentials.json"
-            during = lambda: path.write_text(moved)
+            moved = self._login("rt-new", "sk-moved", self._FUTURE, uuid=None)
+            during = lambda: self.file.write_text(moved)
         elif case == "another-account":
             # Slot 2's stored login is older, so the read alone takes the file.
             s._write_account_credentials("2", self._E2, self._old)
@@ -21692,7 +21452,7 @@ class TestLoginOnlyInTheCredentialsFile:
             self._pass(s)  # tried again after the failure
             assert self._held() == "rt-new"
             self.kc.data[self._KEY] = self._blank
-            (self.home / ".claude" / ".credentials.json").write_text(self._new)
+            self.file.write_text(self._new)
             self._pass(s)
         assert record.usage == {"five_hour": {"pct": 10}}
         assert self.kc.data[self._KEY] == self._blank  # not rewritten
@@ -21708,33 +21468,27 @@ class TestLoginOnlyInTheCredentialsFile:
 
         with self._server(profile=self._ME):
             self._pass(s)  # accepted, so its lineage has a verdict
-        refused = oauth.UsageOutcome(None, error="http-401")
-        with self._server(usage=refused, during=saves_mcp) as post:
+        with self._server(usage=self._401, during=saves_mcp) as post:
             self._pass(s)
             post.assert_not_called()
             assert self._stored(s) == "rt-new"
-            post.return_value = oauth.RefreshOutcome(
-                self._login("rt-next", "sk-next", self._FUTURE + 1), None
-            )
+            post.return_value = self._NEXT
             self._pass(s)
         assert "rt-new" in post.call_args.args[0]
         assert self._held() == self._stored(s) == "rt-next"
 
     def test_a_login_the_file_gets_during_a_renewal_stays(self):
-        path = self.home / ".claude" / ".credentials.json"
         s = self._world(item=self._old, file=self._old, backup=self._old)
 
         def lands(*args, **kwargs):
-            path.write_text(self._new)
-            return oauth.RefreshOutcome(
-                self._login("rt-next", "sk-next", self._FUTURE + 1), None
-            )
+            self.file.write_text(self._new)
+            return self._NEXT
 
         with self._server() as post:
             post.side_effect = lands
             self._pass(s)
         post.assert_called_once()
-        assert path.read_text() == self._new
+        assert self.file.read_text() == self._new
 
     _HOUR, _DAY = 3_600_000, 86_400_000
     #: Account 1's sign-in date, apart from slot 2's and a new sign-in's.
@@ -21896,3 +21650,250 @@ class TestLoginOnlyInTheCredentialsFile:
         assert self._path.read_bytes() == (
             file if failure == "torn" else file.encode()
         )
+
+
+def _timed_login(who: str, generation: int, hours: float, signed: int = 0) -> str:
+    """A login of account ``who`` whose access token ends ``hours`` from now,
+    and whose sign-in ends ``signed`` days from now: by default a date of the
+    account's own, since each signed in at its own moment."""
+    now = int(time.time() * 1000)
+    signed = signed or 9 + int(who)
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"at-{who}-{generation}", "refreshToken": f"rt-{who}-{generation}",
+        "expiresAt": now + int(hours * 3_600_000),
+        "refreshTokenExpiresAt": now + signed * 86_400_000}})
+
+
+# What Claude Code leaves in the Keychain item after a refused refresh.
+_EMPTIED_ITEM = json.dumps(
+    {"claudeAiOauth": {"accessToken": "", "refreshToken": "", "expiresAt": 0}})
+
+
+class TestLoginOnlyTheCredentialsFileHolds:
+    """macOS: a ``/login`` made while the Keychain is locked writes
+    ``.credentials.json`` alone, and the item keeps the older login."""
+
+    ITEM = ("Claude Code-credentials", macos_keychain.keychain_account_name())
+
+    @pytest.fixture
+    def mac(self, temp_home, block_real_keychain, monkeypatch):
+        """Three accounts, account 1 in use, and no ``.credentials.json``."""
+        self.kc, self.home, self.asked = block_real_keychain, temp_home, []
+        self.file = temp_home / ".claude" / ".credentials.json"
+        monkeypatch.setattr(oauth, "fetch_oauth_profile", lambda token: (
+            self.asked.append(token)
+            or _owner(f"{token[3]}@example.com", f"org-{token[3]}")))
+        monkeypatch.setattr(oauth, "try_fetch_usage_for_account", lambda *a, **k: (
+            oauth.UsageOutcome({"five_hour": {"pct": 1}, "seven_day": {"pct": 1}})))
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", lambda *a, **k: (
+            oauth.RefreshOutcome(None, "transient")))
+        _managing({n: (f"{n}-1", f"{n}@example.com", f"org-{n}") for n in "123"})
+        for num in "123":
+            self.store(num, _timed_login(num, 1, 1))
+        self.kc.data[self.ITEM] = self.stored("1")
+        self.signed_in_as("1")
+
+    def signed_in_as(self, who: str) -> None:
+        (self.home / ".claude.json").write_text(
+            _login_config(f"{who}@example.com", f"org-{who}"))
+
+    @staticmethod
+    def switcher(platform=Platform.MACOS) -> ClaudeAccountSwitcher:
+        s = ClaudeAccountSwitcher()
+        s.platform = platform
+        return s
+
+    def store(self, num: str, login: str) -> None:
+        self.switcher()._write_account_credentials(num, f"{num}@example.com", login)
+
+    def stored(self, num: str) -> str:
+        return self.switcher()._read_account_credentials(num, f"{num}@example.com")
+
+    def strike(self, num: str) -> None:
+        """A refusal of the stored login, old enough that its backoff is over."""
+        fp = oauth.credential_fingerprint(self.stored(num))
+        store = self.switcher()._usage_store
+        store.clock = lambda: time.time() - 3600
+        store.record(
+            {num: FetchRecord(error="invalid_grant", struck_fp=fp)},
+            {num: (f"{num}@example.com", f"org-{num}")})
+
+    @pytest.mark.parametrize("path", ["check", "switch"])
+    @pytest.mark.parametrize(
+        "case", ["active", "other", "empty-slot", "unnamed", "emptied-item",
+                 "item-of-another", "item-of-another-signed-later"])
+    def test_it_is_saved_in_its_accounts_slot(self, mac, case, path):
+        who = "2" if case == "other" else "1"
+        new = _timed_login(who, 2, 8, signed=30)
+        self.file.write_text(new)
+        self.signed_in_as(who)
+        if case == "unnamed":
+            (self.home / ".claude.json").write_text("{}")
+        if case == "active":
+            self.strike("1")
+        if case == "other":  # the item ends later than the new login
+            self.store("1", _timed_login("1", 1, 9))
+            self.kc.data[self.ITEM] = self.stored("1")
+        if case == "empty-slot":
+            self.switcher()._delete_account_credentials("1", "1@example.com")
+        if case == "emptied-item":
+            self.strike("1")
+            self.kc.data[self.ITEM] = _EMPTIED_ITEM
+        if case.startswith("item-of-another"):
+            # Account 2's login, renewed since it was stored, ends later.
+            signed = 40 if case.endswith("later") else 0
+            self.store("2", _timed_login("2", 1, 1, signed))
+            self.kc.data[self.ITEM] = _timed_login("2", 2, 9, signed)
+        item = self.kc.data[self.ITEM]
+
+        if path == "check":
+            self.switcher().usage_entries_by_account()
+            # A blank item gets the file's login once the usage read takes it.
+            assert self.kc.data[self.ITEM] == (
+                new if case == "emptied-item" else item)
+            assert self.switcher()._get_sequence_data()["activeAccountNumber"] == 1
+        else:  # to the account signed in to, or away from the one in use
+            target = (
+                who if case == "other" or case.startswith("item-of") else "3")
+            self.switcher().switch_to(target, json_output=True)
+            assert self.kc.data[self.ITEM] == (
+                new if target == who else self.stored("3"))
+
+        assert self.stored(who) == new
+
+    @pytest.mark.parametrize("target", [None, "2", "3"], ids=[
+        "check", "switch-to-it", "switch-to-another"])
+    def test_the_items_unplaced_login_is_not_the_one_just_signed_in_to(
+        self, mac, target
+    ):
+        new = _timed_login("2", 2, 8, signed=30)
+        self.file.write_text(new)
+        self.signed_in_as("2")
+        # Account 1's login, renewed, its sign-in date moved: no slot has it.
+        self.kc.data[self.ITEM] = _timed_login("1", 2, 9, signed=40)
+
+        if target is None:
+            self.switcher().usage_entries_by_account()
+        else:
+            self.switcher().switch_to(target, json_output=True)
+
+        assert self.stored("2") == new
+
+    @pytest.mark.parametrize("login, slots, item, refused", [
+        # A switch wrote the file, and the item alone was renewed since.
+        (("1", 2, 4), {"1": ("1", 3, 8)}, ("1", 3, 8), ""),
+        (("1", 2, 4), {"1": ("1", 3, 8)}, ("1", 3, 8), "1"),
+        (("1", 2, 4), {}, ("1", 3, 8), ""),
+        (("2", 2, 8, 30), {"2": ("2", 1, 1, 40)}, None, ""),
+        (("2", 2, 8, 30), {"2": ("2", 1, 9, 30)}, None, "2"),
+        (("1", 2, -1), {"1": ("1", 1, -2)}, ("1", 1, -2), ""),
+        (("4", 2, 8), {}, None, ""),
+        (("1", 2, 4), {"1": ("1", 3, 8)}, _EMPTIED_ITEM, "1"),
+        # The renewal also moved the sign-in date, so no slot has the item.
+        (("1", 2, 4), {}, ("1", 3, 8, 40), ""),
+    ], ids=["renewed", "renewed-then-refused", "item-later", "later-sign-in",
+            "refused-but-later", "ended", "no-account", "renewed-item-emptied",
+            "item-unplaced"])
+    @pytest.mark.parametrize("named", ["1", "2", ""], ids=[
+        "config-1", "config-2", "config-nobody"])
+    def test_an_older_or_unplaced_login_takes_no_slot(
+        self, mac, login, slots, item, refused, named
+    ):
+        if named:
+            self.signed_in_as(named)
+        else:
+            (self.home / ".claude.json").write_text("{}")
+        self.file.write_text(_timed_login(*login))
+        for num, held in slots.items():
+            self.store(num, _timed_login(*held))
+        if item:
+            self.kc.data[self.ITEM] = (
+                item if item == _EMPTIED_ITEM else _timed_login(*item))
+        if refused:
+            self.strike(refused)
+        before = [self.stored(n) for n in "123"]
+
+        self.switcher()._save_file_login()
+
+        assert [self.stored(n) for n in "123"] == before
+
+    @pytest.mark.parametrize(
+        "case", ["no-answer", "locked", "linux", "degraded", "unavailable"])
+    def test_nothing_is_saved_without_an_answer_and_a_sure_read(
+        self, mac, monkeypatch, case
+    ):
+        # Of an idle account, so only its stored login is compared.
+        self.file.write_text(_timed_login("2", 2, 8))
+        s = self.switcher(Platform.LINUX if case == "linux" else Platform.MACOS)
+        older, before = self.stored("1"), [self.stored(n) for n in "123"]
+        live = Mock(return_value=ActiveCredentials(
+            older, case == "unavailable", case == "degraded"))
+        with monkeypatch.context() as fault:
+            if case == "no-answer":
+                fault.setattr(oauth, "fetch_oauth_profile", lambda token: None)
+            elif case == "locked":
+                for name in ("get_password", "set_password", "item_exists"):
+                    fault.setattr(macos_keychain, name, _raise_locked)
+            else:  # a live read that serves another login than the file holds
+                fault.setattr(s, "_read_active_credentials", live)
+            s._save_file_login()
+
+        assert [self.stored(n) for n in "123"] == before
+        if case == "linux":  # no read that was not made before
+            assert not live.called
+
+    @pytest.mark.parametrize(
+        "case", ["no-token-pair", "ended", "undated", "live-one"])
+    def test_a_file_with_no_other_login_is_not_asked_about(self, mac, case):
+        new = _timed_login("1", 2, 8)  # no slot stores it
+        self.kc.data[self.ITEM] = new
+        self.file.write_text({
+            "no-token-pair": '{"mcpOAuth": {}}',
+            "ended": _timed_login("1", 3, -1),
+            "undated": json.dumps({"claudeAiOauth": {
+                "accessToken": "at-1-3", "refreshToken": "rt-1-3"}}),
+            "live-one": new,
+        }[case])
+        with patch.object(macos_keychain, "get_password",
+                          wraps=self.kc.get_password) as read:
+            self.switcher()._save_file_login()
+
+        # The Keychain is read only for a file that holds a current login.
+        assert (self.asked, read.called) == ([], case == "live-one")
+
+    def test_the_server_is_asked_once_for_a_login(self, mac):
+        self.file.write_text(_timed_login("4", 2, 8))  # an account with no slot
+        s, now = self.switcher(), [time.time()]
+        s._usage_store.clock = lambda: now[0]
+        s.usage_entries_by_account(fetch=set())  # reads no usage, asks nobody
+        assert self.asked == []
+        for _ in range(3):
+            s.usage_entries_by_account()
+            now[0] += 3600
+        self.file.write_text(_timed_login("2", 2, 8))
+        self.switcher().usage_entries_by_account()
+        self.switcher().usage_entries_by_account()  # a slot stores it by now
+
+        assert (self.asked.count("at-4-2"), self.asked.count("at-2-2")) == (1, 1)
+
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["tick", "dry-run"])
+    def test_a_tick_saves_it_while_the_items_login_fits_no_slot(
+        self, mac, dry_run
+    ):
+        new = _timed_login("1", 2, 8, signed=30)
+        self.file.write_text(new)
+        self.kc.data[self.ITEM] = _timed_login("4", 2, 4)  # has no slot
+        self.signed_in_as("4")
+
+        AutoSwitchEngine(
+            self.switcher(), AutoSwitchSettings(), lambda event: None,
+            dry_run=dry_run,
+        ).tick()
+
+        assert (self.stored("1") == new) is not dry_run
+
+    def test_a_file_that_cannot_be_read_fails_nothing(self, mac):
+        self.file.write_bytes(b"\xff")
+
+        assert self.switcher().usage_entries_by_account()
+        assert self.switcher().switch_to("3", json_output=True)["switched"]
