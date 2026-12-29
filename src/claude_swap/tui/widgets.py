@@ -616,11 +616,12 @@ def full_rows(
     indent: str = "",
     cut_notes: bool = False,
 ) -> list[Text] | None:
-    """``rows`` as one grid, in their order: the login note whole, then short,
-    then short with the address column cut by what the longest row is over.
-    ``None`` where even that is wider than ``width``: the caller draws its short
-    rows. A free-text body never makes the grid wider; it is cut with ``…`` to
-    its row's room, or with ``cut_notes`` to the figures' column."""
+    """``rows`` as one grid, in their order, in the first of these that fits
+    ``width``: the login note whole; short; short with the address column cut;
+    no note, with the address column cut. The cut is by what the longest row is
+    over, never below ``NAME_FLOOR``. ``None`` where none fits: the caller draws
+    its short rows. A free-text body never makes the grid wider; it is cut with
+    ``…`` to its row's room, or with ``cut_notes`` to the figures' column."""
     number_w = max([2, *(row.number.cell_len for row in rows)])
     name_w = max((row.name.cell_len for row in rows), default=0)
     tag_w = max((row.tag.cell_len for row in rows if row.tag), default=0)
@@ -630,7 +631,7 @@ def full_rows(
     )
     marks_w = max((row.marks.cell_len for row in rows), default=0)
 
-    def line(row: FullRow, form: str, name_width: int) -> Text:
+    def line(row: FullRow, form: str | None, name_width: int) -> Text:
         text = Text(indent + " " * (number_w - row.number.cell_len))
         text.append_text(row.number)
         text.append("  ")
@@ -664,7 +665,7 @@ def full_rows(
     def over(lines: list[Text]) -> int:
         return max((text.cell_len for text in lines), default=0) - width
 
-    for form, cut in (("full", False), ("short", False), ("short", True)):
+    for form, cut in (("full", False), ("short", False), ("short", True), (None, True)):
         lines = [line(row, form, name_w) for row in rows]
         if cut and (excess := over(lines)) > 0:
             narrow = max(min(name_w, NAME_FLOOR), name_w - excess)

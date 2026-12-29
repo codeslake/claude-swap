@@ -135,24 +135,29 @@ def _candidate_note(
     settings: AutoSwitchSettings,
     models: tuple[str, ...],
     out: str | None,
+    ranked: bool,
     now: float,
     palette: Palette,
-) -> Text:
-    """The one thing that sets a full "Next best" row apart, empty for none."""
+) -> tuple[Text, bool]:
+    """A full "Next best" row's one note, empty for none, and whether the row is
+    set apart from the others, which a line's name does not do, nor an old
+    reading still trusted to rank by. A ``ranked`` row, one the engine would
+    switch to, is not said to be at its line: the engine can still take it,
+    though it may well be at it."""
 
-    def muted(words: str) -> Text:
-        return Text(words, style=palette.muted)
+    def muted(words: str, apart: bool = True) -> tuple[Text, bool]:
+        return Text(words, style=palette.muted), apart
 
-    def warn(words: str) -> Text:
-        return Text(words, style=palette.sev_warn)
+    def warn(words: str, apart: bool = True) -> tuple[Text, bool]:
+        return Text(words, style=palette.sev_warn), apart
 
     usage = acc.usage
     if usage.sentinel == USAGE_RELOGIN_REQUIRED:
-        return Text()  # the command that repairs it ends the row
+        return Text(), True  # the command that repairs it ends the row
     if out:
         return muted("auto-swap off" if out == "disabled" else out)
     if usage.sentinel is not None:
-        return Text()
+        return Text(), True
     if usage.last_error == NO_PLAN_ERROR:
         return warn("no active plan")
     reading = usage.ranking_value(now)
@@ -163,18 +168,18 @@ def _candidate_note(
         if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
             return muted(f"{label} limit reached")
     binding = data.binding_of(acc, settings, models, now)
-    if binding is not None and binding.over:
+    if binding is not None and binding.over and not ranked:
         if settings.strategy == "dynamic":
             return muted("no headroom left")
         return muted(f"limit {pct_label(binding.line)}% reached")
     if usage.consecutive_failures and usage.last_good:
-        return warn("usage out of date")
+        return warn("usage out of date", apart=binding is None)
     # A line that is not the header's is named.
     if binding is not None and (
         settings.weekly_threshold is not None or acc.policy.threshold is not None
     ):
-        return muted(f"limit {pct_label(binding.line)}%")
-    return Text()
+        return muted(f"limit {pct_label(binding.line)}%", apart=False)
+    return Text(), binding is None  # no reading is no place in the order
 
 
 def _full_candidates(
@@ -188,8 +193,8 @@ def _full_candidates(
     palette: Palette,
 ) -> tuple[list[Text], list[str]] | None:
     """``accs`` as full "Next best" rows in their order, and the numbers of
-    those nothing sets apart: whom ``ranked`` names, and rows with a reading and
-    no note. None where ``width`` has no room for the rows."""
+    those the heading is read off: whom ``ranked`` names, and rows nothing sets
+    apart. None where ``width`` has no room for the rows."""
     configured = {name.lower() for name in parse_model_names(settings.model)}
     usage = []
     for acc in accs:
@@ -207,10 +212,11 @@ def _full_candidates(
     bodies = full_bodies(usage, Text(" · ", style=palette.muted))
     rows, plain = [], []
     for acc, body, (_chips, words) in zip(accs, bodies, usage):
-        note = _candidate_note(acc, settings, models, out.get(acc.number), now, palette)
-        if acc.number in ranked or (
-            not note and data.binding_of(acc, settings, models, now)
-        ):
+        note, apart = _candidate_note(
+            acc, settings, models, out.get(acc.number), acc.number in ranked,
+            now, palette,
+        )
+        if acc.number in ranked or not apart:
             plain.append(acc.number)
         marks = [note] if note else []
         if acc.cloud_pinned:

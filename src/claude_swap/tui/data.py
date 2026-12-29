@@ -528,9 +528,10 @@ def order_name(
     """What the "Next best" rows are sorted by, ``""`` where no one key holds.
 
     ``ranked`` is whom the engine would switch to; with nobody there, or only
-    API keys, which have no quota to sort by, the rows go by headroom. ``shown`` is those and the rows nothing sets apart, in the
-    order drawn: the name is read off them, since a strategy does not always
-    sort by its own key (accounts all over their lines go by room).
+    API keys, which have no quota to sort by, the rows go by headroom.
+    ``shown`` is those and the rows nothing sets apart, in the order drawn: the
+    name is read off them, since a strategy does not always sort by its own key
+    (accounts all over their lines go by room).
     """
     accounts = {acc.number: acc for acc in snap.accounts}
     if settings.strategy == "best" or all(

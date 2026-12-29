@@ -3701,8 +3701,116 @@ class TestFullRows:
         for rows in (dashboard, best[1:]):
             for part in ("acct", "7d(", "Fable("):
                 assert len({r.index(part) for r in rows if part in r}) == 1, part
-            assert len({r.index("@") - len(r[:r.index("@")]) for r in rows if "@" in r})
             assert len({r.index("re-login") for r in rows if "re-login" in r}) == 1
+
+    async def test_dashboard_rows_drop_the_login_note_to_stay_full(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path)
+        accounts = _ten_accounts()
+        # One address twice, so that both draw their org tag.
+        accounts[3] = dataclasses.replace(
+            accounts[3], email=accounts[5].email, org_name="Acme"
+        )
+        accounts[8] = dataclasses.replace(
+            accounts[8], policy=AccountPolicy(weekly_cap=80.0)
+        )
+        spend = {"used": 512.30, "limit": 512.0, "pct": 100.0, "currency": "USD"}
+        accounts[9] = dataclasses.replace(
+            accounts[9], usage=make_entry(None, None, spend=spend)
+        )
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+
+        async with app.run_test(size=(119, 50)) as pilot:
+            await settle(pilot)
+            dashboard = _panel_rows(app)
+
+        def mine(number, figures, marks, tag="", address=None):
+            name = _cut_to(_address(address or number), 28)
+            return f"{number:>2}  {name:<28}  {tag:<10}  {figures:<35}  {marks}".rstrip()
+
+        assert dashboard == [
+            mine(6, "7d(⟳1d15h): 96%  Fable(⟳1d15h):  2%", "(ahead) · Ultra",
+                 "[personal]"),
+            mine(4, "7d(⟳4d05h): 96%  Fable(⟳4d05h): 13%", "(ahead) · Ultra",
+                 "[Acme]", address=6),
+            mine(3, "7d(⟳4d19h): 97%  Fable(⟳4d19h): 22%", "(ahead) · Ultra"),
+            mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "cap 80% · Ultra"),
+            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
+            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
+            mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
+                 "○ cloud cap 90% CAPPED · Ultra"),
+            mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
+                 "(ahead) cap 80% CAPPED · Ultra"),
+            mine(10, "$$ 100% · $512.30 / $512.00", "(disabled) · Enterprise"),
+        ]
+
+    @pytest.mark.parametrize(
+        "strategy, note",
+        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+    )
+    async def test_a_row_the_engine_would_switch_to_is_not_said_to_be_at_its_line(
+        self, tmp_path, fake_engine, strategy, note
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+        accounts = [
+            make_account(1, active=True, entry=_week(100, 1)),
+            make_account(2, entry=_week(99, 1, 86400)),
+            make_account(3, entry=_week(99, 1, 4 * 86400)),
+            make_account(4, entry=_week(99, 100, 86400)),  # its model is full
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        rows = {row.split()[0]: _words(row) for row in best if "@" in row}
+        assert list(rows) == ["2", "3", "4"], best
+        assert rows["2"].endswith("Fable(⟳T): 1%"), best
+        assert rows["3"].endswith("Fable(⟳T): 1%"), best
+        assert rows["4"].endswith(note), best
+
+    async def test_a_line_or_an_old_reading_does_not_hide_a_row_from_the_heading(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path, strategy="consume-first", weeklyThreshold=97)
+        accounts = [
+            make_account(1, active=True, entry=_week(50, 1, 2 * 86400)),
+            make_account(2, entry=_week(5, 1, 86400)),
+            make_account(3, entry=_week(10, 1, 6 * 86400, consecutive_failures=2)),
+            make_account(4, entry=_week(50, 1, 3 * 86400)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        rows = [row for row in best[1:] if "@" in row]
+        assert [row.split()[0] for row in rows] == ["2", "3", "4"], best
+        assert "usage out of date" in rows[1] and "limit 97%" in rows[2], best
+        assert best[0] == "Next best (most headroom)", best
+
+    async def test_a_reading_too_old_to_rank_by_does_not_change_the_heading(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path, strategy="priority-consume-first")
+        old = dataclasses.replace(
+            _week(20, 1, consecutive_failures=2),
+            fetched_at=time.time() - STALE_OK_S - 60, age_s=STALE_OK_S + 60,
+        )
+        accounts = [
+            make_account(1, active=True, entry=_week(95, 1)),
+            dataclasses.replace(
+                make_account(2, entry=_week(10, 1)),
+                policy=AccountPolicy(priority=1),
+            ),
+            dataclasses.replace(
+                make_account(3, entry=old), policy=AccountPolicy(priority=5)
+            ),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        rows = [row for row in best[1:] if "@" in row]
+        assert [row.split()[0] for row in rows] == ["2", "3"], best
+        assert "usage out of date" in rows[1], best
+        assert best[0] == "Next best (priority)", best
 
     async def test_too_narrow_for_full_rows_draws_the_short_ones(
         self, tmp_path, fake_engine
