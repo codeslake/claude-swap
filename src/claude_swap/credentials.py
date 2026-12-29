@@ -2005,11 +2005,11 @@ class CredentialStore:
     # Write-only preservation for live credential bytes a switch replaces
     # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
-    # may be the only live copy of some account's refresh token), and for a
-    # stored login a live one replaces. Entries are base64 files with a JSON
-    # manifest carrying the classification evidence; nothing consumes them
-    # automatically. Recovery is the documented `cswap login N`, and these
-    # files are forensic material for maintainers.
+    # may be the only live copy of some account's refresh token). Entries are
+    # append-only base64 files with a JSON manifest carrying the
+    # classification evidence; nothing consumes them automatically — recovery
+    # is the documented `cswap login N`, and these files are
+    # forensic material for maintainers.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
     # ``.prev``, which route to the macOS Keychain when it is in use: a failed
@@ -2215,20 +2215,13 @@ class CredentialStore:
             mutate(entries)
             self._write_stash_manifest(entries)
 
-    def _write_unclaimed_credential(
-        self, credentials: str, context: dict, *, reuse: bool = False
-    ) -> str:
+    def _write_unclaimed_credential(self, credentials: str, context: dict) -> str:
         """Stash a credential of unknown provenance. Returns the entry id.
 
         Raises on any failure — callers use a successful stash as the license
         to overwrite the live store, so a failed one must be loud. The entry
         file is written before the manifest: an entry without manifest metadata
         is recoverable; a manifest row without bytes is not.
-
-        ``reuse`` returns the id of an entry that already holds these bytes under
-        ``context``'s reason, and writes nothing. One with no manifest row gets
-        the row now. A row with another reason is not reused, since what
-        retires that one would drop the copy too.
         """
         import hashlib
         import secrets
@@ -2236,30 +2229,15 @@ class CredentialStore:
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         digest = hashlib.sha256(credentials.encode("utf-8")).hexdigest()[:12]
+        # Nonce keeps ids unique even for identical bytes preserved in the
+        # same second — append-only means no write may ever land on an
+        # existing id.
+        entry_id = f"{ts}-{digest}-{secrets.token_hex(3)}"
+        self._atomic_b64_write(self._stash_entry_path(entry_id), credentials)
         row = {
             "createdAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             **context,
         }
-        entry_id = None
-        if reuse:
-            rows = self._read_stash_manifest()
-            held = self._host.credentials_dir.glob(f".unclaimed-*-{digest}-*.enc")
-            for path in held:
-                held_id = path.name[len(".unclaimed-"):-len(".enc")]
-                if self._read_unclaimed_credential(held_id)[0] != credentials:
-                    continue
-                found = rows.get(held_id)
-                if not isinstance(found, dict):
-                    entry_id = held_id  # its row could not be written before
-                    break
-                if found.get("reason") == context.get("reason"):
-                    return held_id
-        if entry_id is None:
-            # Nonce keeps ids unique even for identical bytes preserved in the
-            # same second — append-only means no write may ever land on an
-            # existing id.
-            entry_id = f"{ts}-{digest}-{secrets.token_hex(3)}"
-            self._atomic_b64_write(self._stash_entry_path(entry_id), credentials)
         self._mutate_stash_manifest(lambda entries: entries.update({entry_id: row}))
         return entry_id
 
