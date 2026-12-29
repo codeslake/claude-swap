@@ -413,7 +413,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale" | "weekly-capped" | "login-renewed"
+    # | "active-stale" | "weekly-capped" | "login-renewed" | "disabled-active"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -1816,6 +1816,8 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
+        # Read once, so the collection and the decision agree on it.
+        disabled_in_use = self.switcher.was_disabled_in_use(current)
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
             quarantined,
@@ -1823,6 +1825,7 @@ class AutoSwitchEngine:
             weekly_threshold=settings.weekly_threshold,
             weekly_cap=policies.get(current, AccountPolicy()).weekly_cap,
             thresholds=thresholds,
+            disabled_in_use=disabled_in_use,
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
@@ -1929,9 +1932,12 @@ class AutoSwitchEngine:
                         burn = 0.0
                     self._in_step = self._accept_login(current, recorded)
 
+        # The setting is about API-key accounts as targets; a disabled one
+        # is still left.
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
+            and not disabled_in_use
         ):
             self._emit(
                 NoSwitchEvent(
@@ -1957,12 +1963,25 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
+        # A disabled account is left, except where the move could lose a login:
+        # below its lines, the live login not in a slot yet.
+        leave_disabled = disabled_in_use and not (unsaved and below)
         if go_back:
             trigger = "login-renewed"
-            if not below or _active_reading_blind(active_entry, self.clock()):
+            if (
+                leave_disabled
+                or not below
+                or _active_reading_blind(active_entry, self.clock())
+            ):
                 # This account has to be left: the way back is tried once, and
                 # the next check accepts the login.
                 self._in_step = False
+        elif leave_disabled:
+            # Ahead of the usage branches: it is left whatever its usage reads,
+            # readable or not, and as an escape, with no cooldown.
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
+            trigger = "disabled-active"
         elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
@@ -2244,7 +2263,11 @@ class AutoSwitchEngine:
                 )
                 # At its weekly cap with no tier to take over, staying would
                 # pass the cap: rank as any other escape does.
-                if ranked[0] or trigger != "weekly-capped" or current not in capped:
+                if (
+                    ranked[0]
+                    or trigger not in ("weekly-capped", "disabled-active")
+                    or current not in capped
+                ):
                     return ranked
             # Recomputed per snapshot, never once per tick: the consume-first
             # two-phase commit replaces `headroom` and `active_headroom` and
@@ -2430,7 +2453,7 @@ class AutoSwitchEngine:
         own = measured.get(current)
 
         if (
-            trigger in ("at-limit", "weekly-capped")
+            trigger in ("at-limit", "weekly-capped", "disabled-active")
             and not priority_mode
             and own is not None
             and own <= 0
@@ -2465,7 +2488,10 @@ class AutoSwitchEngine:
                 # A metered key follows only where no measured peer qualified.
                 ordered = ordered + unread if ordered else unread + api_key_candidates
 
-        if self.switcher.account_kind_for(current) == "api_key":
+        if (
+            self.switcher.account_kind_for(current) == "api_key"
+            and trigger != "disabled-active"
+        ):
             # An API key's unreadable usage is no fault to escape from, so it is
             # never left for another API key; an account at or over a switch
             # line would be left for the key again at once.
@@ -2497,8 +2523,8 @@ class AutoSwitchEngine:
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
 
-        if (not ordered and trigger == "weekly-capped" and current in capped
-                and (own is None or own > 0)):
+        if (not ordered and trigger in ("weekly-capped", "disabled-active")
+                and current in capped and (own is None or own > 0)):
             # Nothing can serve. Work at its own limit is paused already and
             # stays.
             ordered = _paused_landings(
@@ -2590,7 +2616,16 @@ class AutoSwitchEngine:
                 self._sleep_until_ts = earliest.timestamp() + RESET_SLACK_S
                 reset_at = earliest.isoformat().replace("+00:00", "Z")
                 waiting_on = _ref(num, self.switcher.account_email(num))
-            if active_headroom is None:
+            if trigger == "disabled-active" and (active_headroom or 0.0) > 0:
+                # "All accounts exhausted" would be untrue of the one in use.
+                self._emit(NoSwitchEvent(
+                    reason="no-qualifying-candidate",
+                    detail=(
+                        f"account {current} is disabled, and every account to "
+                        "go to is at its limit"
+                    ),
+                ))
+            elif active_headroom is None:
                 # Failover: the active account was not read, so it is not
                 # known to be exhausted.
                 self._emit(
@@ -2712,6 +2747,13 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
+            # The user may have enabled it, switched or logged in meanwhile.
+            if trigger == "disabled-active" and not (
+                self.switcher.was_disabled_in_use(current)
+                and self.switcher.current_account_number() == current
+            ):
+                self._emit(NoSwitchEvent(reason="changed-during-check"))
+                return TickOutcome.NO_ACTION
             try:
                 return self._perform(num, email, trigger, left_snapshot, current)
             except TargetSlotError as exc:
@@ -2846,6 +2888,10 @@ class AutoSwitchEngine:
         if landed_on is not None and current is not None:
             if str(landed_on) != str(current):
                 return None
+        if state.get("leftTrigger") == "disabled-active":
+            # Left for being disabled, not for its usage: a candidate again
+            # means the user enabled it.
+            return None
         # No membership check on `oauth_candidates`: the loop compares
         # `num == no_return` while iterating that same list, so naming an
         # account that is not in it bars nothing. The check was a no-op and
@@ -3393,7 +3439,9 @@ class AutoSwitchEngine:
         over_by_account.update(
             (num, True) for num, h in headroom.items() if h is not None and h <= 0
         )
-        if trigger in ("at-limit", "failover", "weekly-capped"):
+        if trigger in (
+            "at-limit", "failover", "weekly-capped", "disabled-active"
+        ):
             all_above = _every_candidate_above_threshold(
                 oauth_candidates, over_by_account
             )
@@ -3514,7 +3562,9 @@ class AutoSwitchEngine:
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
-            if trigger in ("at-limit", "failover", "weekly-capped") and not all_above:
+            if not all_above and trigger in (
+                "at-limit", "failover", "weekly-capped", "disabled-active"
+            ):
                 # Escapes skip the landing gate on purpose (any account with
                 # real headroom beats a dead one) but must still prefer a target
                 # that can keep working, and one below its lines first: ranking
@@ -3550,6 +3600,7 @@ class AutoSwitchEngine:
         weekly_threshold: float | None = None,
         weekly_cap: float | None = None,
         thresholds: Mapping[str, float] | None = None,
+        disabled_in_use: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with a due-only baseline.
 
@@ -3566,7 +3617,8 @@ class AutoSwitchEngine:
         (``weekly_cap``), or active usage unknown (failover must not run
         on stale candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
-        tick reads the landings itself once it may leave.
+        tick reads the landings itself once it may leave. An active account to
+        be left for being disabled always escalates.
         At-limit, proactive, and ordinary unknown-usage failover selection
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition (the deliberate exception: an owned-and-expired
@@ -3724,7 +3776,7 @@ class AutoSwitchEngine:
             or (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
             or (active_headroom is not None and near_a_line)
         )
-        if escalate:
+        if escalate or (disabled_in_use and candidates):
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
             # switch decision, but a decision-trusted exhausted row short of

@@ -386,11 +386,12 @@ def _rank_tick(
     Built from the engine's own rules and admitted as ``_tick_inner`` admits.
     Not mirrored: a quarantine released for a replaced login, the waits before
     a move (cooldown, unreadable ticks, idle token, ``dynamic``'s hold while no
-    weekly quota would lapse, and its way back after a ``/login``), the new
-    reads before one, a ``cswap run`` session's part in whether ``dynamic``
-    counts the model windows, and the checks as a target is entered (a ``cswap
-    run`` session that is live or unreadable, another account's login in the
-    slot, a failed refresh or switch).
+    weekly quota would lapse, its way back after a ``/login``, and the hold on
+    a disabled account whose login is not saved yet), the new reads before one,
+    a ``cswap run`` session's part in whether ``dynamic`` counts the model
+    windows, and the checks as a target is entered (a ``cswap run`` session
+    that is live or unreadable, another account's login in the slot, a failed
+    refresh or switch).
     """
     # ``dynamic`` decides on lines of its own, as the engine does.
     settings = engine_settings(settings)
@@ -398,7 +399,9 @@ def _rank_tick(
     current = active_number
     if current not in accounts:
         return [], "no managed active account: nothing judged"
-    if accounts[current].kind == "api_key" and not settings.include_api_key_accounts:
+    leaving = accounts[current].disabled_in_use
+    if (accounts[current].kind == "api_key" and not leaving
+            and not settings.include_api_key_accounts):
         return [], "active account is an API key with no quota to watch: nothing judged"
     rules = _engine_rules(
         _models=decision_models(snap, settings, now, current, state=state)
@@ -415,7 +418,9 @@ def _rank_tick(
     active_headroom = headroom[current]
     binding = rules._binding(usage[current], settings, thresholds[current])
     below = current not in capped and binding is not None and not binding.over
-    if (active_headroom is None or below) and _active_reading_blind(
+    if leaving:
+        trigger = "disabled-active"
+    elif (active_headroom is None or below) and _active_reading_blind(
         entries[current], now
     ):
         trigger = "active-stale"
@@ -452,8 +457,8 @@ def _rank_tick(
             policies=policies,
         )
     # At its cap with no tier to take over, priority moves as any escape does.
-    if (trigger != "active-stale" and not ordered
-            and (not priority or trigger == "weekly-capped")):
+    if (trigger != "active-stale" and not ordered and (not priority or (
+            trigger in ("weekly-capped", "disabled-active") and current in capped))):
         recovered = rules._left_account_recovered(
             state, usage, headroom, active_headroom, settings, now, current,
             thresholds=thresholds, entries=entries,
@@ -478,7 +483,8 @@ def _rank_tick(
         if no_return is not None and not ordered and recovered:
             ordered = ranked(None)
         own = measured[current]
-        if (trigger in ("at-limit", "weekly-capped") and not priority
+        if (trigger in ("at-limit", "weekly-capped", "disabled-active")
+                and not priority
                 and own is not None and own <= 0):
             # As the engine does for a spent account: a peer only throttled
             # since its last reading is judged on it, behind the measured ones.
@@ -496,7 +502,7 @@ def _rank_tick(
             ordered += ranked(
                 None, list(last), {**usage, **last}, {**headroom, **room}
             )
-    if accounts[current].kind == "api_key":
+    if accounts[current].kind == "api_key" and not leaving:
         # An API key is left only for an account below its switch lines.
         ordered = [
             n for n in ordered
@@ -508,12 +514,15 @@ def _rank_tick(
     elif (
         not ordered
         and settings.include_api_key_accounts
-        and trigger in ("proactive", "at-limit", "failover", "weekly-capped")
+        and trigger in (
+            "proactive", "at-limit", "failover", "weekly-capped", "disabled-active"
+        )
     ):
         ordered = [n for n in candidates if accounts[n].kind == "api_key"]
     # Nothing can serve; work at its own limit is paused already and stays.
     own = measured[current]
-    if not ordered and trigger == "weekly-capped" and (own is None or own > 0):
+    if (not ordered and trigger in ("weekly-capped", "disabled-active")
+            and current in capped and (own is None or own > 0)):
         ordered = _paused_landings(
             oauth_candidates, capped, headroom, usage, rules._models
         )

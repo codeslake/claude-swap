@@ -4786,3 +4786,26 @@ class TestRowForms:
             assert "Account rows: full, where they fit" in [n.message for n in app._notifications]
             await press("g")
             assert named() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marked", [False, True])
+async def test_next_best_stays_only_without_the_mark(tmp_path, fake_engine, marked):
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"autoswitch": {"strategy": "best"}, "ui": {"rows": "short"}}
+    ))
+    accounts = [
+        make_account(1, active=True, disabled=True, entry=_week(20)),
+        make_account(2, entry=_week(40)),
+        make_account(3, entry=_week(10)),
+    ]
+    accounts[0] = dataclasses.replace(accounts[0], disabled_in_use=marked)
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(120, 50)) as pilot:
+        await settle(pilot)
+        await pilot.press("g")
+        await settle(pilot)
+        best = _best_lines(app)
+
+    assert any("staying" in line for line in best) is not marked, best
+    assert [line.split()[0] for line in best if "@" in line] == ["3", "2"], best

@@ -294,6 +294,8 @@ class AccountSnapshot:
     account_uuid: str = ""
     #: The account the optional ``cswap_pin`` package has pinned.
     cloud_pinned: bool = False
+    #: Disabled while in use and not switched to since: auto-switch leaves it.
+    disabled_in_use: bool = False
 
     @property
     def display_tag(self) -> str:

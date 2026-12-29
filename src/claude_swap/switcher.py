@@ -2598,6 +2598,7 @@ class ClaudeAccountSwitcher:
                     usage=entries[n],
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, n),
+                    disabled_in_use=self._disabled_in_use_from_data(seq_data, n),
                     access_token_fp=oauth.access_token_fingerprint(creds),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     policy=self._policy_from_data(seq_data, n),
@@ -2720,7 +2721,7 @@ class ClaudeAccountSwitcher:
     #: ``add_account_from_token`` rebuild a ``--slot`` record wholesale and
     #: carry exactly these across; a new per-account setting belongs here.
     USER_ACCOUNT_SETTINGS: tuple[str, ...] = (
-        "alias", "disabled", "threshold", "priority", "weeklyCap"
+        "alias", "disabled", "disabledInUse", "threshold", "priority", "weeklyCap"
     )
 
     @classmethod
@@ -2806,6 +2807,18 @@ class ClaudeAccountSwitcher:
         """Whether a slot is currently held out of rotation."""
         data = self._get_sequence_data() or {}
         return self._disabled_from_data(data, str(account_num))
+
+    def was_disabled_in_use(self, account_num: str | None) -> bool:
+        """Whether a slot was disabled while in use and not switched to since,
+        so that auto-switch is to leave it."""
+        return self._disabled_in_use_from_data(
+            self._get_sequence_data() or {}, str(account_num)
+        )
+
+    @staticmethod
+    def _disabled_in_use_from_data(data: dict, account_num: str) -> bool:
+        record = data.get("accounts", {}).get(account_num) or {}
+        return bool(record.get("disabled") and record.get("disabledInUse"))
 
     def disabled_account_numbers(self) -> list[str]:
         """Managed slots the user has disabled, in sequence order."""
@@ -2975,6 +2988,9 @@ class ClaudeAccountSwitcher:
         park an account without losing its stored login. Re-enabling restores
         it to rotation in its original sequence position.
 
+        Disabling the account in use also marks it for a running auto-switch
+        to leave (``disabledInUse``), until a switch or an enable.
+
         Raises:
             ConfigError: no accounts are managed yet, or the email is ambiguous.
             AccountNotFoundError: identifier doesn't match any account.
@@ -2998,6 +3014,8 @@ class ClaudeAccountSwitcher:
         """
         # resolve_account migrates org fields and hard-errors on ambiguity.
         account_num, email, _ = self.resolve_account(identifier)
+        # Asked of the login, as auto-switch does, not of the recorded slot.
+        in_use = disabled and self.current_account_number() == account_num
 
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(account_num)
@@ -3005,30 +3023,39 @@ class ClaudeAccountSwitcher:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
 
         verb = "disabled" if disabled else "enabled"
-        if bool(record.get("disabled")) == disabled:
+        changed = bool(record.get("disabled")) != disabled
+        if not changed:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return False
+            if not in_use:
+                return False
 
         if disabled:
             record["disabled"] = True
+            if in_use:
+                record["disabledInUse"] = True
         else:
             record.pop("disabled", None)
+            record.pop("disabledInUse", None)
         data["lastUpdated"] = get_timestamp()
         self._write_json(self.sequence_file, data)
-        self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
 
-        print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
+        if changed:
+            self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
+            print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
 
-        if disabled:
-            active = data.get("activeAccountNumber")
-            if str(active) == account_num:
-                print(dimmed(
-                    "  It is the active account — it stays live until you switch "
-                    "away; it just won't be an automatic switch target."
-                ))
-        else:
+        if in_use:
+            print(dimmed(
+                "  In use: a running auto-switch leaves it at its next check "
+                "if another account can take over."
+            ))
+            print(dimmed(
+                f"  To go on using it: cswap switch {account_num}, then only the "
+                "usual rules move off it. Without auto-switch it stays until "
+                "you switch away."
+            ))
+        elif not disabled:
             print(dimmed("  It is back in the rotation."))
-        return disabled
+        return disabled and changed
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
@@ -10197,6 +10224,25 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
+                    # Asking for the account in use keeps it. With no mark,
+                    # a no-op takes no lock.
+                    # A caller that decided from another account is not the
+                    # user asking.
+                    if (
+                        expected_active is None
+                        and self.was_disabled_in_use(target_account)
+                    ):
+                        with FileLock(self.lock_file):
+                            data = self._get_sequence_data()
+                            record = data["accounts"].get(target_account, {})
+                            mark = record.pop("disabledInUse", None)
+                            if mark:
+                                data["lastUpdated"] = get_timestamp()
+                                self._write_json(self.sequence_file, data)
+                        if not mark:
+                            # The mark went during the wait, so the account in
+                            # use may have changed too: decide again.
+                            return self.switch_to(identifier, json_output)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
@@ -11304,6 +11350,10 @@ class ClaudeAccountSwitcher:
                     "the active account changed while this check ran"
                 )
             data = self._get_sequence_data()
+            # A switch ends every mark. Saved only by the write that records
+            # it, so a switch that fails keeps them.
+            for record in data["accounts"].values():
+                record.pop("disabledInUse", None)
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
             target_email = data["accounts"][target_account]["email"]
