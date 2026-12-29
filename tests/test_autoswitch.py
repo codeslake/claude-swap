@@ -5716,53 +5716,6 @@ class TestConsumeFirstStrategy:
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["reset-unknown"]
 
-    @pytest.mark.parametrize(
-        "second,third_reset,lands_on",
-        [
-            (_usage7(0, 0), _R_LATEST, 2),
-            (_usage7(0, 0), _R_SOON, 3),            # a known sooner reset first
-            (_usage7(0, 10), _R_LATEST, 1),         # used, reset unknown
-            (_usage7(0, 0, _R_PAST), _R_LATEST, 1),
-            ({"five_hour": {"pct": 0}}, _R_LATEST, 1),
-        ],
-    )
-    def test_an_unused_week_with_no_reset_is_taken_after_the_known_ones(
-        self, temp_home, second, third_reset, lands_on
-    ):
-        h = self._harness(temp_home)
-        h.tick_with_usage({
-            "1": _usage7(20, 20, _R_LATER),
-            "2": second,
-            "3": _usage7(10, 10, third_reset),
-        })
-        assert h.active_number() == lands_on
-
-    def test_unused_weeks_are_entered_one_at_a_time(self, temp_home):
-        h = self._harness(temp_home)
-        unused = _usage7(0, 0)
-        active = _usage7(20, 20, _R_SOON)
-        reported = _usage7(5, 5, _R_LATER)
-        walk = []
-        for second in (unused, unused, reported, reported):
-            h.tick_with_usage({"1": active, "2": second, "3": unused})
-            walk.append(h.active_number())
-            h.clock.advance(h.settings.cooldown_seconds + 1)
-        # Held on 2 until it reports, then back to the sooner reset, then 3.
-        assert walk == [2, 2, 1, 3]
-
-    def test_reset_jitter_does_not_lift_the_no_return_bar(self, temp_home):
-        h = self._harness(temp_home)
-        early = _usage7(20, 20, "2024-01-05T00:00:00Z")
-        late = _usage7(5, 5, "2024-01-05T00:00:00.400000Z")
-        spent = _usage7(100, 100, _R_LATEST)
-        h.tick_with_usage({"1": early, "2": _usage7(0, 0), "3": spent})
-        assert h.active_number() == 2
-        # 2 reports the same reset as 1, a fraction of a second either side.
-        for first, second in ((early, late), (late, early)):
-            h.clock.advance(h.settings.cooldown_seconds + 1)
-            h.tick_with_usage({"1": first, "2": second, "3": spent})
-            assert h.active_number() == 2
-
     def _two_phase_tick(
         self, h: EngineHarness, stored: dict, fresh: dict
     ) -> tuple[TickOutcome, list[set]]:
@@ -12162,9 +12115,6 @@ _PARITY = {
     "rate-limited-active": (
         {"unhealthy_ticks": 1, "strategy": "weekly-first"},
         ["blind", "40/40/1", "10/10/3"], "2"),
-    "unused-week": (
-        {"strategy": "consume-first"},
-        ["20/20/5", "20/0/unreported", "10/10/9"], "2"),
     # `dynamic`: its own 99% line, landing with 2 points of room under it.
     "dynamic-room": (
         {"strategy": "dynamic"}, ["20/20/5", "96/20/1", "10/10/9"], "2"),
@@ -12314,39 +12264,6 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         assert picked, h.events
     assert not [e for e in h.events if isinstance(e, ErrorEvent)], h.events
     assert ordered[:1] == picked, ordered
-
-
-def test_the_screen_ranks_after_a_move_onto_an_unreported_week(temp_home: Path):
-    """The bar on the account left is lifted by its sooner weekly reset, which
-    the engine reads against its clock."""
-    h = EngineHarness(temp_home, strategy="consume-first")
-    for num in (1, 2):
-        h.seed(num, f"user{num}@example.com")
-    h.make_live("user1@example.com", 1)
-    sooner = _usage7(20.0, 20.0, _iso_at(h.clock.now + 86400))
-    # "2" has an unused week with no reset reported: the engine moves there.
-    h.tick_with_usage({"1": sooner, "2": _usage7(20.0, 0.0)})
-    assert h.active_number() == 2
-    assert h.state()["landedUnreported"] is True
-
-    h.clock.now += h.settings.cooldown_seconds + 1
-    later = _usage7(20.0, 10.0, _iso_at(h.clock.now + 9 * 86400))
-    entries = {
-        "1": _entry_for(sooner, h.clock.now),
-        "2": _entry_for(later, h.clock.now),
-    }
-    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
-        snap = h.switcher.accounts_snapshot(fetch=set())
-    ordered, note = tui_data.rank_switch_candidates(
-        snap, h.settings, h.clock.now, snap.active_number,
-        state=tui_data.read_engine_state(h.switcher.backup_dir),
-    )
-    h.events.clear()
-    h.tick_with_entries(entries)
-
-    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
-    assert picked == ["1"], h.events
-    assert (ordered[:1], note) == (picked, "")
 
 
 def _seed_org_twin(h, num, email, org):

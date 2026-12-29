@@ -186,8 +186,7 @@ PROFILE_RETRY_S = 10 * 60.0
 # (`_left_account_recovered`): the account we left counts as recovered only
 # once its binding reset has moved at least this much nearer. Five minutes is
 # comfortably longer than one poll cycle, so measurement jitter on a reset
-# timestamp cannot release the bar. `_no_return_account` asks the same margin
-# of the weekly reset after a move onto an unreported week.
+# timestamp cannot release the bar.
 RECOVERY_HYSTERESIS_S = 300.0
 
 # How near a peer's binding reset must be for the failover release in
@@ -638,16 +637,6 @@ def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
             if ts is not None and ts > now:
                 return ts
     return None
-
-
-def _week_unused_and_unreported(usage: dict | str | None) -> bool:
-    """A weekly window at 0% with no reset reported for it at all."""
-    window = usage.get("seven_day") if isinstance(usage, dict) else None
-    return (
-        isinstance(window, dict)
-        and window.get("pct") == 0
-        and "resets_at" not in window
-    )
 
 
 def _binding_recovery_ts(
@@ -2749,11 +2738,7 @@ class AutoSwitchEngine:
             if status in ("skip-live-session", "skip-live-login"):
                 continue
             try:
-                return self._perform(
-                    num, email, trigger, left_snapshot, current,
-                    landed_unreported=trigger == "consume-first"
-                    and _week_unused_and_unreported(usage.get(num)),
-                )
+                return self._perform(num, email, trigger, left_snapshot, current)
             except TargetSlotError as exc:
                 if go_back:
                     self._in_step = False  # no way back to it
@@ -2836,11 +2821,6 @@ class AutoSwitchEngine:
         `_left_account_recovered` and shared with the leaves-nothing retry in
         `_rank` so the two cannot disagree.
 
-        ALSO RELEASED for a `consume-first` move, `recovered` or not, after a
-        switch onto a week with no reset reported (`landedUnreported`), once the
-        account left is known to reset more than `RECOVERY_HYSTERESIS_S` sooner
-        than the active one.
-
         THE LEAVES-NOTHING RELEASE IS NOT HERE. It used to be, and it was
         rewritten twice for the same reason both times: this function cannot
         see the gates that decide. `lastSwitchFrom` is rewritten only by a
@@ -2896,19 +2876,6 @@ class AutoSwitchEngine:
         # account that is not in it bars nothing. The check was a no-op and
         # nothing killed it under mutation.
         barred = str(came_from)
-        if trigger == "consume-first" and state.get("landedUnreported"):
-            # That move went to a week with no reset reported. Once the account
-            # left is known to reset sooner, going back is no flip. The margin
-            # keeps reset jitter out.
-            now = self.clock()
-            left_reset = _seven_day_reset_ts(usage.get(barred), now)
-            active_reset = _seven_day_reset_ts(usage.get(current), now)
-            if (
-                left_reset is not None
-                and active_reset is not None
-                and left_reset < active_reset - RECOVERY_HYSTERESIS_S
-            ):
-                return None
         if not recovered:
             return barred        # the ratio below burns true on its own; see above
         left_headroom = headroom.get(barred)
@@ -3382,7 +3349,8 @@ class AutoSwitchEngine:
         # a proactive move picks the eligible account whose weekly window
         # resets soonest, since its unused weekly quota is lost first.
         weekly_first = settings.strategy == "weekly-first"
-        # consume-first ranks by soonest weekly reset.
+        # consume-first ranks by soonest weekly reset; a proactive (below-
+        # threshold) target must reset strictly sooner than where we are.
         active_reset_ts = (
             _seven_day_reset_ts(usage.get(current), now) if consume_first else None
         )
@@ -3523,22 +3491,12 @@ class AutoSwitchEngine:
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
                     # only move to accounts whose weekly window resets sooner
-                    # than the active one, or is unused with no reset reported
-                    # (it sorts last, and nothing else would make it report).
-                    # Above the threshold we must move, so any healthy account
-                    # qualifies and the sort picks soonest.
+                    # than the active one (above the threshold we must move, so
+                    # any healthy account qualifies and the sort picks soonest).
                     if trigger == "consume-first" and (
-                        active_reset_ts is None
-                        or (
-                            reset_ts >= active_reset_ts - jitter
-                            if reset_ts is not None
-                            # An unused week is `consume-first`'s to take:
-                            # `dynamic` moves early only before a known reset.
-                            else not (
-                                settings.strategy == "consume-first"
-                                and _week_unused_and_unreported(usage.get(num))
-                            )
-                        )
+                        reset_ts is None
+                        or active_reset_ts is None
+                        or reset_ts >= active_reset_ts - jitter
                     ):
                         continue
                     # ...and only with room to spend it: at least the hysteresis
@@ -3849,8 +3807,6 @@ class AutoSwitchEngine:
         trigger: str,
         left: tuple[float | None, float],
         decided_for: str,
-        *,
-        landed_unreported: bool = False,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -3951,7 +3907,6 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
-            state["landedUnreported"] = landed_unreported
             atomic_write_json(self.state_path, state)
 
         self._emit_switch(trigger, result)

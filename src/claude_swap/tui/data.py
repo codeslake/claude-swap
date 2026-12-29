@@ -401,8 +401,7 @@ def _rank_tick(
     if accounts[current].kind == "api_key" and not settings.include_api_key_accounts:
         return [], "active account is an API key with no quota to watch: nothing judged"
     rules = _engine_rules(
-        _models=decision_models(snap, settings, now, current, state=state),
-        clock=lambda: now,
+        _models=decision_models(snap, settings, now, current, state=state)
     )
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.ranking_value(now) for num, entry in entries.items()}

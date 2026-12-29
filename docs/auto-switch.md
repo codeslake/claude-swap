@@ -8,7 +8,7 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`. In the TUI's a
 
 - `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left.
 - `weekly-first` switches at the same lines as `best`, with the same landing rules and hysteresis margin, but among the accounts that qualify it lands on the one whose **weekly window resets soonest** (most quota left breaks ties), so weekly quota that would otherwise expire unused gets spent first. Its at-limit and failover escapes, and the all-over-the-lines case, rank by quota left exactly as `best` does.
-- `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted. An account whose weekly window is unused and has no reset time reported yet is taken too, after every account known to reset sooner, so it can start being used; auto-switch then stays there until that account reports its reset or reaches its line.
+- `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted.
 - `priority-consume-first` follows your own ranking first (see *Account priority tiers* below), then the soonest weekly reset within a tier.
 - `dynamic` is `consume-first` with a fixed line and fewer early moves, since each move makes Claude Code write its prompt cache again on the other account. It spends the account whose weekly window resets soonest, up to 99% of every window, and leaves early for one that resets sooner only when waiting could let weekly quota lapse: when the quota left (the active account's quota first, then the sooner ones in reset order) comes to more than half of what the current burn would use by one of those resets. The burn is measured from how fast the 7-day readings of all accounts rose over the last three hours; with under ten minutes of readings, or nothing used, it moves at once. Accounts on plans of different sizes are counted alike, so for them this is rough.
 
@@ -16,7 +16,7 @@ Set with `--strategy`, or `cswap config set autoswitch.strategy`. In the TUI's a
 
   With `--model`, when the watched models' weekly windows are all that leaves no account to work on, it decides by the 5h and 7d windows.
 
-  `--threshold`, `--weekly-threshold` and the hysteresis margin do not apply to `dynamic` (its margin is 2 points); a per-account threshold does. An account is run to 99%, so a heavy turn can hit its limit. Elsewhere on this page it behaves as `consume-first` does, except that an early move may go straight back to the account it just left, and that an unused week with no reset reported is no reason to move early.
+  `--threshold`, `--weekly-threshold` and the hysteresis margin do not apply to `dynamic` (its margin is 2 points); a per-account threshold does. An account is run to 99%, so a heavy turn can hit its limit. Elsewhere on this page it behaves as `consume-first` does, except that an early move may go straight back to the account it just left.
 
 ## Cooldown and hysteresis
 
