@@ -4675,9 +4675,10 @@ class TestRowForms:
         app = _rows_app(tmp_path, "full", accounts=[a for a in accounts if a.number != "4"], model="sonnet")
         for listed, without in zip((dashboard, next_best), await _both_listed(app, 170)):
             assert without[0] == [row for row in listed[0] if not row.lstrip().startswith("4 ")]
-        few = [accounts[0], accounts[3], accounts[4]]  # no window column: #5 has no plan
+        planned = dataclasses.replace(accounts[4].usage, last_error=None)  # its figures show
+        few = [accounts[0], accounts[3], dataclasses.replace(accounts[4], usage=planned)]  # the 5h and 7d columns alone
         rows = (await _both_listed(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
-        assert rows[1].endswith("refresh token dead; run: cswap login 4")
+        assert "7d(⟳" in rows[0] and rows[1].endswith("refresh token dead; run: cswap login 4"), rows
         cloud = _full_marks(accounts[2], False, time.time(), Palette.DARK).spans
         assert {span.style for span in cloud} == {f"bold {Palette.DARK.sev_warn}", Palette.DARK.muted}
         ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
