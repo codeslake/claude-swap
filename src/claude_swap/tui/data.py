@@ -307,14 +307,9 @@ def rank_switch_candidates(
     ordered, note = _rank_tick(snap, settings, now, active_number, state=state)
     if note != STAYING or settings.strategy == "best":
         return ordered, note
-    at_line = _with_active_at_its_line(
-        snap, settings, now, active_number, state=state
-    )
-    models, then = (
-        decision_models(s, settings, now, active_number, state=state)
-        for s in (snap, at_line)
-    )
-    if then != models:  # ``dynamic`` stops counting the raised model window
+    at_line = snap
+    # Twice: ``dynamic`` can stop counting the model window the first one raises.
+    for _ in range(2):
         at_line = _with_active_at_its_line(
             at_line, settings, now, active_number, state=state
         )
@@ -331,11 +326,9 @@ def _with_active_at_its_line(
     state: dict,
 ) -> AccountsSnapshot:
     """``snap`` with the window binding the active account raised to its line,
-    on the reading, models and lines a tick judges it by, or ``snap`` itself
-    where no counted window is left.
-
-    For an account the engine stays on, so that window is at most at its line
-    and the raise lowers no figure.
+    on the reading, models and lines a tick judges it by. ``snap`` itself where
+    a counted window is at its line already, so that the raise lowers no
+    figure, or where none is left.
     """
     settings = engine_settings(settings)
     active = next(acc for acc in snap.accounts if acc.number == active_number)
@@ -347,7 +340,7 @@ def _with_active_at_its_line(
     )[active_number]
     usage = active.usage.ranking_value(now)
     binding = rules._binding(usage, settings, line)
-    if binding is None:
+    if binding is None or binding.over:
         return snap
     label = binding.label
     pct = window_line(label, line, settings.weekly_threshold)
