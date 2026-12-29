@@ -1763,7 +1763,6 @@ _DETERMINISTIC_REFRESH_ERRORS = (
     "stash-write-failed", "identity-unreadable",
     "foreign-lineage",
     "live-login", "live-store-unreadable", "live-store-current",
-    "profile-unreadable",
 )
 
 

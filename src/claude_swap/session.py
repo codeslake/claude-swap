@@ -1574,9 +1574,6 @@ class SessionManager:
                 self._refuse_unidentified_login(
                     session_dir, account_num, email, org_uuid
                 )
-            if outcome.error == "profile-unreadable":
-                # Also ahead of the warning below.
-                raise self._unreadable_profile_error(account_num)
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
@@ -1777,17 +1774,8 @@ class SessionManager:
         # answers the older seed file for a Keychain item it cannot read. A
         # profile marked stale is due to be replaced, readable or not.
         try:
-            # Read here without the refresh gate's and the switch's exemption
-            # for a profile signed in as another account: the seed replaces
-            # that account's item too.
-            profile = (
-                None if is_session_stale(session_dir)
-                else read_config_dir_credentials(
-                    str(session_dir), strict_keychain=True
-                )
-            )
             ahead = self.switcher._session_profile_ahead(
-                account_num, email, org_uuid, profile, strict=True
+                account_num, email, org_uuid, strict=True
             )
         except CredentialReadError as e:
             raise self._unreadable_profile_error(account_num) from e

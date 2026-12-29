@@ -115,15 +115,13 @@ _logger = logging.getLogger("claude-swap")
 # storage failure, foreign-lineage until a login to the slot's own account
 # replaces the stored one (or this process ends, the verdict being in memory),
 # and identity-unreadable until `.claude.json` is readable again or the slot is
-# signed in again; profile-unreadable can clear by itself, so it ranks just
-# above consume-busy, which is gone by the next pass. stash-unreadable,
-# stash-write-failed, foreign-lineage, identity-unreadable and
-# profile-unreadable are per-SLOT rather than global, which costs nothing here:
-# this message is only ever emitted when NO candidate freshened, so naming the
-# real cause of a slot that had one beats "(network?)". live-store-unreadable
-# stays until somebody unlocks a keychain or fixes a file, and
-# live-store-current, per-SLOT too, until a login to that account is stored in
-# its slot.
+# signed in again; consume-busy is gone by the next pass. stash-unreadable,
+# stash-write-failed, foreign-lineage and identity-unreadable are per-SLOT
+# rather than global, which costs nothing here: this message is only ever
+# emitted when NO candidate freshened, so naming the real cause of a slot that
+# had one beats "(network?)". live-store-unreadable stays until somebody
+# unlocks a keychain or fixes a file, and live-store-current, per-SLOT too,
+# until a login to that account is stored in its slot.
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -148,8 +146,6 @@ _SYSTEMIC_MESSAGES = {
     "identity-unreadable": "a slot's session profile identity could not "
                         "be read: `cswap login` with that slot's number gets "
                         "past it",
-    "profile-unreadable": "a session profile's Keychain item cannot be read; "
-                        "unlock the keychain or retry from a GUI terminal",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
@@ -1416,11 +1412,9 @@ class AutoSwitchEngine:
         account: quarantine, do not activate, also when the gate could only
         set the new token aside), ``"transient"`` (network
         trouble — try again next tick), ``"skip-live-session"`` (also when
-        the session records could not be read), ``"skip-live-login"`` (the
-        live login already holds this slot's grant) or
-        ``"profile-unreadable"`` (the slot's session profile cannot be read,
-        so the switch would be refused). Only ever touches the slot's
-        *backup* store; the active credential belongs to Claude Code.
+        the session records could not be read) or ``"skip-live-login"`` (the
+        live login already holds this slot's grant). Only ever touches the
+        slot's *backup* store; the active credential belongs to Claude Code.
         """
         self._refused_fp = self._set_aside_fp = None
         if self.switcher.account_kind_for(number) == "api_key":
@@ -1443,8 +1437,6 @@ class AutoSwitchEngine:
             and now_ms + FRESHEN_BUFFER_MS >= expires_at
         )
         if not near_expiry:
-            if self.switcher.session_profile_unreadable(number, email):
-                return "profile-unreadable"
             return "ok"
         # The consume gate serializes every backup-rt POST (the recovery
         # branch in `_fetch_active_usage` is a second call site, under the

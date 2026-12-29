@@ -3285,7 +3285,7 @@ class TestConsumeBusyIsDeterministic:
         "kind", [
             "consume-busy", "live-login", "identity-unreadable",
             "foreign-lineage", "stash-write-failed", "live-store-unreadable",
-            "live-store-current", "profile-unreadable",
+            "live-store-current",
         ]
     )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
