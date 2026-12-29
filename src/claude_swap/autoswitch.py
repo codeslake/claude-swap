@@ -2009,18 +2009,16 @@ class AutoSwitchEngine:
                                 self._report_unswitchable(recorded, email, exc)
                         elif status in ("identity-conflict", "invalid_grant"):
                             quarantined.add(recorded)
-                            burn = 0.0
                         elif dynamic and not status.startswith("skip-"):
                             # Its prompt cache is on that account: the next
                             # check tries again.
                             return self._report_unfreshened(
                                 status if status in _SYSTEMIC_STATUSES else ""
                             )
-                    elif watched:
-                        # The prompt cache is lost: ``dynamic`` takes the
-                        # order's account at once.
-                        burn = 0.0
                     # No way back: the strategy goes on from the new login.
+                    if watched:
+                        # The prompt cache is lost: ``dynamic`` moves at once.
+                        burn = 0.0
                     accepted = self._accept_login(current, recorded)
                     # A `/login` before the next check is still seen.
                     self._agreed_account = current if accepted else None

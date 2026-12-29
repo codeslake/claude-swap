@@ -13303,6 +13303,38 @@ class TestReturnAfterLogin:
         assert "Account-1" in error.message
         assert h.active_number() == 2
 
+    @pytest.mark.parametrize(
+        "why", ["unswitchable", "skip-live-session", "skip-live-login"]
+    )
+    def test_dynamic_takes_its_order_at_once_after_a_failed_way_back(
+        self, temp_home, why
+    ):
+        h = self._harness(temp_home, "dynamic")
+        # A measured burn at which the account signed in to could wait.
+        h.tick_with_usage(self._fleet(h, pcts=(10, 10, 10)))
+        h.clock.advance(1200)
+        h.tick_with_usage(self._fleet(h, pcts=(60, 10, 10)))
+        self._login(h, 2)
+        switch_to = h.switcher.switch_to
+
+        def refuse_the_former(num, **kwargs):
+            if num == "1":
+                raise TargetSlotError("no usable backup")
+            return switch_to(num, **kwargs)
+
+        with patch.object(
+            h.switcher, "switch_to",
+            refuse_the_former if why == "unswitchable" else switch_to,
+        ), patch.object(
+            h.engine, "_freshen_target",
+            lambda num, email: why if num == "1" and why != "unswitchable" else "ok",
+        ):
+            h.tick_with_usage(
+                self._fleet(h, pcts=(60, 10, 10), hours=(10, 100, 50))
+            )
+
+        assert h.active_number() == 3
+
     @pytest.mark.parametrize("still_writing", [False, True])
     def test_a_switch_made_during_the_check_stands(self, temp_home, still_writing):
         # A switch writes the live login first and its record last, under
