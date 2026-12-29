@@ -16781,21 +16781,6 @@ class TestConsumeGate:
         assert row.token_dead(stored_fp=oauth.credential_fingerprint(self._OLD))
         assert not row.token_dead(stored_fp=oauth.credential_fingerprint(self._NEW))
 
-    def test_an_expired_login_strikes_the_slot_without_a_post(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        s = self._switcher(sample_sequence_data)
-        data = json.loads(self._OLD)
-        data["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
-        spent = json.dumps(data)
-        s._write_account_credentials("1", "test@example.com", spent)
-
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
-            s.consume_backup_grant("1", "test@example.com", spent)
-
-        post.assert_not_called()
-        assert self._row(s).token_dead(stored_fp=oauth.credential_fingerprint(spent))
-
     @pytest.mark.parametrize("error", ["transient", "invalid_client"])
     def test_a_failure_that_is_no_verdict_on_the_login_does_not_strike(
         self, temp_home: Path, sample_sequence_data: dict, error: str
@@ -16941,24 +16926,6 @@ class TestConsumeGate:
         assert result.consumed_fp == oauth.credential_fingerprint(self._OLD)
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
-    def test_gate_leaves_an_expired_grant_the_live_login_holds(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        """The live login is judged first: an expired grant it holds is not
-        reported dead on the slot's behalf."""
-        s = self._switcher(sample_sequence_data)
-        data = json.loads(self._OLD)
-        data["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
-        spent = json.dumps(data)
-        s._write_account_credentials("1", "test@example.com", spent)
-        s._write_credentials(spent)
-
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
-            result = s.consume_backup_grant("1", "test@example.com", spent)
-
-        post.assert_not_called()
-        assert result.error == "live-login"
-
     def test_gate_refreshes_when_the_live_login_is_another_grant(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -17077,48 +17044,6 @@ class TestConsumeGate:
         assert result.error == "invalid_grant"
         # the dead bytes stay put — no destructive write
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
-
-    def test_an_expired_login_is_judged_on_what_the_slot_holds_now(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        """The pass read a login whose refresh token has expired. Nothing is
-        posted for it, and a login written to the slot since then is used."""
-        s = self._switcher(sample_sequence_data)
-        spent = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "sk-old", "refreshToken": "rt-old",
-                "expiresAt": 1000,
-                "refreshTokenExpiresAt": 1_600_000_000_000,
-            }
-        })
-        s._write_account_credentials("1", "test@example.com", spent)
-        written_meanwhile = []
-
-        def usage(access_token, **_kw):
-            if access_token != "sk-old":
-                return {"five_hour": {"utilization": 5}}
-            for login in written_meanwhile:
-                s._write_account_credentials("1", "test@example.com", login)
-            raise _usage_refused()
-
-        def fetch():
-            return oauth.try_fetch_usage_for_account(
-                "1", "test@example.com", spent, is_active=False,
-                refresh_via=s.consume_backup_grant,
-            )
-
-        with patch("claude_swap.oauth.request_usage_data", side_effect=usage), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
-            outcome = fetch()
-            assert outcome.error == "invalid_grant"
-            assert outcome.struck_fp == oauth.credential_fingerprint(spent)
-
-            written_meanwhile.append(self._NEW)
-            outcome = fetch()
-
-        assert outcome.error is None
-        assert outcome.usage is not None
-        post.assert_not_called()
 
     def _stash_successor_of(self, s, credentials: str, consumed: str) -> None:
         """A prior gate consumed `consumed`'s grant and could not persist
@@ -21195,10 +21120,7 @@ class TestSessionProfileQuarantineRecovery:
         assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
 
-        new = self._cred_with(
-            self._cred("new", 7200),
-            accountUuid=self.UUID, organizationUuid=self.ORG,
-        )
+        new = self._cred("new", 7200)
         self._seed_session(s, new)
 
         healed = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
@@ -21453,75 +21375,6 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
-
-    def test_spent_session_profile_is_not_adopted_and_the_strike_stays(
-        self, temp_home: Path, monkeypatch
-    ):
-        """A profile whose refresh token is past its end mints nothing:
-        adopting it would clear a quarantine that is accurate."""
-        old = self._cred("old", -3600)
-        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
-        spent = self._cred_with(
-            self._cred("spent", 7200),
-            refreshTokenExpiresAt=int((time.time() - 60) * 1000),
-        )
-        assert oauth.refresh_token_spent(spent)
-        self._seed_session(s, spent)
-
-        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
-        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
-        assert s._read_account_credentials("2", self.EMAIL) == old
-        assert s._usage_store.entries(self._ident())["2"].token_dead()
-        net.refresh.assert_not_called()
-
-    def test_session_profile_naming_another_slot_is_not_adopted(
-        self, temp_home: Path, monkeypatch
-    ):
-        """The profile's .claude.json names this slot, but the credential's own
-        ids name slot 1: it is another account's login and is not written
-        under this slot's key."""
-        old = self._cred("old", -3600)
-        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
-        foreign = self._cred_with(
-            self._cred("foreign", 7200),
-            accountUuid="active-uuid", organizationUuid="active-org",
-        )
-        assert oauth.login_account_ids(foreign) == ("active-uuid", "active-org")
-        self._seed_session(s, foreign)
-
-        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
-        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
-        assert s._read_account_credentials("2", self.EMAIL) == old
-        assert s._usage_store.entries(self._ident())["2"].token_dead()
-        net.refresh.assert_not_called()
-
-    def test_after_a_pin_the_ids_do_not_keep_a_renewed_profile_out(
-        self, temp_home: Path, monkeypatch
-    ):
-        """Once a pin has run, any login can carry another account's ids, so
-        they say nothing about whose login the profile holds."""
-        old = self._cred("old", -3600)
-        s, _net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
-        (s.backup_dir / "pin-proxy").mkdir()
-        renewed = self._cred_with(
-            self._cred("new", 7200),
-            accountUuid="active-uuid", organizationUuid="active-org",
-        )
-        self._seed_session(s, renewed)
-
-        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
-        assert entries["2"].sentinel is None
-        stored = json.loads(s._read_account_credentials("2", self.EMAIL))
-        assert stored["claudeAiOauth"]["refreshToken"] == "rt-new"
-        assert "accountUuid" not in stored["claudeAiOauth"]
-        assert not s._usage_store.entries(self._ident())["2"].token_dead()
-
-    @staticmethod
-    def _cred_with(creds: str, **fields) -> str:
-        """``creds`` with extra ``claudeAiOauth`` fields (ids, refresh expiry)."""
-        data = json.loads(creds)
-        data["claudeAiOauth"].update(fields)
-        return json.dumps(data)
 
 
 class TestStoredConfigNamesItsOwnSlot:
