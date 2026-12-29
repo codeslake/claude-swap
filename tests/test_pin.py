@@ -24,7 +24,6 @@ from claude_swap.exceptions import (
     CredentialReadError,
 )
 from claude_swap.locking import FileLock
-from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import FetchRecord
