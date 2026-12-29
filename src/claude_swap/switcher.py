@@ -2992,9 +2992,13 @@ class ClaudeAccountSwitcher:
         to leave (``disabledInUse``), until a switch or an enable.
 
         Raises:
+            SwitchError: disabling from a ``cswap run`` shell, where the login
+                in use is the session's own.
             ConfigError: no accounts are managed yet, or the email is ambiguous.
             AccountNotFoundError: identifier doesn't match any account.
         """
+        if disabled:
+            self._refuse_session_shell()
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 

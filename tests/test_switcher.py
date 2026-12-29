@@ -20574,6 +20574,27 @@ class TestSessionShellGuardCoversEveryMutator:
         with pytest.raises(SwitchError):
             s.unset_alias("2")
 
+    def test_disable_refuses_inside_a_session_shell(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch,
+    ):
+        """The login a session's shell sees is the session's own, so it cannot
+        say whether the account is the one in use."""
+        s = self._switcher(sample_sequence_data, monkeypatch)
+        before = s.sequence_file.read_bytes()
+        with pytest.raises(SwitchError):
+            s.set_account_disabled("2", True)
+        assert s.sequence_file.read_bytes() == before
+
+    def test_enable_works_inside_a_session_shell(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch,
+    ):
+        sample_sequence_data["accounts"]["2"]["disabled"] = True
+        s = self._switcher(sample_sequence_data, monkeypatch)
+        s.set_account_disabled("2", False)
+        assert "disabled" not in s._get_sequence_data()["accounts"]["2"]
+
 
 class TestPollPolicyInputsCarryTheWeeklyLine:
     """The poll planner must see the same two switch lines the engine decides
