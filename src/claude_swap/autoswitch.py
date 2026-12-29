@@ -401,7 +401,8 @@ class PollEvent(AutoSwitchEvent):
             # #115 ambiguity). Same rule as the engine's trigger.
             counted = wins
             if self.models_full:
-                counted = {k: wins[k] for k in ("5h", "7d") if k in wins} or wins
+                kept = ("5h", "7d", oauth.REJECTED_LABEL)
+                counted = {k: wins[k] for k in kept if k in wins} or wins
             binding = binding_window(
                 ((label, pct, None) for label, pct in counted.items()),
                 self.threshold,

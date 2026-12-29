@@ -6814,6 +6814,17 @@ class TestDynamicStrategy:
         assert "7d 50% used" in poll.human()
         assert "model windows full, not counted" in poll.human()
 
+    def test_the_poll_line_still_counts_a_refused_probe(self, temp_home):
+        h = self._harness(temp_home, model="Fable")
+        refused = {"resets_at": _iso_at(h.clock.now + 3600)}
+        h.tick_with_usage({
+            "1": {**self._fable(h, 100, 10), "rejected": refused},
+            "2": self._fable(h, 100, 100),
+        })
+        line = self._poll(h).human()
+        assert "rejected 100% used" in line
+        assert "7d 50% used" not in line
+
     @pytest.mark.parametrize("peer, lands", [
         (99, "1"), (98, "1"),  # a reading that dips by one does not end it
         (97, "2"),
