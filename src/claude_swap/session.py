@@ -1594,15 +1594,7 @@ class SessionManager:
             # another `cswap run` may have bootstrapped while we waited.
             dropped = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
-                try:
-                    self.switcher._invalidate_session_credentials(account_num, email)
-                except OSError as e:
-                    # The mark stays, so the next run tries again.
-                    raise SessionError(
-                        f"Account-{account_num} ({email}): the old login in its "
-                        f"session profile could not be removed ({e}); check the "
-                        "permissions on the folder, then run this again."
-                    ) from e
+                self.switcher._invalidate_session_credentials(account_num, email)
                 dropped = True
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.

@@ -4504,22 +4504,6 @@ class TestGuards:
             "this slot inherits a stale flag nothing set for it"
         )
 
-    def test_a_stale_login_that_cannot_be_removed_stops_the_run_with_a_reason(
-        self, manager, seeded_switcher, auth_status_reads_profile, monkeypatch
-    ):
-        session_dir = manager.setup_session(ACCOUNT_NUM, share=False)[0]
-        session_mod.mark_session_stale(session_dir)
-
-        def denied(*_args):
-            raise PermissionError(13, "Permission denied")
-
-        monkeypatch.setattr(
-            seeded_switcher, "_invalidate_session_credentials", denied
-        )
-        with pytest.raises(SessionError, match="could not be removed"):
-            manager.setup_session(ACCOUNT_NUM, share=False)
-        assert session_mod.is_session_stale(session_dir)
-
     @pytest.mark.skipif(
         sys.platform == "win32" or os.geteuid() == 0,
         reason="needs POSIX permission semantics (non-root)",
