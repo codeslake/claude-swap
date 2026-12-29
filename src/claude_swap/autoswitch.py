@@ -904,12 +904,14 @@ def _models_block_all(
     usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
     models: tuple[str, ...], thresholds: Mapping[str, float], margin: float,
     policies: Mapping[str, AccountPolicy],
+    blocked: Callable[[str], bool],
 ) -> bool:
     """Whether the ``models`` windows are all that leaves no account to work on:
     with them the active account is at its line and no peer has ``margin``
     points under its own, without them one of these does. The margin keeps a
-    reading that dips by a point from counting as room. An account at its
-    weekly cap has no room either way."""
+    reading that dips by a point from counting as room, and a peer ``blocked``
+    names cannot be switched to, so it has none. An account at its weekly cap
+    has no room either way."""
 
     def room_to_work(counted: tuple[str, ...]) -> bool:
         read = {num: usage.get(num) for num in (current, *peers)}
@@ -919,7 +921,8 @@ def _models_block_all(
         return any(
             h is not None
             and (room := h - (100.0 - thresholds[num])) > 0
-            and (num == current or room >= margin)
+            # ``blocked`` reads files: asked last, of a peer with room only.
+            and (num == current or (room >= margin and not blocked(num)))
             for num, h in headroom.items()
         )
 
@@ -3839,6 +3842,9 @@ class AutoSwitchEngine:
                 else thresholds,
                 self.settings.hysteresis_pct,
                 self.switcher.account_policies(),
+                lambda num: self._session_blocks_switch(
+                    num, self.switcher.account_email(num)
+                ),
             )
         if full != self._models_full:
             self._models_full = full

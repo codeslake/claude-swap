@@ -6876,6 +6876,26 @@ class TestDynamicStrategy:
             })
         assert self._live(h) == "2"
 
+    def test_model_room_behind_a_live_session_does_not_count(self, temp_home):
+        h = self._harness(temp_home, n=3, model="Fable")
+        h.engine._session_blocks_switch = lambda num, email: num == "2"
+        h.tick_with_usage({
+            "1": self._fable(h, 100, 100), "2": self._fable(h, 30, 200),
+            "3": self._fable(h, 100, 10),
+        })
+        assert self._live(h) == "3"
+
+    def test_room_in_a_live_session_alone_is_still_exhausted(self, temp_home):
+        h = self._harness(temp_home, n=3, model="Fable")
+        h.engine._session_blocks_switch = lambda num, email: num == "2"
+        outcome = h.tick_with_usage({
+            "1": self._fable(h, 100, 100, 100), "2": self._fable(h, 100, 10),
+            "3": self._fable(h, 100, 200, 100),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert "all-exhausted" in h.kinds()
+        assert "modelWindowsFull" not in self._poll(h).to_json()
+
     def test_spent_weekly_windows_are_still_exhausted(self, temp_home):
         h = self._harness(temp_home, model="Fable")
         outcome = h.tick_with_usage({

@@ -241,7 +241,8 @@ def decision_models(
     state: dict,
 ) -> tuple[str, ...]:
     """The model windows a tick on these readings counts: none of the watched
-    ones while ``dynamic`` judges them all that leaves no account to work on."""
+    ones while ``dynamic`` judges them all that leaves no account to work on.
+    ``cswap run`` sessions are not read, so no peer is blocked."""
     settings = engine_settings(settings)
     models = parse_model_names(settings.model)
     if not models or settings.strategy != "dynamic" or active_number is None:
@@ -257,7 +258,7 @@ def decision_models(
         {acc.number: acc.usage.ranking_value(now) for acc in snap.accounts},
         active_number, peers, models,
         _engine_rules()._resolve_thresholds(settings, policies=policies),
-        settings.hysteresis_pct, policies,
+        settings.hysteresis_pct, policies, lambda num: False,
     )
     return () if full else models
 
