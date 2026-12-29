@@ -22,7 +22,6 @@ from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import (
     AutoSwitchSettings,
-    engine_settings,
     load_settings,
     load_ui_settings,
     set_setting,
@@ -89,7 +88,7 @@ class CswapApp(App):
         # What the account lists are ordered by.
         self.auto_settings = AutoSwitchSettings()
         try:
-            loaded = engine_settings(load_settings(switcher.backup_dir))
+            loaded = load_settings(switcher.backup_dir)
             self.auto_settings = loaded
             self.threshold_pct: float | None = loaded.threshold
             self.weekly_threshold_pct: float | None = loaded.weekly_threshold
