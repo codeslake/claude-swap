@@ -92,7 +92,6 @@ from claude_swap.settings import (
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
-    CLOCK_SLACK_S,
     STALE_OK_S,
     UsageEntry,
     UsageStore,
@@ -2067,11 +2066,7 @@ class AutoSwitchEngine:
                 # switch for yet; crawl slowly instead of burning failover
                 # ticks (Finding 2 of the usage-lapse investigation).
                 now = self.clock()
-                if (
-                    self._idle_hold_since is None
-                    # The clock was set back: the hold starts over.
-                    or self._idle_hold_since > now + CLOCK_SLACK_S
-                ):
+                if self._idle_hold_since is None:
                     self._idle_hold_since = now
                 # The grace is anchored to the last network failure's
                 # backoff_until: a failure record alone writes it (a deferred
@@ -4054,8 +4049,7 @@ class AutoSwitchEngine:
         last = state.get("lastSwitchAt")
         if not isinstance(last, (int, float)):
             return False
-        # A stamp far ahead of the clock predates a set-back and holds nothing.
-        return -CLOCK_SLACK_S <= self.clock() - last < self.settings.cooldown_seconds
+        return (self.clock() - last) < self.settings.cooldown_seconds
 
     def _check_model_names(
         self, quarantined: set[str], usage: dict[str, dict | str | None]
