@@ -6896,16 +6896,24 @@ class TestDynamicStrategy:
         })
         assert self._live(h) == "3"
 
-    def test_room_in_a_live_session_alone_is_still_exhausted(self, temp_home):
+    def test_room_in_a_live_session_alone_is_checked_again_as_usual(
+        self, temp_home
+    ):
         h = self._harness(temp_home, n=3, model="Fable")
         h.engine._session_blocks_switch = lambda num, email: num == "2"
+
+        def usage(hours: float, pct7: float) -> dict:
+            row = self._fable(h, 100, hours, pct7)
+            reset = row["seven_day"]["resets_at"]
+            row["five_hour"]["resets_at"] = row["scoped"][0]["resets_at"] = reset
+            return row
+
         outcome = h.tick_with_usage({
-            "1": self._fable(h, 100, 100, 100), "2": self._fable(h, 100, 10),
-            "3": self._fable(h, 100, 200, 100),
+            "1": usage(100, 100), "2": usage(100, 50), "3": usage(200, 100),
         })
         assert outcome is TickOutcome.BLOCKED
-        assert "all-exhausted" in h.kinds()
-        assert "modelWindowsFull" not in self._poll(h).to_json()
+        assert "all-exhausted" not in h.kinds()
+        assert h.engine._next_delay(outcome) <= 1.1 * h.settings.interval_seconds
 
     def test_spent_weekly_windows_are_still_exhausted(self, temp_home):
         h = self._harness(temp_home, model="Fable")
@@ -6982,6 +6990,7 @@ class TestDynamicStrategy:
             {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
             for usage in (stored, fresh)
         ))
+        assert h.switcher._poll_policy_inputs()[2] == ("Fable",)
         assert self._live(h) == lands
         if lands == "1":
             h.tick_with_usage(fresh)

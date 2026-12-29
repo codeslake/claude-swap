@@ -910,9 +910,9 @@ def _models_block_all(
     """Whether the ``models`` windows are all that leaves no account to work on:
     with them the active account is at its line and no peer has ``margin``
     points under its own, without them one of these does. The margin keeps a
-    reading that dips by a point from counting as room, and a peer ``blocked``
-    names cannot be switched to, so it has none. An account at its weekly cap
-    has no room either way."""
+    reading that dips by a point from counting as room, and with them counted a
+    peer ``blocked`` names has none. An account at its weekly cap has no room
+    either way."""
 
     def room_to_work(counted: tuple[str, ...]) -> bool:
         read = {num: usage.get(num) for num in (current, *peers)}
@@ -922,8 +922,9 @@ def _models_block_all(
         return any(
             h is not None
             and (room := h - (100.0 - thresholds[num])) > 0
-            # ``blocked`` reads files: asked last, of a peer with room only.
-            and (num == current or (room >= margin and not blocked(num)))
+            # ``blocked`` reads files: asked last, of a peer with model room.
+            and (num == current
+                 or (room >= margin and not (counted and blocked(num))))
             for num, h in headroom.items()
         )
 
