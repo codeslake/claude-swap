@@ -52,8 +52,8 @@ from claude_swap.json_output import (
 )
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
-    LINEAGE_STAMP_JITTER_MS,
     SECURITY_SERVICE,
+    _LINEAGE_STAMP_JITTER_MS,
     ActiveCredentials,
     CredentialStore,
     _active_store_is_the_default_secure_store,
@@ -625,7 +625,7 @@ def _is_later_copy(stored: str, live: str, dated: bool = True) -> bool:
     except (TypeError, OverflowError):
         return False
     # NaN fails the comparison too, so the expiry decides.
-    if at and live_at and live_at - at > LINEAGE_STAMP_JITTER_MS:
+    if at and live_at and live_at - at > _LINEAGE_STAMP_JITTER_MS:
         return False
     return ends > live_ends > 0
 
@@ -645,7 +645,7 @@ def _is_copy_of(held: str, stored: str) -> bool:
     dates = [oauth.refresh_token_expiry_ms(c) for c in (held, stored)]
     if None in dates + ends:
         return False
-    return abs(dates[0] - dates[1]) <= LINEAGE_STAMP_JITTER_MS
+    return abs(dates[0] - dates[1]) <= _LINEAGE_STAMP_JITTER_MS
 
 
 class ClaudeAccountSwitcher:
@@ -989,11 +989,8 @@ class ClaudeAccountSwitcher:
         self, *, capture: bool = False
     ) -> ActiveCredentials:
         """The store's read, but beside a blanked Keychain item a ``capture``
-        gets that item. Any other read gets the file's login where both have
-        the same sign-in date. Else it does only if its account ids name no
-        other account and the slot the config names (the recorded active slot
-        while a pin stands) holds the same refresh token, an earlier login or
-        none: once a pin has run, only the same refresh token.
+        gets that item, and any other read gets the file's login only where
+        both have one sign-in date or ``_file_login_may_replace_blank``.
         """
         active = self._store._read_active_credentials()
         item = active.item_behind
@@ -1010,9 +1007,7 @@ class ClaudeAccountSwitcher:
 
     def _file_login_may_replace_blank(self, login: str) -> bool:
         """The undated case of :meth:`_read_active_credentials`. False on any
-        error.
-
-        Must not read the active login: it runs inside that read.
+        error. Must not read the active login: it runs inside that read.
         """
         try:
             data = self._get_sequence_data() or {}
@@ -7014,9 +7009,7 @@ class ClaudeAccountSwitcher:
                             sentinel=USAGE_FOREIGN_CREDENTIAL, sent=True
                         )
                     if self._active_verdict().item_behind:
-                        self._reseat_keychain_item(
-                            account_num, email, org_uuid, creds
-                        )
+                        self._reseat_keychain_item(account_num, email, org_uuid, creds)
                 return FetchRecord(
                     usage=outcome.usage,
                     error=outcome.error,
@@ -7642,16 +7635,14 @@ class ClaudeAccountSwitcher:
         )
 
     def _reseat_keychain_item(
-        self, account_num: str, email: str, org_uuid: str, accepted: str
+        self, account_num: str, email: str, org_uuid: str, login: str
     ) -> None:
-        """Give Claude Code the login the usage endpoint just accepted, where
-        only ``.credentials.json`` holds it: Claude Code reads the Keychain
-        item first, and stays logged out on a blanked one. Never raises.
+        """Write ``login``, the slot's stored one, to the Keychain item where
+        only ``.credentials.json`` holds it. Never raises.
         """
-        fingerprint = oauth.credential_fingerprint(accepted)
-        # shortcut: one write that worked per login in a process, so an item
-        # Claude Code blanks again is not rewritten on every pass. It then
-        # stays as it is until another login or a restart.
+        fingerprint = oauth.credential_fingerprint(login)
+        # shortcut: one write that worked per login in a process: an item Claude
+        # Code blanks again stays so until another login or a restart.
         if fingerprint in self._reseated:
             return
 
@@ -7672,7 +7663,7 @@ class ClaudeAccountSwitcher:
                 if not (
                     seen.item_behind
                     and oauth.extract_oauth_data(seen.value)
-                    == oauth.extract_oauth_data(accepted)
+                    == oauth.extract_oauth_data(login)
                     and self._live_login_is_slots(
                         seen.value, account_num, email, org_uuid
                     )
@@ -11143,7 +11134,7 @@ class ClaudeAccountSwitcher:
         caller has already read them.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
-        within ``LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
+        within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
         generation. No other slot's backup may sit within that jitter too.
         A login stamp that cannot be compared refuses, and so does a live
@@ -11164,7 +11155,7 @@ class ClaudeAccountSwitcher:
         if not live_at or not own_at:
             return False
         # Negated so that NaN, which fails every comparison, refuses.
-        if not abs(live_at - own_at) <= LINEAGE_STAMP_JITTER_MS:
+        if not abs(live_at - own_at) <= _LINEAGE_STAMP_JITTER_MS:
             return False
         if not (live_exp > own_exp):
             return False
@@ -11185,7 +11176,7 @@ class ClaudeAccountSwitcher:
                 other_at = float(other_oauth.get("refreshTokenExpiresAt") or 0)
             except (TypeError, ValueError, OverflowError):
                 return False
-            if other_at and not abs(live_at - other_at) > LINEAGE_STAMP_JITTER_MS:
+            if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
 

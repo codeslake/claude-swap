@@ -156,13 +156,6 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
-# The server re-mints refreshTokenExpiresAt on every refresh of the SAME
-# lineage, with sub-second jitter, so a stamp later by less than this is a
-# rotation, not a newer login. See `_login_over_item` and
-# `_live_is_own_newer_generation` too.
-LINEAGE_STAMP_JITTER_MS = 5_000
-
-
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
@@ -214,8 +207,7 @@ class ActiveCredentials(NamedTuple):
     A degraded credential may be adopted or served, but its refresh token
     must never be consumed — POSTing a superseded one-time rt yields
     invalid_grant and a false dead-token strike on a live account.
-    ``item_behind`` is the Keychain item where ``value`` holds the file's login
-    in its place (``_login_over_item``): Claude Code still reads the item.
+    ``item_behind`` is the item Claude Code reads where ``value`` is the file's.
     """
 
     value: str | None
@@ -224,10 +216,13 @@ class ActiveCredentials(NamedTuple):
     item_behind: str | None = None
 
 
+#: The most two `refreshTokenExpiresAt` values of one login differ by.
+_LINEAGE_STAMP_JITTER_MS = 5_000
+
+
 def _login_over_item(item: str, logger: logging.Logger) -> str | None:
-    """The Keychain ``item`` holding the login of ``.credentials.json`` instead
-    of its own, or None to keep the item. Claude Code can store a refresh in
-    the file alone, and blank both tokens of the item once that is refused.
+    """The Keychain ``item`` with the login of ``.credentials.json`` in it, or
+    None to keep it. A refresh can reach the file alone, the item then blanked.
     """
     try:
         text = get_credentials_path().read_text(encoding="utf-8")
@@ -243,7 +238,7 @@ def _login_over_item(item: str, logger: logging.Logger) -> str | None:
         )
         dated = None not in signed_in
         # Two different sign-ins have no order.
-        if dated and abs(signed_in[0] - signed_in[1]) > LINEAGE_STAMP_JITTER_MS:
+        if dated and abs(signed_in[0] - signed_in[1]) > _LINEAGE_STAMP_JITTER_MS:
             return None
         ends = oauth.access_token_expiry_ms(text)
         if ends is None:
@@ -252,8 +247,7 @@ def _login_over_item(item: str, logger: logging.Logger) -> str | None:
             item_ends = oauth.access_token_expiry_ms(item)
             if not (dated and item_ends is not None and ends > item_ends):
                 return None
-        # A blank item says nothing about generations. Dated, the two are one
-        # sign-in, so an expired login is still the one to renew.
+        # Dated, the two are one sign-in: an expired login is still to be renewed.
         elif not dated and oauth.is_oauth_token_expired(ends):
             return None
         # The item's other keys (mcpOAuth) are the live ones.
@@ -838,10 +832,9 @@ class CredentialStore:
         raw ``sk-ant-…`` string — callers distinguish it via ``looks_like_api_key``.
         Non-mutating.
 
-        A Keychain item that answers is served, unless the file holds a later
-        login of the same sign-in, or a login beside a blanked item (an
-        expired one only where both are dated): then the file's login is served
-        inside the item's object (:func:`_login_over_item`).
+        A Keychain item that answers is served, with the file's login in it where that
+        one is a later login of the same sign-in, or where the item is blanked, not dated
+        to another sign-in, and the file's may still be used (:func:`_login_over_item`).
 
         One environment has a last step after those: with ``CLAUDE_CONFIG_DIR``
         naming the default profile, the unsuffixed OAuth item is read when
