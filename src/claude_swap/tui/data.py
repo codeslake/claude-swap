@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -30,9 +31,11 @@ from claude_swap.autoswitch import (
     _headroom_by_account,
     _models_block_all,
     _paused_landings,
+    _seven_day_reset_ts,
 )
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.models import AccountsSnapshot
+from claude_swap.lines import BindingWindow, binding_window, weekly_capped
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import (
     AutoSwitchSettings,
     engine_settings,
@@ -138,6 +141,29 @@ def reset_text(window: dict | None, now: float) -> str | None:
     if remaining <= 0:
         return "resets now"
     return f"resets {format_duration(remaining)}"
+
+
+def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
+    """One window's reading without its percentage, ``7d(⟳3d04h):``, from
+    ``reset_text``'s answer.
+
+    A countdown is written in one width, ``2h04m`` under ten hours and
+    ``3d04h`` from there on, so the figures after it line up. ``?`` stands for
+    an unknown reset, except on a 5h window with nothing used, which has its
+    whole length left.
+    """
+    if not reset:
+        return "5h(⟳5h00m):" if label == "5h" and pct == 0 else f"{label}(⟳?):"
+    countdown = reset.removeprefix("resets ")
+    if countdown != "now":
+        units = {unit: int(n) for n, unit in re.findall(r"(\d+)([dhms])", countdown)}
+        days, hours = units.get("d", 0), units.get("h", 0)
+        countdown = (
+            f"{days}d{hours:02d}h"
+            if days or hours >= 10
+            else f"{hours}h{units.get('m', 0):02d}m"
+        )
+    return f"{label}(⟳{countdown}):"
 
 
 def reset_clock(window: dict | None, now: float) -> str | None:
@@ -420,10 +446,130 @@ def rank_switch_candidates(
     return [], "no candidate qualifies"
 
 
+def binding_of(
+    acc: AccountSnapshot,
+    settings: AutoSwitchSettings,
+    models: tuple[str, ...],
+    now: float,
+) -> BindingWindow | None:
+    """The window holding ``acc`` back, against its own switch line (else the
+    global one), on the reading and window set the engine ranks by."""
+    line = acc.policy.threshold
+    return binding_window(
+        oauth.relevant_windows(acc.usage.ranking_value(now), models),
+        settings.threshold if line is None else line,
+        settings.weekly_threshold,
+        scale=settings.threshold,
+    )
+
+
+def next_best_order(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    ranked: list[str],
+    *,
+    state: dict,
+) -> list[str]:
+    """Every switchable account but the active one, in the order "Next best"
+    lists them: ``ranked`` (whom the engine would switch to) first, then by
+    headroom against their own switch lines. Accounts at their weekly cap
+    follow every other reading: the engine does not land on them. Those out of
+    rotation stand last, together by reason."""
+    settings = engine_settings(settings)
+    models = decision_models(snap, settings, now, snap.active_number, state=state)
+    out = out_of_rotation(snap, state, now)
+    place = {number: i for i, number in enumerate(ranked)}
+
+    def key(acc: AccountSnapshot) -> tuple:
+        if acc.usage.sentinel is not None:
+            room = 998.0
+        elif weekly_capped(acc.policy.weekly_cap, acc.usage.ranking_value(now)):
+            room = 997.0
+        elif (binding := binding_of(acc, settings, models, now)) is None:
+            room = 999.0
+        else:
+            room = -binding.line_headroom
+        return place.get(acc.number, len(place)), out.get(acc.number, ""), room, acc.number
+
+    others = [
+        acc for acc in snap.accounts
+        if acc.number != snap.active_number and acc.switchable
+    ]
+    return [acc.number for acc in sorted(others, key=key)]
+
+
+def ordered_accounts(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    *,
+    state: dict,
+) -> list[str]:
+    """Every account number in the one order the screens list them: the active
+    account, then the order of "Next best", then those that cannot be switched
+    to."""
+    ranked, _note = rank_switch_candidates(
+        snap, settings, now, snap.active_number, state=state
+    )
+    rows = next_best_order(snap, settings, now, ranked, state=state)
+    active = [a.number for a in snap.accounts if a.number == snap.active_number]
+    listed = {*active, *rows}
+    return active + rows + [a.number for a in snap.accounts if a.number not in listed]
+
+
+def order_name(
+    snap: AccountsSnapshot,
+    settings: AutoSwitchSettings,
+    now: float,
+    ranked: list[str],
+    shown: list[str],
+) -> str:
+    """What the "Next best" rows are sorted by, ``""`` where no one key holds.
+
+    ``ranked`` is whom the engine would switch to; with nobody there, or only
+    API keys, which have no quota to sort by, the rows go by headroom. ``shown`` is those and the rows nothing sets apart, in the
+    order drawn: the name is read off them, since a strategy does not always
+    sort by its own key (accounts all over their lines go by room).
+    """
+    accounts = {acc.number: acc for acc in snap.accounts}
+    if settings.strategy == "best" or all(
+        accounts[n].kind == "api_key" for n in ranked
+    ):
+        return "most headroom"
+    readings = [accounts[n].usage.ranking_value(now) for n in shown]
+
+    def in_order(keys: list) -> bool:
+        return keys == sorted(keys)
+
+    def reset(reading: object) -> float:
+        ts = _seven_day_reset_ts(reading, now)
+        return float("inf") if ts is None else ts
+
+    if settings.strategy == "priority-consume-first":
+        if in_order([
+            (-accounts[n].policy.priority, reset(reading))
+            for n, reading in zip(shown, readings)
+        ]):
+            return "priority"
+    elif in_order([reset(reading) for reading in readings]):
+        return "soonest 7d reset"
+    models = parse_model_names(settings.model)
+    room = [oauth.account_headroom(reading, models) for reading in readings]
+    if in_order([-h for h in room if h is not None]):
+        return "most headroom"
+    return ""
+
+
 __all__ = [
     "ActionResult",
     "SnapshotSource",
+    "binding_of",
+    "chip_label",
     "decision_models",
+    "next_best_order",
+    "order_name",
+    "ordered_accounts",
     "format_age",
     "format_duration",
     "last_seen_note",

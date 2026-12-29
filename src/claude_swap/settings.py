@@ -113,10 +113,13 @@ class UiSettings:
     """Appearance preferences (``ui`` section). ``theme`` selects the TUI/CLI
     color theme; ``auto`` follows terminal-background detection. ``org_tag``
     picks when listings draw the ``[org]`` tag: ``on``, ``off``, or ``auto``
-    (only on accounts sharing an email with another managed account)."""
+    (only on accounts sharing an email with another managed account).
+    ``rows`` is the form of the TUI's one-line account rows: ``short``, or
+    ``full`` with every window and its reset time."""
 
     theme: str = "auto"
     org_tag: str = "auto"
+    rows: str = "short"
 
 
 @dataclass(frozen=True)
@@ -274,6 +277,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
             help="Show the [org] tag beside accounts; auto only where accounts share an email",
+        ),
+        SettingSpec(
+            "ui", "rows", "rows", "choice", choices=("short", "full"),
+            help="TUI account rows: short, or full with every window and its reset time",
         ),
         SettingSpec(
             "run", "shareHistory", "share_history", "bool",
@@ -692,7 +699,8 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
     if not isinstance(section, dict):
         return default
     fields = {}
-    for spec in (SETTING_SPECS["ui.theme"], SETTING_SPECS["ui.orgTag"]):
+    for dotted in ("ui.theme", "ui.orgTag", "ui.rows"):
+        spec = SETTING_SPECS[dotted]
         value = section.get(spec.json_key, spec.default)
         if value not in spec.choices:
             _logger.warning(

@@ -23,8 +23,13 @@ import pytest
 
 from claude_swap import pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_NO_CREDENTIALS,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
+from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import engine_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
@@ -3532,3 +3537,635 @@ async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, li
 
     marked = [line for line in panel.splitlines() if "○ cloud" in line]
     assert len(marked) == 1 and "[org-a]" in marked[0], panel
+
+
+# ---------------------------------------------------------------------------
+# The full account rows (`ui.rows`), and the one order of the account lists
+# ---------------------------------------------------------------------------
+
+_SIZES = (24, 22, 35, 18, 27, 16, 31, 20, 29, 25)
+#: number -> (7d pct, Fable pct or None, seconds to the weekly reset)
+_LEVELS = {
+    1: (91, 4, 6 * 3600 + 22 * 60 + 40),
+    2: (75, 2, 6 * 86400 + 5400),
+    3: (97, 22, 4 * 86400 + 19 * 3600 + 1800),
+    4: (96, 13, 4 * 86400 + 5 * 3600 + 1800),
+    5: (99, 0, 3 * 86400 + 17 * 3600 + 1800),
+    6: (96, 2, 86400 + 15 * 3600 + 1800),
+    7: (99, 2, 3 * 86400 + 16 * 3600 + 1800),
+    8: (80, 5, 3 * 86400 + 2 * 3600 + 1800),
+    9: (0, 0, 6 * 86400 + 7 * 3600 + 1800),
+    10: (0, None, 4 * 86400 + 20 * 3600 + 1800),
+}
+
+
+def _address(number: int) -> str:
+    stem = f"acct{number}." + "abcdefghijklmnopqrstuvwxyz" * 2
+    return stem[: _SIZES[number - 1] - 7] + "@ex.com"
+
+
+def _week(
+    week: float, fable: float | None = None, after_s: float = 3 * 86400 + 1800,
+    **fields,
+) -> UsageEntry:
+    """A reading of the weekly windows alone, ``after_s`` before their reset."""
+    last_good: dict = {"seven_day": {"pct": week, "resets_at": _iso_in(after_s)}}
+    if fable is not None:
+        last_good["scoped"] = [
+            {"name": "Fable", "pct": fable, "resets_at": _iso_in(after_s)}
+        ]
+    return UsageEntry(
+        last_good=last_good, fetched_at=time.time() - 5, age_s=5.0, **fields
+    )
+
+
+def _planned(acc: AccountSnapshot, name: str) -> AccountSnapshot:
+    plan = {"plan": {"planDisplayName": name}, "fetchedAt": time.time()}
+    return dataclasses.replace(acc, subscription_plan=plan)
+
+
+def _ten_accounts() -> list[AccountSnapshot]:
+    """Ten accounts with addresses of 16 to 35 characters: the active one, a
+    pinned and two capped ones, a disabled one with a login about to end."""
+    accounts = []
+    for number, (week, fable, after_s) in _LEVELS.items():
+        acc = make_account(
+            number, email=_address(number), active=number == 2,
+            disabled=number == 10, entry=_week(week, fable, after_s),
+        )
+        accounts.append(_planned(acc, "Enterprise" if number == 10 else "Ultra"))
+    cap = lambda acc, pct: dataclasses.replace(
+        acc, policy=AccountPolicy(weekly_cap=pct)
+    )
+    accounts[0] = dataclasses.replace(cap(accounts[0], 90.0), cloud_pinned=True)
+    accounts[7] = cap(accounts[7], 80.0)
+    accounts[9] = dataclasses.replace(
+        accounts[9], login_expires_at=time.time() + 2 * 86400 + 14 * 3600 + 1800
+    )
+    return accounts
+
+
+def _rows_settings(tmp_path, rows="full", strategy="dynamic", **autoswitch) -> None:
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1,
+        "autoswitch": {"strategy": strategy, "model": "Fable", **autoswitch},
+        "ui": {"rows": rows},
+    }))
+
+
+def _panel_rows(app) -> list[str]:
+    """The dashboard's one-line rows, without the active account's card."""
+    from claude_swap.tui.widgets import AccountsPanel
+
+    text = app.screen.query_one(AccountsPanel).render().plain
+    return [
+        line for line in text.splitlines()
+        if re.match(r" ?\d+  \S", line) and "● active" not in line
+    ]
+
+
+def _best_lines(app) -> list[str]:
+    """The "Next best" block of the open auto view, heading first."""
+    from textual.widgets import Static
+
+    return app.screen.query_one("#candidates", Static).render().plain.split("\n")
+
+
+async def _both_lists(tmp_path, accounts, size) -> tuple[list[str], list[str]]:
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=size) as pilot:
+        await settle(pilot)
+        dashboard = _panel_rows(app)
+        await pilot.press("g")
+        await settle(pilot)
+        return dashboard, _best_lines(app)
+
+
+def _cut_to(text: str, width: int) -> str:
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+@pytest.mark.asyncio
+class TestFullRows:
+    @pytest.mark.parametrize(
+        "columns, dash_name, best_name, login",
+        [(119, 23, 28, "2d"), (162, 35, 35, "2d 14h")],
+    )
+    async def test_account_lists_line_up(
+        self, tmp_path, fake_engine, columns, dash_name, best_name, login
+    ):
+        _rows_settings(tmp_path)
+
+        dashboard, best = await _both_lists(
+            tmp_path, _ten_accounts(), (columns, 50)
+        )
+
+        def mine(number, figures, marks, note=""):
+            name = _cut_to(_address(number), dash_name)
+            row = f"{number:>2}  {name:<{dash_name}}  {figures:<35}  {marks:<30}"
+            return (row + note).rstrip()
+
+        assert dashboard == [
+            mine(6, "7d(⟳1d15h): 96%  Fable(⟳1d15h):  2%", "(ahead) · Ultra"),
+            mine(4, "7d(⟳4d05h): 96%  Fable(⟳4d05h): 13%", "(ahead) · Ultra"),
+            mine(3, "7d(⟳4d19h): 97%  Fable(⟳4d19h): 22%", "(ahead) · Ultra"),
+            mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "· Ultra"),
+            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
+            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
+            mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
+                 "○ cloud cap 90% CAPPED · Ultra"),
+            mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
+                 "(ahead) cap 80% CAPPED · Ultra"),
+            mine(10, "7d(⟳4d20h):  0%", "(disabled) · Enterprise",
+                 f" · re-login in {login}"),
+        ]
+
+        def theirs(number, figures, note="", end=""):
+            name = _cut_to(_address(number), best_name)
+            row = f"  {number:>2}  {name:<{best_name}}  {figures:<34}  {note:<27}"
+            return (row + end).rstrip()
+
+        assert best == [
+            "Next best (soonest 7d reset)",
+            theirs(6, "7d(⟳1d15h):96% · Fable(⟳1d15h): 2%"),
+            theirs(4, "7d(⟳4d05h):96% · Fable(⟳4d05h):13%"),
+            theirs(3, "7d(⟳4d19h):97% · Fable(⟳4d19h):22%"),
+            theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%"),
+            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%", "no headroom left"),
+            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%", "no headroom left"),
+            theirs(1, "7d(⟳6h22m):91% · Fable(⟳6h22m): 4%",
+                   "limit 90% reached · ○ cloud"),
+            theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "limit 80% reached"),
+            theirs(10, "7d(⟳4d20h): 0%", "auto-swap off", f"  re-login in {login}"),
+        ]
+        for rows in (dashboard, best[1:]):
+            for part in ("acct", "7d(", "Fable("):
+                assert len({r.index(part) for r in rows if part in r}) == 1, part
+            assert len({r.index("@") - len(r[:r.index("@")]) for r in rows if "@" in r})
+            assert len({r.index("re-login") for r in rows if "re-login" in r}) == 1
+
+    async def test_too_narrow_for_full_rows_draws_the_short_ones(
+        self, tmp_path, fake_engine
+    ):
+        accounts = _ten_accounts()
+        drawn = {}
+        for rows in ("short", "full"):
+            _rows_settings(tmp_path, rows)
+            drawn[rows] = await _both_lists(tmp_path, accounts, (80, 50))
+
+        assert drawn["full"] == drawn["short"]
+        dashboard, best = drawn["full"]
+        assert len(dashboard) == 9 and "⟳" not in "".join(dashboard + best)
+        assert all(len(line) <= 80 - 4 for line in best), best
+
+    async def test_ctrl_s_changes_both_lists_and_is_saved(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path, "short")
+        saved = lambda: json.loads((tmp_path / "settings.json").read_text())["ui"]
+        accounts = _ten_accounts()
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await settle(pilot)
+            short = _panel_rows(app)
+            assert "⟳" not in "".join(short)
+            await pilot.press("ctrl+s")
+            await settle(pilot)
+            assert "7d(⟳1d15h): 96%" in _panel_rows(app)[0]
+            assert saved() == {"rows": "full"}
+            await pilot.press("g")
+            await settle(pilot)
+            assert "7d(⟳1d15h):96%" in _best_lines(app)[1]
+            await pilot.press("ctrl+s")
+            await settle(pilot)
+            assert "⟳" not in "".join(_best_lines(app))
+            assert saved() == {"rows": "short"}
+            await pilot.press("escape")
+            await settle(pilot)
+            assert _panel_rows(app) == short
+            await pilot.press("ctrl+s")
+            await settle(pilot)
+
+        again = make_app(FakeSwitcher(accounts, tmp_path))
+        async with again.run_test(size=(140, 50)) as pilot:
+            await settle(pilot)
+            assert "7d(⟳1d15h): 96%" in _panel_rows(again)[0]
+
+    async def test_a_row_form_that_cannot_be_saved_warns(
+        self, tmp_path, monkeypatch
+    ):
+        def refuse(*_args):
+            raise OSError("read-only")
+
+        monkeypatch.setattr("claude_swap.tui.app.set_setting", refuse)
+        app = make_app(FakeSwitcher(_ten_accounts(), tmp_path))
+        async with app.run_test(size=(140, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("ctrl+s")
+            await settle(pilot)
+            assert "7d(⟳1d15h): 96%" in "".join(_panel_rows(app))
+            assert any(
+                "Could not save" in n.message and n.severity == "warning"
+                for n in app._notifications
+            )
+
+    async def test_rows_without_figures_start_in_the_first_figure_column(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path)
+        unknown = UsageEntry()
+        accounts = [
+            make_account(1, active=True, entry=_week(95, 1)),
+            make_account(2, entry=_week(40, 3)),
+            make_account(3, entry=UsageEntry(last_error=NO_PLAN_ERROR)),
+            make_account(4, kind="api_key", entry=make_entry(sentinel=USAGE_API_KEY)),
+            make_account(5, entry=unknown),
+            make_account(6, entry=make_entry(None, None, spend=_spend(95.0))),
+            make_account(7, disabled=True, entry=_week(10, 1)),
+        ]
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        best = [row for row in best if "@" in row]
+        for rows, plan_word in ((dashboard, "no plan"), (best, None)):
+            by_number = {int(row.split()[0]): row for row in rows}
+            column = by_number[2].index("7d(")
+            firsts = {3: plan_word, 4: "API key", 5: "usage unknown", 6: "$$ 95%"}
+            for number, word in firsts.items():
+                if word:
+                    assert by_number[number].index(word) == column, by_number[number]
+        by_number = {int(row.split()[0]): row for row in best}
+        assert by_number[3].index("no active plan") == by_number[7].index(
+            "auto-swap off"
+        )
+        assert "$100.00" in by_number[6], by_number[6]
+
+    async def test_a_long_note_is_cut_and_does_not_shorten_the_rows(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path)
+        accounts = _ten_accounts()
+        accounts[4] = dataclasses.replace(
+            accounts[4], usage=make_entry(sentinel=USAGE_TOKEN_EXPIRED),
+            disabled=True,  # a note of its own follows the long one
+        )
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (119, 50))
+
+        for rows, width in ((dashboard, 113), (best[1:], 115)):
+            note = next(row for row in rows if row.split()[0] == "5")
+            assert "token expired" in note and "…" in note, note
+            assert all(len(row) <= width for row in rows), rows
+            assert sum("7d(⟳" in row for row in rows) == 8, rows
+
+    @pytest.mark.parametrize(
+        "strategy, note",
+        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+    )
+    async def test_full_next_best_gives_each_row_one_note(
+        self, tmp_path, fake_engine, strategy, note
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+        (tmp_path / "autoswitch_state.json").write_text(
+            json.dumps({"quarantine": {"5": {}}})
+        )
+        capped = dataclasses.replace(
+            make_account(3, entry=_week(70, 1)),
+            policy=AccountPolicy(weekly_cap=60.0),
+        )
+        ended = dataclasses.replace(
+            make_account(6, entry=_week(20, 1)),
+            login_expires_at=time.time() - 60,
+        )
+        own_line = dataclasses.replace(
+            make_account(8, entry=_week(30, 1)),
+            policy=AccountPolicy(threshold=75.0),
+        )
+        accounts = [
+            make_account(1, active=True, entry=_week(99.5, 1)),
+            make_account(2, entry=_week(99.5, 1)),
+            capped,
+            make_account(4, entry=_week(100, 1)),
+            make_account(5, entry=_week(20, 1)),
+            ended,
+            make_account(7, entry=_week(20, 1, consecutive_failures=2)),
+            own_line,
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        notes = {
+            int(row.split()[0]): " ".join(
+                re.split(r"Fable\(⟳\w+\): *\d+%", row)[1].split()
+            )
+            for row in best[1:] if "@" in row
+        }
+        assert notes == {
+            2: note,
+            3: "limit 60% reached",
+            4: "7d limit reached",
+            5: "quarantined",
+            6: "login ended re-login needed",
+            7: "usage out of date",
+            8: "limit 75%",
+        }
+
+    @pytest.mark.parametrize(
+        "strategy, active, heading",
+        [
+            ("best", 95, "Next best (most headroom)"),
+            ("best", 20, "Next best (most headroom)"),
+            ("weekly-first", 95, "Next best (soonest 7d reset)"),
+            ("consume-first", 20, "Next best (soonest 7d reset)"),
+            ("priority-consume-first", 95, "Next best (priority)"),
+            ("dynamic", 100, "Next best (soonest 7d reset)"),
+        ],
+    )
+    async def test_the_full_heading_names_what_the_rows_are_sorted_by(
+        self, tmp_path, fake_engine, strategy, active, heading
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+        accounts = [
+            make_account(1, active=True, entry=_week(active, 1, 5 * 86400)),
+            make_account(2, entry=_week(10, 1, 4 * 86400)),
+            make_account(3, entry=_week(40, 1, 86400)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert best[0] == heading, best
+
+    async def test_accounts_all_over_their_lines_are_headed_by_headroom(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path, strategy="consume-first")
+        accounts = [
+            make_account(1, active=True, entry=_week(98, 1, 5 * 86400)),
+            make_account(2, entry=_week(92, 1, 4 * 86400)),
+            make_account(3, entry=_week(95, 1, 86400)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert best[0] == "Next best (most headroom)", best
+        assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
+
+
+def _words(row: str) -> str:
+    """A row's words one space apart, every countdown as ``T``."""
+    return re.sub(r"⟳\w+", "⟳T", " ".join(row.split()))
+
+
+@pytest.mark.asyncio
+async def test_full_rows_draw_every_kind_of_window(tmp_path, fake_engine):
+    (tmp_path / "settings.json").write_text(json.dumps(
+        {"autoswitch": {"strategy": "best"}, "ui": {"rows": "full"}}
+    ))
+    ended = make_entry(10.0, 20.0, scoped=[("Fable", 100.0), ("Opus", 40.0)])
+    ended.last_good["five_hour"]["resets_at"] = _iso_in(-60)
+    probed = make_entry(None, 30.0)
+    probed.last_good["rejected"] = {"resets_at": _iso_in(7260)}
+    accounts = [
+        make_account(1, active=True),
+        dataclasses.replace(
+            make_account(2, entry=ended, alias="work"), org_name="Acme",
+            policy=AccountPolicy(threshold=75.0),
+        ),
+        make_account(3, entry=probed),
+    ]
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    app.org_tag = "on"
+    async with app.run_test(size=(200, 50)) as pilot:
+        await settle(pilot)
+        rows = {row.split()[0]: _words(row) for row in _panel_rows(app)}
+        await pilot.press("g")
+        await settle(pilot)
+        best = {
+            row.split()[0]: _words(row) for row in _best_lines(app) if "@" in row
+        }
+
+    assert rows["2"] == (
+        "2 work (user2@example.com) [Acme] 5h ? 7d(⟳T): 20% "
+        "Fable(⟳T):100% (!) Opus(⟳T): 40% th 75%"
+    )
+    assert "rejected(⟳T) (!)" in rows["3"], rows["3"]
+    # No model is watched: "Next best" shows one only at its limit.
+    assert best["2"] == (
+        "2 user2@example.com 5h ? · 7d(⟳T):20% · Fable(⟳T):100% limit 75%"
+    )
+    assert "rejected(⟳T):100%" in best["3"], best["3"]
+
+
+@pytest.mark.parametrize(
+    "label, reset, pct, chip",
+    [
+        ("7d", "resets 3d 4h", None, "7d(⟳3d04h):"),
+        ("7d", "resets 3d", None, "7d(⟳3d00h):"),
+        ("5h", "resets 14h 4m", None, "5h(⟳0d14h):"),
+        ("5h", "resets 2h", None, "5h(⟳2h00m):"),
+        ("5h", "resets 45s", None, "5h(⟳0h00m):"),
+        ("5h", "resets now", None, "5h(⟳now):"),
+        ("7d", None, 0.0, "7d(⟳?):"),
+        ("5h", None, 0.0, "5h(⟳5h00m):"),
+        ("5h", None, 12.0, "5h(⟳?):"),
+    ],
+)
+def test_chip_label(label, reset, pct, chip):
+    assert tui_data.chip_label(label, reset, pct) == chip
+
+
+def _ordered_fleet(tmp_path, five_hour=(60.0, 10.0, 30.0)) -> FakeSwitcher:
+    """``best`` with an active over its line, so "2", "3" and "4" rank by their
+    5h use; "5" cannot be switched to."""
+    (tmp_path / "settings.json").write_text(
+        json.dumps({"schemaVersion": 1, "autoswitch": {"strategy": "best"}})
+    )
+    peers = [
+        make_account(number, entry=make_entry(pct, 10.0))
+        for number, pct in zip((2, 3, 4), five_hour)
+    ]
+    return FakeSwitcher(
+        [
+            make_account(1, active=True, entry=make_entry(95.0, 20.0)),
+            make_account(
+                5, switchable=False,
+                entry=make_entry(sentinel=USAGE_NO_CREDENTIALS),
+            ),
+            *peers,
+        ],
+        tmp_path,
+    )
+
+
+def _emails(text: str) -> list[int]:
+    return [int(n) for n in re.findall(r"user(\d+)@", text)]
+
+
+@pytest.mark.asyncio
+class TestOneAccountOrder:
+    """Every screen that lists the accounts lists them in one order."""
+
+    @staticmethod
+    def _cards(screen) -> list[str]:
+        from claude_swap.tui.widgets import AccountItem
+
+        return [item.number for item in screen.query(AccountItem)]
+
+    @staticmethod
+    async def _refreshed(pilot, fake, number: int, pct: float) -> None:
+        fake._accounts = [
+            dataclasses.replace(acc, usage=make_entry(pct, 10.0))
+            if acc.number == str(number)
+            else acc
+            for acc in fake._accounts
+        ]
+        pilot.app.request_refresh()
+        await settle(pilot)
+        await settle(pilot)
+
+    @pytest.mark.parametrize("rows", ["short", "full"])
+    async def test_every_listing_screen(self, tmp_path, fake_engine, rows):
+        from claude_swap.tui.widgets import AccountsPanel
+
+        fake = _ordered_fleet(tmp_path)
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "autoswitch": {"strategy": "best"}, "ui": {"rows": rows},
+        }))
+        app = make_app(fake)
+        async with app.run_test(size=(160, 50)) as pilot:
+            await settle(pilot)
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert _emails(panel) == [1, 3, 4, 2, 5], panel
+            await pilot.press("s")
+            await settle(pilot)
+            assert self._cards(app.screen) == ["1", "3", "4", "2", "5"]
+            await pilot.press("escape")
+            await pilot.press("w")
+            await settle(pilot)
+            assert self._cards(app.screen) == ["1", "3", "4", "2", "5"]
+            await pilot.press("escape")
+            await pilot.press("g")
+            await settle(pilot)
+            best = "\n".join(_best_lines(app))
+            assert _emails(best) == [3, 4, 2], best
+
+    async def test_a_session_threshold_stays_on_the_auto_view(
+        self, tmp_path, fake_engine
+    ):
+        from claude_swap.tui.widgets import AccountsPanel
+
+        app = make_app(_ordered_fleet(tmp_path))
+        async with app.run_test(size=(100, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            await pilot.press("t", "left", "left")
+            await pilot.press("escape", "escape")
+            await settle(pilot)
+            assert app.threshold_pct == 90.0 == app.auto_settings.threshold
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert _emails(panel) == [1, 3, 4, 2, 5], panel
+
+    async def test_the_state_file_is_read_once_per_snapshot(
+        self, tmp_path, monkeypatch
+    ):
+        from claude_swap.tui.widgets import AccountsPanel
+
+        reads: list = []
+        real = tui_data.read_engine_state
+        monkeypatch.setattr(
+            tui_data, "read_engine_state",
+            lambda path: reads.append(path) or real(path),
+        )
+        app = make_app(_ordered_fleet(tmp_path))
+        app.POLL_INTERVAL_S = 3600.0  # one snapshot, however long the test takes
+        async with app.run_test(size=(80, 40)) as pilot:
+            await settle(pilot)
+            before = len(reads)
+            assert before
+            panel = app.screen.query_one(AccountsPanel)
+            panel.render()
+            panel.render()
+            assert len(reads) == before
+
+    async def test_the_cursor_stays_on_the_account_and_enter_switches_to_it(
+        self, tmp_path
+    ):
+        from textual.widgets import ListView
+
+        fake = _ordered_fleet(tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(80, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("s")
+            await settle(pilot)
+            await pilot.press("down")  # from the active card onto "3"
+            listview = app.screen.query_one(ListView)
+            assert listview.highlighted_child.number == "3"
+            await self._refreshed(pilot, fake, 2, 1.0)
+            assert self._cards(app.screen) == ["1", "2", "3", "4", "5"]
+            assert listview.highlighted_child.number == "3"
+            await pilot.press("enter")
+            await settle(pilot)
+            assert fake.calls == [("switch_to", "3")]
+
+    async def test_a_reorder_between_the_key_and_the_switch_changes_nothing(
+        self, tmp_path
+    ):
+        from textual.widgets import ListView
+
+        fake = _ordered_fleet(tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(80, 50)) as pilot:
+            await settle(pilot)
+            await pilot.press("s")
+            await settle(pilot)
+            await pilot.press("down")
+            # Enter is taken, and its message is still queued when the order
+            # changes under it.
+            app.screen.query_one(ListView).action_select_cursor()
+            fake._accounts = [
+                dataclasses.replace(acc, usage=make_entry(1.0, 10.0))
+                if acc.number == "2" else acc
+                for acc in fake._accounts
+            ]
+            app.snapshot = fake.accounts_snapshot()
+            await settle(pilot)
+            assert fake.calls == [("switch_to", "3")]
+
+    async def test_a_scrolled_watch_list_stays_where_it_is(self, tmp_path):
+        from textual.widgets import ListView
+
+        fake = _ordered_fleet(tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(80, 14)) as pilot:
+            await settle(pilot)
+            await pilot.press("w")
+            await settle(pilot)
+            listview = app.screen.query_one(ListView)
+            listview.scroll_to(y=6, animate=False)
+            await pilot.pause()
+            await self._refreshed(pilot, fake, 2, 1.0)
+            assert self._cards(app.screen) == ["1", "2", "3", "4", "5"]
+            assert listview.scroll_y == 6
+
+    async def test_the_account_menus_keep_slot_order(self, tmp_path):
+        from textual.widgets import ListView
+
+        from claude_swap.tui.widgets import MenuItem
+
+        app = make_app(_ordered_fleet(tmp_path))
+        async with app.run_test(size=(80, 50)) as pilot:
+            await settle(pilot)
+            screen = app.screen
+            for menu_id, prefix in (
+                ("remove-menu", "remove:"), ("disable-menu", "disable:"),
+                ("cap-menu", "cap:"),
+            ):
+                await screen._dispatch(menu_id)
+                assert [
+                    item.action_id.removeprefix(prefix)
+                    for item in screen.query_one("#menu", ListView).query(MenuItem)
+                    if item.action_id.startswith(prefix)
+                ] == ["1", "5", "2", "3", "4"]
+                await screen._dispatch("back")

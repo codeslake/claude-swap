@@ -43,6 +43,7 @@ class DashboardScreen(Screen):
     BINDINGS = [
         Binding("s", "open_switch", "Switch accounts"),
         Binding("w", "app.open_watch", "Watch"),
+        Binding("ctrl+s", "app.toggle_rows", "Details"),
         Binding("escape,left", "menu_back", "Back", show=False),
         Binding("q", "app.quit", "Quit"),
         # Power shortcuts; the menu is the discoverable path.
@@ -274,40 +275,46 @@ class AccountListScreen(Screen):
         if snap is None:
             return
         listview = self.query_one("#accounts", ListView)
-        numbers = [acc.number for acc in snap.accounts]
+        numbers = self.app.account_order(snap)
+        by_number = {acc.number: acc for acc in snap.accounts}
+        accounts = [by_number[number] for number in numbers]
         if numbers != self._numbers:
             first_build = not self._numbers
-            previous = listview.index
+            previous = (  # the account under the cursor, not its row
+                None if listview.index is None else self._numbers[listview.index]
+            )
+            scrolled = listview.scroll_y
+            # Nothing is highlighted until the index is set below, so a key
+            # pressed during the rebuild switches nothing.
             await listview.clear()
-            await listview.extend(AccountItem(acc) for acc in snap.accounts)
+            await listview.extend(AccountItem(acc) for acc in accounts)
             self._numbers = numbers
             listview.index = (
                 self._index_after_build(snap, first_build, previous)
                 if numbers
                 else None
             )
+            if listview.index is None:  # no cursor to follow: stay put
+                self.call_after_refresh(
+                    listview.scroll_to, y=scrolled, animate=False
+                )
         else:
-            for item, acc in zip(listview.query(AccountItem), snap.accounts):
+            for item, acc in zip(listview.query(AccountItem), accounts):
                 item.set_account(acc)
         self._flash_updated(snap, listview)
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous: str | None
     ) -> int | None:
         """Where the cursor lands after the list is (re)built."""
         if first_build:
             return self._active_index(snap)
-        return min(previous or 0, len(snap.accounts) - 1)
+        # The top when the account under the cursor is gone.
+        return self._numbers.index(previous) if previous in self._numbers else 0
 
     def _active_index(self, snap: AccountsSnapshot) -> int:
-        return next(
-            (
-                i
-                for i, acc in enumerate(snap.accounts)
-                if acc.number == snap.active_number
-            ),
-            0,
-        )
+        number = snap.active_number
+        return self._numbers.index(number) if number in self._numbers else 0
 
     def _flash_updated(self, snap: AccountsSnapshot, listview: ListView) -> None:
         """Briefly highlight rows whose stored measurement just advanced."""
@@ -410,7 +417,7 @@ class WatchScreen(AccountListScreen):
         return True
 
     def _index_after_build(
-        self, snap: AccountsSnapshot, first_build: bool, previous: int | None
+        self, snap: AccountsSnapshot, first_build: bool, previous: str | None
     ) -> int | None:
         if not self._selecting:
             return None  # monitor mode: no cursor at all
