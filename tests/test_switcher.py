@@ -1193,13 +1193,21 @@ class TestActiveSlotFromLogin:
     @pytest.mark.parametrize("usage_pass", [False, True], ids=[
         "switch", "usage-pass",
     ])
+    @pytest.mark.parametrize("held", [None, "foreign", "no-row"])
     def test_a_sweep_between_the_copy_and_the_write_keeps_the_copy(
-        self, temp_home, sample_sequence_data, usage_pass
+        self, temp_home, sample_sequence_data, held, usage_pass
     ):
-        """Another process sweeps while the slot still stores that login."""
+        """Another process sweeps while the slot still stores that login, which
+        the stash may already hold."""
         s, live, stored = self._replacing(
             sample_sequence_data, "stored-ends-later"
         )
+        if held:
+            s._store._write_unclaimed_credential(
+                stored, {"reason": "foreign", "configSlot": "1"}
+            )
+        if held == "no-row":  # its row could not be written
+            s._store._mutate_stash_manifest(lambda rows: rows.clear())
         write = s._write_account_credentials
 
         def sweep_then_write(num, email, credentials):
@@ -1331,8 +1339,8 @@ class TestActiveSlotFromLogin:
             s._store._read_unclaimed_credential(i)[0]
             for i in s._store._list_unclaimed_credentials()
         ] == [stored]
-        # The copy counts as kept even where its manifest row was never written.
-        assert self._backup(s, "1") == (stored if target is s else live)
+        # A copy whose manifest row cannot be written lets nothing be replaced.
+        assert self._backup(s, "1") == stored
 
     def test_a_usage_pass_leaves_the_newer_stored_login(
         self, temp_home, sample_sequence_data
