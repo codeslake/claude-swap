@@ -926,10 +926,8 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
     the reading it left behind is older than ``STALE_OK_S``, or there is
     none.
 
-    The store keeps such a reading decision-trusted only up to the poll period
-    (``POST_429_MIN_INTERVAL_S``) after the last success, or up to
-    ``TRUST_MAX_AGE_S`` while it reads at a limit not yet reset. Usage only
-    rises within a window, so the reading is a lower bound.
+    The store keeps such a reading decision-trusted until its window resets,
+    because usage only rises within a window: the reading is a lower bound.
     A lower bound can show that an account has reached its line. It cannot
     show that the account is still below it, and the active account is the
     one being spent while its refresh is refused (#208: a frozen 70% under a
@@ -937,7 +935,7 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
 
     So the engine reads the stored value in one direction only. At or over a
     line it acts on it like any other reading. Below every line, or with the
-    store's trust gone, the tick counts
+    store's trust gone (the window reset during the backoff), the tick counts
     toward ``unhealthy_ticks`` and the engine then leaves under the
     ``active-stale`` trigger: after the cooldown, and only for an account
     ``_rank_verified_landings`` accepts. With no such account it stays, since
@@ -2150,7 +2148,7 @@ class AutoSwitchEngine:
         if trigger == "active-stale" and not oauth_candidates:
             # No OAuth peer to measure: staying, as "nothing to do", whether
             # or not the store still serves the last reading, so the outcome
-            # does not change when that reading's trust ends. An API-key
+            # does not change when that reading's window resets. An API-key
             # account is the last resort for an account that must be left,
             # which this is not.
             return self._stay_blind(active_binding, active_entry)
