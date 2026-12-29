@@ -10984,7 +10984,7 @@ class ClaudeAccountSwitcher:
         only, so `remove_account`, `swap_accounts`, `move_account`, `purge`
         and the alias setters all ran happily inside a session shell —
         `remove_account` deleting the session profile of the very shell it
-        was running in. Nine call sites is the honest cost of that.
+        was running in.
         """
         cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
         if not cfg_dir:

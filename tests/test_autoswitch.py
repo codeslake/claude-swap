@@ -12681,8 +12681,14 @@ class TestDisabledWhileInUse:
 
     def test_candidates_are_read_before_the_choice(self, harness):
         harness.switcher.set_account_disabled("1", True)
+        # None is due yet, so only the departure asks for a candidate.
         entries = {
-            n: _entry_for(v, harness.clock.now) for n, v in self.LOW.items()}
+            n: replace(
+                _entry_for(v, harness.clock.now),
+                next_poll_at=harness.clock.now + poll_policy.MIN_INTERVAL_S,
+            )
+            for n, v in self.LOW.items()
+        }
 
         with patch.object(
             harness.switcher, "usage_entries_by_account", return_value=entries
