@@ -228,16 +228,17 @@ def clear_session_stale(session_dir: Path) -> bool:
 
     Both are unlinked under their own ``try/except OSError``, not just
     ``missing_ok=True``: that only covers ENOENT, not EACCES/EROFS, and a
-    caller that just tolerated a denied dir (``rmtree(ignore_errors=True)``)
-    runs into the same denial again here -- on the sibling location
-    (``stale_marker_for``, a denied PARENT) as much as the legacy CHILD
-    location. Each unlink still runs first, so the happy-path removal is
-    unaffected.
+    caller that just tolerated a denied dir (``_delete_session_profile``'s
+    ``rmtree(ignore_errors=True)``) runs into the same denial again here --
+    on the sibling location (``stale_marker_for``, a denied PARENT) as much
+    as the legacy CHILD location. Each unlink still runs first, so the
+    happy-path removal is unaffected.
 
     Returns whether every marker is gone, the way ``mark_session_stale``
     reports its own landing. Tolerating the fault is right; reporting a
-    removal that did not happen is not -- while a marker survives, each run
-    takes the stale arm again, POSTing a refresh grant each time.
+    removal that did not happen is not -- the caller logs the profile as
+    removed while a marker survives, and the next run's stale arm re-fires
+    on it forever, POSTing a refresh grant each time.
     """
     cleared = True
     for marker in (stale_marker_for(session_dir), session_dir / STALE_MARKER):

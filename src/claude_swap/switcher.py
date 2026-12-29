@@ -4881,15 +4881,12 @@ class ClaudeAccountSwitcher:
         is deletable whether or not the dir is still there.
 
         The stale marker is a SIBLING of the dir, so ``rmtree`` does not take
-        it. Once the dir is gone, clear it explicitly, or the next profile
-        created for this same slot+email inherits a re-bootstrap flag nothing
-        set for it. A dir that stays is marked instead: what could not be
-        removed may hold the login of the account that left.
+        it: clear it explicitly, or the next profile created for this same
+        slot+email inherits a re-bootstrap flag nothing set for it.
         """
         from claude_swap.session import (
             clear_session_stale,
             delete_macos_keychain_entry,
-            mark_session_stale,
         )
 
         session_dir = self._session_dir(account_num, email)
@@ -4904,27 +4901,28 @@ class ClaudeAccountSwitcher:
         delete_macos_keychain_entry(session_dir)
         if session_dir.exists():
             shutil.rmtree(session_dir, ignore_errors=True)
-        # A removal that fails does not raise: the caller has to finish. So
-        # what is left is warned about, never reported as removed.
-        if session_dir.exists():
-            left = "the folder, which may hold the old login"
-            if not mark_session_stale(session_dir):
-                left += "; it could not be marked stale"
-        # The marker lives OUTSIDE the dir, so it is cleared also for a dir
-        # that was gone already: `purge` removes profile dirs (`iterdir()` +
-        # `is_dir()`) and leaves the dot-file beside them by design.
-        elif not clear_session_stale(session_dir):
-            left = "its stale marker"
-        else:
-            self._logger.info(
-                f"Removed session profile for account {account_num} "
-                f"at {session_dir}"
+        # NOT under that `if`. The marker lives OUTSIDE the dir, so it
+        # outlives it: `purge` removes profile dirs (`iterdir()` + `is_dir()`)
+        # and leaves the dot-file beside them by design. Early-returning on
+        # the missing dir left that marker for the next profile in this slot,
+        # which then re-bootstraps on a flag nothing set for it.
+        cleared = clear_session_stale(session_dir)
+        if session_dir.exists() or not cleared:
+            # Both removals tolerate a denied dir, which is right -- the
+            # caller has already deleted the credentials and must reach the
+            # roster write. But it arrives there with the profile still on
+            # disk, so an INFO saying it was removed is the only record, and
+            # it is wrong. The surviving stale marker also makes the next
+            # run's stale arm re-fire on this slot forever.
+            self._logger.warning(
+                "Could not fully remove account %s's session profile at %s; "
+                "credentials are gone but the profile dir and/or its stale "
+                "marker survive (check permissions on it and its parent).",
+                account_num, session_dir,
             )
             return
-        self._logger.warning(
-            "Could not fully remove account %s's session profile at %s. Left: "
-            "%s (check permissions on it and its parent).",
-            account_num, session_dir, left,
+        self._logger.info(
+            f"Removed session profile for account {account_num} at {session_dir}"
         )
 
     def _init_sequence_file(self) -> None:
