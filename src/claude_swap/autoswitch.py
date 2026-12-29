@@ -2528,9 +2528,8 @@ class AutoSwitchEngine:
                 now=decided_now,
                 thresholds=thresholds,
             )[0]
-            if unread:
-                # A metered key follows only where no measured peer qualified.
-                ordered = ordered + unread if ordered else unread + api_key_candidates
+            # A metered key goes behind these too: it is appended below.
+            ordered = ordered + unread
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
             usage.get(current), headroom.get(current), settings, thresholds[current]
@@ -2544,6 +2543,15 @@ class AutoSwitchEngine:
             # (unmeasurable headroom). Never for a below-threshold consume-first
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
+        elif (
+            trigger in ("at-limit", "failover", "weekly-capped")
+            and self.switcher.account_kind_for(current) != "api_key"
+            and (own is None or own <= 0)
+        ):
+            # Also behind the ranked accounts (all in `cswap run` sessions, say),
+            # only for an account with no quota left or none readable, and never
+            # from one API-key account to another.
+            ordered = [*ordered, *api_key_candidates]
 
         if (not ordered and trigger == "weekly-capped" and current in capped
                 and (own is None or own > 0)):
@@ -2676,7 +2684,13 @@ class AutoSwitchEngine:
         )
         transient_failure = False
         systemic = ""
+        unsure = False  # an old reading, or a live login already on the account
         for num in ordered:
+            if (transient_failure or systemic or unsure) and num in api_key_candidates:
+                # A ranked account whose reading is old or whose login could not
+                # be renewed just now keeps the metered key out; a refused login
+                # or a damaged slot does not.
+                break
             if self._stop.is_set():
                 # Between candidates: each freshen can take a refresh POST.
                 raise _EngineStopped()
@@ -2710,6 +2724,8 @@ class AutoSwitchEngine:
                         )
                     )
                     if priority_mode and not priority_active_ready:
+                        # A session holds it back however fresh its reading is.
+                        unsure = unsure or not self._session_blocks_switch(num, email)
                         continue
                     return TickOutcome.NO_ACTION
             if self.dry_run:
@@ -2758,7 +2774,12 @@ class AutoSwitchEngine:
                 ) < _SYSTEMIC_STATUSES.index(systemic):
                     systemic = status
                 continue
-            if status in ("skip-live-session", "skip-live-login"):
+            if status == "skip-live-session":
+                continue
+            if status == "skip-live-login":
+                # A switch may have landed during this check; the API key
+                # would undo it.
+                unsure = True
                 continue
             try:
                 return self._perform(

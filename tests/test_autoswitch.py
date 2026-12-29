@@ -3180,6 +3180,200 @@ class TestApiKeyAccounts:
             "active-api-key"
         ]
 
+    def _beside_a_session(self, temp_home, **settings) -> EngineHarness:
+        """Account 1 in use, 2 in a `cswap run` session, 3 an API key."""
+        h = EngineHarness(temp_home, include_api_key_accounts=True, **settings)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "key@token.local")
+        h.make_live("a@example.com", 1)
+        self._mark_api_key(h, 3)
+        sessions = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        return h
+
+    @pytest.mark.parametrize(
+        "strategy",
+        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+    )
+    def test_used_at_the_limit_when_a_session_holds_the_account_with_room(
+        self, temp_home, strategy
+    ):
+        h = self._beside_a_session(temp_home, strategy=strategy)
+        usage = {
+            "1": _usage7(50, 100, _R_SOON),
+            "2": _usage7(50, 50, _R_LATER),
+            "3": "api key",
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        for _ in range(3):
+            h.clock.advance(60)
+            h.tick_with_usage(usage)
+        assert h.active_number() == 3
+
+    def test_used_on_failover_when_a_session_holds_the_account_with_room(
+        self, temp_home
+    ):
+        h = self._beside_a_session(temp_home, unhealthy_ticks=1)
+        outcome = h.tick_with_usage({"1": None, "2": _usage(50), "3": "api key"})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_no_move_from_one_api_key_account_to_the_next(self, temp_home):
+        h = self._beside_a_session(temp_home)
+        h.seed(4, "key2@token.local")
+        self._mark_api_key(h, 4)
+        usage = {"1": _usage(100), "2": _usage(50), "3": "api key", "4": "api key"}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        for _ in range(4):
+            h.clock.advance(60)
+            h.tick_with_usage(usage)
+            assert h.active_number() == 3
+
+    def test_not_used_while_the_active_account_has_quota(self, temp_home):
+        h = self._beside_a_session(temp_home)
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(50), "3": "api key"})
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+
+    def test_not_used_to_leave_a_blind_account(self, temp_home):
+        h = self._beside_a_session(temp_home, unhealthy_ticks=1)
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": TestActiveStaleLanding._blind(_usage(70), now),
+            "2": TestActiveStaleLanding._read(_usage(10), now),
+            "3": UsageEntry(sentinel="api key"),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        "pct, disabled, expected, reason",
+        [
+            (40, False, TickOutcome.NO_ACTION, "already-consuming-priority"),
+            (95, False, TickOutcome.BLOCKED, "no-viable-target"),
+            (40, True, TickOutcome.BLOCKED, "no-viable-target"),
+        ],
+    )
+    def test_not_used_when_the_second_read_shows_the_active_account_recovered(
+        self, temp_home, pct, disabled, expected, reason
+    ):
+        h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        if disabled:
+            h.switcher.set_account_disabled("1", True)
+        now = h.clock.now
+        read = TestActiveStaleLanding._read
+        before = {
+            "1": read(_usage7(50, 100, _R_SOON), now),
+            "2": read(_usage7(50, 50, _R_LATER), now),
+            "3": UsageEntry(sentinel="api key"),
+        }
+        after = {**before, "1": read(_usage7(pct, pct, _R_SOON), now)}
+        # The collection reads three times; the fourth read precedes the switch.
+        with patch.object(
+            h.switcher, "usage_entries_by_account",
+            side_effect=[before, before, before, after],
+        ):
+            outcome = h.engine.tick()
+        assert outcome is expected
+        assert h.active_number() == 1
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            reason
+        ]
+
+    @pytest.mark.parametrize(
+        "error, expected, active",
+        [
+            ("transient", TickOutcome.ERROR, 1),
+            ("consume-busy", TickOutcome.ERROR, 1),
+            ("live-login", TickOutcome.BLOCKED, 1),
+            ("invalid_grant", TickOutcome.SWITCHED, 3),
+        ],
+    )
+    def test_waits_for_an_account_that_could_not_be_checked_or_refreshed(
+        self, temp_home, error, expected, active
+    ):
+        h = self._beside_a_session(temp_home)
+        h.seed(4, "d@example.com", expires_at=1)
+        with patch.object(
+            h.switcher, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(None, error),
+        ):
+            outcome = h.tick_with_usage({
+                "1": _usage(100), "2": _usage(50), "3": "api key", "4": _usage(20),
+            })
+        assert outcome is expected
+        assert h.active_number() == active
+
+    def test_waits_for_an_account_whose_reading_is_old(self, temp_home):
+        h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        h.seed(4, "d@example.com")
+        now = h.clock.now
+        read = TestActiveStaleLanding._read
+        outcome = h.tick_with_entries({
+            "1": read(_usage7(50, 100, _R_SOON), now),
+            "2": read(_usage7(50, 50, _R_LATER), now),
+            "3": UsageEntry(sentinel="api key"),
+            "4": read(_usage7(20, 20, _R_LATER), now, 200.0),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        assert "stale-usage" in [
+            e.reason for e in h.events if isinstance(e, NoSwitchEvent)
+        ]
+
+    def test_an_old_reading_of_an_account_in_a_session_does_not_hold_the_key_back(
+        self, temp_home
+    ):
+        h = self._beside_a_session(temp_home, strategy="priority-consume-first")
+        now = h.clock.now
+        read = TestActiveStaleLanding._read
+        outcome = h.tick_with_entries({
+            "1": read(_usage7(50, 100, _R_SOON), now),
+            "2": read(_usage7(50, 50, _R_LATER), now, 200.0),
+            "3": UsageEntry(sentinel="api key"),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_tried_once_behind_a_throttled_account_in_a_session(self, temp_home):
+        h = self._beside_a_session(temp_home)
+        now = h.clock.now
+        with patch.object(
+            h.switcher, "switch_to", side_effect=TargetSlotError("no login")
+        ) as switch_to:
+            outcome = h.tick_with_entries({
+                "1": TestActiveStaleLanding._read(_usage(100), now),
+                "2": UsageEntry(
+                    last_good=_usage7(10, 60, _iso_at(now + 86400)),
+                    fetched_at=now - 3600, age_s=3600.0,
+                    last_error="http-429", consecutive_failures=1,
+                ),
+                "3": UsageEntry(sentinel="api key"),
+            })
+        assert outcome is TickOutcome.BLOCKED
+        assert switch_to.call_count == 1
+        assert len([e for e in h.events if isinstance(e, ErrorEvent)]) == 1
+
+    @pytest.mark.parametrize(
+        "week, expected, active",
+        [(100, TickOutcome.SWITCHED, 3), (60, TickOutcome.BLOCKED, 1)],
+    )
+    def test_at_a_weekly_cap_used_only_with_no_quota_left(
+        self, temp_home, week, expected, active
+    ):
+        h = self._beside_a_session(temp_home)
+        h.switcher.set_account_weekly_cap("1", 50)
+        outcome = h.tick_with_usage(
+            {"1": _usage7(20, week), "2": _usage(50), "3": "api key"}
+        )
+        assert outcome is expected
+        assert h.active_number() == active
+
 
 class TestFreshening:
     def test_near_expiry_target_is_refreshed_and_persisted(self, temp_home):
