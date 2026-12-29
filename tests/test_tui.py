@@ -3344,6 +3344,7 @@ class TestAutoScreen:
         dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
 
         rows = {row.split()[0]: row for row in best if "@" in row}
+        assert dashboard[0].split()[0] == taken, dashboard
         assert next(iter(rows)) == taken, best
         assert best[0] == (
             "Next best (soonest 7d reset)" if len(spent) == 1
