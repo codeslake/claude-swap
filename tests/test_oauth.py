@@ -3283,8 +3283,8 @@ class TestConsumeBusyIsDeterministic:
 
     @pytest.mark.parametrize(
         "kind", [
-            "consume-busy", "live-login", "identity-unreadable",
-            "foreign-lineage", "stash-write-failed", "live-store-unreadable",
+            "consume-busy", "live-login", "foreign-lineage",
+            "stash-write-failed", "live-store-unreadable",
             "live-store-current",
         ]
     )

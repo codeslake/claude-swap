@@ -10660,12 +10660,8 @@ class TestFreshenRoutesThroughGate:
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == kind
 
-    @pytest.mark.parametrize("actionable, needle", [
-        ("store-unmirrored", "CLAUDE_SECURESTORAGE_CONFIG_DIR"),
-        ("identity-unreadable", "a slot's session profile identity"),
-    ])
     def test_an_actionable_cause_is_not_hidden_by_a_self_clearing_one(
-        self, temp_home, actionable, needle
+        self, temp_home
     ):
         """The tick reports ONE systemic cause, and it must be the actionable one.
 
@@ -10682,9 +10678,9 @@ class TestFreshenRoutesThroughGate:
         h.seed(3, "c@example.com", expires_at=1)
         h.make_live("a@example.com", 1)
 
-        # Slot 2 needs a human; slot 3 clears itself.
+        # Slot 2 needs a human (an env var is set); slot 3 clears itself.
         def by_slot(num, email, *a, **kw):
-            return actionable if num == "2" else "consume-busy"
+            return "store-unmirrored" if num == "2" else "consume-busy"
 
         with patch.object(
             h.engine, "_freshen_target", side_effect=by_slot
@@ -10698,7 +10694,7 @@ class TestFreshenRoutesThroughGate:
         errors = [e for e in h.events if getattr(e, "message", None)]
         assert errors, f"no error event; got kinds {h.kinds()}"
         msg = errors[-1].message
-        assert needle in msg, (
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" in msg, (
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 

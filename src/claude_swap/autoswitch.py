@@ -112,16 +112,15 @@ _logger = logging.getLogger("claude-swap")
 # itself. store-unmirrored and invalid_client stay until somebody unsets an env
 # var or fixes a client registration, stash-unreadable until they unlock a
 # keychain, fix a mode, or purge the row, stash-write-failed until they fix the
-# storage failure, foreign-lineage until a login to the slot's own account
-# replaces the stored one (or this process ends, the verdict being in memory),
-# and identity-unreadable until `.claude.json` is readable again or the slot is
-# signed in again; consume-busy is gone by the next pass. stash-unreadable,
-# stash-write-failed, foreign-lineage and identity-unreadable are per-SLOT
-# rather than global, which costs nothing here: this message is only ever
-# emitted when NO candidate freshened, so naming the real cause of a slot that
-# had one beats "(network?)". live-store-unreadable stays until somebody
-# unlocks a keychain or fixes a file, and live-store-current, per-SLOT too,
-# until a login to that account is stored in its slot.
+# storage failure, and foreign-lineage until a login to the slot's own account
+# replaces the stored one (or this process ends, the verdict being in memory);
+# consume-busy is gone by the next pass. stash-unreadable, stash-write-failed
+# and foreign-lineage are per-SLOT rather than global, which costs nothing
+# here: this message is only ever emitted when NO candidate freshened, so
+# naming the real cause of a slot that had one beats "(network?)".
+# live-store-unreadable stays until somebody unlocks a keychain or fixes a
+# file, and live-store-current, per-SLOT too, until a login to that account is
+# stored in its slot.
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -143,9 +142,6 @@ _SYSTEMIC_MESSAGES = {
     "foreign-lineage": "a slot's stored login is confirmed another "
                        "account's: log in to that slot's account, then run "
                        "`cswap add --slot` with its number",
-    "identity-unreadable": "a slot's session profile identity could not "
-                        "be read: `cswap login` with that slot's number gets "
-                        "past it",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
