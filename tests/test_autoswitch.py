@@ -6437,11 +6437,11 @@ class TestDynamicStrategy:
             "engineAccount": self._entry(3, 5.0),
         }
         self._write_state(h, **record)
-        self._login(h, 2)
-        h.tick_with_usage(self._fleet(h))
-        assert self._live(h) == "1"
-        state = h.state()
-        assert {k: state[k] for k in record} == record
+        for num in (2, 3):  # no check between the way back and the next one
+            self._login(h, num)
+            h.tick_with_usage(self._fleet(h, {"2": self._week(h, 99, 50)}))
+            assert self._live(h) == "1"
+        assert {k: h.state()[k] for k in record} == record
         h.events.clear()
         h.tick_with_usage(self._fleet(h))
         event = next(e for e in h.events if isinstance(e, NoSwitchEvent))

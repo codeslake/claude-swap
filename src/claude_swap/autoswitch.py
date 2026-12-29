@@ -3922,6 +3922,7 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
+            self._in_step = True
 
             if trigger == "login-renewed":
                 # The engine never left this account: the record of its last
