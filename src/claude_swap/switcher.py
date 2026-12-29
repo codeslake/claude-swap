@@ -602,7 +602,7 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
-def _is_later_copy(stored: str, live: str) -> bool:
+def _is_later_copy(stored: str, live: str, dated: bool = True) -> bool:
     """Whether ``stored`` is a later copy of an account's login than ``live``:
     a later access-token expiry, both of them known. The sign-in date
     (``refreshTokenExpiresAt``) can only rule ``stored`` out, when ``live``'s
@@ -611,13 +611,15 @@ def _is_later_copy(stored: str, live: str) -> bool:
 
     A date that is text orders nothing, so the answer is no and ``live`` may
     replace ``stored``.
+
+    With ``dated`` false no sign-in date is read: the expiry alone decides.
     """
     old, new = (oauth.extract_oauth_data(c) or {} for c in (stored, live))
     try:
         # Not float(), which reads a number out of text.
         at, live_at, ends, live_ends = (
             (data.get(key) or 0) + 0.0
-            for key in ("refreshTokenExpiresAt", "expiresAt")
+            for key in ("refreshTokenExpiresAt" if dated else "", "expiresAt")
             for data in (old, new)
         )
     except (TypeError, OverflowError):
@@ -7746,7 +7748,9 @@ class ClaudeAccountSwitcher:
         organisation ``profile`` names, asking nothing.
 
         Returns the slot that holds the login afterwards, else None. Raises
-        :class:`LockError` while a lock is held elsewhere.
+        :class:`LockError` while a lock is held elsewhere and
+        :class:`CredentialReadError` while the stored login, or for a refused
+        one the session profile's Keychain item, cannot be read.
         """
         uuid, org = profile["uuid"], profile.get("organizationUuid")
         if not org:
@@ -7785,7 +7789,10 @@ class ClaudeAccountSwitcher:
             # A refused stored login orders nothing, so a newer one in the
             # slot's session would be dropped for a copy that may be spent.
             if self._slot_token_dead(num, email):
-                session = self._session_profile_ahead(num, email, org)
+                try:
+                    session = self._session_profile_ahead(num, email, org, strict=True)
+                except SessionError as e:  # the stored login cannot be read
+                    raise CredentialReadError(str(e)) from e
                 entry = self._usage_store.entries({num: (email, org)})[num]
                 if session and not entry.token_dead(
                     stored_fp=oauth.credential_fingerprint(session)
@@ -7795,9 +7802,7 @@ class ClaudeAccountSwitcher:
             if not (
                 self._has_oauth_token_pair(current)
                 and oauth.credential_fingerprint(current) == fingerprint
-            ):
-                return None
-            if self._backup_is_ahead(num, email, current):
+            ) or self._backup_is_ahead(num, email, current, dated=False):
                 return None
             self._write_account_credentials(num, email, current)
             self._bring_file_along(current)
@@ -11099,14 +11104,17 @@ class ClaudeAccountSwitcher:
                 return False
         return True
 
-    def _backup_is_ahead(self, account_num: str, email: str, live: str) -> bool:
+    def _backup_is_ahead(
+        self, account_num: str, email: str, live: str, dated: bool = True
+    ) -> bool:
         """Whether the slot's stored login is a later copy than ``live``
         (:func:`_is_later_copy`), so ``live`` must not be stored over it.
 
         Never for a stored login that its ids (not asked once a pin has run)
         or a probe give to another account, since a date does not order two
         accounts' logins, nor for one the server refused: a new sign-in may
-        end sooner and must still be saved.
+        end sooner and must still be saved. ``dated`` goes to
+        :func:`_is_later_copy`.
 
         Raises :class:`CredentialReadError` when the stored login cannot be
         read, since it may be the later copy.
@@ -11124,7 +11132,7 @@ class ClaudeAccountSwitcher:
             )
         if not self._has_oauth_token_pair(backup):
             return False
-        if not _is_later_copy(backup, live):
+        if not _is_later_copy(backup, live, dated):
             return False
         account = self.account_identity(account_num)
         ids = pin.login_ids(self, backup)
