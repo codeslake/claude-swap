@@ -3068,31 +3068,36 @@ class ClaudeAccountSwitcher:
         return data.get("accounts", {}).get(str(account_num), {}).get("email", "")
 
     def recorded_account_number(self) -> str | None:
-        """Slot recorded as active: written by a switch, ``add``, ``swap``,
-        ``move`` and :meth:`record_live_account`, and not by a sign-in in
-        Claude Code."""
-        data = self._get_sequence_data() or {}
-        active = data.get("activeAccountNumber")
+        """Slot recorded as active. A switch, ``add``, ``swap``, ``move`` and
+        :meth:`record_live_account` write it, a `/login` in Claude Code does
+        not."""
+        active = (self._get_sequence_data() or {}).get("activeAccountNumber")
         return None if active is None else str(active)
 
     def slot_holds_live_login(self, account_num: str) -> bool:
-        """Whether the slot's stored login is the live one. False also when
-        that cannot be told."""
-        stored = self._read_account_credentials(
+        """Whether the slot's stored login is the live one; False also when
+        that cannot be told, and always for an API key."""
+        return self._live_login_holds(self._read_account_credentials(
             account_num, self.account_email(account_num)
-        )
-        return self._live_login_holds(stored) is True
+        )) is True
 
-    def record_live_account(self, account_num: str, previous: str | None) -> bool:
-        """Record a slot that holds the live login as the active one, after a
-        sign-in that no switch made. Only ``sequence.json`` is written, and
-        only while it still records ``previous`` and the slot still holds that
-        login; False otherwise."""
+    def record_live_account(
+        self, account_num: str, previous: str | None, *, saved_only: bool = True
+    ) -> bool:
+        """Record ``account_num`` as active. False, with nothing written, in a
+        session shell, or where the record is no longer ``previous`` or the
+        login no longer that slot's. With ``saved_only`` also where the slot
+        does not hold that login yet; an API key is never held."""
+        if self._in_session_shell():
+            return False
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
             if (
                 self.recorded_account_number() != previous
-                or not self.slot_holds_live_login(account_num)
+                or self.current_account_number() != account_num
+                or saved_only
+                and self.account_kind_for(account_num) != "api_key"
+                and not self.slot_holds_live_login(account_num)
             ):
                 return False
             data["activeAccountNumber"] = int(account_num)
@@ -10320,11 +10325,27 @@ class ClaudeAccountSwitcher:
                             # The mark went during the wait, so the account in
                             # use may have changed too: decide again.
                             return self.switch_to(identifier, json_output)
+                    # Asking for the live account is a choice too: a `/login`
+                    # as it must not read as one to undo, saved yet or not.
+                    recorded_now = self.recorded_account_number()
+                    unrecorded = []
+                    if expected_active is None and recorded_now != target_account:
+                        try:
+                            self.record_live_account(
+                                target_account, recorded_now, saved_only=False
+                            )
+                        except (LockError, OSError) as e:
+                            unrecorded.append(
+                                f"Account-{target_account} could not be recorded "
+                                f"as active ({e}); run the command again"
+                            )
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
                             f"{accent('Already on')} Account-{target_account} ({email})"
                         )
+                        for note in unrecorded:
+                            warning(note)
                         print(dimmed(
                             "To rewrite the live login from the stored backup "
                             "(e.g. after --import), run: "
@@ -10337,6 +10358,7 @@ class ClaudeAccountSwitcher:
                         from_ref=ref,
                         to_ref=ref,
                         message=f"Already on Account-{target_account} ({email})",
+                        warnings=unrecorded,
                     )
 
         op = self._perform_switch(
@@ -11051,14 +11073,7 @@ class ClaudeAccountSwitcher:
         `remove_account` deleting the session profile of the very shell it
         was running in.
         """
-        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        if not cfg_dir:
-            return
-        try:
-            Path(cfg_dir).resolve().relative_to(
-                (self.backup_dir / "sessions").resolve()
-            )
-        except ValueError:
+        if not self._in_session_shell():
             return
         raise SwitchError(
             "This shell is inside a cswap run session profile "
@@ -11066,6 +11081,18 @@ class ClaudeAccountSwitcher:
             "operate on the wrong live store — unset CLAUDE_CONFIG_DIR "
             "or run from a normal shell."
         )
+
+    def _in_session_shell(self) -> bool:
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if not cfg_dir:
+            return False
+        try:
+            Path(cfg_dir).resolve().relative_to(
+                (self.backup_dir / "sessions").resolve()
+            )
+        except ValueError:
+            return False
+        return True
 
     def _login_stamp_slot(
         self,

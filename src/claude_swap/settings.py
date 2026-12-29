@@ -91,6 +91,9 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+    # After a `/login` in Claude Code to another managed account, go back to
+    # the account in use before it. Off: that sign-in is a choice.
+    return_after_login: bool = False
 
 
 def engine_settings(settings: AutoSwitchSettings) -> AutoSwitchSettings:
@@ -264,6 +267,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "autoswitch", "returnAfterLogin", "return_after_login", "bool",
+            help="After a /login in Claude Code to another managed account, go back to the one in use before",
         ),
         SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",

@@ -1079,10 +1079,13 @@ class AutoSwitchEngine:
         # thread-safe). Reentrant: `stop()` is also a signal handler, and can
         # interrupt the thread that holds it.
         self._stop_lock = threading.RLock()
+        # ``autoswitch.returnAfterLogin``: the recorded account that the live
+        # login agreed with at an earlier check of this engine.
+        self._agreed_account: str | None = None
+        # An accepted `/login` whose record could not be written, as the live
+        # and the recorded account: written at a later check.
+        self._unrecorded_login: tuple[str, str | None] | None = None
         self._unhealthy_ticks = 0
-        # ``dynamic`` only: whether the recorded account and the live login
-        # have agreed since this engine began (see ``_tick_inner``).
-        self._in_step = False
         # A dry run's own burn record (`_measure_burn`).
         self._dry_burn: dict | None = None
         # Set once the network cause of an expired active token is logged;
@@ -1513,6 +1516,24 @@ class AutoSwitchEngine:
             return False
         return slot_identity["uuid"] != ta_uuid
 
+    def _freshen_or_quarantine(self, number: str, email: str) -> str:
+        """``_freshen_target``, setting aside an account whose login it
+        refused. Raises when the engine was stopped meanwhile."""
+        status = self._freshen_target(number, email)
+        stopped = self._stop.is_set()
+        if status == "identity-conflict":
+            # Alive, but another account's. Recorded also when stopped: only
+            # this refresh can tell.
+            self._quarantine(
+                number, email, "identity-conflict",
+                self._refused_fp, self._set_aside_fp,
+            )
+        elif status == "invalid_grant" and not stopped:
+            self._quarantine(number, email, "invalid_grant", self._refused_fp)
+        if stopped:
+            raise _EngineStopped()
+        return status
+
     # -- tick -----------------------------------------------------------------
 
     def _release_live(self) -> None:
@@ -1893,62 +1914,6 @@ class AutoSwitchEngine:
         # at its weekly cap has none left, so no landing rule takes it.
         capped, headroom = _apply_weekly_caps(usage, headroom, policies)
 
-        # A switch records the account it lands on; a `/login` in Claude Code
-        # does not. So a live login other than the recorded account's means
-        # somebody signed in, which renews that account's login and leaves the
-        # prompt cache on the recorded one.
-        recorded = self.switcher.recorded_account_number() if dynamic else None
-        go_back = unsaved = chosen = False
-        self._in_step = dynamic and self._in_step
-        if dynamic and current == recorded:
-            self._in_step = True
-            # Chosen by hand: not the account the engine last landed on or
-            # accepted. An entry of another switch than the state's last one
-            # says nothing (an older build keeps the key), so it is written anew.
-            at = state.get("lastSwitchAt")
-            entry = self._engine_account(current, at)
-            landed = state.get("engineAccount")
-            if isinstance(landed, list) and landed[2:] == [at]:
-                chosen = landed != entry
-            elif not self.dry_run:
-                try:
-                    self._mutate_state(lambda state: state.update(engineAccount=entry))
-                except (OSError, LockError) as exc:
-                    _logger.warning("Could not record the account: %s", exc)
-        elif dynamic:
-            # Replacing a login that its slot does not hold can lose it. A dry
-            # run stores nothing, so there it counts as held, except an API
-            # key's, which no slot is ever found to hold.
-            unsaved = not (
-                self.dry_run
-                and self.switcher.account_kind_for(current) != "api_key"
-                or self.switcher.slot_holds_live_login(current)
-            )
-            if not unsaved:
-                go_back = self._in_step and self._can_return_to(
-                    recorded, quarantined, usage, settings, thresholds, policies
-                )
-                if not go_back:
-                    if self._in_step:
-                        # The cache is lost: the order's account at once.
-                        burn = 0.0
-                    self._in_step = self._accept_login(current, recorded)
-
-        # The setting is about API-key accounts as targets; a disabled one
-        # is still left.
-        if (
-            self.switcher.account_kind_for(current) == "api_key"
-            and not settings.include_api_key_accounts
-            and not disabled_in_use
-        ):
-            self._emit(
-                NoSwitchEvent(
-                    reason="active-api-key",
-                    detail="API-key accounts have no quota to watch",
-                )
-            )
-            return TickOutcome.NO_ACTION
-
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         below = False
@@ -1965,20 +1930,123 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
+
+        # A switch and ``cswap add`` write the recorded account and a `/login`
+        # in Claude Code does not.
+        recorded = self.switcher.recorded_account_number()
+        unsaved = chosen = False
+        # ``dynamic`` keeps a choice made by hand: not the account the engine
+        # last landed on or accepted. With ``returnAfterLogin`` off a `/login`
+        # is such a choice.
+        if dynamic and (current == recorded or not settings.return_after_login):
+            # An entry of another switch than the state's last one says nothing
+            # (an older build keeps the key), so it is written anew.
+            at = state.get("lastSwitchAt")
+            entry = self._engine_account(current, at)
+            landed = state.get("engineAccount")
+            if isinstance(landed, list) and landed[2:] == [at]:
+                chosen = landed != entry
+            elif current == recorded and not self.dry_run:
+                try:
+                    self._mutate_state(lambda state: state.update(engineAccount=entry))
+                except (OSError, LockError) as exc:
+                    _logger.warning("Could not record the account: %s", exc)
+
+        # ``autoswitch.returnAfterLogin``: another live login than the recorded
+        # account's can be a `/login`, to be gone back from.
+        if not settings.return_after_login:
+            self._agreed_account = self._unrecorded_login = None
+            # No early move of ``dynamic`` may replace a login no slot holds.
+            unsaved = (
+                dynamic and current != recorded and self._login_unsaved(current)
+            )
+        elif current == recorded:
+            self._agreed_account = current
+            self._unrecorded_login = None
+        else:
+            # A `/login` leaves the record where it agreed with the live login
+            # at an earlier check. A record that moved was a switch, also one
+            # whose login is in another config directory. ``dynamic`` goes back
+            # to whatever is recorded once the two have agreed at all, so that
+            # a switch by hand followed by a `/login` is undone too.
+            watched = (
+                recorded is not None and self._agreed_account is not None
+                and (dynamic or recorded == self._agreed_account)
+            )
+            retry = self._unrecorded_login == (current, recorded)
+            if not watched:
+                self._agreed_account = None
+            if watched or retry or dynamic:
+                # An API-key login is a choice: no slot's stored login can
+                # show that it was saved.
+                api_key = self.switcher.account_kind_for(current) == "api_key"
+                unsaved = self._login_unsaved(current)
+                if not unsaved:
+                    if watched and not api_key and self._can_return_to(
+                        recorded, quarantined, usage, settings, thresholds,
+                        policies,
+                    ):
+                        if dynamic and (
+                            disabled_in_use
+                            or not below
+                            or _active_reading_blind(active_entry, self.clock())
+                        ):
+                            # This account has to be left: the way back is tried
+                            # once, and the next check accepts the login.
+                            self._agreed_account = None
+                        email = self.switcher.account_email(recorded)
+                        status = (
+                            "ok" if self.dry_run
+                            else self._freshen_or_quarantine(recorded, email)
+                        )
+                        if status == "ok":
+                            try:
+                                return self._perform(
+                                    recorded, email, "login-renewed",
+                                    (None, float("inf")), current,
+                                )
+                            except TargetSlotError as exc:
+                                self._report_unswitchable(recorded, email, exc)
+                        elif status in ("identity-conflict", "invalid_grant"):
+                            quarantined.add(recorded)
+                            burn = 0.0
+                        elif dynamic and not status.startswith("skip-"):
+                            # Its prompt cache is on that account: the next
+                            # check tries again.
+                            return self._report_unfreshened(
+                                status if status in _SYSTEMIC_STATUSES else ""
+                            )
+                    elif watched:
+                        # The prompt cache is lost: ``dynamic`` takes the
+                        # order's account at once.
+                        burn = 0.0
+                    # No way back: the strategy goes on from the new login.
+                    accepted = self._accept_login(current, recorded)
+                    # A `/login` before the next check is still seen.
+                    self._agreed_account = current if accepted else None
+                    self._unrecorded_login = (
+                        None if accepted or self.dry_run else (current, recorded)
+                    )
+
+        # The setting is about API-key accounts as targets; a disabled one
+        # is still left.
+        if (
+            self.switcher.account_kind_for(current) == "api_key"
+            and not settings.include_api_key_accounts
+            and not disabled_in_use
+        ):
+            self._emit(
+                NoSwitchEvent(
+                    reason="active-api-key",
+                    detail="API-key accounts have no quota to watch",
+                )
+            )
+            return TickOutcome.NO_ACTION
+
         # A disabled account is left, except where the move could lose a login:
         # below its lines, the live login not in a slot yet.
         leave_disabled = disabled_in_use and not (unsaved and below)
-        if go_back:
-            trigger = "login-renewed"
-            if (
-                leave_disabled
-                or not below
-                or _active_reading_blind(active_entry, self.clock())
-            ):
-                # This account has to be left: the way back is tried once, and
-                # the next check accepts the login.
-                self._in_step = False
-        elif leave_disabled:
+        if leave_disabled:
             # Ahead of the usage branches: it is left whatever its usage reads,
             # readable or not, and as an escape, with no cooldown.
             self._unhealthy_ticks = 0
@@ -2010,13 +2078,16 @@ class AutoSwitchEngine:
             self._network_outage_logged = False
             if below:
                 if unsaved:  # no early move may replace it either
-                    self._emit(NoSwitchEvent(
-                        reason="login-not-saved",
-                        detail=(
-                            "this login is not saved in its slot yet: waiting "
-                            "for the account lookup; `cswap add` saves it"
-                        ),
-                    ))
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="login-not-saved",
+                            detail=(
+                                "waiting until this login is saved in its "
+                                "slot; `cswap add` saves it and keeps this "
+                                "account"
+                            ),
+                        )
+                    )
                     return TickOutcome.NO_ACTION
                 if not (dynamic or priority_mode or settings.strategy == "consume-first"):
                     self._emit(
@@ -2235,8 +2306,6 @@ class AutoSwitchEngine:
             Cheap: the retry runs only when the barred list came back empty,
             which is the tick that was about to do nothing anyway.
             """
-            if trigger == "login-renewed":
-                return [recorded], True, None
             if trigger == "active-stale":
                 # Its own landing rule, and no no-return bar: the account
                 # this engine left qualifies again only once it has been
@@ -2705,30 +2774,8 @@ class AutoSwitchEngine:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform(num, email, trigger, left_snapshot, current)
-            status = self._freshen_target(num, email)
-            if self._stop.is_set():
-                # Before the status branches: the last candidate has no next
-                # pass to notice the stop.
-                if status == "identity-conflict":
-                    # Still recorded: only this refresh can tell, and the
-                    # saved token would pass the next engine's check.
-                    self._quarantine(
-                        num, email, "identity-conflict",
-                        self._refused_fp, self._set_aside_fp,
-                    )
-                raise _EngineStopped()
-            if status == "identity-conflict":
-                # The slot's credential is alive but belongs to a different
-                # account — switching onto it would silently run the wrong
-                # account. Quarantine (auto-released once the slot holds its
-                # own account's login again).
-                self._quarantine(
-                    num, email, "identity-conflict",
-                    self._refused_fp, self._set_aside_fp,
-                )
-                continue
-            if status == "invalid_grant":
-                self._quarantine(num, email, "invalid_grant", self._refused_fp)
+            status = self._freshen_or_quarantine(num, email)
+            if status in ("identity-conflict", "invalid_grant"):
                 continue
             if status == "transient":
                 transient_failure = True
@@ -2759,26 +2806,25 @@ class AutoSwitchEngine:
             try:
                 return self._perform(num, email, trigger, left_snapshot, current)
             except TargetSlotError as exc:
-                if go_back:
-                    self._in_step = False  # no way back to it
-                self._emit(
-                    ErrorEvent(
-                        message=f"Account-{num} ({email}) cannot be switched to: {exc}"
-                    )
-                )
+                self._report_unswitchable(num, email, exc)
 
         if systemic or transient_failure:
-            self._emit(
-                ErrorEvent(
-                    message="could not freshen: " + _SYSTEMIC_MESSAGES[systemic]
-                    if systemic
-                    else "could not freshen any candidate (network?)",
-                    transient=True,
-                )
-            )
-            return TickOutcome.ERROR
+            return self._report_unfreshened(systemic)
         self._emit(NoSwitchEvent(reason="no-viable-target", detail=held()))
         return TickOutcome.BLOCKED
+
+    def _report_unfreshened(self, systemic: str) -> TickOutcome:
+        """No target could be refreshed; ``systemic`` names a cause that needs
+        a person, else empty."""
+        self._emit(
+            ErrorEvent(
+                message="could not freshen: " + _SYSTEMIC_MESSAGES[systemic]
+                if systemic
+                else "could not freshen any candidate (network?)",
+                transient=True,
+            )
+        )
+        return TickOutcome.ERROR
 
     def _no_return_account(
         self,
@@ -3883,6 +3929,15 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
+            if trigger == "login-renewed":
+                # A switch or ``cswap add`` since the decision stands. The
+                # lock waits out one still writing: live first, record last.
+                with FileLock(self.switcher.lock_file):
+                    recorded = self.switcher.recorded_account_number()
+                if recorded != number:
+                    self._emit(NoSwitchEvent(reason="active-changed"))
+                    return TickOutcome.NO_ACTION
+
             # Last check, under the state lock, so another engine cannot
             # switch between it and ours.
             if self._stop.is_set():
@@ -3907,13 +3962,8 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            self._in_step = True
-
-            if trigger == "login-renewed":
-                # The engine never left this account: the record of its last
-                # switch still holds, and so does a choice made by hand.
-                self._emit_switch(trigger, result)
-                return TickOutcome.SWITCHED
+            # The record and the live login agree on it.
+            self._agreed_account = number
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = at = self.clock()
@@ -3937,12 +3987,11 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
-            atomic_write_json(self.state_path, state)
+            # Going back after a `/login` leaves no record: the engine never
+            # left that account, so its last switch stands.
+            if trigger != "login-renewed":
+                atomic_write_json(self.state_path, state)
 
-        self._emit_switch(trigger, result)
-        return TickOutcome.SWITCHED
-
-    def _emit_switch(self, trigger: str, result: dict) -> None:
         self._emit(
             SwitchEvent(
                 trigger=trigger,
@@ -3951,6 +4000,7 @@ class AutoSwitchEngine:
                 warnings=result.get("warnings", []),
             )
         )
+        return TickOutcome.SWITCHED
 
     # -- helpers --------------------------------------------------------------
 
@@ -3961,10 +4011,20 @@ class AutoSwitchEngine:
         identity = self.switcher.account_identity(num)
         return [identity["email"], identity["organizationUuid"], at]
 
+    def _login_unsaved(self, current: str) -> bool:
+        """Whether leaving ``current`` could cost its live login: its slot does
+        not hold it. A dry run stores nothing, so it does not wait for that."""
+        return not (
+            self.switcher.account_kind_for(current) == "api_key"
+            or self.dry_run
+            or self.switcher.slot_holds_live_login(current)
+        )
+
     def _accept_login(self, current: str, recorded: str | None) -> bool:
         """Go on from a `/login`: record ``current`` in place of ``recorded``.
-        False while that is not written, and a dry run writes nothing."""
-        if self.dry_run:
+        False while that is not written. A dry run writes nothing, and neither
+        does a session shell, whose login is not the recorded one's to replace."""
+        if self.dry_run or self.switcher._in_session_shell():
             return False
         try:
             self._mutate_state(lambda state: state.update(
@@ -3977,17 +4037,27 @@ class AutoSwitchEngine:
             _logger.warning("Could not record the new login: %s", exc)
             return False
 
+    def _report_unswitchable(
+        self, number: str, email: str, exc: TargetSlotError
+    ) -> None:
+        self._emit(
+            ErrorEvent(
+                message=f"Account-{number} ({email}) cannot be switched to: {exc}"
+            )
+        )
+
     def _can_return_to(
         self, num: str | None, quarantined: set[str], usage: dict,
         settings: AutoSwitchSettings, thresholds: Mapping[str, float],
         policies: Mapping[str, AccountPolicy],
     ) -> bool:
-        """Whether ``dynamic`` can go back to ``num`` after a `/login`: an
-        account it may switch to now, read and under its lines and weekly
+        """Whether the account in use before a `/login` may be switched back
+        to: in rotation, free, with quota, read and under its lines and weekly
         cap."""
+        # Membership first: the record can be empty or name a removed slot.
         if (
-            num in quarantined
-            or num not in self.switcher.switchable_account_numbers()
+            num not in self.switcher.switchable_account_numbers()
+            or num in quarantined
             or self.switcher.account_kind_for(num) == "api_key"
             or weekly_capped(
                 policies.get(num, AccountPolicy()).weekly_cap, usage.get(num)
