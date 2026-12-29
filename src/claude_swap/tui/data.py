@@ -497,7 +497,6 @@ def _rank_tick(
             ordered += ranked(
                 None, list(last), {**usage, **last}, {**headroom, **room}
             )
-    own = measured[current]
     if accounts[current].kind == "api_key":
         # An API key is left only for an account below its switch lines.
         ordered = [
@@ -506,15 +505,15 @@ def _rank_tick(
         ]
         if not ordered:
             return [], "staying on the API key until an account is below its switch lines"
-    # The last resort, for an account that has to be left now: behind the ranked
-    # ones only where it has no quota left or none readable.
+    # The last resort, for an account that has to be left now.
     elif (
-        settings.include_api_key_accounts
+        not ordered
+        and settings.include_api_key_accounts
         and trigger in ("proactive", "at-limit", "failover", "weekly-capped")
-        and (not ordered or own is None or own <= 0)
     ):
-        ordered += [n for n in candidates if accounts[n].kind == "api_key"]
+        ordered = [n for n in candidates if accounts[n].kind == "api_key"]
     # Nothing can serve; work at its own limit is paused already and stays.
+    own = measured[current]
     if not ordered and trigger == "weekly-capped" and (own is None or own > 0):
         ordered = _paused_landings(
             oauth_candidates, capped, headroom, usage, rules._models
