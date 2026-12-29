@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from rich.cells import cell_len
 
 from claude_swap import pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
@@ -2998,7 +2999,200 @@ class TestAutoScreen:
             rows = plain.splitlines()[2:]  # after the title and the heading
             # Ranked last, as an account without a binding window is.
             assert rows[0].endswith("user3@example.com  5h  42% used")
-            assert rows[1].endswith("user2@example.com  $$ 95%")
+            assert rows[1].endswith("user2@example.com  $$  95%")
+
+    @pytest.mark.parametrize("columns", [80, 140])
+    async def test_candidates_line_up_in_columns(
+        self, tmp_path, fake_engine, columns
+    ):
+        """Usage starts at one column and the percentages stand under each
+        other. #8 fits an 80-column box only as it is, so it stays unpadded
+        there and no row takes a second line."""
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 85, "weeklyThreshold": 97, "model": "Fable"},
+        }))
+        emails = {
+            "2": "abcd@example.com",
+            "3": "a" * 23 + "@example.com",
+            "4": "\uff41\uff42@example.com",  # two columns a character
+            "5": "spend-only@example.com",
+            "6": "an-api-key@example.com",
+            "7": "no-figures@example.com",
+            "8": "x" * 33 + "@example.com",
+        }
+        entries = {
+            "2": make_entry(42.0, 10.0),
+            "3": make_entry(5.0, 93.0),
+            "4": make_entry(10.0, 5.0, scoped=[("Fable", 95.0)]),
+            "5": make_entry(None, None, spend=_spend(95.0)),
+            "6": make_entry(sentinel=USAGE_API_KEY),
+            "7": make_entry(None, None),
+            "8": make_entry(42.0, 10.0),
+        }
+        fake = FakeSwitcher(
+            # Over its line: the list carries no note above its rows.
+            [make_account(1, active=True, entry=make_entry(95.0))]
+            + [make_account(n, email=emails[n], entry=entries[n]) for n in emails],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(columns, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            box = app.screen.query_one("#candidates", Static)
+            lines = box.render().plain.splitlines()[1:]
+            rows = {line.split()[0]: line for line in lines}
+            assert len(lines) == len(emails) == box.size.height - 1
+            assert all(cell_len(row) <= box.size.width for row in lines)
+            if columns == 80:
+                assert rows.pop("8") == f"   8  {emails['8']}  5h  42% used (line 85%)"
+            starts, ends = set(), set()
+            for number, row in rows.items():
+                usage = row.partition(emails[number])[2].lstrip()
+                starts.add(cell_len(row) - cell_len(usage))
+                if "%" in usage:
+                    ends.add(cell_len(row[: row.index("%")]))
+            longest = max(cell_len(emails[number]) for number in rows)
+            assert starts == {len("   2  ") + longest + len("  ")}
+            assert len(ends) == 1
+
+    async def test_candidates_are_padded_again_when_the_terminal_narrows(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from textual.widgets import Static
+
+        from claude_swap.tui.app import CswapApp
+
+        # No poll: only the resize can redraw the list.
+        monkeypatch.setattr(CswapApp, "POLL_INTERVAL_S", 3600)
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"model": "Fable"},
+        }))
+        long_label = make_entry(10.0, 5.0, scoped=[("Fable", 50.0)])
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, email="abcd@example.com"),
+                make_account(3, email="abcde@example.com"),
+                make_account(4, email="x" * 45 + "@example.com", entry=long_label),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(140, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            box = app.screen.query_one("#candidates", Static)
+            short = "   2  abcd@example.com"
+            assert f"{short}{' ' * 41}  5h     25% used" in box.render().plain
+            await pilot.resize_terminal(80, 40)
+            await pilot.pause()
+            # #4 has no room here, so its longer label widens no other gap.
+            assert f"{short}   5h  25% used" in box.render().plain
+
+    async def test_candidates_line_up_every_kind_of_short_row(
+        self, tmp_path, fake_engine
+    ):
+        """A capped week, a window past its reset (no "%" to line up, so the
+        one of its "(line N%)" must not be taken), a spend and a plain window.
+        A reason heading is not padded."""
+        emails = {
+            "2": "ab@example.com",
+            "3": "a-much-longer-address@example.com",
+            "4": "reset-passed@example.com",
+            "5": "spend-only@example.com",
+            "6": "off@example.com",
+        }
+        ended = make_entry(90.0, None)
+        ended.last_good["five_hour"]["resets_at"] = _iso_in(-60)
+        accounts = [
+            make_account(1, active=True, entry=make_entry(95.0)),
+            make_account(2, email=emails["2"], entry=make_entry(42.0, 10.0)),
+            dataclasses.replace(
+                make_account(3, email=emails["3"], entry=make_entry(5.0, 70.0)),
+                policy=AccountPolicy(weekly_cap=60.0),
+            ),
+            dataclasses.replace(
+                make_account(4, email=emails["4"], entry=ended),
+                policy=AccountPolicy(threshold=75.0),
+            ),
+            make_account(
+                5, email=emails["5"],
+                entry=make_entry(None, None, spend=_spend(95.0)),
+            ),
+            make_account(6, email=emails["6"], disabled=True),
+        ]
+
+        lines = await self._panel(tmp_path, "best", accounts)
+
+        def row(number: str, usage: str) -> str:
+            return f"   {number}  {emails[number]:<{len(emails['3'])}}{usage}"
+
+        assert sorted(lines[1:-2]) == [
+            row("2", "  5h  42% used"),
+            row("3", "  7d  70% used (cap 60%)"),
+            row("4", "  5h ? (line 75%)"),
+            row("5", "  $$  95%"),
+        ]
+        assert lines[-2:] == ["  disabled:", row("6", "  5h  25% used")]
+
+    async def test_full_candidates_are_drawn_again_on_a_resize(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        from claude_swap.tui.app import CswapApp
+
+        # No poll: only the resize can redraw the list.
+        monkeypatch.setattr(CswapApp, "POLL_INTERVAL_S", 3600)
+        _rows_settings(tmp_path)
+        # An address that full rows cut at 80 columns and not at 140.
+        accounts = [
+            make_account(1, active=True, entry=_week(99.5)),
+            make_account(2, email="x" * 45 + "@example.com", entry=_week(20, 5)),
+            make_account(3, entry=_week(30, 5)),
+        ]
+
+        async def opened(columns: int, resized_to: int | None = None) -> list[str]:
+            app = make_app(FakeSwitcher(accounts, tmp_path))
+            async with app.run_test(size=(columns, 40)) as pilot:
+                await self._open(pilot)
+                await settle(pilot)
+                if resized_to:
+                    await pilot.resize_terminal(resized_to, 40)
+                    await pilot.pause()
+                return _best_lines(app)
+
+        wide, narrow = await opened(140), await opened(80)
+
+        assert wide != narrow
+        assert all("⟳" in line for line in narrow[1:])  # still the full rows
+        assert await opened(140, resized_to=80) == narrow
+
+    async def test_leaving_with_a_redraw_pending(
+        self, tmp_path, fake_engine, monkeypatch
+    ):
+        """Esc can land between a resize, the first layout's included, and the
+        redraw it schedules."""
+        from claude_swap.tui.autoview import AutoScreen
+
+        on_resize = AutoScreen.on_resize
+
+        def resize_then_leave(screen):
+            on_resize(screen)
+            screen.app.pop_screen()
+
+        monkeypatch.setattr(AutoScreen, "on_resize", resize_then_leave)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            assert app.return_code is None
+            assert not isinstance(app.screen, AutoScreen)
 
     async def _panel(
         self, tmp_path, strategy: str, accounts: list, width: int = 100,
@@ -3109,7 +3303,7 @@ class TestAutoScreen:
             "   6  user6@example.com  5h  60% used",
             "  disabled:",
             "   2  user2@example.com  5h   5% used",
-            "   7  user7@example.com  $$ 95%  re-login needed",
+            "   7  user7@example.com  $$  95%  re-login needed",
             "  login ended:",
             "   4  user4@example.com  5h  30% used  re-login needed",
             "  quarantined:",

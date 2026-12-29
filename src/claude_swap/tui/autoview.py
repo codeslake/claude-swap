@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import time
 from dataclasses import replace
+from itertools import product
 from typing import TYPE_CHECKING
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -233,6 +235,41 @@ def _full_candidates(
     return None if lines is None else (lines, plain)
 
 
+def _aligned(
+    rows: list[Text], parts: list[tuple[Text, Text, Text]], budget: int
+) -> list[Text]:
+    """``rows`` with their usage at one column and the percentages under each
+    other. ``parts`` holds each row's ``(name, window label, what follows)``.
+    The name and label widths are the pair that lines up the most rows, the
+    narrowest on a tie. A row that does not fit them stays as it is."""
+
+    def spaces(column, label_width, row, name, label, rest) -> tuple[int, int] | None:
+        """The spaces after ``row``'s name and label in these widths, or None."""
+        if name.cell_len > column or label.cell_len > label_width:
+            return None
+        # "%" goes to the same place after every label, a spend's included.
+        fill = label_width - label.cell_len + 4 - rest.plain.index("%") if label else 0
+        gaps = column - name.cell_len, max(fill, 0)
+        return gaps if cell_len(row.plain.strip("\n")) + sum(gaps) <= budget else None
+
+    lines = [(row, *part) for row, part in zip(rows, parts)]
+    names = {name.cell_len for name, _label, _rest in parts}
+    labels = {label.cell_len for _name, label, _rest in parts}
+    best = max(
+        sorted(product(names, labels)),
+        key=lambda pair: sum(spaces(*pair, *line) is not None for line in lines),
+    )
+    aligned = []
+    for row, name, label, rest in lines:
+        if gaps := spaces(*best, row, name, label, rest):
+            start, end = len(name), len(name) + len(label)
+            row = Text.assemble(
+                row[:start], " " * gaps[0], row[start:end], " " * gaps[1], row[end:]
+            )
+        aligned.append(row)
+    return aligned
+
+
 class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", "Go live / dry-run"),
@@ -329,6 +366,13 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def on_resize(self) -> None:
+        # The list is laid out to the box's width, known once the layout is. The
+        # screen may have been left by then, its widgets gone with it.
+        self.call_after_refresh(
+            lambda: self.is_running and self._on_snapshot(self.app.snapshot)
+        )
 
     def _on_refresh_status(self, _status: str) -> None:
         self._update_summary()
@@ -622,10 +666,11 @@ class AutoScreen(Screen):
 
         if note:
             text.append(f"\n  {note}", style=palette.muted)
-        short: list[tuple[AccountSnapshot, Text, Text]] = []  # (acc, name, the rest)
+        # (acc, name, window label, what follows it)
+        short: list[tuple[AccountSnapshot, Text, Text, Text]] = []
         for acc in order:
             binding = data.binding_of(acc, settings, models, now)
-            head, entry = Text(), Text()
+            head, label, entry = Text(), Text(), Text()
             head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
             head.append(acc.email, style=palette.foreground)
             if acc.usage.sentinel is not None:
@@ -636,45 +681,50 @@ class AutoScreen(Screen):
             elif hit := weekly_capped(
                 acc.policy.weekly_cap, acc.usage.ranking_value(now)
             ):
-                label, pct = hit
-                entry.append(
-                    f"  {label} {pct:3.0f}% used", style=palette.severity(pct)
-                )
+                window, pct = hit
+                style = palette.severity(pct)
+                label.append(f"  {window}", style=style)
+                entry.append(f" {pct:3.0f}% used", style=style)
                 entry.append(
                     f" (cap {acc.policy.weekly_cap:g}%)", style=palette.muted
                 )
             elif binding is None:
-                entry.append("  ")
-                entry.append_text(
-                    spend_mini(acc, palette)
-                    or Text("usage unknown", style=palette.muted)
-                )
+                spend = spend_mini(acc, palette)
+                if spend is None:
+                    entry.append("  ")
+                    entry.append("usage unknown", style=palette.muted)
+                else:  # "$$" stands where a window's label does
+                    label.append("  ")
+                    label.append_text(spend[:2])
+                    entry.append_text(spend[2:])
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
                 # judged against.
                 if oauth.window_reset_passed({"resets_at": binding.resets_at}, now):
                     # Ranked as unused, but not a reading: shown as unknown.
+                    # With no "%" to line up, it is all after an empty label.
                     entry.append(f"  {binding.label} ?", style=palette.muted)
                 else:
-                    entry.append(
-                        f"  {binding.label} {binding.pct:3.0f}% used",
-                        style=palette.severity(binding.pct),
-                    )
+                    style = palette.severity(binding.pct)
+                    label.append(f"  {binding.label}", style=style)
+                    entry.append(f" {binding.pct:3.0f}% used", style=style)
                 if weekly is not None or acc.policy.threshold is not None:
                     entry.append(
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
-            short.append((acc, head, entry))
+            short.append((acc, head, label, entry))
         rows = fit_login(
             lambda login: [
-                Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))
-                for acc, head, tail in short
+                Text.assemble(head, label, tail, Text(login_segment(acc, login), style=palette.muted))
+                for acc, head, label, tail in short
             ],
             budget,
         )
+        # Padded after the login form is chosen: padding never costs a note.
+        rows = _aligned(rows, [part for _acc, *part in short], budget)
         heading = ""
-        for (acc, _head, _tail), row in zip(short, rows):
+        for (acc, *_part), row in zip(short, rows):
             reason = out.get(acc.number, "")
             if reason != heading:
                 heading = reason
