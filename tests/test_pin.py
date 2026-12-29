@@ -1460,7 +1460,8 @@ def test_dynamic_goes_back_from_a_login_it_had_to_save(
     machine = signed_in("b" if pinned else "a", pinned=pinned, live=login("a"))
     events: list = []
     engine = AutoSwitchEngine(
-        machine.s, settings.AutoSwitchSettings(strategy="dynamic"),
+        machine.s,
+        settings.AutoSwitchSettings(strategy="dynamic", return_after_login=True),
         events.append,
     )
     engine.tick()
