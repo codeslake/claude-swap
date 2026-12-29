@@ -13104,6 +13104,20 @@ def test_next_best_names_who_follows_without_a_full_model_window(temp_home: Path
     assert ordered[:1] == picked, ordered
 
 
+def test_next_best_names_who_follows_a_model_window_that_stops_counting(
+    temp_home: Path
+):
+    """Under ``dynamic``, with every peer's model window full, the active
+    account's own is not counted once it reaches its line."""
+    ordered, picked = _who_follows(
+        temp_home, "dynamic", {"model": "Fable"}, None,
+        (10, 20, 90), (10, 99, 90), ((10, 30, 100), (10, 10, 100)),
+    )
+
+    assert picked == ["2"]
+    assert ordered[:1] == picked, ordered
+
+
 @pytest.mark.parametrize("strategy", ["weekly-first", "consume-first"])
 def test_next_best_names_who_follows_a_week_that_has_reset(
     temp_home: Path, strategy: str

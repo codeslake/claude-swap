@@ -310,6 +310,14 @@ def rank_switch_candidates(
     at_line = _with_active_at_its_line(
         snap, settings, now, active_number, state=state
     )
+    models, then = (
+        decision_models(s, settings, now, active_number, state=state)
+        for s in (snap, at_line)
+    )
+    if then != models:  # ``dynamic`` stops counting the raised model window
+        at_line = _with_active_at_its_line(
+            at_line, settings, now, active_number, state=state
+        )
     followers, _note = _rank_tick(at_line, settings, now, active_number, state=state)
     return followers, STAYING
 
