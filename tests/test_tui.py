@@ -253,7 +253,8 @@ class FakeSwitcher:
         print("Added Account 9: signed-in@example.com")
 
     def set_poll_policy_inputs(
-        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
+        self, threshold: float, weekly_threshold: float | None,
+        models: tuple[str, ...], active_models: tuple[str, ...] | None = None,
     ) -> None:
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
@@ -2633,6 +2634,40 @@ class TestAutoScreen:
             assert "threshold 85%" in summary and "weekly 97%" in summary
             assert app.weekly_threshold_pct == 97.0
 
+    async def test_candidates_list_a_spent_account_after_one_with_room(
+        self, tmp_path, fake_engine
+    ):
+        """Under a weekly line above 99, a 7d 99% account scores more policy
+        points than a 5h 95% one, but it is spent and no switch lands on it."""
+        import json as _json
+
+        (tmp_path / "settings.json").write_text(_json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 90, "weeklyThreshold": 99.5},
+        }))
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(2, entry=make_entry(0.0, 99.0)),
+                make_account(3, entry=make_entry(95.0, 20.0)),
+                dataclasses.replace(
+                    make_account(4, entry=make_entry(0.0, 50.0)),
+                    policy=AccountPolicy(weekly_cap=40.0),
+                ),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            places = [plain.index(f"user{n}@example.com") for n in (3, 2, 4)]
+            assert places == sorted(places), plain
+            assert "7d  99% used (line 99.5%)" in plain
+
     async def test_candidates_follow_a_session_threshold_adjust(
         self, tmp_path, fake_engine
     ):
@@ -3320,7 +3355,7 @@ class TestAutoScreen:
 
         h = EngineHarness(
             temp_home, strategy="dynamic", model="Fable",
-            threshold=99.0, hysteresis_pct=2.0,  # as `_rows_settings` writes
+            threshold=98.0, hysteresis_pct=2.0,  # as `_rows_settings` writes
         )
         h.clock.now = time.time()  # the screens read the real clock
         for number in range(1, 5):
@@ -3346,11 +3381,11 @@ class TestAutoScreen:
             accounts = list(h.switcher.accounts_snapshot(fetch=set()).accounts)
         h.tick_with_entries(entries)
         assert not [e for e in h.events if isinstance(e, SwitchEvent)], h.events
-        h.tick_with_entries({**entries, "1": entry(99, 1)})
+        h.tick_with_entries({**entries, "1": entry(98, 1)})
         (taken,) = [
             str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)
         ]
-        _rows_settings(tmp_path)
+        _rows_settings(tmp_path, threshold=98)
 
         dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
 
@@ -3440,6 +3475,55 @@ class TestAutoScreen:
         assert plain.split("\n") == [
             "Next best", "   2  user2@example.com  5h  40% used",
         ]
+
+    async def test_candidates_count_a_model_window_over_its_line_and_not_spent(
+        self, tmp_path, fake_engine
+    ):
+        """The account in use is spent on the model: a peer over its line that
+        still has it keeps the model counted, and is listed first."""
+        lines = await self._panel(
+            tmp_path, "dynamic",
+            [
+                make_account(1, active=True, entry=make_entry(
+                    50.0, 50.0, scoped=[("Fable", 99.0)])),
+                make_account(2, entry=make_entry(
+                    5.0, 5.0, scoped=[("Fable", 99.0)])),
+                make_account(3, entry=make_entry(
+                    40.0, 10.0, scoped=[("Fable", 96.0)])),
+            ],
+            model="Fable", weeklyThreshold=95.0,
+        )
+
+        assert [line.split()[0] for line in lines[1:]] == ["3", "2"]
+
+    @pytest.mark.parametrize(("own", "active", "peers", "order"), [
+        # Staying: "1" resets first and is spent on the model, so the engine
+        # does not move to it, and it would follow last.
+        (2, (10.0, 96.0), {1: (99.0, 1), 3: (96.0, 6)}, ["active", "3", "1"]),
+        # Leaving by the 5h, the same way round.
+        (1, (92.0, 50.0), {2: (99.0, 1), 3: (96.0, 6)}, ["3", "2"]),
+        (1, (100.0, 50.0), {2: (99.0, 1), 3: (96.0, 6)}, ["3", "2"]),
+    ])
+    async def test_candidates_put_a_peer_spent_on_a_dropped_model_last(
+        self, tmp_path, fake_engine, own, active, peers, order
+    ):
+        def entry(pct5: float, fable: float, days: float) -> UsageEntry:
+            made = make_entry(pct5, 10.0, scoped=[("Fable", fable)])
+            made.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return made
+
+        lines = await self._panel(
+            tmp_path, "dynamic",
+            [
+                make_account(num, active=True, entry=entry(*active, 4))
+                if num == own else
+                make_account(num, entry=entry(10.0, *peers[num]))
+                for num in sorted((own, *peers))
+            ],
+            model="Fable", weeklyThreshold=95.0,
+        )
+
+        assert [line.split()[0] for line in lines[1:]] == order
 
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(
@@ -4119,12 +4203,15 @@ class TestFullRows:
     async def test_a_row_the_engine_would_switch_to_is_not_said_to_be_at_its_line(
         self, tmp_path, fake_engine, strategy, note
     ):
-        _rows_settings(tmp_path, strategy=strategy)
+        _rows_settings(
+            tmp_path, strategy=strategy,
+            **({"threshold": 98} if strategy == "dynamic" else {}),
+        )
         accounts = [
             make_account(1, active=True, entry=_week(100, 1)),
-            make_account(2, entry=_week(99, 1, 86400)),
-            make_account(3, entry=_week(99, 1, 4 * 86400)),
-            make_account(4, entry=_week(99, 100, 86400)),  # its model is full
+            make_account(2, entry=_week(98, 1, 86400)),
+            make_account(3, entry=_week(98, 1, 4 * 86400)),
+            make_account(4, entry=_week(98, 100, 86400)),  # its model is full
         ]
 
         _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))

@@ -1445,6 +1445,46 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)  # urgent plan due after only 60s
         assert counts["1"] == 3
 
+    def test_the_account_in_use_is_watched_on_a_dropped_model_until_spent(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(
+            temp_home, monkeypatch, accounts=2, strategy="dynamic",
+            model="Fable", weekly_threshold=95.0,
+        )
+
+        def reading(fable: float) -> dict:
+            return {
+                "five_hour": {"pct": 10.0}, "seven_day": {"pct": 50.0},
+                "scoped": [{"name": "Fable", "pct": fable}],
+            }
+
+        counts: dict[str, int] = {}
+        usage = {"1": reading(96), "2": reading(96)}
+
+        def read(wait: float, own: float, peer: float = 96) -> list[float]:
+            h.clock.advance(wait)
+            usage.update({"1": reading(own), "2": reading(peer)})
+            self._tick(h, counts, usage)
+            entries = h.switcher.usage_entries_by_account(fetch=set())
+            return [entries[n].poll_interval_s for n in ("1", "2")]
+
+        read(0, 96)
+        assert h.events[-1].kind != "error"
+        assert h.engine._models_full is True
+        # A move on the model puts a peer on half its interval, so that
+        # counting it would show in the peer's plan.
+        assert read(330, 97, 97) == [60, 300 * 1.5]
+        assert read(67, 97, 97)[0] == 90
+        assert read(100, 97, 97)[0] == 135
+        assert read(150, 98, 98)[0] == 60
+        assert read(67, 98, 98)[0] == 90
+        assert read(100, 98, 98)[0] == 135
+        # Spent, with no peer to take over: not on the exhausted cadence.
+        assert read(150, 99, 99)[0] <= poll_policy.ACTIVE_MAX_INTERVAL_S
+        assert h.engine._models_full is True
+        assert h.active_number() == 1
+
     def test_in_band_without_movement_keeps_the_floor(self, temp_home, monkeypatch):
         # In the escalation band but not burning: no urgency — the normal
         # 180s floor applies (escalation keeps candidates fresh; it must not
@@ -7101,7 +7141,7 @@ class TestDynamicStrategy:
 
     @pytest.mark.parametrize("own7, trigger", [
         (50, "consume-first"),  # moves by reset
-        (99, "proactive"),  # at its weekly line
+        (98, "proactive"),  # over its weekly line, not spent
     ])
     def test_spent_model_windows_everywhere_are_not_counted(
         self, temp_home, own7, trigger
@@ -7155,6 +7195,217 @@ class TestDynamicStrategy:
         })
         assert self._live(h) == lands
         assert self._poll(h).models_full is (lands == "1")
+
+    @pytest.mark.parametrize("peer, lands", [
+        (95, "2"), (96, "2"), (97, "2"),  # over the line, not spent
+        (98, "1"), (99, "1"),
+    ])
+    def test_a_model_window_has_room_until_it_is_spent(
+        self, temp_home, peer, lands
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        self._write_state(h, lastSwitchAt=h.clock.now)  # inside the cooldown
+        h.tick_with_usage({
+            "1": self._fable(h, 99, 100), "2": self._fable(h, peer, 200),
+        })
+        assert self._live(h) == lands
+        assert self._poll(h).models_full is (lands == "1")
+        if lands == "2":
+            assert self._switch(h).trigger == "at-limit"
+
+    @pytest.mark.parametrize("sooner", [100, 5])  # hours to 1's weekly reset
+    def test_no_way_back_to_the_account_left_at_a_spent_model_window(
+        self, temp_home, sooner
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+
+        def fleet(own: float) -> dict:
+            # Account 1, the one left, has the sooner weekly reset.
+            return {
+                "1": self._fable(h, 99, sooner), "2": self._fable(h, own, 200),
+            }
+
+        h.tick_with_usage(fleet(96))
+        assert self._live(h) == "2"
+        seen = []
+        for own in (96, 96, 97, 98, 99, 98, 99):
+            h.clock.advance(3600)
+            h.tick_with_usage(fleet(own))
+            seen.append((own, self._live(h)))
+        # Once the account in use is spent too, 5h and 7d alone decide, and
+        # the sooner reset takes the work back, once.
+        assert seen == [
+            (96, "2"), (96, "2"), (97, "2"), (98, "2"),
+            (99, "1"), (98, "1"), (99, "1"),
+        ]
+
+    @pytest.mark.parametrize("pct5, pct7, lands", [
+        (88, 93, "2"), (89, 50, "1"), (10, 94, "1"),
+    ])
+    def test_a_peer_over_its_model_line_needs_room_on_5h_and_7d(
+        self, temp_home, pct5, pct7, lands
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        h.tick_with_usage({
+            "1": self._fable(h, 99, 100),
+            "2": {**self._fable(h, 96, 200, pct7), "five_hour": {"pct": pct5}},
+        })
+        assert self._live(h) == lands
+        assert self._poll(h).models_full is (lands == "1")
+
+    @pytest.mark.parametrize("pct5, trigger", [
+        (92, "proactive"), (100, "at-limit"),
+    ])
+    def test_a_peer_over_its_model_line_does_not_hold_the_5h(
+        self, temp_home, pct5, trigger
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        h.tick_with_usage({
+            "1": {**self._fable(h, 50, 100), "five_hour": {"pct": pct5}},
+            "2": self._fable(h, 96, 200),
+        })
+        assert self._live(h) == "2"
+        assert self._switch(h).trigger == trigger
+        assert self._poll(h).models_full is True
+
+    @pytest.mark.parametrize("own, one, two, lands", [
+        (96, 98, 99, "1"),
+        (99, 96, 99, "2"),  # the peer with the model left, never the key
+    ])
+    def test_model_windows_over_the_line_take_no_api_key_account(
+        self, temp_home, own, one, two, lands
+    ):
+        h = self._harness(
+            temp_home, n=4, model="Fable", weekly_threshold=95.0,
+            include_api_key_accounts=True,
+        )
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["4"]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        h.tick_with_usage({
+            "1": self._fable(h, own, 10), "2": self._fable(h, one, 100),
+            "3": self._fable(h, two, 200), "4": "api key",
+        })
+        assert self._live(h) == lands
+
+    def test_peers_spent_on_the_model_are_no_move_by_choice_nor_exhaustion(
+        self, temp_home
+    ):
+        h = self._harness(
+            temp_home, n=3, model="Fable", weekly_threshold=95.0
+        )
+        outcome = h.tick_with_usage({  # 2 resets first
+            "1": self._fable(h, 96, 100), "2": self._fable(h, 99, 10),
+            "3": self._fable(h, 99, 200),
+        })
+        assert self._live(h) == "1"
+        assert "all-exhausted" not in h.kinds()
+        assert h.engine._next_delay(outcome) <= 1.1 * h.settings.interval_seconds
+
+    def test_a_forced_move_takes_a_peer_with_the_model_left_first(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
+        h.tick_with_usage({  # 2 resets first
+            "1": {**self._fable(h, 50, 100), "five_hour": {"pct": 92.0}},
+            "2": self._fable(h, 99, 10), "3": self._fable(h, 96, 200),
+        })
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "3"
+        assert self._switch(h).trigger == "proactive"
+
+    @pytest.mark.parametrize("trigger", [
+        "at-limit", "weekly-capped", "disabled-active", "failover",
+        "active-stale",
+    ])
+    @pytest.mark.parametrize("peers, lands", [(2, "3"), (1, "2")])
+    def test_every_forced_move_takes_a_peer_with_the_model_left_first(
+        self, temp_home, trigger, peers, lands
+    ):
+        h = self._harness(
+            temp_home, n=1 + peers, model="Fable", weekly_threshold=95.0,
+            unhealthy_ticks=1,
+        )
+        now = h.clock.now
+        pct5 = {"at-limit": 100.0, "disabled-active": 92.0}.get(trigger, 10.0)
+        own = {**self._fable(h, 50, 100, 60), "five_hour": {"pct": pct5}}
+        entries = {
+            "1": _entry_for(None if trigger == "failover" else own, now),
+            "2": _entry_for(self._fable(h, 99, 10), now),  # resets first
+            "3": _entry_for(self._fable(h, 96, 200), now),
+        }
+        if trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(own, now, trusted=False)
+        if trigger == "weekly-capped":
+            h.switcher.set_account_weekly_cap("1", 60.0)
+        if trigger == "disabled-active":
+            h.switcher.set_account_disabled("1", True)
+        h.tick_with_entries(
+            {num: entries[num] for num in map(str, range(1, 2 + peers))}
+        )
+        assert self._poll(h).models_full is True
+        assert [(e.trigger, str(e.to_ref["number"])) for e in h.events
+                if isinstance(e, SwitchEvent)] == [(trigger, lands)]
+
+    def test_a_measured_peer_comes_before_an_old_reading_with_the_model_left(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
+        now = h.clock.now
+        entries = {
+            "1": _entry_for(
+                {**self._fable(h, 50, 100), "five_hour": {"pct": 100.0}}, now
+            ),
+            "2": _entry_for(self._fable(h, 99, 10), now),
+            # Refused since it was last read, too long ago to be measured.
+            "3": UsageEntry(
+                last_good=self._fable(h, 96, 200), fetched_at=now - 90_000,
+                age_s=90_000.0, last_error="http-429", consecutive_failures=3,
+            ),
+        }
+        with patch.object(
+            h.switcher, "_collect_usage_entries", return_value=entries
+        ):
+            snap = h.switcher.accounts_snapshot(fetch=set())
+        ordered, note = tui_data.rank_switch_candidates(
+            snap, h.settings, now, snap.active_number, state={},
+        )
+        h.tick_with_entries(entries)
+
+        assert (ordered, note) == (["2", "3"], "")
+        assert self._live(h) == "2"
+
+    def test_a_full_5h_leaves_although_no_peer_has_model_room(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
+        h.tick_with_usage({
+            "1": {**self._fable(h, 96, 100), "five_hour": {"pct": 92.0}},
+            "2": self._fable(h, 99, 10), "3": self._fable(h, 99, 200),
+        })
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "2"
+        assert self._switch(h).trigger == "proactive"
+
+    def test_a_spent_week_under_a_high_line_is_no_model_room(self, temp_home):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=99.5)
+        h.tick_with_usage({  # account 1 has Fable left and no week
+            "1": self._fable(h, 50, 10, 99), "2": self._fable(h, 100, 100),
+        })
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "2"
+
+    @pytest.mark.parametrize("reading", [None, "headers"])
+    def test_a_peer_without_a_model_figure_has_no_model_room(
+        self, temp_home, reading
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        peer = None
+        if reading == "headers":  # a probe that carries no Fable window
+            peer = {**self._week(h, 50, 200), "source": "headers"}
+        h.tick_with_usage({"1": self._fable(h, 99, 100), "2": peer})
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "1"
 
     @pytest.mark.parametrize("settings, one, two", [
         # 5h of account 1 (in use), and 5h and 7d of account 2.
@@ -7356,9 +7607,9 @@ class TestDynamicStrategy:
     def test_the_account_left_is_recorded_as_it_was_decided(self, temp_home):
         h = self._harness(temp_home, model="Fable")
         h.tick_with_usage({
-            "1": self._fable(h, 100, 100, 99), "2": self._fable(h, 100, 10),
+            "1": self._fable(h, 100, 100, 98), "2": self._fable(h, 100, 10),
         })
-        assert h.state()["leftHeadroom"] == 1.0
+        assert h.state()["leftHeadroom"] == 2.0
 
     def test_a_login_goes_back_although_the_model_is_spent(self, temp_home):
         h = self._harness(temp_home, n=3, model="Fable")
@@ -7437,9 +7688,9 @@ class TestDynamicStrategy:
         ("dynamic", "Fable", None, (99, 99), (1, 3), (50, 50), 1),
         ("dynamic", "Fable", 80, (85, 100), (1, 3), (50, 50), 1),  # own line
         ("consume-first", "Fable", None, (99, 100), (1, 3), (50, 50), 96),
-        # A window under 100 is no bar to a move off a spent account.
-        ("dynamic", None, None, (100, 100), (3, 1), (50, 99), 1),
-        ("dynamic", None, None, (100, 100), (3, 1), (99, 99), 1),
+        # A week that is not spent is no bar to a move off a spent account.
+        ("dynamic", None, None, (100, 100), (3, 1), (50, 98), 1),
+        ("dynamic", None, None, (100, 100), (3, 1), (98, 98), 1),
         # A peer under its weekly line is not waited for on that window.
         ("dynamic", "Fable", None, (100, 100), (3, 1), (50, 97), 1),
         # The account in use has room again once its 5h resets.
@@ -13049,7 +13300,7 @@ def test_next_best_names_who_follows_a_full_model_window_counted_again(
     peer has room without it either: the move is then off a spent account."""
     ordered, picked = _who_follows(
         temp_home, "dynamic", {"model": "Fable"}, None,
-        (10, 50, 100), (10, 99, 100), ((10, 99, 98), (10, 99, 98)),
+        (10, 50, 100), (10, 99, 100), ((10, 98, 98), (10, 98, 98)),
     )
 
     assert picked == ["2"]
@@ -14187,3 +14438,277 @@ class TestEveryAccountSpent:
         assert refused.called
         assert outcome is TickOutcome.BLOCKED
         assert h.engine._next_delay(outcome) <= h.settings.interval_seconds * 1.1
+
+
+class TestSpentWeeklyWindow:
+    """A weekly window at 99% is spent: the usage API reports whole percents, so
+    the next one is the limit."""
+
+    # A weekly line above 99 keeps a 99% account "under its line"; it acts at 99.
+    _HIGH_LINE = {"weekly_threshold": 99.5}
+
+    _harness = TestModelAwareSwitch._seed  # three accounts, the first one live
+
+    @pytest.mark.parametrize(
+        "strategy, room_pct",
+        # An escape lands over a line rather than stay at the limit;
+        # priority-consume-first never does, so its spare account is under.
+        [("best", 95), ("weekly-first", 95), ("consume-first", 95),
+         ("dynamic", 95), ("priority-consume-first", 50)],
+    )
+    def test_lands_on_the_account_with_room(self, temp_home, strategy, room_pct):
+        h = self._harness(temp_home, strategy=strategy, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _usage7(100, 20, _R_LATEST),
+            "2": _usage7(0, 99, _R_SOON),
+            "3": _usage7(room_pct, 20, _R_LATER),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    _STRATEGIES = [
+        "best", "weekly-first", "consume-first", "priority-consume-first",
+        "dynamic",
+    ]
+
+    @pytest.mark.parametrize("strategy", _STRATEGIES)
+    def test_never_moves_onto_an_account_at_99(self, temp_home, strategy):
+        line = self._HIGH_LINE if strategy == "priority-consume-first" else {}
+        h = self._harness(temp_home, strategy=strategy, **line)
+        outcome = h.tick_with_usage({
+            "1": _usage7(100, 20, _R_LATEST),
+            "2": _usage7(0, 99, _R_SOON),
+            "3": _usage7(0, 99, _R_LATER),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize("strategy", _STRATEGIES)
+    @pytest.mark.parametrize("line", [{}, _HIGH_LINE], ids=["line90", "line99.5"])
+    @pytest.mark.parametrize(
+        "five_h, seven_d, moves", [(5, 99, True), (99, 5, False)]
+    )
+    def test_only_the_weekly_99_ends_the_cooldown(
+        self, temp_home, five_h, seven_d, moves, line, strategy
+    ):
+        h = self._harness(temp_home, strategy=strategy, **line)
+        h.tick_with_usage({
+            "1": _usage7(95, 5), "2": _usage7(5, 5), "3": _usage7(50, 5),
+        })
+        assert h.active_number() == 2
+        h.events.clear()
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 5),
+            "2": _usage7(five_h, seven_d),
+            "3": _usage7(5, 5),
+        })
+        if not moves:
+            assert outcome is TickOutcome.NO_ACTION
+            assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+                "cooldown"
+            ]
+            return
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+        text = "\n".join(e.human() for e in h.events)
+        assert "7d 99% used" in text
+        assert "100%" not in text
+
+    @pytest.mark.parametrize("model, moves", [("Fable", True), (None, False)])
+    def test_a_model_window_at_99_is_spent_only_when_counted(
+        self, temp_home, model, moves
+    ):
+        h = self._harness(temp_home, model=model, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _model_usage(5, 99),
+            "2": _model_usage(5, 30),
+            "3": _model_usage(5, 60),
+        })
+        assert (outcome is TickOutcome.SWITCHED) is moves
+        assert h.active_number() == (2 if moves else 1)
+
+    def test_a_fleet_at_99_waits_for_the_earliest_reset(self, temp_home):
+        h = self._harness(temp_home)
+        usage = {
+            "1": _usage7(5, 99, _R_LATER),
+            "2": _usage7(5, 99, _R_SOON),
+            "3": _usage7(5, 99, _R_LATEST),
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED  # to wait there
+        h.events.clear()
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert h.active_number() == 2
+        event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == _R_SOON
+
+    def test_a_spent_account_counts_as_over_its_lines(self, temp_home):
+        # Everyone over a line: move to the most room. The 99% account must not
+        # read as "one is still under its lines" and hold the engine.
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": _usage7(95, 5),
+            "2": _usage7(5, 99),
+            "3": _usage7(91, 5),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_blind_active_at_99_reads_its_peers_before_leaving(self, temp_home):
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        now = h.clock.now
+        entries = {
+            "1": TestActiveStaleLanding._blind(_usage7(5, 99), now),
+            "2": TestActiveStaleLanding._read(_usage7(5, 5), now),
+            "3": TestActiveStaleLanding._read(_usage7(50, 5), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            h.engine.tick()
+        assert call(fetch={"1", "2", "3"}) in read.call_args_list
+
+
+class TestSpentWeeklyWindowOtherJudges:
+    """The places that judge a line or a landing by more than the headroom."""
+
+    _HIGH_LINE = {"weekly_threshold": 99.5}
+
+    _harness = TestDynamicStrategy._harness  # dynamic, account 1 live
+    _week = TestDynamicStrategy._week
+    _fable = TestDynamicStrategy._fable
+    _login = TestDynamicStrategy._login
+    _creds = TestDynamicStrategy._creds
+    _reads = TestDynamicStrategy._reads
+    _live = TestDynamicStrategy._live
+    _poll = TestDynamicStrategy._poll
+    _reasons = TestDynamicStrategy._reasons
+
+    def _spent_5h(self, h, hours: float, pct7: float = 50) -> dict:
+        usage = self._week(h, pct7, 100, pct5=100)
+        usage["five_hour"]["resets_at"] = _iso_at(h.clock.now + hours * 3600)
+        return usage
+
+    def test_a_week_at_99_is_waited_for_until_its_reset(self, temp_home):
+        # Account 2's 5h is back first, but its week is spent for 100 hours.
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        usage = {"1": self._spent_5h(h, 3), "2": self._spent_5h(h, 1, pct7=99)}
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert self._live(h) == "1"
+        event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == _iso_at(h.clock.now + 3 * 3600)
+
+    @pytest.mark.parametrize("strategy", ["best", "dynamic"])
+    def test_a_fleet_at_99_or_capped_waits_on_one_account(
+        self, temp_home, strategy
+    ):
+        h = self._harness(temp_home, n=3)
+        h.settings = replace(h.settings, strategy=strategy)
+        h.engine = h._make_engine()
+        h.switcher.set_account_weekly_cap("3", 50)
+        usage = {
+            "1": self._week(h, 99, 80), "2": self._week(h, 99, 20),
+            "3": self._week(h, 55, 40),
+        }
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+        h.events.clear()
+        h.clock.advance(3600)
+        h.tick_with_usage(usage)
+        assert self._live(h) == "2"
+        assert not [e for e in h.events if isinstance(e, SwitchEvent)]
+
+    def test_a_spent_model_window_leaves_no_room_under_a_high_line(
+        self, temp_home
+    ):
+        # The account in use is at Fable 99 and no peer has Fable left, so the
+        # model windows stop counting and its 5h and 7d room is worked on.
+        h = self._harness(temp_home, model="Fable", **self._HIGH_LINE)
+        outcome = h.tick_with_usage({
+            "1": self._fable(h, 99, 100), "2": self._fable(h, 100, 200),
+        })
+        assert outcome is not TickOutcome.BLOCKED
+        assert self._live(h) == "1"
+        assert self._poll(h).models_full is True
+
+    def test_a_refetch_that_reads_99_does_not_wait(self, temp_home):
+        # The stored reading moves at once (quota could lapse); the refetch
+        # shows time enough, and the account in use at 99.
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        stored = {"1": self._week(h, 50, 160), "2": self._week(h, 50, 2)}
+        fresh = {"1": self._week(h, 99, 160), "2": self._week(h, 50, 100)}
+        self._reads(h, *(
+            {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+            for usage in (stored, fresh)
+        ))
+        assert "soonest-can-wait" not in self._reasons(h)
+        assert self._live(h) == "2"
+
+    def test_quota_past_99_cannot_lapse(self, temp_home):
+        # One point is left to spend in two hours, which is time enough; the
+        # point and a half up to the line would not be.
+        h = self._harness(temp_home, hysteresis_pct=0.5, **self._HIGH_LINE)
+        h.tick_with_usage({
+            "1": self._week(h, 50, 100), "2": self._week(h, 98, 2),
+        })
+        assert self._reasons(h) == ["soonest-can-wait"]
+        assert self._live(h) == "1"
+
+    def test_a_login_does_not_go_back_to_an_account_at_99(self, temp_home):
+        h = self._harness(temp_home, **self._HIGH_LINE)
+        h.tick_with_usage({
+            "1": self._week(h, 50, 10), "2": self._week(h, 50, 100),
+        })
+        self._login(h, 2)
+        h.tick_with_usage({
+            "1": self._week(h, 99, 10), "2": self._week(h, 50, 100),
+        })
+        assert self._live(h) == "2"
+
+
+@pytest.mark.parametrize("weekly_line", [99.0, 99.5])
+@pytest.mark.parametrize("over_5h", [40, 96], ids=["one-under", "all-over"])
+@pytest.mark.parametrize(
+    "strategy",
+    ["weekly-first", "consume-first", "dynamic", "priority-consume-first"],
+)
+def test_next_best_names_who_follows_a_week_that_gets_spent(
+    temp_home: Path, strategy: str, over_5h: int, weekly_line: float
+):
+    """Raising the active week to a line of 99 or more spends it, so the rows
+    follow the move off a spent account. "4" is at 99 and never follows."""
+    ordered, picked = _who_follows(
+        temp_home, strategy, {"weekly_threshold": weekly_line}, None,
+        (10, 50), (10, 99), ((95, 10), (over_5h, 20), (10, 99)),
+    )
+
+    # priority-consume-first never lands over a line.
+    held = strategy == "priority-consume-first" and over_5h > 90
+    assert bool(picked) is not held
+    assert ordered[:1] == picked, ordered
+    assert "4" not in ordered
+
+
+@pytest.mark.parametrize("strategy", ["best", "consume-first", "dynamic"])
+def test_next_best_leaves_a_week_at_99_as_the_engine_does(
+    temp_home: Path, strategy: str
+):
+    """Under a line of 99.5 the screen must not say the account in use stays."""
+    h = EngineHarness(temp_home, strategy=strategy, weekly_threshold=99.5)
+    for num in (1, 2):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    entries = {
+        "1": _entry_for(_usage7(10, 99, _R_SOON), h.clock.now),
+        "2": _entry_for(_usage7(10, 20, _R_LATER), h.clock.now),
+    }
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+
+    ordered, note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state={},
+    )
+
+    assert (ordered, note) == (["2"], "")

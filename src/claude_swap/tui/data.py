@@ -393,12 +393,15 @@ def _rank_tick(
             and not settings.include_api_key_accounts):
         return [], "active account is an API key with no quota to watch: nothing judged"
     rules = _engine_rules(
-        _models=decision_models(snap, settings, now, current, state=state)
+        _models=parse_model_names(settings.model),
+        _models_full=not decision_models(
+            snap, settings, now, current, state=state
+        ),
     )
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
     policies = {num: acc.policy for num, acc in accounts.items()}
-    measured = _headroom_by_account(usage, rules._models)
+    measured = _headroom_by_account(usage, rules._decision_models)
     capped, headroom = _apply_weekly_caps(usage, measured, policies)
     thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
@@ -406,7 +409,10 @@ def _rank_tick(
 
     active_headroom = headroom[current]
     binding = rules._binding(usage[current], settings, thresholds[current])
-    below = current not in capped and binding is not None and not binding.over
+    below = (
+        current not in capped and binding is not None and not binding.over
+        and active_headroom > 0  # spent, whatever line sits above it
+    )
     if leaving:
         trigger = "disabled-active"
     elif (active_headroom is None or below) and _active_reading_blind(
@@ -481,11 +487,12 @@ def _rank_tick(
                 num: value
                 for num in oauth_candidates
                 if usage[num] is None
-                and (value := entries[num].last_resort_value(rules._models))
-                is not None
+                and (value := entries[num].last_resort_value(
+                    rules._decision_models
+                )) is not None
             }
             _, room = _apply_weekly_caps(
-                last, _headroom_by_account(last, rules._models), policies
+                last, _headroom_by_account(last, rules._decision_models), policies
             )
             # No bar: the engine's covers no move off a spent account.
             ordered += ranked(
@@ -560,9 +567,10 @@ def next_best_order(
 ) -> list[str]:
     """Every switchable account but the active one, in the order "Next best"
     lists them: ``ranked`` (``rank_switch_candidates``) first, then by
-    headroom against their own switch lines. Accounts at their weekly cap
-    follow every other reading: the engine does not land on them. Those out of
-    rotation stand last, together by reason."""
+    headroom against their own switch lines. A spent account (no headroom)
+    follows those with room, whatever its lines, and accounts at their weekly
+    cap follow every other reading: the engine does not land on either. Those
+    out of rotation stand last, together by reason."""
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}
@@ -576,6 +584,9 @@ def next_best_order(
             room = 999.0
         else:
             room = -binding.line_headroom
+            reading = acc.usage.ranking_value(now)
+            if oauth.account_headroom(reading, models) <= 0:
+                room += 500.0  # behind every account with room, ahead of caps
         return place.get(acc.number, len(place)), out.get(acc.number, ""), room, acc.number
 
     others = [

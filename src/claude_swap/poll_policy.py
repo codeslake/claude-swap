@@ -85,11 +85,20 @@ MIN_INTERVAL_S = 180.0
 # per window rather than on the binding max: a 5h window closing on its line
 # under a flat, higher weekly window is exactly the burn a max-only rule is
 # blind to. Bounded by construction: either the line is crossed (the engine
-# switches away) or the rise stops (the next poll decays back to
-# MIN_INTERVAL_S) — worst case margin/movement-delta ≈ 15 polls per episode,
-# inside the measured ~28-30 request rolling-hour window; overshoot on top of
-# steady traffic is absorbed by the post-429 floor below.
+# switches away) or the rise stops (the next poll backs off, see
+# WEEKLY_NEAR_FULL_PCT) — worst case margin/movement-delta ≈ 15 polls per
+# episode, inside the measured ~28-30 request rolling-hour window; overshoot on
+# top of steady traffic is absorbed by the post-429 floor below.
 URGENT_INTERVAL_S = 60.0
+
+# An unmoved interval backs off from at least MIN_INTERVAL_S. While the only
+# windows of the active account inside their escalation band are weekly ones (7d
+# or per-model) this high, it backs off from URGENT_INTERVAL_S instead: the
+# endpoint reports whole percents, so a flat reading between two rises is
+# normal, and one long gap can use up what is left of the window. With any other
+# window in its band, that one's rises between the flat readings would use up
+# the hourly attempts.
+WEEKLY_NEAR_FULL_PCT = 97.0
 
 # Decay ceilings for an account whose usage is not moving: the active account
 # stays reasonably fresh, an idle alternate drifts out to ten minutes.
@@ -180,7 +189,8 @@ SCOPED_PROBE_MAX_PAUSE_S = 7 * 86400.0
 
 
 def binding_pct(usage: dict | None, models: tuple[str, ...] = ()) -> float | None:
-    """Utilization of the binding (worst) relevant window, or None."""
+    """Utilization of the binding (worst) relevant window, at least 100 once
+    one is spent (``oauth.window_spent``), or None. Not a figure to display."""
     headroom = oauth.account_headroom(usage, models)
     return None if headroom is None else 100.0 - headroom
 
@@ -188,11 +198,11 @@ def binding_pct(usage: dict | None, models: tuple[str, ...] = ()) -> float | Non
 def limiting_reset_ts(
     usage: dict | None, models: tuple[str, ...] = ()
 ) -> float | None:
-    """Epoch when the last of the ≥100% relevant windows resets (account
-    usable again)."""
+    """Epoch when the last of the spent relevant windows
+    (``oauth.window_spent``) resets (account usable again)."""
     latest: float | None = None
-    for _, pct, resets_at in oauth.relevant_windows(usage, models):
-        if pct < 100.0:
+    for label, pct, resets_at in oauth.relevant_windows(usage, models):
+        if not oauth.window_spent(label, pct):
             continue
         ts = parse_reset_ts(resets_at)
         if ts is not None and (latest is None or ts > latest):
@@ -283,7 +293,8 @@ def plan_after_fetch(
     ``URGENT_INTERVAL_S`` when one of the active account's windows rose by
     that much into the escalation band under its own line (``threshold`` for
     the 5h window, ``weekly_threshold`` when set for the weekly ones). No
-    movement backs off ×1.5 toward the account's ceiling;
+    movement backs off ×1.5 toward the account's ceiling, floored as
+    ``WEEKLY_NEAR_FULL_PCT`` describes;
     unknown utilization uses the default. A recent 429 on this token floors
     the cadence at ``POST_429_MIN_INTERVAL_S`` (and suppresses urgent mode)
     until ``RECENT_429_WINDOW_S`` has passed. The scheduled time gets
@@ -297,6 +308,11 @@ def plan_after_fetch(
     base = prev_interval_s or default
     prev_pct = binding_pct(prev_usage, models)
     new_pct = binding_pct(new_usage, models)
+    in_band = [
+        (label, pct)
+        for label, pct, _ in oauth.relevant_windows(new_usage, models)
+        if pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
+    ]
     if prev_pct is None or new_pct is None:
         moving = False
         interval = default
@@ -305,10 +321,19 @@ def plan_after_fetch(
         interval = max(MIN_INTERVAL_S, base / 2)
     else:
         # Floored so a sub-floor base (urgent mode's 60s) snaps straight back
-        # to the normal cadence once movement stops, instead of decaying
-        # through 90s/135s polls that the budget never intended.
+        # to the normal cadence once movement stops, instead of spending budget
+        # on 90s/135s polls, except near a full week (WEEKLY_NEAR_FULL_PCT).
         moving = False
-        interval = min(ceiling, max(MIN_INTERVAL_S, base * 1.5))
+        near_full_week = (
+            is_active
+            and bool(in_band)
+            and all(
+                label != oauth.FIVE_HOUR_LABEL and pct >= WEEKLY_NEAR_FULL_PCT
+                for label, pct in in_band
+            )
+        )
+        floor = URGENT_INTERVAL_S if near_full_week else MIN_INTERVAL_S
+        interval = min(ceiling, max(floor, base * 1.5))
     # Per window, by label, rising only: the window that matters for a switch
     # may not be the max (5h climbing under a flat higher 7d), and a window
     # that just dropped into the band is a rollover, not a burn.
@@ -316,10 +341,8 @@ def plan_after_fetch(
         label: pct for label, pct, _ in oauth.relevant_windows(prev_usage, models)
     }
     rising_in_band = any(
-        label in prev_pcts
-        and pct - prev_pcts[label] >= MOVEMENT_DELTA_PCT
-        and pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
-        for label, pct, _ in oauth.relevant_windows(new_usage, models)
+        label in prev_pcts and pct - prev_pcts[label] >= MOVEMENT_DELTA_PCT
+        for label, pct in in_band
     )
     if is_active and rising_in_band and not recent_429:
         interval = URGENT_INTERVAL_S
