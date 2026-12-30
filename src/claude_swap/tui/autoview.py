@@ -235,7 +235,7 @@ def _full_candidates(
                 style=palette.sev_warn if reached else palette.muted,
             )
             capped = sep.join([own, *marks])
-            loose = 0 if reached else capped.cell_len - line.cell_len
+            loose = 0 if reached and not note else capped.cell_len - line.cell_len
             line = capped
         rows.append(FullRow(
             acc, Text(acc.number, style=palette.foreground),

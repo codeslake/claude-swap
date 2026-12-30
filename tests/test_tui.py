@@ -4005,7 +4005,7 @@ class TestFullRows:
                 assert len({r.index(part) for r in rows if part in r}) == 1, part
             assert len({r.index("re-login") for r in rows if "re-login" in r}) == 1
 
-    async def test_an_unreached_cap_moves_no_other_row(
+    async def test_a_cap_unreached_or_beside_a_note_moves_no_other_row(
         self, tmp_path, fake_engine
     ):
         _rows_settings(tmp_path)
@@ -4037,6 +4037,22 @@ class TestFullRows:
         reached = dataclasses.replace(
             plain[7], policy=AccountPolicy(weekly_cap=80.0)
         )
+        off = list(plain)
+        # No spend-alone row: its wider figures leave the capped row no room.
+        off[3] = _ten_accounts()[3]
+        off[7] = dataclasses.replace(plain[7], disabled=True)
+        capped_off = list(off)
+        capped_off[7] = dataclasses.replace(reached, disabled=True)
+        _dashboard, before = await _both_lists(tmp_path, off, (119, 50))
+        _dashboard, after = await _both_lists(tmp_path, capped_off, (119, 50))
+
+        changed = [(old, new) for old, new in zip(before, after) if old != new]
+        assert len(before) == len(after) and len(changed) == 1, after
+        (old, new), = changed
+        assert new == old.replace(
+            "auto-swap off", "cap: 80% reached · auto-swap off"
+        ), after
+
         rows = _full_candidates(
             [reached, capped[8]], [], {}, AutoSwitchSettings(), (), time.time(),
             119, Palette.DARK,
