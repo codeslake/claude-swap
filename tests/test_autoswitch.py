@@ -14146,7 +14146,9 @@ class TestEveryAccountSpent:
     @pytest.mark.parametrize(
         "refusal", ["live-session", "refresh-failed", "target-error"]
     )
-    def test_a_refused_move_waits_out_the_reset(self, temp_home, strategy, refusal):
+    def test_a_refused_move_stays_and_sets_the_next_check(
+        self, temp_home, strategy, refusal
+    ):
         h = self._harness(temp_home, strategy=strategy)
         where, attr, answer = {
             "live-session": (
