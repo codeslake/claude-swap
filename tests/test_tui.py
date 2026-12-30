@@ -35,7 +35,7 @@ from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
-from claude_swap.tui.autoview import _full_candidates
+from claude_swap.tui.autoview import _candidate_note, _full_candidates
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import _full_marks, full_minis
 from claude_swap.usage_store import STALE_OK_S, UsageEntry
@@ -4363,6 +4363,26 @@ class TestFullRows:
 
         assert best[0] == "Next best (most headroom)", best
         assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
+
+
+@pytest.mark.parametrize("out, cap, error, note", [
+    (None, None, None, "refused"),
+    ("disabled", None, None, "auto-swap off"),
+    (None, None, NO_PLAN_ERROR, "no active plan"),
+    (None, 30.0, None, "limit 30% reached"),
+])
+def test_a_refusal_is_noted_behind_why_an_account_is_out(out, cap, error, note):
+    entry = _week(40, 5, last_error=error)
+    entry.last_good["rejected"] = {"resets_at": _iso_in(3600)}
+    acc = dataclasses.replace(
+        make_account(2, entry=entry), policy=AccountPolicy(weekly_cap=cap)
+    )
+
+    text, apart = _candidate_note(
+        acc, AutoSwitchSettings(), (), out, False, time.time(), Palette.DARK
+    )
+
+    assert (text.plain, apart) == (note, True)
 
 
 def _words(row: str) -> str:
