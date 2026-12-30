@@ -3183,6 +3183,22 @@ class TestAutoScreen:
             "  disabled:", "user4@example.com",
         ]
 
+    async def test_candidates_of_a_spent_account_begin_with_the_one_back_first(
+        self, tmp_path, fake_engine
+    ):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=self._weekly(10.0, 5, 100.0)),
+                make_account(2, entry=self._weekly(10.0, 3, 100.0)),
+                make_account(3, entry=self._weekly(10.0, 1, 100.0)),
+            ],
+        )
+
+        assert [line.split()[1] for line in lines[1:]] == [
+            "user3@example.com", "user2@example.com",
+        ]
+
     async def test_candidates_go_by_headroom_when_nobody_would_follow(
         self, tmp_path, fake_engine
     ):

@@ -819,35 +819,6 @@ def _apply_weekly_caps(
     return capped, {**headroom, **dict.fromkeys(capped, 0.0)}
 
 
-def _paused_landings(
-    numbers: Sequence[str],
-    current: str,
-    capped: Mapping[str, tuple[str, float]],
-    headroom: Mapping[str, float | None],
-    usage: Mapping[str, dict | str | None],
-    models: tuple[str, ...],
-    spent: bool,
-) -> list[str]:
-    """Where to wait when no account can serve: the ``numbers`` at their limit
-    and under their own cap, the one back soonest first. An account at its cap
-    alone goes to any of them, so work pauses there instead of going on past
-    the cap. ``spent``: ``current`` is at its limit too, so its work is paused
-    already, and only one back sooner is worth a move."""
-    back = {
-        n: _limiting_reset_ts(usage.get(n), models) or math.inf
-        for n in (*numbers, current)
-    }
-    latest = back[current] - RECOVERY_HYSTERESIS_S if spent else None
-    return sorted(
-        (
-            n for n in numbers
-            if n not in capped and (h := headroom.get(n)) is not None and h <= 0
-            and (latest is None or back[n] < latest)
-        ),
-        key=back.__getitem__,
-    )
-
-
 def _models_block_all(
     usage: dict[str, dict | str | None], current: str, peers: Sequence[str],
     models: tuple[str, ...], thresholds: Mapping[str, float],
@@ -1109,6 +1080,8 @@ class AutoSwitchEngine:
         # longer than the normal interval.
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
+        # Spent landings refused at the door, and when to ask each again.
+        self._pause_refused: dict[str, float] = {}
         # Idle-hold: when the active token expired while Claude Code owns it
         # (and is therefore idle), crawl instead of counting unhealthy ticks.
         # ``_idle_hold_since`` survives across ticks (elapsed-time cap);
@@ -2620,17 +2593,24 @@ class AutoSwitchEngine:
             ordered = api_key_candidates
 
         spent = own is not None and own <= 0
+        paused = False
         if not ordered and (
             trigger in ("at-limit", "weekly-capped", "disabled-active")
             and (spent or current in capped)
         ):
             # Nothing can serve.
-            ordered = _paused_landings(
-                oauth_candidates, current, capped, headroom, usage,
-                self._decision_models, spent,
-            )
+            ordered = [
+                n for n in self._paused_landings(
+                    oauth_candidates, current, capped=capped, usage=usage,
+                    measured=measured, policies=policies, thresholds=thresholds,
+                    settings=settings, now=decided_now, spent=spent,
+                )
+                if self.clock() >= self._pause_refused.get(n, 0.0)
+            ]
+            paused = bool(ordered)
 
-        if not ordered:
+        def stay() -> TickOutcome:
+            """The end of a tick that has nowhere to go."""
             if priority_active_ready:
                 self._emit(NoSwitchEvent(
                     reason="already-consuming-priority",
@@ -2745,6 +2725,9 @@ class AutoSwitchEngine:
                 )
             return TickOutcome.BLOCKED
 
+        if not ordered:
+            return stay()
+
         # -- freshen + switch ----------------------------------------------
         # The departure snapshot of the account we are leaving, taken from the
         # SAME `usage`/`headroom` the ranking just decided on — for
@@ -2837,7 +2820,19 @@ class AutoSwitchEngine:
                 self._report_unswitchable(num, email, exc)
 
         if systemic or transient_failure:
-            return self._report_unfreshened(systemic)
+            failed = self._report_unfreshened(systemic)
+            if not paused:
+                return failed
+        if paused:
+            # Every place to wait was refused: wait where we are, as long.
+            outcome = stay()
+            now = self.clock()
+            until = min(
+                self._sleep_until_ts or now + NO_RESET_FALLBACK_S,
+                now + MAX_SLEEP_S,
+            )
+            self._pause_refused.update(dict.fromkeys(ordered, until))
+            return outcome
         self._emit(NoSwitchEvent(reason="no-viable-target", detail=held()))
         return TickOutcome.BLOCKED
 
@@ -4178,6 +4173,99 @@ class AutoSwitchEngine:
                 )
             )
 
+    def _usable_at(
+        self,
+        value: dict | str | None,
+        cap: float | None,
+        line: float,
+        settings: AutoSwitchSettings,
+        now: float,
+    ) -> float | None:
+        """When an account can serve again: the last reset of its full windows
+        and of those at its weekly ``cap``. None when nothing holds it,
+        ``math.inf`` when no time can be proven.
+
+        ``dynamic`` has a second way out, and the earlier one counts: 5h and
+        7d alone under the account's lines (``line``, and the weekly one),
+        where `_models_block_all` stops counting the model windows. A weekly
+        cap holds on both ways."""
+        if not isinstance(value, dict):
+            return None
+        capped = [
+            _parse_reset_ts(reset) for _, _, reset in over_weekly_cap(cap, value)
+        ]
+        ways = [(self._models, lambda label: 100.0)]
+        if settings.strategy == "dynamic":
+            ways.append((
+                (),
+                lambda label: window_line(label, line, settings.weekly_threshold),
+            ))
+        dates = []
+        for models, line_of in ways:
+            full = [
+                (label, _parse_reset_ts(resets_at))
+                for label, pct, resets_at in oauth.relevant_windows(value, models)
+                if pct >= line_of(label)
+            ]
+            # A refusal that names no end says when to ask again and nothing of
+            # the limits: the reported windows date those.
+            if any(ts for label, ts in full if label != oauth.REJECTED_LABEL):
+                full = [
+                    (label, ts) for label, ts in full
+                    if ts is not None or label != oauth.REJECTED_LABEL
+                ]
+            resets = [ts for _, ts in full] + capped
+            if not resets:
+                continue
+            if None in resets or max(resets) <= now:
+                return math.inf
+            dates.append(max(resets))
+        return min(dates, default=None)
+
+    def _paused_landings(
+        self,
+        numbers: Sequence[str],
+        current: str,
+        *,
+        capped: Mapping[str, tuple[str, float]],
+        usage: Mapping[str, dict | str | None],
+        measured: Mapping[str, float | None],
+        policies: Mapping[str, AccountPolicy],
+        thresholds: Mapping[str, float],
+        settings: AutoSwitchSettings,
+        now: float,
+        spent: bool,
+    ) -> list[str]:
+        """Where to wait when no account can serve: the ``numbers`` at their
+        limit, the one usable again soonest first. An account at its cap alone
+        goes to any of them, so work pauses there instead of going on past the
+        cap. ``spent``: ``current`` is at its limit too, so its work is paused
+        already, and only one back sooner is worth a move."""
+
+        def back(num: str, cap: float | None) -> float:
+            usable = self._usable_at(
+                usage.get(num), cap, thresholds[num], settings, now
+            )
+            return math.inf if usable is None else usable
+
+        dates = {
+            n: back(n, policies.get(n, AccountPolicy()).weekly_cap)
+            for n in (*numbers, current)
+        }
+        if spent and dates[current] == math.inf:
+            return []  # no telling which of them is back first
+        return sorted(
+            (
+                n for n in numbers
+                if (h := measured.get(n)) is not None and h <= 0
+                # One at its cap only where the reset that ends its limit ends
+                # the cap too.
+                and (n not in capped or back(n, None) == dates[n] < math.inf)
+                and (not spent or dates[n] < dates[current] - RECOVERY_HYSTERESIS_S)
+            ),
+            key=dates.__getitem__,
+        )
+
     def _earliest_recovery(
         self,
         usage: dict[str, dict | str | None],
@@ -4188,56 +4276,30 @@ class AutoSwitchEngine:
         """Earliest moment one of ``numbers`` becomes usable again (UTC) and
         which account that is, or None when that moment can't be proven.
 
-        Per account that's the *latest* reset among its ≥100% relevant
-        windows and those at or past its weekly cap (an account blocked on
-        both 5h and a scoped weekly limit isn't usable when the 5h rolls
-        over), then the minimum across accounts. The caller passes the active
-        account first (its recovery also ends the blocked state) and the
-        candidates; an account out of rotation is never waited for. A blocked
-        account whose exhausted windows carry no reset time at all could
-        recover at any moment, so it makes the whole answer unprovable: return
-        None and let the bounded blocked-cadence fallback re-check, rather
-        than sleeping toward another account's later known reset.
-
-        ``dynamic`` has a second way out, and the earlier one counts: 5h and
-        7d alone under the account's lines, where `_models_block_all` stops
-        counting the model windows. A weekly cap holds on both ways."""
-        dynamic = self.settings.strategy == "dynamic"
-        if dynamic and thresholds is None:
+        Per account that is `_usable_at`, then the minimum across accounts.
+        The caller passes the active account first (its recovery also ends the
+        blocked state) and the candidates; an account out of rotation is never
+        waited for. A blocked account with no provable date could recover at
+        any moment, so it makes the whole answer unprovable: return None and
+        let the bounded blocked-cadence fallback re-check, rather than
+        sleeping toward another account's later known reset."""
+        if thresholds is None:
             thresholds = self._resolve_thresholds(policies=policies)
-        earliest: float | None = None
+        earliest = math.inf
         earliest_num = ""
         now = self.clock()
         for num in numbers:
-            value = usage.get(num)
-            if not isinstance(value, dict):
-                continue
-            cap = policies.get(num, AccountPolicy()).weekly_cap
-            capped = [r for _, _, r in over_weekly_cap(cap, value)]
-
-            def own_line(label: str) -> float:
-                return window_line(
-                    label, thresholds[num], self.settings.weekly_threshold
-                )
-
-            ways = [(self._models, lambda label: 100.0)]
-            if dynamic:
-                ways.append(((), own_line))
-            for models, line_of in ways:
-                full = [
-                    _parse_reset_ts(resets_at)
-                    for label, pct, resets_at in oauth.relevant_windows(value, models)
-                    if pct >= line_of(label)
-                ]
-                if not capped and not full:
-                    continue  # not exhausted: doesn't gate the blocked state
-                resets = (*full, *map(_parse_reset_ts, capped))
-                usable_at = max((ts for ts in resets if ts is not None), default=None)
-                if usable_at is None or usable_at <= now:
-                    return None  # unprovable recovery: don't oversleep
-                if earliest is None or usable_at < earliest:
-                    earliest, earliest_num = usable_at, num
-        if earliest is None:
+            usable_at = self._usable_at(
+                usage.get(num), policies.get(num, AccountPolicy()).weekly_cap,
+                thresholds[num], self.settings, now,
+            )
+            if usable_at is None:
+                continue  # not exhausted: doesn't gate the blocked state
+            if usable_at == math.inf:
+                return None  # unprovable recovery: don't oversleep
+            if usable_at < earliest:
+                earliest, earliest_num = usable_at, num
+        if earliest == math.inf:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc), earliest_num
 

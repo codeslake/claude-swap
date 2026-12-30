@@ -30,7 +30,6 @@ from claude_swap.autoswitch import (
     _apply_weekly_caps,
     _headroom_by_account,
     _models_block_all,
-    _paused_landings,
     _seven_day_reset_ts,
 )
 from claude_swap.exceptions import ClaudeSwitchError
@@ -517,8 +516,10 @@ def _rank_tick(
     spent = own is not None and own <= 0
     if (not ordered and trigger in ("at-limit", "weekly-capped", "disabled-active")
             and (spent or current in capped)):
-        ordered = _paused_landings(
-            oauth_candidates, current, capped, headroom, usage, rules._models, spent
+        ordered = rules._paused_landings(
+            oauth_candidates, current, capped=capped, usage=usage,
+            measured=measured, policies=policies, thresholds=thresholds,
+            settings=settings, now=now, spent=spent,
         )
     if ordered:
         return ordered, ""
