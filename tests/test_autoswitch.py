@@ -14121,7 +14121,28 @@ class TestEveryAccountSpent:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
-    @pytest.mark.parametrize("strategy", ["best"])
+    def test_priority_leaves_a_spent_account_though_a_peer_has_quota(
+        self, temp_home
+    ):
+        """A peer over its line is no landing, so it is no reason to stay."""
+        h = self._harness(temp_home, strategy="priority-consume-first")
+        outcome = h.tick_with_usage(
+            {"1": _spent(10800), "2": _usage(96), "3": _spent(3600)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_the_active_accounts_own_refusal_dates_it(self, temp_home):
+        h = self._harness(temp_home, accounts=2)
+        refused = _header_usage(
+            seven_day={"pct": 5.0},
+            rejected={"resets_at": _iso_at(_SPENT_NOW + 10800)},
+        )
+        outcome = h.tick_with_usage({"1": refused, "2": _spent(3600)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
     @pytest.mark.parametrize(
         "refusal", ["live-session", "refresh-failed", "target-error"]
     )
@@ -14146,7 +14167,11 @@ class TestEveryAccountSpent:
         assert refused.called
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 1
-        assert h.engine._next_delay(outcome) == MAX_SLEEP_S
+        delay = h.engine._next_delay(outcome)
+        if strategy == "best":
+            assert delay == MAX_SLEEP_S
+        else:  # priority-consume-first keeps the normal interval, jittered
+            assert delay <= h.settings.interval_seconds * 1.1
 
     @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
     def test_a_refused_move_keeps_polling_with_an_account_unread(
