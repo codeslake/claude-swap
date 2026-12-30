@@ -2475,6 +2475,25 @@ class TestRefusalWithoutFigures:
         assert oauth.account_headroom(entry.decision_value()) == 50
         assert "rejected" in _row(store)["lastGood"]
 
+    def test_an_ended_one_leaves_old_figures_as_the_last_resort(self, store, clock):
+        figures = {
+            "five_hour": _window(clock, 50.0, 10_800.0),
+            "seven_day": _window(clock, 40.0, 259_200.0),
+        }
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, None))
+        assert self._check(
+            store, FetchRecord(error="http-429", retry_after_s=3600.0)
+        )
+        clock.advance(usage_store.REFUSAL_S - 1)
+        value = store.entries(IDENT)["1"].ranking_value(clock.now)
+        assert oauth.account_headroom(value) == 0
+        clock.advance(usage_store.RATE_LIMIT_TRUST_MAX_AGE_S)
+        entry = store.entries(IDENT)["1"]
+        assert entry.ranking_value(clock.now) is None
+        assert entry.last_resort_value() == figures
+        assert oauth.account_headroom(entry.last_resort_value()) == 50
+
     @pytest.mark.parametrize("probed", [False, True])
     def test_an_ended_one_alone_reads_as_unknown(self, store, clock, probed):
         if probed:  # A header probe's own reading, which names its source.
