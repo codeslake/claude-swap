@@ -22,6 +22,7 @@ import pytest
 from claude_swap import oauth, poll_policy
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
+    MAX_SLEEP_S,
     NO_RESET_FALLBACK_S,
     SPENT_HEADROOM_PCT,
     AllExhaustedEvent,
@@ -761,12 +762,14 @@ class TestDecisionTable:
         assert (temp_home / ".claude" / ".credentials.json").read_text() == live_before
 
     def test_all_exhausted_carries_earliest_reset(self, harness):
-        outcome = harness.tick_with_usage({
+        usage = {
             "1": _usage(100, "2026-07-03T12:00:00Z"),
             "2": _usage(100, "2026-07-03T10:30:00Z"),
             "3": _usage(100, "2026-07-03T11:00:00Z"),
-        })
-        assert outcome is TickOutcome.BLOCKED
+        }
+        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert harness.active_number() == 2  # the one back first
+        assert harness.tick_with_usage(usage) is TickOutcome.BLOCKED
         event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == "2026-07-03T10:30:00Z"
         assert harness.engine._sleep_until_ts is not None
@@ -842,11 +845,14 @@ class TestEndedWindows:
     ):
         now = harness.clock.now
         harness.switcher.set_account_disabled("3", True)
-        harness.tick_with_usage({
+        usage = {
             "1": _usage(100, _iso_at(now + 10800)),
             "2": _usage(100, _iso_at(now + 3600)),
             "3": _usage(100, disabled_reset and _iso_at(now + disabled_reset)),
-        })
+        }
+        harness.tick_with_usage(usage)  # moves to the one back first
+        assert harness.active_number() == 2
+        harness.tick_with_usage(usage)
         event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
         assert event.to_json()["waitingOn"] == {"number": 2, "email": "b@example.com"}
         assert event.human() == (
@@ -955,9 +961,10 @@ class TestEndedWindows:
             usage["five_hour"]["resets_at"] = _iso_at(now + hours * 3600)
             return usage
 
-        harness.tick_with_usage(
-            {"1": walled(5), "2": walled(1, pct7=60.0), "3": walled(2)}
-        )
+        usage = {"1": walled(5), "2": walled(1, pct7=60.0), "3": walled(2)}
+        harness.tick_with_usage(usage)
+        assert harness.active_number() == 3
+        harness.tick_with_usage(usage)
         event = harness.events[-1]
         assert event.kind == "all-exhausted", harness.events
         assert event.earliest_reset_at == _iso_at(now + 2 * 3600)
@@ -7207,16 +7214,19 @@ class TestDynamicStrategy:
         def at(hours: float) -> str:
             return _iso_at(h.clock.now + hours * 3600)
 
-        h.tick_with_usage({
+        usage = {
             str(num): {
                 "five_hour": {"pct": pct, "resets_at": at(reset)},
                 "seven_day": {"pct": 93.0, "resets_at": at(100)},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
             }
             for num, (pct, reset) in enumerate((one, two), 1)
-        })
+        }
+        h.tick_with_usage(usage)
+        h.tick_with_usage(usage)  # after a move to the account back first
         event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == at(1)
+        assert h.active_number() == event.waiting_on["number"]
 
     def test_spent_weekly_windows_are_still_exhausted(self, temp_home):
         h = self._harness(temp_home, model="Fable")
@@ -7226,6 +7236,26 @@ class TestDynamicStrategy:
         })
         assert outcome is TickOutcome.BLOCKED
         assert "all-exhausted" in h.kinds()
+
+    def test_a_spent_fleet_waits_on_the_account_back_first(self, temp_home):
+        h = self._harness(temp_home, n=8, model="Fable", threshold=95.0)
+        h.switcher.set_account_weekly_cap("6", 90)
+        h.switcher.set_account_weekly_cap("7", 90)
+        h.switcher.set_account_disabled("8", True)
+        # Account: its week used, hours until it resets. The capped two and the
+        # disabled one are back before the rest, and are no place to wait.
+        week = {
+            "1": (100, 120), "2": (100, 72), "3": (100, 144), "4": (100, 13),
+            "5": (100, 96), "6": (92, 1), "7": (92, 1), "8": (100, 2),
+        }
+        usage = {
+            num: self._fable(h, 3, hours, pct7)
+            for num, (pct7, hours) in week.items()
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert self._live(h) == "4"
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert self._live(h) == "4"
 
     @pytest.mark.parametrize("strategy", [
         "best", "weekly-first", "consume-first", "priority-consume-first",
@@ -7351,16 +7381,19 @@ class TestDynamicStrategy:
         def at(hours: float) -> str:
             return _iso_at(h.clock.now + hours * 3600)
 
-        h.tick_with_usage({
+        usage = {
             str(num): {
                 "five_hour": {"pct": pct, "resets_at": at(reset)},
                 "seven_day": {"pct": week, "resets_at": at(100)},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": at(96)}],
             }
             for num, (pct, reset, week) in enumerate(zip(pct5, reset5, pct7), 1)
-        })
+        }
+        h.tick_with_usage(usage)
+        h.tick_with_usage(usage)  # after a move to the account back first
         event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == at(hours)
+        assert h.active_number() == event.waiting_on["number"]
 
     def test_the_exhausted_wait_counts_the_line_and_a_weekly_cap(self, temp_home):
         """Account 1 is over its 99% line and back in 3 hours. Account 2 is
@@ -11354,10 +11387,11 @@ class TestWeeklyThreshold:
     def test_s6_the_all_exhausted_sleep_is_unchanged(self, temp_home):
         h = self._harness(temp_home)
         r1, r2 = h.clock.now + 7200, h.clock.now + 3600
-        outcome = h.tick_with_usage({
+        usage = {
             "1": _usage7(5, 100, _iso_at(r1)), "2": _usage7(5, 100, _iso_at(r2)),
-        })
-        assert outcome is TickOutcome.BLOCKED
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
         assert any(isinstance(e, AllExhaustedEvent) for e in h.events)
         assert h.engine._sleep_until_ts == pytest.approx(r2 + poll_policy.RESET_SLACK_S)
 
@@ -12331,6 +12365,146 @@ class TestEndedLoginHeldOutOfSelection:
             harness.switcher.switch()
 
 
+class TestSpentFleet:
+    """Nobody can serve: the account in use is left only for one that is usable
+    again sooner, by the same date the wait for a reset goes by."""
+
+    def _harness(self, temp_home, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num in (1, 2):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        return h
+
+    @staticmethod
+    def _reading(h, five, seven, fable=None, **extra) -> dict:
+        """``(pct, hours to its reset)`` per window; hours None: no reset."""
+        def window(pct, hours):
+            if hours is None:
+                return {"pct": pct}
+            return {"pct": pct, "resets_at": _iso_at(h.clock.now + hours * 3600)}
+
+        usage = {"five_hour": window(*five), "seven_day": window(*seven), **extra}
+        if fable:
+            usage["scoped"] = [{"name": "Fable", **window(*fable)}]
+        return usage
+
+    @pytest.mark.parametrize("caps, settings, one, two, lands", [
+        # An account at its cap is back when the capped week ends, not when its
+        # 5h window does.
+        ({"1": 80}, {}, ((100, 1), (85, 72)), ((100, 14), (50, 100)), 2),
+        # A peer at its cap and its limit, where one reset ends both.
+        ({"2": 80}, {}, ((100, 14), (50, 100)), ((10, 1), (100, 2)), 2),
+        ({"2": 80}, {}, ((100, 14), (50, 100)), ((100, 1), (100, 2)), 2),
+        # Two weekly resets a fraction of a second apart are one.
+        (
+            {"2": 80}, {}, ((100, 14), (50, 100)),
+            ((10, 1), (100, 2), (85, 2 + 0.5 / 3600)), 2,
+        ),
+        # Its limit ends long before its cap.
+        ({"2": 80}, {}, ((10, 1), (100, 100)), ((100, 2), (85, 72)), 1),
+        # A full window with no reset: no telling when the peer is back.
+        ({}, {}, ((100, 5), (50, 100)), ((100, 1), (100, None)), 1),
+        # Nor when the account in use is, so it stays.
+        ({}, {}, ((10, 1), (100, None)), ((100, 3), (50, 100)), 1),
+        ({}, {}, ((100, 5), (100, None)), ((100, 3), (50, 100)), 1),
+        # A refusal that names no end leaves the reported windows to date it.
+        ({}, {}, ((10, 1), (100, 72), None, {}), ((100, 14), (50, 100)), 2),
+        ({}, {}, ((10, 1), (50, 72), None, {}), ((100, 14), (50, 100)), 1),
+        # `dynamic` counts the earlier way out: 5h here, not the model window.
+        (
+            {}, {"strategy": "dynamic", "model": "Fable"},
+            ((100, 1), (50, 100), (100, 120)),
+            ((100, 3), (50, 100), (100, 96)), 1,
+        ),
+    ])
+    def test_it_waits_on_the_account_usable_again_first(
+        self, temp_home, caps, settings, one, two, lands
+    ):
+        h = self._harness(temp_home, **settings)
+        for num, cap in caps.items():
+            h.switcher.set_account_weekly_cap(num, cap)
+
+        def reading(five, seven, fable=None, rejected=None):
+            extra = {} if rejected is None else {"rejected": rejected}
+            return self._reading(h, five, seven, fable, **extra)
+
+        usage = {"1": reading(*one), "2": reading(*two)}
+        h.tick_with_usage(usage)
+        assert h.active_number() == lands, h.events
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert h.active_number() == lands, h.events
+
+    def test_a_capped_account_whose_limit_just_ended_is_no_landing(self, temp_home):
+        # The reading was taken before the 5h reset and is judged after it.
+        h = self._harness(temp_home)
+        h.switcher.set_account_weekly_cap("2", 80)
+        landings = h.engine._paused_landings(
+            ["2"], "1",
+            capped={"2": ("7d", 85.0)},
+            usage={
+                "1": self._reading(h, (10, 1), (100, 200)),
+                "2": self._reading(h, (100, -1 / 60), (85, 72)),
+            },
+            measured={"2": 0.0},
+            policies=h.switcher.account_policies(),
+            thresholds={"1": 90.0, "2": 90.0},
+            settings=h.engine.settings,
+            now=h.clock.now,
+            spent=True,
+        )
+        assert landings == []
+
+    @pytest.mark.parametrize("why", [
+        "skip-live-session", "skip-live-login", "transient", "unswitchable",
+    ])
+    @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
+    def test_a_refused_landing_ends_as_an_exhausted_fleet_does(
+        self, temp_home, why, strategy
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        usage = {
+            "1": self._reading(h, (100, 5), (50, 100)),
+            "2": self._reading(h, (100, 3), (50, 100)),
+        }
+        status = "ok" if why == "unswitchable" else why
+        with patch.object(
+            h.engine, "_freshen_target", return_value=status
+        ) as freshen, patch.object(
+            h.switcher, "switch_to",
+            side_effect=TargetSlotError("no usable backup"),
+        ):
+            assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+            if strategy == "best":
+                assert h.kinds().count("all-exhausted") == 1, h.events
+                assert h.engine._sleep_until_ts == pytest.approx(
+                    h.clock.now + 3 * 3600 + poll_policy.RESET_SLACK_S
+                )
+            assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+            freshen.assert_called_once()
+            errors = [e for e in h.events if isinstance(e, ErrorEvent)]
+            assert len(errors) == (why in ("transient", "unswitchable"))
+            # Asked again once that wait is over.
+            h.clock.advance(MAX_SLEEP_S)
+            h.tick_with_usage(usage)
+            assert freshen.call_count == 2
+        assert h.active_number() == 1
+
+
+def _walls(five: tuple, seven: tuple, fable: float):
+    """A reading dated on every window, for ``_PARITY``: ``(pct, hours)`` for 5h
+    and 7d, and the hours to the reset of a full Fable window."""
+    def at(now: float) -> dict:
+        window = lambda pct, hours: {
+            "pct": pct, "resets_at": _iso_at(now + hours * 3600)
+        }
+        return {
+            "five_hour": window(*five), "seven_day": window(*seven),
+            "scoped": [{"name": "Fable", **window(100.0, fable)}],
+        }
+    return at
+
+
 # id: (settings, "5h pct / 7d pct / days to the weekly reset" per account,
 #      the account the tick takes)
 _PARITY = {
@@ -12398,6 +12572,30 @@ _PARITY = {
         ["20/60/5", "95/10/3", "api"], "2"),
     # Nobody can serve: to the account at its limit that is back first.
     "capped-active-pause": ({}, ["20/60/5", "20/100/3", "20/100/1"], "3"),
+    # At its limit as well, with nobody to serve: only one back sooner is worth it.
+    "spent-active-pause": ({}, ["20/100/5", "20/100/3", "20/100/1"], "3"),
+    "spent-active-back-first": ({}, ["20/100/1", "20/100/3", "20/100/5"], None),
+    "spent-active-same-reset": ({}, ["20/100/3", "20/100/2.999", "20/100/5"], None),
+    "spent-active-unknown-peer": (
+        {}, ["20/100/5", "20/100/unreported", "20/100/unreported"], None),
+    "capped-active-spent-pause": ({}, ["20/100/5", "20/100/3", "20/100/1"], "3"),
+    "spent-disabled-pause": ({}, ["20/100/5", "20/100/3", "20/100/1"], "3"),
+    # 2 is back first, but it only stands at its cap: work there would go past it.
+    "spent-active-capped-peer": ({}, ["20/100/5", "20/60/1", "20/100/3"], "3"),
+    # At its limit too, so the reset that ends the limit ends the cap.
+    "spent-active-capped-spent-peer": (
+        {}, ["20/100/5", "20/100/1", "20/100/3"], "2"),
+    # `dynamic`: the account in use is back with its 5h window, before peer 3.
+    "spent-active-model-spent": (
+        {"strategy": "dynamic", "model": "Fable"},
+        [_walls((100, 1), (50, 100), 120), _walls((100, 3), (50, 100), 96),
+         "20/100/3"], None),
+    **{
+        f"spent-active-pause-{strategy}": (
+            {"strategy": strategy}, ["20/100/5", "20/100/3", "20/100/1"], "3")
+        for strategy in (
+            "weekly-first", "consume-first", "priority-consume-first", "dynamic")
+    },
     # Its cap is on a model window and it reports no other: nothing is measured.
     "capped-active-model-only": ({}, ["model-only", "20/100/1", "api"], "2"),
     # 2's week has ended since it was read: it counts as unused.
@@ -12438,6 +12636,8 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
             data["accounts"][num]["kind"] = "api_key"
             h.switcher._write_json(h.switcher.sequence_file, data)
             entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
+        elif callable(reading):
+            entries[num] = _entry_for(reading(h.clock.now), h.clock.now)
         elif reading == "none":
             entries[num] = UsageEntry()
         elif reading == "model-only":
@@ -12473,7 +12673,9 @@ def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
         h.switcher.set_account_disabled("3", True)
     elif case.startswith("capped-active"):
         h.switcher.set_account_weekly_cap("1", 50.0)
-    elif case in ("capped-peer", "throttled-capped-peer"):
+    elif case == "spent-disabled-pause":
+        h.switcher.set_account_disabled("1", True)
+    elif case in ("capped-peer", "throttled-capped-peer", "spent-active-capped-peer"):
         h.switcher.set_account_weekly_cap("2", 50.0)
     elif case == "quarantined-peer":
         state = {"quarantine": {"3": {"reason": "invalid_grant"}}}
