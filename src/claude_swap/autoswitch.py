@@ -2595,13 +2595,7 @@ class AutoSwitchEngine:
             )[0]
             if unread:
                 # A metered key follows only where no measured peer qualified.
-                # A measured peer spent on a dropped model still goes last.
-                ordered = sorted(
-                    ordered + unread,
-                    key=lambda n: _model_spent(
-                        last.get(n) or usage.get(n), self._models
-                    ),
-                ) if ordered else unread + api_key_candidates
+                ordered = ordered + unread if ordered else unread + api_key_candidates
 
         if (
             self.switcher.account_kind_for(current) == "api_key"

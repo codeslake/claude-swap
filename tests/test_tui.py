@@ -3525,30 +3525,6 @@ class TestAutoScreen:
 
         assert [line.split()[0] for line in lines[1:]] == order
 
-    async def test_candidates_put_a_throttled_peer_before_one_spent_on_the_model(
-        self, tmp_path, fake_engine
-    ):
-        """Off a spent account, a peer judged on an old reading that shows the
-        model left goes before a measured one that is spent on it."""
-        throttled = dataclasses.replace(
-            make_entry(10.0, 10.0, scoped=[("Fable", 96.0)], age_s=90_000),
-            last_error="http-429", consecutive_failures=3,
-        )
-
-        lines = await self._panel(
-            tmp_path, "dynamic",
-            [
-                make_account(1, active=True, entry=make_entry(
-                    100.0, 10.0, scoped=[("Fable", 50.0)])),
-                make_account(2, entry=make_entry(
-                    10.0, 10.0, scoped=[("Fable", 99.0)])),
-                make_account(3, entry=throttled),
-            ],
-            model="Fable", weeklyThreshold=95.0,
-        )
-
-        assert [line.split()[0] for line in lines[1:]] == ["3", "2"]
-
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(
         self, tmp_path, fake_engine, strategy

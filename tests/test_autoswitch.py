@@ -7347,12 +7347,12 @@ class TestDynamicStrategy:
         assert [(e.trigger, str(e.to_ref["number"])) for e in h.events
                 if isinstance(e, SwitchEvent)] == [(trigger, lands)]
 
-    def test_a_throttled_peer_with_the_model_left_comes_before_a_spent_one(
+    def test_a_measured_peer_comes_before_an_old_reading_with_the_model_left(
         self, temp_home
     ):
         h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
         now = h.clock.now
-        h.tick_with_entries({
+        entries = {
             "1": _entry_for(
                 {**self._fable(h, 50, 100), "five_hour": {"pct": 100.0}}, now
             ),
@@ -7362,8 +7362,18 @@ class TestDynamicStrategy:
                 last_good=self._fable(h, 96, 200), fetched_at=now - 90_000,
                 age_s=90_000.0, last_error="http-429", consecutive_failures=3,
             ),
-        })
-        assert self._live(h) == "3"
+        }
+        with patch.object(
+            h.switcher, "_collect_usage_entries", return_value=entries
+        ):
+            snap = h.switcher.accounts_snapshot(fetch=set())
+        ordered, note = tui_data.rank_switch_candidates(
+            snap, h.settings, now, snap.active_number, state={},
+        )
+        h.tick_with_entries(entries)
+
+        assert (ordered, note) == (["2", "3"], "")
+        assert self._live(h) == "2"
 
     def test_a_full_5h_leaves_although_no_peer_has_model_room(
         self, temp_home

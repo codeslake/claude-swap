@@ -29,7 +29,6 @@ from claude_swap.autoswitch import (
     _active_reading_blind,
     _apply_weekly_caps,
     _headroom_by_account,
-    _model_spent,
     _models_block_all,
     _seven_day_reset_ts,
 )
@@ -498,9 +497,6 @@ def _rank_tick(
             # No bar: the engine's covers no move off a spent account.
             ordered += ranked(
                 None, list(last), {**usage, **last}, {**headroom, **room}
-            )
-            ordered.sort(
-                key=lambda n: _model_spent(last.get(n) or usage[n], rules._models)
             )
     if accounts[current].kind == "api_key" and not leaving:
         # An API key is left only for an account below its switch lines.
