@@ -24,6 +24,8 @@ Under `consume-first` the margin (10 points by default, `autoswitch.hysteresisPc
 
 With `--include-api-key-accounts`, an API-key account is the last resort. Once on one, auto-switch stays until another account is known to be below its switch lines, and it never moves from one API-key account to another.
 
+A weekly window (7-day, or a per-model one counted with `--model`) that reads 99% or more counts as spent, under every strategy and for `cswap switch --strategy`: the usage API reports whole percents, so the next one is the limit. So a weekly line above 99 acts at 99. The 5-hour window is spent at 100%. Switching to a named account is not restricted.
+
 ## A separate line for the weekly windows
 
 Set with `--weekly-threshold 97`, or `cswap config set autoswitch.weeklyThreshold 97`.

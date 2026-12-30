@@ -406,7 +406,10 @@ def _rank_tick(
 
     active_headroom = headroom[current]
     binding = rules._binding(usage[current], settings, thresholds[current])
-    below = current not in capped and binding is not None and not binding.over
+    below = (
+        current not in capped and binding is not None and not binding.over
+        and active_headroom > 0  # spent, whatever line sits above it
+    )
     if leaving:
         trigger = "disabled-active"
     elif (active_headroom is None or below) and _active_reading_blind(
@@ -560,9 +563,10 @@ def next_best_order(
 ) -> list[str]:
     """Every switchable account but the active one, in the order "Next best"
     lists them: ``ranked`` (``rank_switch_candidates``) first, then by
-    headroom against their own switch lines. Accounts at their weekly cap
-    follow every other reading: the engine does not land on them. Those out of
-    rotation stand last, together by reason."""
+    headroom against their own switch lines. A spent account (no headroom)
+    follows those with room, whatever its lines, and accounts at their weekly
+    cap follow every other reading: the engine does not land on either. Those
+    out of rotation stand last, together by reason."""
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}
@@ -576,6 +580,9 @@ def next_best_order(
             room = 999.0
         else:
             room = -binding.line_headroom
+            reading = acc.usage.ranking_value(now)
+            if oauth.account_headroom(reading, models) <= 0:
+                room += 500.0  # behind every account with room, ahead of caps
         return place.get(acc.number, len(place)), out.get(acc.number, ""), room, acc.number
 
     others = [

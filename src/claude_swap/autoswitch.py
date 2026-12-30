@@ -20,8 +20,9 @@ makes the macOS ~30s Keychain cache latency harmless). Candidates must sit
 below every one of their lines and beat the active account by
 ``hysteresis_pct`` points so two accounts hovering at a line never
 ping-pong, and a ``cooldown_seconds`` floor bounds the switch rate (bypassed
-only when the active account is hard at its limit). Physical questions —
-exhausted, at its limit, when does quota return — read the raw percentages. Before
+only when the active account is hard at its limit). Physical questions
+(exhausted, at its limit, when does quota return) read the raw percentages
+(``oauth.window_spent``: a weekly window is spent from 99%). Before
 activation the target's token is *freshened* (refreshed if it expires within
 10 minutes — twice Claude Code's refresh buffer, so a running Claude Code's
 under-lock re-read sees a fresh token and aborts its own refresh); a target
@@ -830,8 +831,8 @@ def _models_block_all(
     with them the active account is at a line of its own and no peer has
     ``MODEL_ROOM_PCT`` points under each of its lines, without them one of
     these accounts is under all of its lines. With them counted a peer
-    ``blocked`` names has no room. An account at its weekly cap has none either
-    way."""
+    ``blocked`` names has no room. An account at its weekly cap, or with a
+    spent window among those counted, has none either way."""
 
     def room_to_work(counted: tuple[str, ...]) -> bool:
         for num in (current, *peers):
@@ -844,6 +845,8 @@ def _models_block_all(
             if (
                 room is not None
                 and room > 0
+                # Spent under a line that still shows room.
+                and oauth.account_headroom(value, counted) > 0
                 and not weekly_capped(
                     policies.get(num, AccountPolicy()).weekly_cap, value
                 )
@@ -1906,7 +1909,8 @@ class AutoSwitchEngine:
             active_binding = self._binding(
                 usage.get(current), settings, thresholds[current]
             )
-            below = current not in capped and (
+            # A spent window is never below, whatever line sits above it.
+            below = current not in capped and active_headroom > 0 and (
                 not active_binding.over
                 if active_binding is not None
                 else (100.0 - active_headroom) < thresholds[current]
@@ -2435,6 +2439,8 @@ class AutoSwitchEngine:
             binding = self._binding(usage.get(current), settings, thresholds[current])
             if binding is not None and binding.over:
                 return False
+            if active_headroom is not None and active_headroom <= 0:
+                return False  # spent by the refetch, whatever its lines
             if not chosen and (
                 cache_lost or self._pause(entries.get(current)) >= PAUSE_S
             ):
@@ -2442,12 +2448,14 @@ class AutoSwitchEngine:
             if any(
                 _may_lapse(
                     usage.get(num),
-                    # Quota past a weekly cap is never spent, so it cannot lapse.
+                    # Quota past a weekly cap or a spent week is never spent,
+                    # so it cannot lapse.
                     min(
                         window_line(
                             "7d", thresholds[num], settings.weekly_threshold
                         ),
                         policies.get(num, AccountPolicy()).weekly_cap or 100.0,
+                        oauth.WEEKLY_SPENT_PCT,
                     ),
                     len(oauth_candidates) + 1, decided_now,
                 )
@@ -3505,8 +3513,8 @@ class AutoSwitchEngine:
         over_by_account = {
             num: (b.over if b is not None else None) for num, b in bindings.items()
         }
-        # No headroom reads as over: an account held by its weekly cap can sit
-        # under all of its lines.
+        # No headroom reads as over: a spent account, or one held by its weekly
+        # cap, can sit under all of its lines.
         over_by_account.update(
             (num, True) for num, h in headroom.items() if h is not None and h <= 0
         )
@@ -3838,6 +3846,7 @@ class AutoSwitchEngine:
         waiting_blind = (
             not at_cap
             and _active_reading_blind(entries.get(current), now)
+            and active_headroom != 0  # spent: it leaves now, whatever its lines
             and not any(
                 pct >= window_line(label, threshold, weekly_threshold)
                 for label, pct, _ in active_windows
@@ -4077,7 +4086,7 @@ class AutoSwitchEngine:
     ) -> bool:
         """Whether the account in use before a `/login` may be switched back
         to: in rotation, free, with quota, read and under its lines and weekly
-        cap."""
+        cap, with no window spent."""
         # Membership first: the record can be empty or name a removed slot.
         if (
             num not in self.switcher.switchable_account_numbers()
@@ -4089,8 +4098,12 @@ class AutoSwitchEngine:
             or self._session_blocks_switch(num, self.switcher.account_email(num))
         ):
             return False
-        binding = self._binding(usage.get(num), settings, thresholds[num])
-        return binding is not None and not binding.over
+        value = usage.get(num)
+        binding = self._binding(value, settings, thresholds[num])
+        return (
+            binding is not None and not binding.over
+            and oauth.account_headroom(value, self._decision_models) > 0
+        )
 
     def _binding(
         self, value: dict | str | None, settings: AutoSwitchSettings, line: float
@@ -4182,31 +4195,32 @@ class AutoSwitchEngine:
         settings: AutoSwitchSettings,
         now: float,
     ) -> float | None:
-        """When an account can serve again: the last reset of its full windows
-        and of those at its weekly ``cap``. None when nothing holds it,
-        ``math.inf`` when no time can be proven.
+        """When an account can serve again: the last reset of its spent windows
+        (``oauth.window_spent``) and of those at its weekly ``cap``. None when
+        nothing holds it, ``math.inf`` when no time can be proven.
 
         ``dynamic`` has a second way out, and the earlier one counts: 5h and
-        7d alone under the account's lines (``line``, and the weekly one),
-        where `_models_block_all` stops counting the model windows. A weekly
-        cap holds on both ways."""
+        7d alone under the account's lines (``line``, and the weekly one) and
+        not spent, where `_models_block_all` stops counting the model windows.
+        A weekly cap holds on both ways."""
         if not isinstance(value, dict):
             return None
         capped = [
             _parse_reset_ts(reset) for _, _, reset in over_weekly_cap(cap, value)
         ]
-        ways = [(self._models, lambda label: 100.0)]
+        ways = [(self._models, oauth.window_spent)]
         if settings.strategy == "dynamic":
             ways.append((
                 (),
-                lambda label: window_line(label, line, settings.weekly_threshold),
+                lambda label, pct: oauth.window_spent(label, pct)
+                or pct >= window_line(label, line, settings.weekly_threshold),
             ))
         dates = []
-        for models, line_of in ways:
+        for models, held in ways:
             full = [
                 (label, _parse_reset_ts(resets_at))
                 for label, pct, resets_at in oauth.relevant_windows(value, models)
-                if pct >= line_of(label)
+                if held(label, pct)
             ]
             # A refusal that names no end says when to ask again and nothing of
             # the limits: the reported windows date those.
