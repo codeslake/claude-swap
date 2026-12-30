@@ -517,8 +517,11 @@ def format_title(
                 segments.append(f"{window['name']} {figure}")
                 printed.append(window)
     # The word goes only where the title itself shows why.
-    if isinstance(windows.get("rejected"), dict) and not any(
-        oauth.window_full(w, now) for w in printed
+    refusal = windows.get("rejected")
+    if (
+        isinstance(refusal, dict)
+        and not oauth.window_reset_passed(refusal, now)
+        and not any(oauth.window_full(w, now) for w in printed)
     ):
         segments.insert(lead, "rejected (!)")
     if not segments:

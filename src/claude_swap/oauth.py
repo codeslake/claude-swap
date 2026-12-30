@@ -826,11 +826,11 @@ def unexplained_refusal(
 ) -> dict | None:
     """The reading's ``rejected`` entry where no window says why, else None.
 
-    A full window (:func:`window_full`) explains the refusal by itself. Whether
-    the refusal has ended is not asked: decisions count the entry until the
-    next reading, so the views show it as long."""
+    A full window (:func:`window_full`) explains the refusal by itself. One
+    whose reset has passed (:func:`window_reset_passed`) has ended; one without
+    a reset has not."""
     rejected = usage.get("rejected") if isinstance(usage, dict) else None
-    if not isinstance(rejected, dict):
+    if not isinstance(rejected, dict) or window_reset_passed(rejected, now):
         return None
     windows = (usage.get("five_hour"), usage.get("seven_day"))
     if any(window_full(w, now) for w in (*windows, *(usage.get("scoped") or []))):

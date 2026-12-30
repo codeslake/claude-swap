@@ -496,11 +496,14 @@ class TestUnexplainedRefusal:
         rejected = {"retry_after_s": None, **self._window(0.0, ends_in)}
         return {"five_hour": self._window(20.0), "rejected": rejected, **windows}
 
-    @pytest.mark.parametrize("ends_in", [1800.0, 0.0])
-    def test_a_refusal_beside_room_is_returned_ended_or_not(self, ends_in):
-        # Decisions count the entry until the next reading, so views show it.
+    @pytest.mark.parametrize("ends_in", [1800.0, None])  # None: no reset known
+    def test_a_refusal_beside_room_is_returned_while_it_runs(self, ends_in):
         usage = self._usage(ends_in=ends_in, seven_day=self._window(99.9))
         assert oauth.unexplained_refusal(usage, self.NOW) is usage["rejected"]
+
+    def test_an_ended_refusal_is_not_returned(self):
+        usage = self._usage(ends_in=0.0)
+        assert oauth.unexplained_refusal(usage, self.NOW) is None
 
     def test_a_window_that_has_reset_explains_nothing(self):
         usage = self._usage(seven_day=self._window(100.0, -1.0))

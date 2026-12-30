@@ -164,6 +164,9 @@ def _candidate_note(
     cap = acc.policy.weekly_cap
     if weekly_capped(cap, reading):
         return warn(f"limit {cap:g}% reached")
+    for label, pct, _resets_at in oauth.relevant_windows(reading, models):
+        if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
+            return muted(f"{label} limit reached")
     if oauth.unexplained_refusal(usage.last_good, now) is not None:
         return muted("refused")
     binding = data.binding_of(acc, settings, models, now)
@@ -671,6 +674,9 @@ class AutoScreen(Screen):
                     label.append("  ")
                     label.append_text(spend[:2])
                     entry.append_text(spend[2:])
+                # Too old to rank by, and the refusal still runs.
+                if oauth.unexplained_refusal(acc.usage.last_good, now) is not None:
+                    entry.append(" · rejected (!)", style=palette.sev_crit)
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is

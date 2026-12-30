@@ -1267,23 +1267,25 @@ class TestDashboard:
             panel = app.screen.query_one(AccountsPanel).render().plain
         card, others = panel.split("user2@example.com")
         with_room, full = others.split("user3@example.com")
-        assert "rejected (!)" in card and "rejected (!)" in with_room
+        assert "rejected (!)" in card and "rejected" not in with_room  # ended
         assert "100%" in full and "rejected" not in full
 
     @pytest.mark.parametrize(
-        "pct5, pct7, scoped, told",
+        "pct5, pct7, scoped, age_s, told",
         [
-            (25.0, 99.0, None, "7d  99% used · rejected (!)"),
-            (25.0, 100.0, None, "7d 100% used"),
+            (25.0, 99.0, None, 5.0, "7d  99% used · rejected (!)"),
+            (25.0, 100.0, None, 5.0, "7d 100% used"),
             # Not watched, so the row does not name it and the word stays.
-            (25.0, 30.0, [("Fable", 100.0)], "7d  30% used · rejected (!)"),
-            (None, None, None, "rejected (!)"),
+            (25.0, 30.0, [("Fable", 100.0)], 5.0, "7d  30% used · rejected (!)"),
+            (None, None, None, 5.0, "rejected (!)"),
+            # Too old to rank by, and the refusal still runs.
+            (25.0, 30.0, None, 7200.0, "usage unknown · rejected (!)"),
         ],
     )
     async def test_a_refused_next_best_row_names_no_figure_of_the_refusal(
-        self, tmp_path, fake_engine, pct5, pct7, scoped, told
+        self, tmp_path, fake_engine, pct5, pct7, scoped, age_s, told
     ):
-        made = make_entry(pct5, pct7, scoped=scoped)
+        made = make_entry(pct5, pct7, scoped=scoped, age_s=age_s)
         made.last_good["rejected"] = {"retry_after_s": None, "resets_at": _iso_in(1800)}
         with_room = make_account(3, entry=make_entry(80.0, 10.0))
         fake = FakeSwitcher(
@@ -4286,7 +4288,7 @@ class TestFullRows:
         assert notes == {
             2: note,
             3: "limit 60% reached",
-            4: note,  # a full window stands in the row
+            4: "7d limit reached",
             5: "quarantined",
             6: "login ended re-login needed",
             7: "usage out of date",
@@ -4383,6 +4385,36 @@ def test_a_refusal_is_noted_behind_why_an_account_is_out(out, cap, error, note):
     )
 
     assert (text.plain, apart) == (note, True)
+
+
+@pytest.mark.asyncio
+async def test_an_ended_refusal_is_worded_in_no_full_list(tmp_path, fake_engine):
+    _rows_settings(tmp_path, strategy="best")
+
+    def ended(week: float, **fields) -> UsageEntry:
+        entry = _week(week, 5, **fields)
+        entry.last_good["rejected"] = {"resets_at": _iso_in(-60)}
+        return entry
+
+    accounts = [
+        make_account(1, active=True, entry=_week(50, 1)),
+        make_account(2, entry=ended(20)),
+        make_account(3, entry=ended(30, consecutive_failures=2)),  # reads fail since
+        make_account(4, entry=_week(40, 1)),
+    ]
+
+    dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+    rows = {row.split()[0]: row for row in best[1:] if "@" in row}
+    assert not [row for row in [*dashboard, *best] if "refused" in row], best
+    assert best[0] == "Next best (most headroom)", best
+    assert list(rows) == ["2", "3", "4"], best
+    assert rows["3"].endswith("usage out of date"), best
+    # Not set apart: the heading is read off it, and it may be a landing.
+    plain = _full_candidates(
+        [accounts[1]], [], {}, AutoSwitchSettings(), (), time.time(), 160, Palette.DARK
+    )[1]
+    assert plain == ["2"]
 
 
 def _words(row: str) -> str:
@@ -4799,7 +4831,7 @@ class TestRowForms:
             "   5  research.group@exam…  5h(⟳0h40m): 61% · 7d(⟳6d06h): 9% · Fable(⟳6d06h): 13%  limit 90%          re-login in 5d",
             "   3  firstname.lastname@…  5h(⟳1h45m): 33% · 7d(⟳1d18h):96% · Fable(⟳1d18h):  2%  limit 97%",
             "   4  operations@example.…  5h(⟳4h55m):  0% · 7d(⟳3d01h):88% · Fable(⟳3d01h):100%  limit 97% reached",
-            "   6  billing@example.com   5h(⟳2h04m):100% · 7d(⟳0h50m):57% · Fable(⟳0h50m): 21%  limit 90% reached",
+            "   6  billing@example.com   5h(⟳2h04m):100% · 7d(⟳0h50m):57% · Fable(⟳0h50m): 21%  5h limit reached",
             "   8  api-key-account@exa…  API key (no quota)",
             "   7  spending-only@examp…  $$ 95% · $19.00 / $20.00",
             "   9  long.name.of.a.team…  usage unknown",
@@ -4826,7 +4858,7 @@ class TestRowForms:
             "   5  research@example.org                                                                             no active plan",
             "   6  token@example.com     usage unknown                                                              refused",
             "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           refused",
-            "   9  token@example.net                      7d(⟳2d05h):100%                                           limit 90% reached",
+            "   9  token@example.net                      7d(⟳2d05h):100%                                           7d limit reached",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
             "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h): 20%                     · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
         ]

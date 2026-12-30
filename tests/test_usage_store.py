@@ -2307,7 +2307,7 @@ class TestRefusedReading:
             reading["five_hour"] = _window(clock, 100.0)
         elif case == "scoped full":
             reading["scoped"] = [{"name": "Fable", **_window(clock, 100.0)}]
-        worded = case in ("room", "ended")
+        worded = case == "room"
         account = make_account(
             1, entry=UsageEntry(last_good=reading, fetched_at=clock.now, age_s=0.0)
         )

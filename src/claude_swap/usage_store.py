@@ -1425,10 +1425,7 @@ class UsageStore:
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
                 last = row.get("lastGood")
-                if (
-                    oauth.unexplained_refusal(usage, now) is None
-                    or not _refusal_runs(usage, now)
-                ):
+                if oauth.unexplained_refusal(usage, now) is None:
                     row.pop("refusedAt", None)
                     row.pop("refusalChecked", None)
                 elif not _refusal_runs(last, now) or not (
