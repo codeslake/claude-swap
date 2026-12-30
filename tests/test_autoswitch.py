@@ -1940,6 +1940,34 @@ class TestAdaptiveScheduler:
             assert h.engine._unhealthy_ticks == 0
             assert self._reasons(h) == ["below-threshold"]
 
+    @pytest.mark.parametrize("retry", ["answered", "refused"])
+    def test_a_near_retry_is_waited_out_under_dynamic(
+        self, temp_home, monkeypatch, retry
+    ):
+        h = self._harness(
+            temp_home, monkeypatch, accounts=2, strategy="dynamic",
+            model="Fable", threshold=95.0, weekly_threshold=99.0,
+            hysteresis_pct=10.0,
+        )
+        usage = {"1": _model_usage(50, 50), "2": _model_usage(10, 10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(400)
+        self._refuse(h, "1", 0.0)  # retried after 300s
+        for _ in range(5):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        errors = {"1": "http-429"} if retry == "refused" else None
+        self._tick(h, counts, usage, errors)
+        assert counts["1"] == 2
+        if retry == "answered":
+            for _ in range(3):
+                h.clock.advance(60)
+                self._tick(h, counts, usage)
+        assert self._switches(h) == (
+            [(1, 2, "active-stale")] if retry == "refused" else []
+        )
+
     def test_the_end_of_a_long_backoff_is_not_waited_out(
         self, temp_home, monkeypatch
     ):
