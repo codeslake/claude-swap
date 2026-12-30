@@ -718,9 +718,7 @@ def _full_usage(
     return chips, None, ahead, mark
 
 
-def _full_marks(
-    acc: AccountSnapshot, ahead: bool, now: float, palette: Palette
-) -> Text:
+def _full_marks(acc: AccountSnapshot, ahead: bool, palette: Palette) -> Text:
     """A dashboard row's marks behind its cap's and ``refused``: ``(ahead)
     ○ cloud (disabled) th 75% · Ultra``."""
     marks = [Text("(ahead)", style=palette.sev_warn)] if ahead else []
@@ -766,7 +764,7 @@ def full_minis(
         if (cap := acc.policy.weekly_cap) is not None:
             hit = " CAPPED" if weekly_capped(cap, acc.usage.ranking_value(now)) else ""
             capped = Text(f"cap {cap:g}%{hit}", style=palette.muted)
-        marks = (capped, mark, _full_marks(acc, ahead, now, palette))
+        marks = (capped, mark, _full_marks(acc, ahead, palette))
         rows.append(FullRow(
             acc, Text(acc.number, style=f"bold {palette.muted}"), name, body,
             Text(" ").join(filter(None, marks)),

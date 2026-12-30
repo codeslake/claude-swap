@@ -4034,6 +4034,14 @@ class TestFullRows:
         assert new.split()[0] == "9" and new.startswith(old), after
         assert new[len(old):].strip() == "cap: 90%", after
 
+        due = list(capped)  # with a login note of its own, its cap note counts
+        due[8] = dataclasses.replace(
+            capped[8], login_expires_at=plain[9].login_expires_at
+        )
+        _dashboard, best = await _both_lists(tmp_path, due, (119, 50))
+        starts = [row.index("re-login") for row in best if "re-login" in row]
+        assert len(starts) == 2 and len(set(starts)) == 1, best
+
         reached = dataclasses.replace(
             plain[7], policy=AccountPolicy(weekly_cap=80.0)
         )
@@ -4942,7 +4950,7 @@ class TestRowForms:
         few = [accounts[0], accounts[3], dataclasses.replace(accounts[4], usage=planned)]  # the 5h and 7d columns alone
         rows = (await _both_listed(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
         assert "7d(⟳" in rows[0] and rows[1].endswith("refresh token dead; run: cswap login 4"), rows
-        cloud = _full_marks(accounts[2], False, time.time(), Palette.DARK).spans
+        cloud = _full_marks(accounts[2], False, Palette.DARK).spans
         assert {span.style for span in cloud} == {f"bold {Palette.DARK.sev_warn}", Palette.DARK.muted}
         ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
         drawn = (full_minis(ended, now, 170, palette=Palette.DARK, tag_shown=bool),
