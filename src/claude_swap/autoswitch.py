@@ -678,8 +678,8 @@ def _binding_recovery_ts(
 PAUSE_S = 3600.0
 # The load ``_may_lapse`` counts on: half of what all accounts in rotation hold.
 FLEET_LOAD = 0.5
-# ``resets_at`` is not stable to the second between reads: to ``dynamic``, two
-# resets this close are one.
+# ``resets_at`` is not stable to the second between reads: to ``dynamic`` and to
+# the wait of a spent fleet, two resets this close are one.
 RESET_JITTER_S = 5.0
 # Points under every line that count as model room: a reading may dip by one.
 MODEL_ROOM_PCT = 2.0
@@ -4260,7 +4260,10 @@ class AutoSwitchEngine:
                 if (h := measured.get(n)) is not None and h <= 0
                 # One at its cap only where the reset that ends its limit ends
                 # the cap too.
-                and (n not in capped or back(n, None) == dates[n] < math.inf)
+                and (n not in capped or (
+                    dates[n] < math.inf
+                    and dates[n] - back(n, None) <= RESET_JITTER_S
+                ))
                 and (not spent or dates[n] < dates[current] - RECOVERY_HYSTERESIS_S)
             ),
             key=dates.__getitem__,

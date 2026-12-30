@@ -12396,6 +12396,11 @@ class TestSpentFleet:
         # A peer at its cap and its limit, where one reset ends both.
         ({"2": 80}, {}, ((100, 14), (50, 100)), ((10, 1), (100, 2)), 2),
         ({"2": 80}, {}, ((100, 14), (50, 100)), ((100, 1), (100, 2)), 2),
+        # Two weekly resets a fraction of a second apart are one.
+        (
+            {"2": 80}, {}, ((100, 14), (50, 100)),
+            ((10, 1), (100, 2), (85, 2 + 0.5 / 3600)), 2,
+        ),
         # Its limit ends long before its cap.
         ({"2": 80}, {}, ((10, 1), (100, 100)), ((100, 2), (85, 72)), 1),
         # A full window with no reset: no telling when the peer is back.
