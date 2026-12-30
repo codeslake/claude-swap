@@ -7235,6 +7235,26 @@ class TestDynamicStrategy:
         assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
         assert "all-exhausted" in h.kinds()
 
+    def test_a_spent_fleet_waits_on_the_account_back_first(self, temp_home):
+        h = self._harness(temp_home, n=8, model="Fable", threshold=95.0)
+        h.switcher.set_account_weekly_cap("6", 90)
+        h.switcher.set_account_weekly_cap("7", 90)
+        h.switcher.set_account_disabled("8", True)
+        # Account: its week used, hours until it resets. The capped two and the
+        # disabled one are back before the rest, and are no place to wait.
+        week = {
+            "1": (100, 120), "2": (100, 72), "3": (100, 144), "4": (100, 13),
+            "5": (100, 96), "6": (92, 1), "7": (92, 1), "8": (100, 2),
+        }
+        usage = {
+            num: self._fable(h, 3, hours, pct7)
+            for num, (pct7, hours) in week.items()
+        }
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert self._live(h) == "4"
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert self._live(h) == "4"
+
     @pytest.mark.parametrize("strategy", [
         "best", "weekly-first", "consume-first", "priority-consume-first",
     ])
