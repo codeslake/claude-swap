@@ -533,6 +533,7 @@ class FullRow(NamedTuple):
     marks: Text
     free: bool = False  # ``body`` is free text, cut where its row has no room
     tag: Text | None = None
+    loose: int = 0  # columns of ``marks`` that need no room in their column
 
 
 def _padded(text: Text, width: int) -> Text:
@@ -596,13 +597,16 @@ def full_rows(
 ) -> list[Text] | None:
     """``rows`` as one grid, the login note and then the address cut until it
     fits ``width``, else None. A free-text body never widens the grid: it is cut
-    to its own row's room."""
+    to its own row's room. A row's ``loose`` columns do not move the login notes
+    of other rows; with a login note of its own, all its marks count."""
     number_w = max([2, *(row.number.cell_len for row in rows)])
     name_w = max((row.name.cell_len for row in rows), default=0)
     tag_w = max((row.tag.cell_len for row in rows if row.tag), default=0)
     body_w = max((row.body.cell_len for row in rows
                   if not row.free or row.body.cell_len <= NOTE_CAP), default=0)
-    marks_w = max((row.marks.cell_len for row in rows), default=0)
+    marks_w = max((row.marks.cell_len
+                   - (0 if login_segment(row.acc, "full", now) else row.loose)
+                   for row in rows), default=0)
 
     def line(row: FullRow, form: str | None, name_width: int) -> Text:
         text = Text(indent + " " * (number_w - row.number.cell_len))
@@ -616,7 +620,7 @@ def full_rows(
             text.append_text(_padded(row.tag or Text(), tag_w))
         text.append("  ")
         tail = Text()
-        if marks_w:
+        if marks_w or row.marks:
             tail.append("  ")
             tail.append_text(_padded(row.marks, marks_w))
         if note := login_segment(row.acc, form, now, gap=""):
@@ -714,11 +718,9 @@ def _full_usage(
     return chips, None, ahead, mark
 
 
-def _full_marks(
-    acc: AccountSnapshot, ahead: bool, now: float, palette: Palette
-) -> Text:
-    """A dashboard row's marks: ``(ahead) ○ cloud (disabled) th 75% cap 90%
-    CAPPED · Ultra``."""
+def _full_marks(acc: AccountSnapshot, ahead: bool, palette: Palette) -> Text:
+    """A dashboard row's marks behind its cap's and ``refused``: ``(ahead)
+    ○ cloud (disabled) th 75% · Ultra``."""
     marks = [Text("(ahead)", style=palette.sev_warn)] if ahead else []
     if acc.cloud_pinned:
         marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
@@ -726,10 +728,6 @@ def _full_marks(
         marks.append(Text("(disabled)", style=palette.muted))
     if acc.policy.threshold is not None:
         marks.append(Text(f"th {acc.policy.threshold:g}%", style=palette.muted))
-    cap = acc.policy.weekly_cap
-    if cap is not None:
-        capped = " CAPPED" if weekly_capped(cap, acc.usage.ranking_value(now)) else ""
-        marks.append(Text(f"cap {cap:g}%{capped}", style=palette.muted))
     plan = Text()
     _append_plan(plan, acc, "", palette)
     if plan:
@@ -762,9 +760,14 @@ def full_minis(
             org = Text(acc.display_tag)
             org.truncate(22, overflow="ellipsis")
             tag = Text.assemble("[", org, "]", style=palette.muted)
+        capped = Text()
+        if (cap := acc.policy.weekly_cap) is not None:
+            hit = " CAPPED" if weekly_capped(cap, acc.usage.ranking_value(now)) else ""
+            capped = Text(f"cap {cap:g}%{hit}", style=palette.muted)
+        marks = (capped, mark, _full_marks(acc, ahead, palette))
         rows.append(FullRow(
             acc, Text(acc.number, style=f"bold {palette.muted}"), name, body,
-            Text(" ").join(filter(None, (mark, _full_marks(acc, ahead, now, palette)))),
+            Text(" ").join(filter(None, marks)),
             free=note is not None, tag=tag,
         ))
     return full_rows(

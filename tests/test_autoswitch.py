@@ -24,6 +24,7 @@ from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     MAX_SLEEP_S,
     NO_RESET_FALLBACK_S,
+    RESET_SLACK_S,
     SPENT_HEADROOM_PCT,
     AllExhaustedEvent,
     AutoSwitchEngine,
@@ -14038,3 +14039,151 @@ class TestReturnAfterLogin:
         h.switcher.record_live_account("2", "3")  # the record has moved
         h.switcher.record_live_account("3", "1")  # the login is another slot's
         assert h.active_number() == 1
+
+
+_SPENT_NOW = 1_000_000.0  # where FakeClock starts
+
+
+def _spent(resets_in: float | None) -> dict:
+    """A 5-hour window at its limit, resetting ``resets_in`` seconds from the
+    start of the clock."""
+    at = None if resets_in is None else _iso_at(_SPENT_NOW + resets_in)
+    return _usage(100, at)
+
+
+class TestEveryAccountSpent:
+    """With no quota left anywhere, the engine waits on the account whose limit
+    resets first."""
+
+    def _harness(self, temp_home: Path, accounts: int = 3, **kw) -> EngineHarness:
+        h = EngineHarness(temp_home, **kw)
+        for num, email in enumerate(("a", "b", "c")[:accounts], start=1):
+            h.seed(num, f"{email}@example.com")
+        h.make_live("a@example.com", 1)
+        return h
+
+    @pytest.mark.parametrize(
+        "strategy",
+        ["best", "weekly-first", "consume-first", "priority-consume-first"],
+    )
+    def test_moves_to_the_account_back_first(self, temp_home, strategy):
+        h = self._harness(temp_home, strategy=strategy)
+        # Read ten minutes ago, as a spent account on its slow cadence is.
+        entries = {
+            num: UsageEntry(
+                last_good=_spent(resets_in), fetched_at=h.clock.now - 600,
+                age_s=600.0, trust_extended=True,
+            )
+            for num, resets_in in (("1", 10800), ("2", 7200), ("3", 3600))
+        }
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "at-limit"
+
+    def test_the_next_tick_stays_and_reports_the_earliest_reset(self, temp_home):
+        h = self._harness(temp_home)
+        usage = {"1": _spent(10800), "2": _spent(3600), "3": _spent(7200)}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        h.events.clear()
+        assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert h.active_number() == 2
+        event = next(e for e in h.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == _iso_at(_SPENT_NOW + 3600)
+        assert h.engine._sleep_until_ts == _SPENT_NOW + 3600 + RESET_SLACK_S
+
+    @pytest.mark.parametrize(
+        ("mine", "peer"),
+        [
+            (_spent(10800), _spent(14400)),
+            (_spent(10800), _spent(10500)),
+            (_spent(10800), _spent(None)),
+            (_spent(10800), {**_spent(3600), "seven_day": {"pct": 100.0}}),
+            (_spent(None), _spent(3600)),
+        ],
+        ids=[
+            "back-later", "within-five-minutes", "no-reset",
+            "one-full-window-with-no-reset", "own-reset-unknown",
+        ],
+    )
+    def test_stays_unless_the_peer_is_known_to_be_back_sooner(
+        self, temp_home, mine, peer
+    ):
+        h = self._harness(temp_home, accounts=2)
+        assert h.tick_with_usage({"1": mine, "2": peer}) is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        outcome = h.tick_with_usage({"1": _spent(10800), "2": _spent(10499)})
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_an_unread_account_does_not_hold_the_move(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({"1": _spent(10800), "2": _spent(3600)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_priority_leaves_a_spent_account_though_a_peer_has_quota(
+        self, temp_home
+    ):
+        """A peer over its line is no landing, so it is no reason to stay."""
+        h = self._harness(temp_home, strategy="priority-consume-first")
+        outcome = h.tick_with_usage(
+            {"1": _spent(10800), "2": _usage(96), "3": _spent(3600)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_the_active_accounts_own_refusal_dates_it(self, temp_home):
+        h = self._harness(temp_home, accounts=2)
+        refused = _header_usage(
+            seven_day={"pct": 5.0},
+            rejected={"resets_at": _iso_at(_SPENT_NOW + 10800)},
+        )
+        outcome = h.tick_with_usage({"1": refused, "2": _spent(3600)})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
+    @pytest.mark.parametrize(
+        "refusal", ["live-session", "refresh-failed", "target-error"]
+    )
+    def test_a_refused_move_stays_and_sets_the_next_check(
+        self, temp_home, strategy, refusal
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        where, attr, answer = {
+            "live-session": (
+                h.engine, "_session_blocks_switch", {"return_value": True}
+            ),
+            "refresh-failed": (
+                h.engine, "_freshen_target", {"return_value": "transient"}
+            ),
+            "target-error": (
+                h.switcher, "switch_to",
+                {"side_effect": TargetSlotError("no usable backup")},
+            ),
+        }[refusal]
+        with patch.object(where, attr, **answer) as refused:
+            outcome = h.tick_with_usage(
+                {"1": _spent(10800), "2": _spent(3600), "3": _spent(7200)}
+            )
+        assert refused.called
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 1
+        delay = h.engine._next_delay(outcome)
+        if strategy == "best":
+            assert delay == MAX_SLEEP_S
+        else:  # priority-consume-first keeps the normal interval, jittered
+            assert delay <= h.settings.interval_seconds * 1.1
+
+    @pytest.mark.parametrize("strategy", ["best", "priority-consume-first"])
+    def test_a_refused_move_keeps_polling_with_an_account_unread(
+        self, temp_home, strategy
+    ):
+        h = self._harness(temp_home, strategy=strategy)
+        with patch.object(
+            h.engine, "_freshen_target", return_value="transient"
+        ) as refused:
+            outcome = h.tick_with_usage({"1": _spent(10800), "2": _spent(3600)})
+        assert refused.called
+        assert outcome is TickOutcome.BLOCKED
+        assert h.engine._next_delay(outcome) <= h.settings.interval_seconds * 1.1

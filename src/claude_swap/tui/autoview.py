@@ -139,11 +139,11 @@ def _candidate_note(
     now: float,
     palette: Palette,
 ) -> tuple[Text, bool]:
-    """A full "Next best" row's one note, empty for none, and whether the row is
-    set apart from the others, which a line's name does not do, nor an old
-    reading still trusted to rank by. A ``ranked`` row, one the engine would
-    switch to, is not said to be at its line: the engine can still take it,
-    though it may well be at it."""
+    """A full "Next best" row's one note beside its cap's, empty for none, and
+    whether the row is set apart from the others, which a line's name does not
+    do, nor an old reading still trusted to rank by. A ``ranked`` row, one the
+    engine would switch to, is not said to be at its line: the engine can still
+    take it, though it may well be at it."""
 
     def muted(words: str, apart: bool = True) -> tuple[Text, bool]:
         return Text(words, style=palette.muted), apart
@@ -161,9 +161,8 @@ def _candidate_note(
     if usage.last_error == NO_PLAN_ERROR:
         return warn("no active plan")
     reading = usage.ranking_value(now)
-    cap = acc.policy.weekly_cap
-    if weekly_capped(cap, reading):
-        return warn(f"limit {cap:g}% reached")
+    if weekly_capped(acc.policy.weekly_cap, reading):
+        return Text(), True  # the cap's note says it
     for label, pct, _resets_at in oauth.relevant_windows(reading, models):
         if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
             return muted(f"{label} limit reached")
@@ -227,11 +226,21 @@ def _full_candidates(
         marks = [note] if note else []
         if acc.cloud_pinned:
             marks.append(Text("○ cloud", style=f"bold {palette.sev_warn}"))
+        sep = Text(" · ", style=palette.muted)
+        line, loose = sep.join(marks), 0
+        if (cap := acc.policy.weekly_cap) is not None:
+            reached = weekly_capped(cap, acc.usage.ranking_value(now))
+            own = Text(
+                f"cap: {cap:g}%{' reached' if reached else ''}",
+                style=palette.sev_warn if reached else palette.muted,
+            )
+            capped = sep.join([own, *marks])
+            loose = 0 if reached and not note else capped.cell_len - line.cell_len
+            line = capped
         rows.append(FullRow(
             acc, Text(acc.number, style=palette.foreground),
-            Text(acc.email, style=palette.foreground), body,
-            Text(" · ", style=palette.muted).join(marks),
-            free=words is not None,
+            Text(acc.email, style=palette.foreground), body, line,
+            free=words is not None, loose=loose,
         ))
     lines = full_rows(
         rows, width, now=now, palette=palette, login_sep=Text("  "), indent="  "

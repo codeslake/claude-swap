@@ -3949,16 +3949,18 @@ def _cut_to(text: str, width: int) -> str:
 class TestFullRows:
     @pytest.mark.parametrize(
         "columns, dash_name, best_name, login",
-        [(119, 23, 28, "2d"), (162, 35, 35, "2d 14h")],
+        [(119, 23, 29, "2d"), (162, 35, 35, "2d 14h")],
     )
     async def test_account_lists_line_up(
         self, tmp_path, fake_engine, columns, dash_name, best_name, login
     ):
         _rows_settings(tmp_path)
-
-        dashboard, best = await _both_lists(
-            tmp_path, _ten_accounts(), (columns, 50)
+        accounts = _ten_accounts()
+        accounts[8] = dataclasses.replace(  # below its cap
+            accounts[8], policy=AccountPolicy(weekly_cap=90.0)
         )
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (columns, 50))
 
         def mine(number, figures, marks, note=""):
             name = _cut_to(_address(number), dash_name)
@@ -3969,20 +3971,20 @@ class TestFullRows:
             mine(6, "7d(⟳1d15h): 96%  Fable(⟳1d15h):  2%", "(ahead) · Ultra"),
             mine(4, "7d(⟳4d05h): 96%  Fable(⟳4d05h): 13%", "(ahead) · Ultra"),
             mine(3, "7d(⟳4d19h): 97%  Fable(⟳4d19h): 22%", "(ahead) · Ultra"),
-            mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "· Ultra"),
+            mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "cap 90% · Ultra"),
             mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
             mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
             mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
-                 "○ cloud cap 90% CAPPED · Ultra"),
+                 "cap 90% CAPPED ○ cloud · Ultra"),
             mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
-                 "(ahead) cap 80% CAPPED · Ultra"),
+                 "cap 80% CAPPED (ahead) · Ultra"),
             mine(10, "7d(⟳4d20h):  0%", "(disabled) · Enterprise",
                  f" · re-login in {login}"),
         ]
 
         def theirs(number, figures, note="", end=""):
             name = _cut_to(_address(number), best_name)
-            row = f"  {number:>2}  {name:<{best_name}}  {figures:<34}  {note:<27}"
+            row = f"  {number:>2}  {name:<{best_name}}  {figures:<34}  {note:<26}"
             return (row + end).rstrip()
 
         assert best == [
@@ -3990,18 +3992,83 @@ class TestFullRows:
             theirs(6, "7d(⟳1d15h):96% · Fable(⟳1d15h): 2%"),
             theirs(4, "7d(⟳4d05h):96% · Fable(⟳4d05h):13%"),
             theirs(3, "7d(⟳4d19h):97% · Fable(⟳4d19h):22%"),
-            theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%"),
+            theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%", "cap: 90%"),
             theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%"),
             theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%"),
             theirs(1, "7d(⟳6h22m):91% · Fable(⟳6h22m): 4%",
-                   "limit 90% reached · ○ cloud"),
-            theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "limit 80% reached"),
+                   "cap: 90% reached · ○ cloud"),
+            theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "cap: 80% reached"),
             theirs(10, "7d(⟳4d20h): 0%", "auto-swap off", f"  re-login in {login}"),
         ]
         for rows in (dashboard, best[1:]):
             for part in ("acct", "7d(", "Fable("):
                 assert len({r.index(part) for r in rows if part in r}) == 1, part
             assert len({r.index("re-login") for r in rows if "re-login" in r}) == 1
+
+    async def test_a_cap_unreached_or_beside_a_note_moves_no_other_row(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path)
+        plain = [  # no mark in the whole list, and one login note
+            dataclasses.replace(
+                acc, policy=AccountPolicy(), cloud_pinned=False, disabled=False
+            )
+            for acc in _ten_accounts()
+        ]
+        plain[3] = dataclasses.replace(
+            plain[3], usage=make_entry(None, None, spend=_spend(95.0))
+        )
+        capped = list(plain)
+        capped[8] = dataclasses.replace(
+            plain[8], policy=AccountPolicy(weekly_cap=90.0)
+        )
+
+        _dashboard, before = await _both_lists(tmp_path, plain, (119, 50))
+        _dashboard, after = await _both_lists(tmp_path, capped, (119, 50))
+
+        assert any("re-login in 2d" in row for row in before), before
+        assert any("$$ 95%" in row for row in before), before
+        changed = [(old, new) for old, new in zip(before, after) if old != new]
+        assert len(before) == len(after) and len(changed) == 1, after
+        (old, new), = changed
+        assert new.split()[0] == "9" and new.startswith(old), after
+        assert new[len(old):].strip() == "cap: 90%", after
+
+        due = list(capped)  # with a login note of its own, its cap note counts
+        due[8] = dataclasses.replace(
+            capped[8], login_expires_at=plain[9].login_expires_at
+        )
+        _dashboard, best = await _both_lists(tmp_path, due, (119, 50))
+        starts = [row.index("re-login") for row in best if "re-login" in row]
+        assert len(starts) == 2 and len(set(starts)) == 1, best
+
+        reached = dataclasses.replace(
+            plain[7], policy=AccountPolicy(weekly_cap=80.0)
+        )
+        off = list(plain)
+        # No spend-alone row: its wider figures leave the capped row no room.
+        off[3] = _ten_accounts()[3]
+        off[7] = dataclasses.replace(plain[7], disabled=True)
+        capped_off = list(off)
+        capped_off[7] = dataclasses.replace(reached, disabled=True)
+        _dashboard, before = await _both_lists(tmp_path, off, (119, 50))
+        _dashboard, after = await _both_lists(tmp_path, capped_off, (119, 50))
+
+        changed = [(old, new) for old, new in zip(before, after) if old != new]
+        assert len(before) == len(after) and len(changed) == 1, after
+        (old, new), = changed
+        assert new == old.replace(
+            "auto-swap off", "cap: 80% reached · auto-swap off"
+        ), after
+
+        rows = _full_candidates(
+            [reached, capped[8]], [], {}, AutoSwitchSettings(), (), time.time(),
+            119, Palette.DARK,
+        )[0]
+        assert [  # the last span over the words is the colour drawn
+            [s.style for s in row.spans if row.plain[s.start:s.end] == words][-1]
+            for row, words in zip(rows, ("cap: 80% reached", "cap: 90%"))
+        ] == [Palette.DARK.sev_warn, Palette.DARK.muted]
 
     async def test_dashboard_rows_drop_the_login_note_to_stay_full(
         self, tmp_path, fake_engine
@@ -4039,9 +4106,9 @@ class TestFullRows:
             mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
             mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
             mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
-                 "○ cloud cap 90% CAPPED · Ultra"),
+                 "cap 90% CAPPED ○ cloud · Ultra"),
             mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
-                 "(ahead) cap 80% CAPPED · Ultra"),
+                 "cap 80% CAPPED (ahead) · Ultra"),
             mine(10, "$$ 100% · $512.30 / $512.00", "(disabled) · Enterprise"),
         ]
 
@@ -4275,6 +4342,14 @@ class TestFullRows:
             ended,
             make_account(7, entry=_week(20, 1, consecutive_failures=2)),
             own_line,
+            dataclasses.replace(
+                make_account(9, disabled=True, entry=_week(90, 1)),
+                policy=AccountPolicy(weekly_cap=80.0),
+            ),
+            dataclasses.replace(
+                make_account(10, entry=_week(20, 1)),
+                policy=AccountPolicy(weekly_cap=82.5),
+            ),
         ]
 
         _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
@@ -4287,12 +4362,14 @@ class TestFullRows:
         }
         assert notes == {
             2: note,
-            3: "limit 60% reached",
+            3: "cap: 60% reached",
             4: "7d limit reached",
             5: "quarantined",
             6: "login ended re-login needed",
             7: "usage out of date",
             8: "limit 75%",
+            9: "cap: 80% reached · auto-swap off",
+            10: "cap: 82.5%",
         }
 
     @pytest.mark.parametrize("width", [80, 120, 170])
@@ -4371,7 +4448,7 @@ class TestFullRows:
     (None, None, None, "refused"),
     ("disabled", None, None, "auto-swap off"),
     (None, None, NO_PLAN_ERROR, "no active plan"),
-    (None, 30.0, None, "limit 30% reached"),
+    (None, 30.0, None, ""),  # the cap's own note says it
 ])
 def test_a_refusal_is_noted_behind_why_an_account_is_out(out, cap, error, note):
     entry = _week(40, 5, last_error=error)
@@ -4839,6 +4916,9 @@ class TestRowForms:
 
     async def test_full_rows_carry_every_mark_and_note(self, tmp_path, fake_engine):
         accounts = _mark_accounts()
+        accounts[7] = dataclasses.replace(
+            accounts[7], policy=AccountPolicy(threshold=75.0, weekly_cap=90.0)
+        )
         app = _rows_app(tmp_path, "full", accounts=accounts, model="sonnet")
         dashboard, next_best = await _both_listed(app, 170)
         assert dashboard[0] == [
@@ -4846,7 +4926,7 @@ class TestRowForms:
             " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%  Fable(⟳2d05h):  7%      th 75% · Team",
             " 5  research@example.org                no plan",
             " 6  token@example.com                   usage unknown                                                                  refused",
-            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                       Fable    ?              refused th 75%",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                       Fable    ?              cap 90% refused th 75%",
             " 9  token@example.net                                    7d(⟳2d05h):100%",
             " 4  billing@example.com                 re-login needed \u2014 refresh token dead; run: cswap login 4",
             " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)  ○ cloud (disabled)",
@@ -4857,7 +4937,7 @@ class TestRowForms:
             "   2  dev@example.com       5h(⟳3h20m):12% · 7d(⟳2d05h): 41% · Sonnet(⟳2d05h):8%                       limit 75%",
             "   5  research@example.org                                                                             no active plan",
             "   6  token@example.com     usage unknown                                                              refused",
-            "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           refused",
+            "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           cap: 90% · refused",
             "   9  token@example.net                      7d(⟳2d05h):100%                                           7d limit reached",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
             "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h): 20%                     · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
@@ -4870,7 +4950,7 @@ class TestRowForms:
         few = [accounts[0], accounts[3], dataclasses.replace(accounts[4], usage=planned)]  # the 5h and 7d columns alone
         rows = (await _both_listed(_rows_app(tmp_path, "full", accounts=few), 120))[0][0]
         assert "7d(⟳" in rows[0] and rows[1].endswith("refresh token dead; run: cswap login 4"), rows
-        cloud = _full_marks(accounts[2], False, time.time(), Palette.DARK).spans
+        cloud = _full_marks(accounts[2], False, Palette.DARK).spans
         assert {span.style for span in cloud} == {f"bold {Palette.DARK.sev_warn}", Palette.DARK.muted}
         ended, now = [accounts[3]], time.time()  # its note: muted in "Next best", as its short row
         drawn = (full_minis(ended, now, 170, palette=Palette.DARK, tag_shown=bool),
