@@ -166,13 +166,10 @@ def _candidate_note(
         return warn(f"limit {cap:g}% reached")
     if oauth.unexplained_refusal(usage.last_good, now) is not None:
         return muted("refused")
-    for label, pct, _resets_at in oauth.relevant_windows(reading, models):
-        if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
-            return muted(f"{label} limit reached")
     binding = data.binding_of(acc, settings, models, now)
     if binding is not None and binding.over and not ranked:
         if settings.strategy == "dynamic":
-            return muted("no headroom left")
+            return Text(), True  # its figures say it
         return muted(f"limit {pct_label(binding.line)}% reached")
     if usage.consecutive_failures and usage.last_good:
         return warn("usage out of date", apart=binding is None)

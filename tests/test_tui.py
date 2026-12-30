@@ -3359,7 +3359,8 @@ class TestAutoScreen:
             "Next best (soonest 7d reset)" if len(spent) == 1
             else "Next best (most headroom)"
         )
-        assert {n for n, row in rows.items() if "no headroom left" in row} == spent
+        assert not [row for row in rows.values() if "no headroom left" in row], best
+        assert {n for n, row in rows.items() if row.endswith("%")} >= spent, best
         assert [row.split()[0] for row in dashboard] == list(rows), dashboard
 
     async def test_candidates_out_of_rotation_stand_last_under_their_reason(
@@ -3988,8 +3989,8 @@ class TestFullRows:
             theirs(4, "7d(⟳4d05h):96% · Fable(⟳4d05h):13%"),
             theirs(3, "7d(⟳4d19h):97% · Fable(⟳4d19h):22%"),
             theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%"),
-            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%", "no headroom left"),
-            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%", "no headroom left"),
+            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%"),
+            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%"),
             theirs(1, "7d(⟳6h22m):91% · Fable(⟳6h22m): 4%",
                    "limit 90% reached · ○ cloud"),
             theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "limit 80% reached"),
@@ -4044,7 +4045,7 @@ class TestFullRows:
 
     @pytest.mark.parametrize(
         "strategy, note",
-        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+        [("dynamic", "Fable(⟳T):100%"), ("best", "limit 90% reached")],
     )
     async def test_a_row_the_engine_would_switch_to_is_not_said_to_be_at_its_line(
         self, tmp_path, fake_engine, strategy, note
@@ -4242,7 +4243,7 @@ class TestFullRows:
 
     @pytest.mark.parametrize(
         "strategy, note",
-        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+        [("dynamic", ""), ("best", "limit 90% reached")],
     )
     async def test_full_next_best_gives_each_row_one_note(
         self, tmp_path, fake_engine, strategy, note
@@ -4285,12 +4286,43 @@ class TestFullRows:
         assert notes == {
             2: note,
             3: "limit 60% reached",
-            4: "7d limit reached",
+            4: note,  # a full window stands in the row
             5: "quarantined",
             6: "login ended re-login needed",
             7: "usage out of date",
             8: "limit 75%",
         }
+
+    @pytest.mark.parametrize("width", [80, 120, 170])
+    async def test_a_refused_row_keeps_the_figures_and_marks_in_columns(
+        self, tmp_path, fake_engine, width
+    ):
+        _rows_settings(tmp_path)
+
+        def refused(week: float) -> UsageEntry:
+            entry = _week(week, 5)
+            entry.last_good["rejected"] = {"resets_at": _iso_in(3600)}
+            return entry
+
+        accounts = [
+            make_account(1, active=True, entry=_week(50, 1)),
+            make_account(2, email="operations.team@example.org", entry=_week(20, 1)),
+            make_account(3, email="kim@example.net.au", entry=refused(40)),
+            make_account(4, email="a.long.account.name@example.com", entry=refused(100)),
+            dataclasses.replace(make_account(5, entry=_week(30, 1)), disabled=True),
+        ]
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (width, 50))
+
+        for listed, mark in ((dashboard, "(disabled)"), (best, "auto-swap off")):
+            rows = {row.split()[0]: row for row in listed if "7d(⟳" in row}
+            assert sorted(rows) == ["2", "3", "4", "5"], listed
+            assert all(cell_len(row) <= width for row in rows.values()), listed
+            for figure in ("7d(⟳", "Fable(⟳"):
+                assert len({row.index(figure) for row in rows.values()}) == 1, listed
+            assert rows["3"].index("refused") == rows["5"].index(mark), listed
+            # A full window says why by itself.
+            assert not any(word in rows["4"] for word in ("refused", "rejected")), listed
 
     @pytest.mark.parametrize(
         "strategy, active, heading",
@@ -4747,7 +4779,7 @@ class TestRowForms:
             "   5  research.group@exam…  5h(⟳0h40m): 61% · 7d(⟳6d06h): 9% · Fable(⟳6d06h): 13%  limit 90%          re-login in 5d",
             "   3  firstname.lastname@…  5h(⟳1h45m): 33% · 7d(⟳1d18h):96% · Fable(⟳1d18h):  2%  limit 97%",
             "   4  operations@example.…  5h(⟳4h55m):  0% · 7d(⟳3d01h):88% · Fable(⟳3d01h):100%  limit 97% reached",
-            "   6  billing@example.com   5h(⟳2h04m):100% · 7d(⟳0h50m):57% · Fable(⟳0h50m): 21%  5h limit reached",
+            "   6  billing@example.com   5h(⟳2h04m):100% · 7d(⟳0h50m):57% · Fable(⟳0h50m): 21%  limit 90% reached",
             "   8  api-key-account@exa…  API key (no quota)",
             "   7  spending-only@examp…  $$ 95% · $19.00 / $20.00",
             "   9  long.name.of.a.team…  usage unknown",
@@ -4774,7 +4806,7 @@ class TestRowForms:
             "   5  research@example.org                                                                             no active plan",
             "   6  token@example.com     usage unknown                                                              refused",
             "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           refused",
-            "   9  token@example.net                      7d(⟳2d05h):100%                                           7d limit reached",
+            "   9  token@example.net                      7d(⟳2d05h):100%                                           limit 90% reached",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
             "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h): 20%                     · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
         ]
