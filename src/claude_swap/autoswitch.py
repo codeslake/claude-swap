@@ -682,8 +682,7 @@ FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic`` and to
 # the wait of a spent fleet, two resets this close are one.
 RESET_JITTER_S = 5.0
-# Points a peer needs, under its lines and short of a spent model window, to
-# count as model room: a reading may dip by one.
+# Points under every line that count as model room: a reading may dip by one.
 MODEL_ROOM_PCT = 2.0
 
 
@@ -829,24 +828,29 @@ def _models_block_all(
     blocked: Callable[[str], bool],
 ) -> bool:
     """Whether the ``models`` windows are all that leaves no account to work on:
-    with them neither the active account nor a peer has room, without them one
-    of these accounts is under all of its lines. An account has room with its
-    5h and 7d under its own lines and each counted model window short of spent
-    (``oauth.WEEKLY_SPENT_PCT``), whatever the line, and a peer needs
-    ``MODEL_ROOM_PCT`` points of both. With the models counted a peer
+    with them the active account is at a line of its own and no peer has
+    ``MODEL_ROOM_PCT`` points under each of its lines, without them one of
+    these accounts is under all of its lines. With them counted a peer
     ``blocked`` names has no room. An account at its weekly cap, or with a
-    spent window among those counted, has none either way."""
+    spent window among those counted, has none either way.
 
-    def room_to_work(counted: tuple[str, ...]) -> bool:
-        for num in (current, *peers):
+    One exception: an active account spent on one of the ``models`` keeps them
+    counted while a peer has that room with each model window judged against
+    ``oauth.WEEKLY_SPENT_PCT`` instead of its line."""
+
+    def room_to_work(
+        counted: tuple[str, ...], among: Sequence[str], to_spent: bool = False,
+    ) -> bool:
+        for num in among:
             value = usage.get(num)
             value = value if isinstance(value, dict) else None
             own = {label for label, _, _ in oauth.relevant_windows(value)}
             # No window at all for a header reading short of a counted one.
             room = min(
                 (
-                    (window_line(label, thresholds[num], weekly_threshold)
-                     if label in own else oauth.WEEKLY_SPENT_PCT) - pct
+                    (oauth.WEEKLY_SPENT_PCT if to_spent and label not in own
+                     else window_line(label, thresholds[num], weekly_threshold))
+                    - pct
                     for label, pct, _ in oauth.relevant_windows(value, counted)
                 ),
                 default=None,
@@ -854,7 +858,7 @@ def _models_block_all(
             if (
                 room is not None
                 and room > 0
-                # A week spent under a line that still shows room.
+                # Spent under a line that still shows room.
                 and oauth.account_headroom(value, counted) > 0
                 and not weekly_capped(
                     policies.get(num, AccountPolicy()).weekly_cap, value
@@ -866,7 +870,25 @@ def _models_block_all(
                 return True
         return False
 
-    return not room_to_work(models) and room_to_work(())
+    everyone = (current, *peers)
+    return (
+        not room_to_work(models, everyone)
+        and not (
+            _model_spent(usage.get(current), models)
+            and room_to_work(models, peers, to_spent=True)
+        )
+        and room_to_work((), everyone)
+    )
+
+
+def _model_spent(value: dict | str | None, models: tuple[str, ...]) -> bool:
+    """Whether this reading has one of the ``models`` windows spent."""
+    value = value if isinstance(value, dict) else None
+    own = {label for label, _, _ in oauth.relevant_windows(value)}
+    return any(
+        label not in own and oauth.window_spent(label, pct)
+        for label, pct, _ in oauth.relevant_windows(value, models)
+    )
 
 
 def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
@@ -3559,6 +3581,13 @@ class AutoSwitchEngine:
                 continue  # itself at its limit — never a target
             if num == no_return:
                 continue  # the account we just left; see _no_return_account
+            # Spent on a watched model that ``dynamic`` is not counting now (a
+            # counted one leaves no headroom): no move by choice onto it while
+            # the active account still has its own, and last for a forced one.
+            model_spent = _model_spent(usage.get(num), self._models)
+            if (model_spent and trigger == "consume-first"
+                    and not _model_spent(usage.get(current), self._models)):
+                continue
             binding = bindings[num]
             # Policy headroom against the candidate's own lines, and whether
             # any of them is reached; raw `h` / the single line when it
@@ -3672,6 +3701,8 @@ class AutoSwitchEngine:
                     # over 44%. Most raw headroom instead, as when nothing is
                     # under its lines (all_above, above), under-line first.
                     key = (1, over, *most_room(num, h))
+            if trigger == "proactive":
+                key = (model_spent, *key)
             qualifying.append((key, num))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying.sort(key=lambda t: t[0])

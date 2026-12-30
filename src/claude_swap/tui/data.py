@@ -393,12 +393,15 @@ def _rank_tick(
             and not settings.include_api_key_accounts):
         return [], "active account is an API key with no quota to watch: nothing judged"
     rules = _engine_rules(
-        _models=decision_models(snap, settings, now, current, state=state)
+        _models=parse_model_names(settings.model),
+        _models_full=not decision_models(
+            snap, settings, now, current, state=state
+        ),
     )
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.ranking_value(now) for num, entry in entries.items()}
     policies = {num: acc.policy for num, acc in accounts.items()}
-    measured = _headroom_by_account(usage, rules._models)
+    measured = _headroom_by_account(usage, rules._decision_models)
     capped, headroom = _apply_weekly_caps(usage, measured, policies)
     thresholds = rules._resolve_thresholds(settings, policies=policies)
     priority = settings.strategy == "priority-consume-first"
@@ -484,11 +487,12 @@ def _rank_tick(
                 num: value
                 for num in oauth_candidates
                 if usage[num] is None
-                and (value := entries[num].last_resort_value(rules._models))
-                is not None
+                and (value := entries[num].last_resort_value(
+                    rules._decision_models
+                )) is not None
             }
             _, room = _apply_weekly_caps(
-                last, _headroom_by_account(last, rules._models), policies
+                last, _headroom_by_account(last, rules._decision_models), policies
             )
             # No bar: the engine's covers no move off a spent account.
             ordered += ranked(

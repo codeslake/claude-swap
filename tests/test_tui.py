@@ -3478,8 +3478,8 @@ class TestAutoScreen:
     async def test_candidates_count_a_model_window_over_its_line_and_not_spent(
         self, tmp_path, fake_engine
     ):
-        """A peer over its model line still has model room, so the model stays
-        counted and that peer is listed before one that is spent on it."""
+        """The account in use is spent on the model: a peer over its line that
+        still has it keeps the model counted, and is listed first."""
         lines = await self._panel(
             tmp_path, "dynamic",
             [
@@ -3494,6 +3494,34 @@ class TestAutoScreen:
         )
 
         assert [line.split()[0] for line in lines[1:]] == ["3", "2"]
+
+    @pytest.mark.parametrize(("own", "active", "peers", "order"), [
+        # Staying: "1" resets first and is spent on the model, so the engine
+        # does not move to it, and it would follow last.
+        (2, (10.0, 96.0), {1: (99.0, 1), 3: (96.0, 6)}, ["active", "3", "1"]),
+        # Leaving by the 5h, the same way round.
+        (1, (92.0, 50.0), {2: (99.0, 1), 3: (96.0, 6)}, ["3", "2"]),
+    ])
+    async def test_candidates_put_a_peer_spent_on_a_dropped_model_last(
+        self, tmp_path, fake_engine, own, active, peers, order
+    ):
+        def entry(pct5: float, fable: float, days: float) -> UsageEntry:
+            made = make_entry(pct5, 10.0, scoped=[("Fable", fable)])
+            made.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return made
+
+        lines = await self._panel(
+            tmp_path, "dynamic",
+            [
+                make_account(num, active=True, entry=entry(*active, 4))
+                if num == own else
+                make_account(num, entry=entry(10.0, *peers[num]))
+                for num in sorted((own, *peers))
+            ],
+            model="Fable", weeklyThreshold=95.0,
+        )
+
+        assert [line.split()[0] for line in lines[1:]] == order
 
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(
