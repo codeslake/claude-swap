@@ -4259,11 +4259,11 @@ class AutoSwitchEngine:
                 n for n in numbers
                 if (h := measured.get(n)) is not None and h <= 0
                 # One at its cap only where the reset that ends its limit ends
-                # the cap too.
-                and (n not in capped or (
-                    dates[n] < math.inf
-                    and dates[n] - back(n, None) <= RESET_JITTER_S
-                ))
+                # the cap too. An unknown date (inf) on either side never does.
+                and (
+                    n not in capped
+                    or abs(dates[n] - back(n, None)) <= RESET_JITTER_S
+                )
                 and (not spent or dates[n] < dates[current] - RECOVERY_HYSTERESIS_S)
             ),
             key=dates.__getitem__,

@@ -12435,6 +12435,26 @@ class TestSpentFleet:
         assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
         assert h.active_number() == lands, h.events
 
+    def test_a_capped_account_whose_limit_just_ended_is_no_landing(self, temp_home):
+        # The reading was taken before the 5h reset and is judged after it.
+        h = self._harness(temp_home)
+        h.switcher.set_account_weekly_cap("2", 80)
+        landings = h.engine._paused_landings(
+            ["2"], "1",
+            capped={"2": ("7d", 85.0)},
+            usage={
+                "1": self._reading(h, (10, 1), (100, 200)),
+                "2": self._reading(h, (100, -1 / 60), (85, 72)),
+            },
+            measured={"2": 0.0},
+            policies=h.switcher.account_policies(),
+            thresholds={"1": 90.0, "2": 90.0},
+            settings=h.engine.settings,
+            now=h.clock.now,
+            spent=True,
+        )
+        assert landings == []
+
     @pytest.mark.parametrize("why", [
         "skip-live-session", "skip-live-login", "transient", "unswitchable",
     ])
