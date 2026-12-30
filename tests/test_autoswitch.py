@@ -7156,6 +7156,95 @@ class TestDynamicStrategy:
         assert self._live(h) == lands
         assert self._poll(h).models_full is (lands == "1")
 
+    @pytest.mark.parametrize("peer, lands", [
+        (95, "2"), (96, "2"), (97, "2"),  # over the line, not spent
+        (98, "1"), (99, "1"),
+    ])
+    def test_a_model_window_has_room_until_it_is_spent(
+        self, temp_home, peer, lands
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        self._write_state(h, lastSwitchAt=h.clock.now)  # inside the cooldown
+        h.tick_with_usage({
+            "1": self._fable(h, 99, 100), "2": self._fable(h, peer, 200),
+        })
+        assert self._live(h) == lands
+        assert self._poll(h).models_full is (lands == "1")
+        if lands == "2":
+            assert self._switch(h).trigger == "at-limit"
+
+    def test_no_way_back_to_the_account_left_at_a_spent_model_window(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+
+        def fleet(own: float) -> dict:
+            # Account 1, the one left, has the sooner weekly reset.
+            return {
+                "1": self._fable(h, 99, 100), "2": self._fable(h, own, 200),
+            }
+
+        h.tick_with_usage(fleet(96))
+        assert self._live(h) == "2"
+        seen = []
+        for own in (96, 96, 97, 98, 99, 98, 99):
+            h.clock.advance(3600)
+            h.tick_with_usage(fleet(own))
+            seen.append((own, self._live(h), self._poll(h).models_full))
+        # Counted until the account in use is spent too; then 5h and 7d alone
+        # decide, and the sooner reset takes the work back, once.
+        assert seen == [
+            (96, "2", False), (96, "2", False), (97, "2", False),
+            (98, "2", False), (99, "1", True), (98, "1", True),
+            (99, "1", True),
+        ]
+
+    @pytest.mark.parametrize("own, peer", [(96, 97), (97, 96)])
+    def test_no_hop_between_accounts_over_a_model_line(
+        self, temp_home, own, peer
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        usage = {
+            "1": self._fable(h, own, 200), "2": self._fable(h, peer, 100),
+        }
+        for _ in range(3):
+            h.tick_with_usage(usage)
+            h.clock.advance(3600)
+        assert self._poll(h).models_full is False
+        assert self._live(h) == "1"
+
+    def test_a_full_5h_leaves_although_no_peer_has_model_room(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
+        h.tick_with_usage({
+            "1": {**self._fable(h, 96, 100), "five_hour": {"pct": 92.0}},
+            "2": self._fable(h, 99, 10), "3": self._fable(h, 99, 200),
+        })
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "2"
+        assert self._switch(h).trigger == "proactive"
+
+    def test_a_spent_week_under_a_high_line_is_no_model_room(self, temp_home):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=99.5)
+        h.tick_with_usage({  # account 1 has Fable left and no week
+            "1": self._fable(h, 50, 10, 99), "2": self._fable(h, 100, 100),
+        })
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "2"
+
+    @pytest.mark.parametrize("reading", [None, "headers"])
+    def test_a_peer_without_a_model_figure_has_no_model_room(
+        self, temp_home, reading
+    ):
+        h = self._harness(temp_home, model="Fable", weekly_threshold=95.0)
+        peer = None
+        if reading == "headers":  # a probe that carries no Fable window
+            peer = {**self._week(h, 50, 200), "source": "headers"}
+        h.tick_with_usage({"1": self._fable(h, 99, 100), "2": peer})
+        assert self._poll(h).models_full is True
+        assert self._live(h) == "1"
+
     @pytest.mark.parametrize("settings, one, two", [
         # 5h of account 1 (in use), and 5h and 7d of account 2.
         ({"threshold": 99.0}, 100, (20, 90)),  # 9 points left, margin 10

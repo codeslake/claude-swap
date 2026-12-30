@@ -682,7 +682,8 @@ FLEET_LOAD = 0.5
 # ``resets_at`` is not stable to the second between reads: to ``dynamic`` and to
 # the wait of a spent fleet, two resets this close are one.
 RESET_JITTER_S = 5.0
-# Points under every line that count as model room: a reading may dip by one.
+# Points a peer needs, under its lines and short of a spent model window, to
+# count as model room: a reading may dip by one.
 MODEL_ROOM_PCT = 2.0
 
 
@@ -828,9 +829,11 @@ def _models_block_all(
     blocked: Callable[[str], bool],
 ) -> bool:
     """Whether the ``models`` windows are all that leaves no account to work on:
-    with them the active account is at a line of its own and no peer has
-    ``MODEL_ROOM_PCT`` points under each of its lines, without them one of
-    these accounts is under all of its lines. With them counted a peer
+    with them neither the active account nor a peer has room, without them one
+    of these accounts is under all of its lines. An account has room with its
+    5h and 7d under its own lines and each counted model window short of spent
+    (``oauth.WEEKLY_SPENT_PCT``), whatever the line, and a peer needs
+    ``MODEL_ROOM_PCT`` points of both. With the models counted a peer
     ``blocked`` names has no room. An account at its weekly cap, or with a
     spent window among those counted, has none either way."""
 
@@ -838,14 +841,20 @@ def _models_block_all(
         for num in (current, *peers):
             value = usage.get(num)
             value = value if isinstance(value, dict) else None
-            room = line_room(
-                oauth.relevant_windows(value, counted),
-                thresholds[num], weekly_threshold,
+            own = {label for label, _, _ in oauth.relevant_windows(value)}
+            # No window at all for a header reading short of a counted one.
+            room = min(
+                (
+                    (window_line(label, thresholds[num], weekly_threshold)
+                     if label in own else oauth.WEEKLY_SPENT_PCT) - pct
+                    for label, pct, _ in oauth.relevant_windows(value, counted)
+                ),
+                default=None,
             )
             if (
                 room is not None
                 and room > 0
-                # Spent under a line that still shows room.
+                # A week spent under a line that still shows room.
                 and oauth.account_headroom(value, counted) > 0
                 and not weekly_capped(
                     policies.get(num, AccountPolicy()).weekly_cap, value

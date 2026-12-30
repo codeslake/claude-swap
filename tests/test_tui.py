@@ -3475,6 +3475,26 @@ class TestAutoScreen:
             "Next best", "   2  user2@example.com  5h  40% used",
         ]
 
+    async def test_candidates_count_a_model_window_over_its_line_and_not_spent(
+        self, tmp_path, fake_engine
+    ):
+        """A peer over its model line still has model room, so the model stays
+        counted and that peer is listed before one that is spent on it."""
+        lines = await self._panel(
+            tmp_path, "dynamic",
+            [
+                make_account(1, active=True, entry=make_entry(
+                    50.0, 50.0, scoped=[("Fable", 99.0)])),
+                make_account(2, entry=make_entry(
+                    5.0, 5.0, scoped=[("Fable", 99.0)])),
+                make_account(3, entry=make_entry(
+                    40.0, 10.0, scoped=[("Fable", 96.0)])),
+            ],
+            model="Fable", weeklyThreshold=95.0,
+        )
+
+        assert [line.split()[0] for line in lines[1:]] == ["3", "2"]
+
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(
         self, tmp_path, fake_engine, strategy
