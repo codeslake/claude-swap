@@ -151,9 +151,9 @@ def usage_rows(
                 suffix = f"{suffix}  {marker}" if suffix else marker
                 suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
         rows.append((window["name"], pct, suffix, suffix_full))
-    rejected = last_good.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused setup-token probe: at its limit until the refusal ends,
+    rejected = oauth.unexplained_refusal(last_good, now)
+    if rejected is not None:
+        # A refusal no window explains: at its limit until the refusal ends,
         # whatever the windows above say (auto-switching excludes it).
         reset, reset_full = _reset_parts(rejected, now)
         suffix = f"rejected (!)  {reset}" if reset else "rejected (!)"
@@ -454,8 +454,8 @@ def mini_account_text(
         for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
         if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
     ]
-    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
-        maxed.append("rejected")  # a refused setup-token probe
+    if oauth.unexplained_refusal(last_good, now) is not None:
+        maxed.append("rejected")
     for name in maxed:
         if parts:
             text.append(" · ", style=palette.track)
@@ -586,10 +586,8 @@ def full_bodies(rows: list[tuple[dict[str, Chip], Text | None]], sep: Text) -> l
     """Each row's figures cell; a note, or spend alone, stands in its place."""
     alone = [set(chips) == {SPEND_LABEL} for chips, _note in rows]
     cells = _chip_cells([{} if note or only else chips for (chips, note), only in zip(rows, alone)], sep)
-    return [
-        note or (chips[SPEND_LABEL].reading if only else cell)
-        for (chips, note), only, cell in zip(rows, alone, cells)
-    ]
+    return [note or (chips[SPEND_LABEL].reading if only else cell)
+            for (chips, note), only, cell in zip(rows, alone, cells)]
 
 
 def full_rows(
@@ -650,8 +648,7 @@ def full_rows(
 
 def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | None:
     """``$$ 95% · resets 9d  $19.00 / $20.00``, or None without spend."""
-    text = spend_mini(acc, palette)
-    if text is None:
+    if (text := spend_mini(acc, palette)) is None:
         return None
     # ``usage_rows`` lists spend first.
     text.append(f" · {usage_rows(acc.usage.last_good, now)[0][2]}", style=palette.muted)
@@ -660,16 +657,17 @@ def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | Non
 
 def _full_usage(
     acc: AccountSnapshot, now: float, palette: Palette
-) -> tuple[dict[str, Chip], Text | None, bool]:
-    """A dashboard row's ``(chips, note, ahead)``: ``note`` where the row has no
-    window to show, ``ahead`` when the weekly window is ahead of pace and not
-    yet full."""
+) -> tuple[dict[str, Chip], Text | None, bool, Text]:
+    """A dashboard row's ``(chips, note, ahead, mark)``: ``note`` where the row
+    has no window to show, ``ahead`` when the weekly window is ahead of pace and
+    not yet full, ``mark`` saying ``refused`` for a refusal no full window
+    explains (:func:`oauth.unexplained_refusal`)."""
     sentinel = acc.usage.sentinel
     if sentinel is not None:
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
-        return {}, Text(data.sentinel_label(sentinel, acc.number), style=style), False
+        return {}, Text(data.sentinel_label(sentinel, acc.number), style=style), False, Text()
     if acc.usage.last_error == NO_PLAN_ERROR:
-        return {}, Text("no plan", style=palette.sev_warn), False
+        return {}, Text("no plan", style=palette.sev_warn), False, Text()
     last_good = acc.usage.last_good if isinstance(acc.usage.last_good, dict) else {}
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
 
@@ -707,17 +705,13 @@ def _full_usage(
         chips[name] = figured(name, window, float(window["pct"]))
         if float(window["pct"]) >= 100:
             chips[name] = chips[name]._replace(tail=Text(" (!)", style=palette.sev_crit))
-    rejected = last_good.get("rejected")
-    if isinstance(rejected, dict):  # a refused setup-token probe
-        reading = data.chip_label("rejected", data.reset_text(rejected, now))
-        chips["rejected"] = Chip(
-            Text(f"{reading.removesuffix(':')} (!)", style=palette.sev_crit)
-        )
+    refused = oauth.unexplained_refusal(last_good, now) is not None
+    mark = Text("refused" if refused else "", style=palette.muted)
     if spend := spend_chip(acc, now, palette):
         chips[SPEND_LABEL] = spend
     if not chips:
-        return {}, Text("usage unknown", style=palette.muted), False
-    return chips, None, ahead
+        return {}, Text("usage unknown", style=palette.muted), False, mark
+    return chips, None, ahead, mark
 
 
 def _full_marks(
@@ -754,9 +748,9 @@ def full_minis(
     """The dashboard's rows in the full form, or None where ``width`` has no
     room for them."""
     usage = [_full_usage(acc, now, palette) for acc in accs]
-    bodies = full_bodies([(chips, note) for chips, note, _ahead in usage], Text("  "))
+    bodies = full_bodies([entry[:2] for entry in usage], Text("  "))
     rows = []
-    for acc, body, (_chips, note, ahead) in zip(accs, bodies, usage):
+    for acc, body, (_chips, note, ahead, mark) in zip(accs, bodies, usage):
         name = Text()
         if acc.alias:
             name.append(acc.alias, style=f"bold {palette.accent}")
@@ -770,7 +764,8 @@ def full_minis(
             tag = Text.assemble("[", org, "]", style=palette.muted)
         rows.append(FullRow(
             acc, Text(acc.number, style=f"bold {palette.muted}"), name, body,
-            _full_marks(acc, ahead, now, palette), free=note is not None, tag=tag,
+            Text(" ").join(filter(None, (mark, _full_marks(acc, ahead, now, palette)))),
+            free=note is not None, tag=tag,
         ))
     return full_rows(
         rows, width, now=now, palette=palette,

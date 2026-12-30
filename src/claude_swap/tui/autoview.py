@@ -38,7 +38,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
 from claude_swap.lines import weekly_capped
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL
+from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import (
     AUTOSWITCH_STRATEGIES,
@@ -100,17 +100,16 @@ def _candidate_chips(
         return {}
 
     def passed(window: tuple) -> bool:
-        return window[0] != REJECTED_LABEL and oauth.window_reset_passed(
-            {"resets_at": window[2]}, now
-        )
+        return oauth.window_reset_passed({"resets_at": window[2]}, now)
 
     # Without its ``source``: a header reading short of a window is not fit to
-    # rank, but its figures are still figures.
-    windows = oauth.relevant_windows({**last_good, "source": None}, ("all",))
+    # rank, but its figures are still figures. A refusal is a note, no window.
+    read = {**last_good, "source": None, "rejected": None}
+    windows = oauth.relevant_windows(read, ("all",))
     spend = spend_chip(acc, now, palette)
     kept = [
         window for window in windows
-        if window[0] in (FIVE_HOUR_LABEL, "7d", REJECTED_LABEL)
+        if window[0] in (FIVE_HOUR_LABEL, "7d")
         or window[0].lower() in configured or "all" in configured
         or (window[1] >= 100 and not passed(window))
     ]
@@ -168,10 +167,12 @@ def _candidate_note(
     for label, pct, _resets_at in oauth.relevant_windows(reading, models):
         if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
             return muted(f"{label} limit reached")
+    if oauth.unexplained_refusal(usage.last_good, now) is not None:
+        return muted("refused")
     binding = data.binding_of(acc, settings, models, now)
     if binding is not None and binding.over and not ranked:
         if settings.strategy == "dynamic":
-            return muted("no headroom left")
+            return Text(), True  # its figures say it
         return muted(f"limit {pct_label(binding.line)}% reached")
     if usage.consecutive_failures and usage.last_good:
         return warn("usage out of date", apart=binding is None)
@@ -673,21 +674,37 @@ class AutoScreen(Screen):
                     label.append("  ")
                     label.append_text(spend[:2])
                     entry.append_text(spend[2:])
+                # Too old to rank by, and the refusal still runs.
+                if oauth.unexplained_refusal(acc.usage.last_good, now) is not None:
+                    entry.append(" · rejected (!)", style=palette.sev_crit)
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
-                # judged against.
-                if oauth.window_reset_passed({"resets_at": binding.resets_at}, now):
-                    # Ranked as unused, but not a reading: shown as unknown.
-                    # With no "%" to line up, it is all after an empty label.
-                    entry.append(f"  {binding.label} ?", style=palette.muted)
-                else:
-                    style = palette.severity(binding.pct)
-                    label.append(f"  {binding.label}", style=style)
-                    entry.append(f" {binding.pct:3.0f}% used", style=style)
-                if weekly is not None or acc.policy.threshold is not None:
+                # judged against. A refusal proves no figure: it counts in the
+                # ranking, while the row names the window that binds without it
+                # and words the refusal unless that window is full.
+                named = binding
+                if binding.label == oauth.REJECTED_LABEL:
+                    named = data.binding_of(
+                        acc, settings, models, now, refusal=False
+                    )
+                if named is not None:
+                    if oauth.window_reset_passed({"resets_at": named.resets_at}, now):
+                        # Ranked as unused, but not a reading: shown as unknown.
+                        # With no "%" to line up, it is all after an empty label.
+                        entry.append(f"  {named.label} ?", style=palette.muted)
+                    else:
+                        style = palette.severity(named.pct)
+                        label.append(f"  {named.label}", style=style)
+                        entry.append(f" {named.pct:3.0f}% used", style=style)
+                    if weekly is not None or acc.policy.threshold is not None:
+                        entry.append(
+                            f" (line {pct_label(named.line)}%)", style=palette.muted
+                        )
+                if binding.label == oauth.REJECTED_LABEL:
                     entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
+                        " · rejected (!)" if named else "  rejected (!)",
+                        style=palette.sev_crit,
                     )
             short.append((acc, head, label, entry))
         rows = fit_login(

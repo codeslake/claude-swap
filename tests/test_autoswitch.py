@@ -1303,6 +1303,52 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)
         assert counts == {"1": 2, "2": 1, "3": 1}
 
+    def test_a_refused_held_active_account_is_read_in_the_next_tick(
+        self, temp_home, monkeypatch
+    ):
+        # No peer: an escalation, which reads the active account too, has
+        # nothing to run for, so only the tick's own plan can name it.
+        h = self._harness(temp_home, monkeypatch, accounts=1)
+        usage = {"1": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(60)  # not due again for two more minutes
+        refused = {
+            **_usage(10),
+            "rejected": {
+                "retry_after_s": None,
+                "resets_at": _iso_at(h.clock.now + 1800),
+            },
+        }
+        h.switcher._usage_store.adopt(
+            {"1": (refused, 0.0)}, {"1": ("a@example.com", "")}, hold_s=600.0
+        )
+        self._tick(h, counts, usage)
+        assert counts["1"] == 2
+
+    @pytest.mark.parametrize("refused", ["1", "2"], ids=["in-use", "peer"])
+    def test_a_streak_of_refusals_is_read_once_under_dynamic(
+        self, temp_home, monkeypatch, refused
+    ):
+        h = self._harness(
+            temp_home, monkeypatch, accounts=2, strategy="dynamic", model="Fable"
+        )
+        reading = {**_usage(10), "scoped": [{"name": "Fable", "pct": 10}]}
+        usage = {"1": reading, "2": reading}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        before = counts[refused]
+        email = {"1": "a@example.com", "2": "b@example.com"}[refused]
+        for _ in range(10):
+            h.clock.advance(15)
+            ends = _iso_at(h.clock.now + 1800)
+            handed = {**reading, "rejected": {"resets_at": ends}}
+            h.switcher._usage_store.adopt(
+                {refused: (handed, 0.0)}, {refused: (email, "")}, hold_s=600.0
+            )
+            self._tick(h, counts, usage)
+        assert counts[refused] == before + 1
+
     def test_near_threshold_escalates_to_full_refresh(self, temp_home, monkeypatch):
         # threshold 90, margin 15 → active at 80% is within the escalation band.
         h = self._harness(temp_home, monkeypatch)
@@ -12433,6 +12479,26 @@ class TestSpentFleet:
         h.tick_with_usage(usage)
         assert h.active_number() == lands, h.events
         assert h.tick_with_usage(usage) is TickOutcome.BLOCKED
+        assert h.active_number() == lands, h.events
+
+    @pytest.mark.parametrize("refused_for, lands", [
+        (None, 2),  # the control: with room, it is taken
+        (3.0, 1),  # its windows reset in 1h, its refusal ends after `1` is back
+        (1.5, 2),  # waited on: it is back first, when the refusal ends
+    ])
+    def test_a_refused_account_with_room_is_dated_by_its_refusal(
+        self, temp_home, refused_for, lands
+    ):
+        h = self._harness(temp_home, strategy="dynamic", model="Fable")
+        extra = {}
+        if refused_for is not None:
+            ends = _iso_at(h.clock.now + refused_for * 3600)
+            extra["rejected"] = {"resets_at": ends}
+        usage = {
+            "1": self._reading(h, (100, 2), (50, 100), (10, 100)),
+            "2": self._reading(h, (10, 1), (10, 1), (10, 1), **extra),
+        }
+        h.tick_with_usage(usage)
         assert h.active_number() == lands, h.events
 
     def test_a_capped_account_whose_limit_just_ended_is_no_landing(self, temp_home):

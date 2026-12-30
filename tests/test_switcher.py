@@ -4830,6 +4830,225 @@ class TestActiveAccountRefresh:
             call("1", "test@example.com", self._REFRESHED),
         ]
 
+    def _put_off(self, sample_sequence_data, how):
+        """A switcher whose slot 1 backup holds the consumed login and whose
+        usage row ``how`` keeps off the fetch path."""
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        store = switcher._usage_store
+        identities = {"1": ("test@example.com", "")}
+        ahead = _iso_ahead(days=2)
+        if how == "held":
+            store.adopt(
+                {"1": ({"seven_day": {"pct": 100, "resets_at": ahead}}, 0.0)},
+                identities, hold_s=3600,
+            )
+        else:
+            claims = store.reserve(["1"], identities, respect_plans=False)
+            usage = {"five_hour": {"pct": 3}}
+            if how == "backoff":
+                usage["rejected"] = {"retry_after_s": 3600, "resets_at": ahead}
+            store.record(
+                {"1": FetchRecord(usage=usage)}, identities, claims,
+                {"1": (store.clock() + 300, 300.0)},
+            )
+        entry = store.entries(identities, [])["1"]
+        assert entry.held(store.clock()) == (how == "held")
+        assert entry.in_backoff(store.clock()) == (how == "backoff")
+        return switcher
+
+    # The auto engine's tick with nothing due.
+    _TICK = {"fetch": set(), "scheduled": True}
+
+    def _pass(self, switcher, live, **kw):
+        """One collect pass over slot 1 as the active account."""
+        info = [(1, "test@example.com", "", "", True, live, "")]
+        with patch.object(switcher, "_read_credentials", return_value=live):
+            return switcher._collect_usage_entries(info, **kw)["1"]
+
+    @pytest.mark.parametrize(
+        "how, kw, profile, asked, saved",
+        [
+            ("held", _TICK, _PROFILE_SELF, 1, True),
+            ("backoff", _TICK, _PROFILE_SELF, 1, True),
+            ("backoff", {"fetch": {"1"}, "scheduled": True}, _PROFILE_SELF, 1, True),
+            # A pass that is neither scheduled nor names a slot sends and writes
+            # nothing.
+            ("held", {}, _PROFILE_SELF, 0, False),
+            ("backoff", {}, _PROFILE_SELF, 0, False),
+            ("held", {"fetch": set()}, _PROFILE_SELF, 0, False),
+            ("backoff", {"fetch": set()}, _PROFILE_SELF, 0, False),
+            # A poll plan is over within minutes.
+            ("planned", _TICK, _PROFILE_SELF, 0, False),
+            ("held", _TICK, {**_PROFILE_SELF, "uuid": "uuid-foreign"}, 1, False),
+        ],
+    )
+    def test_backup_follows_a_rotated_login_while_the_usage_check_is_put_off(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, how, kw, profile, asked, saved,
+    ):
+        switcher = self._put_off(sample_sequence_data, how)
+        before = switcher._usage_store.entries({"1": ("test@example.com", "")}, [])["1"]
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile) as mock_probe, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as mock_fetch:
+            entry = self._pass(switcher, self._REFRESHED, **kw)
+
+        backup = switcher._read_account_credentials("1", "test@example.com")
+        assert backup == (self._REFRESHED if saved else self._EXPIRED)
+        assert mock_probe.call_count == asked
+        mock_fetch.assert_not_called()
+        mock_refresh.assert_not_called()
+        assert (entry.backoff_until, entry.held_until) == (
+            before.backoff_until, before.held_until
+        )
+
+    @pytest.mark.parametrize(
+        "how, why",
+        [("backoff", "degraded"), ("backoff", "expired"), ("held", "not-finite")],
+    )
+    def test_a_put_off_row_asks_nothing_for_a_login_it_cannot_use(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, how, why,
+    ):
+        switcher = self._put_off(sample_sequence_data, how)
+        live = self._REFRESHED
+        if why == "degraded":
+            switcher._record_active_verdict(ActiveCredentials(live, False, True))
+        else:
+            expires_at = "1000" if why == "expired" else "NaN"
+            live = live.replace("9999999999000", expires_at)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as mock_probe:
+            entry = self._pass(switcher, live, **self._TICK)
+
+        mock_probe.assert_not_called()
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._EXPIRED
+        assert entry.sentinel == (USAGE_TOKEN_EXPIRED if why == "expired" else None)
+
+    @pytest.mark.parametrize(
+        "profile, ahead",
+        [
+            (None, False),
+            ({"uuid": "uuid-x", "email": None, "organizationUuid": None}, False),
+            (_PROFILE_SELF, True),
+        ],
+        ids=["no-answer", "partial-profile", "verdict-without-a-write"],
+    )
+    def test_a_put_off_login_is_tried_once_per_retry_interval(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, profile, ahead,
+    ):
+        # The stored uuid is what turns _PROFILE_SELF into a verdict.
+        if not ahead:
+            sample_sequence_data["accounts"]["1"].pop("uuid")
+        switcher = self._put_off(sample_sequence_data, "held")
+        next_login = self._REFRESHED.replace("rt-new", "rt-next")
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile) as mock_probe, \
+             patch.object(switcher, "_backup_is_ahead",
+                          return_value=ahead) as is_ahead, \
+             patch.object(switcher, "_resync_rotated_backup",
+                          wraps=switcher._resync_rotated_backup) as resync:
+            self._pass(switcher, self._REFRESHED, **self._TICK)
+            self._pass(switcher, self._REFRESHED, **self._TICK)
+            assert (resync.call_count, mock_probe.call_count) == (1, 1)
+            assert is_ahead.call_count == int(ahead)
+            # Another login has not been tried.
+            self._pass(switcher, next_login, **self._TICK)
+            assert resync.call_count == 2
+            with patch("claude_swap.autoswitch.PROFILE_RETRY_S", 0):
+                self._pass(switcher, next_login, **self._TICK)
+
+        assert resync.call_count == 3
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._EXPIRED
+
+    def test_an_engine_tick_follows_a_rotated_login_over_a_candidate_style_plan(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """An active slot can still carry a candidate's slower plan. The tick
+        that overrides it names the slot in a pass that is not scheduled."""
+        from claude_swap.autoswitch import AutoSwitchEngine
+        from claude_swap.settings import AutoSwitchSettings
+
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        (temp_home / ".claude" / ".credentials.json").write_text(self._REFRESHED)
+        store = switcher._usage_store
+        identities = {"1": ("test@example.com", "")}
+        usage = {"five_hour": {"pct": 3}}
+        store.clock = lambda: time.time() - 400
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record(
+            {"1": FetchRecord(usage=usage)}, identities, claims,
+            {"1": (store.clock() + 600, 600.0)},
+        )
+        store.clock = time.time
+        store.adopt({"1": (usage, 1000)}, identities, hold_s=3600)
+        engine = AutoSwitchEngine(switcher, AutoSwitchSettings(), lambda event: None)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self._PROFILE_SELF) as mock_probe, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as mock_fetch:
+            engine.tick()
+
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._REFRESHED
+        assert mock_probe.call_count == 1
+        mock_fetch.assert_not_called()
+        mock_refresh.assert_not_called()
+
+    def test_a_refused_held_row_is_resynced_by_its_fetch_then_by_the_put_off_way(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A refusal to check makes a held row due, so that tick's resync is the
+        fetch path's. Once checked, the hold counts again."""
+        from claude_swap.autoswitch import AutoSwitchEngine
+        from claude_swap.settings import AutoSwitchSettings
+
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        (temp_home / ".claude" / ".credentials.json").write_text(self._REFRESHED)
+        reading = {
+            "five_hour": {"pct": 3},
+            "rejected": {"resets_at": _iso_ahead(days=2)},
+        }
+        switcher._usage_store.adopt(
+            {"1": (reading, 0.0)}, {"1": ("test@example.com", "")}, hold_s=3600
+        )
+        engine = AutoSwitchEngine(switcher, AutoSwitchSettings(), lambda event: None)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self._PROFILE_SELF) as mock_probe, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(
+                       {"five_hour": {"pct": 3}})) as mock_fetch, \
+             patch.object(switcher, "_resync_put_off_login",
+                          wraps=switcher._resync_put_off_login) as put_off, \
+             patch.object(switcher, "_resync_rotated_backup",
+                          wraps=switcher._resync_rotated_backup) as resync:
+            engine.tick()
+            assert (put_off.call_count, resync.call_count) == (0, 1)
+            engine.tick()
+            engine.tick()
+
+        assert (put_off.call_count, resync.call_count) == (2, 2)
+        assert (mock_fetch.call_count, mock_probe.call_count) == (1, 1)
+        mock_refresh.assert_not_called()
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._REFRESHED
+
     def test_fresh_fetch_same_lineage_skips_the_resync(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
@@ -21219,6 +21438,25 @@ class TestLoginOnlyInTheCredentialsFile:
                             try_fetch_usage_for_account=MagicMock(side_effect=fetch),
                             fetch_oauth_profile=MagicMock(return_value=profile)):
             yield post
+
+    def test_a_held_row_brings_the_backup_and_the_file_to_a_renewed_item(self):
+        """Claude Code renewed in the Keychain alone, and no usage check of the
+        active slot is due for as long as its row is held."""
+        s = self._world(item=self._new, file=self._old, backup=self._old)
+        identities = {"1": (self._E1, "")}
+        s._usage_store.adopt(
+            {"1": ({"five_hour": {"pct": 100}}, 0.0)}, identities, hold_s=3600
+        )
+        assert s._usage_store.entries(identities, [])["1"].held(
+            s._usage_store.clock()
+        )
+
+        with self._server(profile=self._ME) as post:
+            s.usage_entries_by_account(fetch=set(), scheduled=True)
+
+        in_file = json.loads(self.file.read_text())["claudeAiOauth"]["refreshToken"]
+        assert self._stored(s) == in_file == "rt-new"
+        post.assert_not_called()
 
     @pytest.mark.parametrize("path", ["pass", "switch"])
     @pytest.mark.parametrize("backup", ["_old", "_new"])

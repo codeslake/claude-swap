@@ -362,6 +362,13 @@ def test_format_title_flags_a_rejected_active_account():
     assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ loc · rejected (!) · 42%"
 
 
+def test_format_title_drops_the_word_of_a_refusal_that_has_ended():
+    s = menubar.MenuBarSettings(show_account_name=True, title_pct="5h")
+    ended = {"retry_after_s": None, "resets_at": "2020-01-01T00:00:00+00:00"}
+    usage = {**_USAGE, "rejected": ended}
+    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ loc · 42%"
+
+
 def test_format_title_name_and_5h():
     s = menubar.MenuBarSettings(show_account_name=True, title_pct="5h")
     assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 42%"

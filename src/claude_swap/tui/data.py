@@ -143,7 +143,7 @@ def reset_text(window: dict | None, now: float) -> str | None:
     return f"resets {format_duration(remaining)}"
 
 
-def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
+def chip_label(label: str, reset: str | None, pct: float) -> str:
     """``7d(⟳3d04h):`` from ``reset_text``'s answer, in one width. ``?`` is an
     unknown reset, but an unused 5h window has its whole length left."""
     if not reset:
@@ -152,11 +152,8 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
     if countdown != "now":
         units = {unit: int(n) for n, unit in re.findall(r"(\d+)([dhms])", countdown)}
         days, hours = units.get("d", 0), units.get("h", 0)
-        countdown = (
-            f"{days}d{hours:02d}h"
-            if days or hours >= 10
-            else f"{hours}h{units.get('m', 0):02d}m"
-        )
+        countdown = (f"{days}d{hours:02d}h" if days or hours >= 10
+                     else f"{hours}h{units.get('m', 0):02d}m")
     return f"{label}(⟳{countdown}):"
 
 
@@ -536,12 +533,17 @@ def binding_of(
     settings: AutoSwitchSettings,
     models: tuple[str, ...],
     now: float,
+    *,
+    refusal: bool = True,
 ) -> BindingWindow | None:
     """The window holding ``acc`` back, against its own switch line (else the
-    global one), on the reading and window set the engine ranks by."""
+    global one), on the reading and window set the engine ranks by.
+    ``refusal`` off leaves out the 100% a refused probe stands for, so only
+    what the reading says is named."""
     line = acc.policy.threshold
+    windows = oauth.relevant_windows(acc.usage.ranking_value(now), models)
     return binding_window(
-        oauth.relevant_windows(acc.usage.ranking_value(now), models),
+        [w for w in windows if refusal or w[0] != oauth.REJECTED_LABEL],
         settings.threshold if line is None else line,
         settings.weekly_threshold,
         scale=settings.threshold,

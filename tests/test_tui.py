@@ -35,7 +35,7 @@ from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
-from claude_swap.tui.autoview import _full_candidates
+from claude_swap.tui.autoview import _candidate_note, _full_candidates
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import _full_marks, full_minis
 from claude_swap.usage_store import STALE_OK_S, UsageEntry
@@ -1243,6 +1243,87 @@ class TestDashboard:
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "$$ 95%" in mini_part
             assert "usage unknown" not in mini_part
+
+    async def test_a_refusal_is_worded_unless_a_full_window_says_why(self, tmp_path):
+        def entry(pct7, ends_in=1800):
+            made = make_entry(25.0, pct7)
+            ends = _iso_in(ends_in)
+            made.last_good["rejected"] = {"retry_after_s": None, "resets_at": ends}
+            return made
+
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=entry(10.0)),
+                make_account(2, entry=entry(10.0, ends_in=-60)),
+                make_account(3, entry=entry(100.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+        card, others = panel.split("user2@example.com")
+        with_room, full = others.split("user3@example.com")
+        assert "rejected (!)" in card and "rejected" not in with_room  # ended
+        assert "100%" in full and "rejected" not in full
+
+    @pytest.mark.parametrize(
+        "pct5, pct7, scoped, age_s, told",
+        [
+            (25.0, 99.0, None, 5.0, "7d  99% used · rejected (!)"),
+            (25.0, 100.0, None, 5.0, "7d 100% used"),
+            # Not watched, so the row does not name it and the word stays.
+            (25.0, 30.0, [("Fable", 100.0)], 5.0, "7d  30% used · rejected (!)"),
+            (None, None, None, 5.0, "rejected (!)"),
+            # Too old to rank by, and the refusal still runs.
+            (25.0, 30.0, None, 7200.0, "usage unknown · rejected (!)"),
+        ],
+    )
+    async def test_a_refused_next_best_row_names_no_figure_of_the_refusal(
+        self, tmp_path, fake_engine, pct5, pct7, scoped, age_s, told
+    ):
+        made = make_entry(pct5, pct7, scoped=scoped, age_s=age_s)
+        made.last_good["rejected"] = {"retry_after_s": None, "resets_at": _iso_in(1800)}
+        with_room = make_account(3, entry=make_entry(80.0, 10.0))
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=made), with_room],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+        plain = plain.replace(f"\n  {tui_data.STAYING}", "")  # a note, not a row
+        rows = plain.splitlines()[1:]
+        # Ranked at its limit, whatever the row names.
+        assert rows[0].endswith("user3@example.com  5h  80% used")
+        assert rows[1].endswith(f"user2@example.com  {told}")
+
+    async def test_a_refused_next_best_row_prints_the_line_of_the_window_it_names(
+        self, tmp_path, fake_engine
+    ):
+        (tmp_path / "settings.json").write_text('{"autoswitch": {"weeklyThreshold": 97}}')
+        made = make_entry(25.0, 10.0)
+        made.last_good["rejected"] = {"retry_after_s": None, "resets_at": _iso_in(1800)}
+        fake = FakeSwitcher([make_account(1, active=True), make_account(2, entry=made)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+        plain = plain.replace(f"\n  {tui_data.STAYING}", "")  # a note, not a row
+        # The refusal is judged on the weekly line; the 5h window is not.
+        assert plain.splitlines()[1].endswith("5h  25% used (line 90%) · rejected (!)")
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
@@ -3280,7 +3361,8 @@ class TestAutoScreen:
             "Next best (soonest 7d reset)" if len(spent) == 1
             else "Next best (most headroom)"
         )
-        assert {n for n, row in rows.items() if "no headroom left" in row} == spent
+        assert not [row for row in rows.values() if "no headroom left" in row], best
+        assert {n for n, row in rows.items() if row.endswith("%")} >= spent, best
         assert [row.split()[0] for row in dashboard] == list(rows), dashboard
 
     async def test_candidates_out_of_rotation_stand_last_under_their_reason(
@@ -3909,8 +3991,8 @@ class TestFullRows:
             theirs(4, "7d(⟳4d05h):96% · Fable(⟳4d05h):13%"),
             theirs(3, "7d(⟳4d19h):97% · Fable(⟳4d19h):22%"),
             theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%"),
-            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%", "no headroom left"),
-            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%", "no headroom left"),
+            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%"),
+            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%"),
             theirs(1, "7d(⟳6h22m):91% · Fable(⟳6h22m): 4%",
                    "limit 90% reached · ○ cloud"),
             theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "limit 80% reached"),
@@ -3965,7 +4047,7 @@ class TestFullRows:
 
     @pytest.mark.parametrize(
         "strategy, note",
-        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+        [("dynamic", "Fable(⟳T):100%"), ("best", "limit 90% reached")],
     )
     async def test_a_row_the_engine_would_switch_to_is_not_said_to_be_at_its_line(
         self, tmp_path, fake_engine, strategy, note
@@ -4163,7 +4245,7 @@ class TestFullRows:
 
     @pytest.mark.parametrize(
         "strategy, note",
-        [("dynamic", "no headroom left"), ("best", "limit 90% reached")],
+        [("dynamic", ""), ("best", "limit 90% reached")],
     )
     async def test_full_next_best_gives_each_row_one_note(
         self, tmp_path, fake_engine, strategy, note
@@ -4213,6 +4295,37 @@ class TestFullRows:
             8: "limit 75%",
         }
 
+    @pytest.mark.parametrize("width", [80, 120, 170])
+    async def test_a_refused_row_keeps_the_figures_and_marks_in_columns(
+        self, tmp_path, fake_engine, width
+    ):
+        _rows_settings(tmp_path)
+
+        def refused(week: float) -> UsageEntry:
+            entry = _week(week, 5)
+            entry.last_good["rejected"] = {"resets_at": _iso_in(3600)}
+            return entry
+
+        accounts = [
+            make_account(1, active=True, entry=_week(50, 1)),
+            make_account(2, email="operations.team@example.org", entry=_week(20, 1)),
+            make_account(3, email="kim@example.net.au", entry=refused(40)),
+            make_account(4, email="a.long.account.name@example.com", entry=refused(100)),
+            dataclasses.replace(make_account(5, entry=_week(30, 1)), disabled=True),
+        ]
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (width, 50))
+
+        for listed, mark in ((dashboard, "(disabled)"), (best, "auto-swap off")):
+            rows = {row.split()[0]: row for row in listed if "7d(⟳" in row}
+            assert sorted(rows) == ["2", "3", "4", "5"], listed
+            assert all(cell_len(row) <= width for row in rows.values()), listed
+            for figure in ("7d(⟳", "Fable(⟳"):
+                assert len({row.index(figure) for row in rows.values()}) == 1, listed
+            assert rows["3"].index("refused") == rows["5"].index(mark), listed
+            # A full window says why by itself.
+            assert not any(word in rows["4"] for word in ("refused", "rejected")), listed
+
     @pytest.mark.parametrize(
         "strategy, active, heading",
         [
@@ -4254,6 +4367,56 @@ class TestFullRows:
         assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
 
 
+@pytest.mark.parametrize("out, cap, error, note", [
+    (None, None, None, "refused"),
+    ("disabled", None, None, "auto-swap off"),
+    (None, None, NO_PLAN_ERROR, "no active plan"),
+    (None, 30.0, None, "limit 30% reached"),
+])
+def test_a_refusal_is_noted_behind_why_an_account_is_out(out, cap, error, note):
+    entry = _week(40, 5, last_error=error)
+    entry.last_good["rejected"] = {"resets_at": _iso_in(3600)}
+    acc = dataclasses.replace(
+        make_account(2, entry=entry), policy=AccountPolicy(weekly_cap=cap)
+    )
+
+    text, apart = _candidate_note(
+        acc, AutoSwitchSettings(), (), out, False, time.time(), Palette.DARK
+    )
+
+    assert (text.plain, apart) == (note, True)
+
+
+@pytest.mark.asyncio
+async def test_an_ended_refusal_is_worded_in_no_full_list(tmp_path, fake_engine):
+    _rows_settings(tmp_path, strategy="best")
+
+    def ended(week: float, **fields) -> UsageEntry:
+        entry = _week(week, 5, **fields)
+        entry.last_good["rejected"] = {"resets_at": _iso_in(-60)}
+        return entry
+
+    accounts = [
+        make_account(1, active=True, entry=_week(50, 1)),
+        make_account(2, entry=ended(20)),
+        make_account(3, entry=ended(30, consecutive_failures=2)),  # reads fail since
+        make_account(4, entry=_week(40, 1)),
+    ]
+
+    dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+    rows = {row.split()[0]: row for row in best[1:] if "@" in row}
+    assert not [row for row in [*dashboard, *best] if "refused" in row], best
+    assert best[0] == "Next best (most headroom)", best
+    assert list(rows) == ["2", "3", "4"], best
+    assert rows["3"].endswith("usage out of date"), best
+    # Not set apart: the heading is read off it, and it may be a landing.
+    plain = _full_candidates(
+        [accounts[1]], [], {}, AutoSwitchSettings(), (), time.time(), 160, Palette.DARK
+    )[1]
+    assert plain == ["2"]
+
+
 def _words(row: str) -> str:
     """A row's words one space apart, every countdown as ``T``."""
     return re.sub(r"⟳\w+", "⟳T", " ".join(row.split()))
@@ -4291,12 +4454,12 @@ async def test_full_rows_draw_every_kind_of_window(tmp_path, fake_engine):
         "2 work (user2@example.com) [Acme] 5h ? 7d(⟳T): 20% "
         "Fable(⟳T):100% (!) Opus(⟳T): 40% th 75%"
     )
-    assert "rejected(⟳T) (!)" in rows["3"], rows["3"]
+    assert rows["3"].endswith("7d(⟳T): 30% refused"), rows["3"]
     # No model is watched: "Next best" shows one only at its limit.
     assert best["2"] == (
         "2 user2@example.com 5h ? · 7d(⟳T):20% · Fable(⟳T):100% limit 75%"
     )
-    assert "rejected(⟳T):100%" in best["3"], best["3"]
+    assert best["3"].endswith("7d(⟳T):30% refused"), best["3"]
 
 
 @pytest.mark.parametrize(
@@ -4558,12 +4721,15 @@ def _mark_accounts() -> list[AccountSnapshot]:
     rows = [
         ("kim@example.com", used(1, 1)),
         ("dev@example.com", used(12, 41, Sonnet=8, Fable=7)),
-        ("dev@example.com", used(4, 20, Fable=100)),
+        ("dev@example.com", _entry(**used(4, 20, Fable=100).last_good, rejected=_window(100, 200))),
         ("billing@example.com", UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED)),
         ("research@example.org", dataclasses.replace(used(33, 50), last_error=NO_PLAN_ERROR)),
         ("token@example.com", _entry(rejected=_window(100, 200))),
         ("idle@example.com", _entry(five_hour=ended, seven_day=_window(9, 3180),
                                     scoped=[{"name": "Sonnet", **ended}, {"name": "Fable", **ended}])),
+        ("token@example.org", _entry(five_hour=_window(3, 200), seven_day=_window(40, 3180),
+                                     scoped=[{"name": "Fable", **ended}], rejected=_window(100, 200))),
+        ("token@example.net", _entry(seven_day=_window(100, 3180), rejected=_window(100, 200))),
     ]
     accounts = [make_account(n, active=n == 1, email=email, entry=usage)
                 for n, (email, usage) in enumerate(rows, 1)]
@@ -4572,6 +4738,7 @@ def _mark_accounts() -> list[AccountSnapshot]:
         subscription_plan={"plan": {"organizationType": "claude_team"}, "fetchedAt": time.time()},
     )
     accounts[2] = dataclasses.replace(accounts[2], cloud_pinned=True, disabled=True)
+    accounts[7] = dataclasses.replace(accounts[7], policy=AccountPolicy(threshold=75.0))  # a mark beside "refused"
     return accounts
 
 
@@ -4676,20 +4843,24 @@ class TestRowForms:
         dashboard, next_best = await _both_listed(app, 170)
         assert dashboard[0] == [
             " 7  idle@example.com                    5h    ?          7d(⟳2d05h):  9%  Sonnet    ?          Fable    ?",
-            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%  Fable(⟳2d05h):  7%                            th 75% · Team",
+            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%  Fable(⟳2d05h):  7%      th 75% · Team",
             " 5  research@example.org                no plan",
-            " 6  token@example.com                                                                                                  rejected(⟳3h20m) (!)",
+            " 6  token@example.com                   usage unknown                                                                  refused",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                       Fable    ?              refused th 75%",
+            " 9  token@example.net                                    7d(⟳2d05h):100%",
             " 4  billing@example.com                 re-login needed \u2014 refresh token dead; run: cswap login 4",
-            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)                        ○ cloud (disabled)",
+            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)  ○ cloud (disabled)",
         ]
         assert next_best[0] == [
             "  active account below its line: staying",
-            "   7  idle@example.com      5h ?           · 7d(⟳2d05h): 9% · Sonnet ?",
-            "   2  dev@example.com       5h(⟳3h20m):12% · 7d(⟳2d05h):41% · Sonnet(⟳2d05h):8%                                               limit 75%",
-            "   5  research@example.org                                                                                                    no active plan",
-            "   6  token@example.com                                                           rejected(⟳3h20m):100%                       limit 90% reached",
+            "   7  idle@example.com      5h ?           · 7d(⟳2d05h):  9% · Sonnet ?",
+            "   2  dev@example.com       5h(⟳3h20m):12% · 7d(⟳2d05h): 41% · Sonnet(⟳2d05h):8%                       limit 75%",
+            "   5  research@example.org                                                                             no active plan",
+            "   6  token@example.com     usage unknown                                                              refused",
+            "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           refused",
+            "   9  token@example.net                      7d(⟳2d05h):100%                                           7d limit reached",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
-            "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h):20%                                             · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
+            "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h): 20%                     · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
         ]
         # The login command is whole above, and no other row moves for it.
         app = _rows_app(tmp_path, "full", accounts=[a for a in accounts if a.number != "4"], model="sonnet")
@@ -4706,6 +4877,11 @@ class TestRowForms:
                  _full_candidates(ended, [], {}, AutoSwitchSettings(), (), now, 170, Palette.DARK)[0])
         styles = [{s.style for s in row.spans if "re-login" in row.plain[s.start:s.end]} for (row,) in drawn]
         assert styles == [{Palette.DARK.sev_warn}, {Palette.DARK.muted}]
+        refused = [accounts[7]]  # the mark beside "th 75%": muted in both lists
+        drawn = [*full_minis(refused, now, 170, palette=Palette.DARK, tag_shown=bool),
+                 *_full_candidates(refused, [], {}, AutoSwitchSettings(), (), now, 170, Palette.DARK)[0]]
+        styles = [{s.style for s in row.spans if "refused" in row.plain[s.start:s.end]} for row in drawn]
+        assert styles == [{Palette.DARK.muted}] * 2
 
     async def test_the_key_is_named_once_where_the_rows_are(self, tmp_path, fake_engine):
         def named() -> int:  # the key, in the footer
