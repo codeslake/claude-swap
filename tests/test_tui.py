@@ -4370,12 +4370,12 @@ async def test_full_rows_draw_every_kind_of_window(tmp_path, fake_engine):
         "2 work (user2@example.com) [Acme] 5h ? 7d(⟳T): 20% "
         "Fable(⟳T):100% (!) Opus(⟳T): 40% th 75%"
     )
-    assert "rejected(⟳T) (!)" in rows["3"], rows["3"]
+    assert rows["3"].endswith("7d(⟳T): 30% refused"), rows["3"]
     # No model is watched: "Next best" shows one only at its limit.
     assert best["2"] == (
         "2 user2@example.com 5h ? · 7d(⟳T):20% · Fable(⟳T):100% limit 75%"
     )
-    assert "rejected(⟳T):100%" in best["3"], best["3"]
+    assert best["3"].endswith("7d(⟳T):30% refused"), best["3"]
 
 
 @pytest.mark.parametrize(
@@ -4637,12 +4637,15 @@ def _mark_accounts() -> list[AccountSnapshot]:
     rows = [
         ("kim@example.com", used(1, 1)),
         ("dev@example.com", used(12, 41, Sonnet=8, Fable=7)),
-        ("dev@example.com", used(4, 20, Fable=100)),
+        ("dev@example.com", _entry(**used(4, 20, Fable=100).last_good, rejected=_window(100, 200))),
         ("billing@example.com", UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED)),
         ("research@example.org", dataclasses.replace(used(33, 50), last_error=NO_PLAN_ERROR)),
         ("token@example.com", _entry(rejected=_window(100, 200))),
         ("idle@example.com", _entry(five_hour=ended, seven_day=_window(9, 3180),
                                     scoped=[{"name": "Sonnet", **ended}, {"name": "Fable", **ended}])),
+        ("token@example.org", _entry(five_hour=_window(3, 200), seven_day=_window(40, 3180),
+                                     scoped=[{"name": "Fable", **ended}], rejected=_window(100, 200))),
+        ("token@example.net", _entry(seven_day=_window(100, 3180), rejected=_window(100, 200))),
     ]
     accounts = [make_account(n, active=n == 1, email=email, entry=usage)
                 for n, (email, usage) in enumerate(rows, 1)]
@@ -4651,6 +4654,7 @@ def _mark_accounts() -> list[AccountSnapshot]:
         subscription_plan={"plan": {"organizationType": "claude_team"}, "fetchedAt": time.time()},
     )
     accounts[2] = dataclasses.replace(accounts[2], cloud_pinned=True, disabled=True)
+    accounts[7] = dataclasses.replace(accounts[7], policy=AccountPolicy(threshold=75.0))  # a mark beside "refused"
     return accounts
 
 
@@ -4755,20 +4759,24 @@ class TestRowForms:
         dashboard, next_best = await _both_listed(app, 170)
         assert dashboard[0] == [
             " 7  idle@example.com                    5h    ?          7d(⟳2d05h):  9%  Sonnet    ?          Fable    ?",
-            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%  Fable(⟳2d05h):  7%                            th 75% · Team",
+            " 2  work (dev@example.com)  [Acme]      5h(⟳3h20m): 12%  7d(⟳2d05h): 41%  Sonnet(⟳2d05h):  8%  Fable(⟳2d05h):  7%      th 75% · Team",
             " 5  research@example.org                no plan",
-            " 6  token@example.com                                                                                                  rejected(⟳3h20m) (!)",
+            " 6  token@example.com                   usage unknown                                                                  refused",
+            " 8  token@example.org                   5h(⟳3h20m):  3%  7d(⟳2d05h): 40%                       Fable    ?              refused th 75%",
+            " 9  token@example.net                                    7d(⟳2d05h):100%",
             " 4  billing@example.com                 re-login needed \u2014 refresh token dead; run: cswap login 4",
-            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)                        ○ cloud (disabled)",
+            " 3  dev@example.com         [personal]  5h(⟳3h20m):  4%  7d(⟳2d05h): 20%                       Fable(⟳2d05h):100% (!)  ○ cloud (disabled)",
         ]
         assert next_best[0] == [
             "  active account below its line: staying",
-            "   7  idle@example.com      5h ?           · 7d(⟳2d05h): 9% · Sonnet ?",
-            "   2  dev@example.com       5h(⟳3h20m):12% · 7d(⟳2d05h):41% · Sonnet(⟳2d05h):8%                                               limit 75%",
-            "   5  research@example.org                                                                                                    no active plan",
-            "   6  token@example.com                                                           rejected(⟳3h20m):100%                       limit 90% reached",
+            "   7  idle@example.com      5h ?           · 7d(⟳2d05h):  9% · Sonnet ?",
+            "   2  dev@example.com       5h(⟳3h20m):12% · 7d(⟳2d05h): 41% · Sonnet(⟳2d05h):8%                       limit 75%",
+            "   5  research@example.org                                                                             no active plan",
+            "   6  token@example.com     usage unknown                                                              refused",
+            "   8  token@example.org     5h(⟳3h20m): 3% · 7d(⟳2d05h): 40%                                           refused",
+            "   9  token@example.net                      7d(⟳2d05h):100%                                           7d limit reached",
             "   4  billing@example.com   re-login needed \u2014 refresh token dead; run: cswap login 4",
-            "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h):20%                                             · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
+            "   3  dev@example.com       5h(⟳3h20m): 4% · 7d(⟳2d05h): 20%                     · Fable(⟳2d05h):100%  auto-swap off · ○ cloud",
         ]
         # The login command is whole above, and no other row moves for it.
         app = _rows_app(tmp_path, "full", accounts=[a for a in accounts if a.number != "4"], model="sonnet")
@@ -4785,6 +4793,11 @@ class TestRowForms:
                  _full_candidates(ended, [], {}, AutoSwitchSettings(), (), now, 170, Palette.DARK)[0])
         styles = [{s.style for s in row.spans if "re-login" in row.plain[s.start:s.end]} for (row,) in drawn]
         assert styles == [{Palette.DARK.sev_warn}, {Palette.DARK.muted}]
+        refused = [accounts[7]]  # the mark beside "th 75%": muted in both lists
+        drawn = [*full_minis(refused, now, 170, palette=Palette.DARK, tag_shown=bool),
+                 *_full_candidates(refused, [], {}, AutoSwitchSettings(), (), now, 170, Palette.DARK)[0]]
+        styles = [{s.style for s in row.spans if "refused" in row.plain[s.start:s.end]} for row in drawn]
+        assert styles == [{Palette.DARK.muted}] * 2
 
     async def test_the_key_is_named_once_where_the_rows_are(self, tmp_path, fake_engine):
         def named() -> int:  # the key, in the footer

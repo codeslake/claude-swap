@@ -38,7 +38,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
 from claude_swap.lines import weekly_capped
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
-from claude_swap.oauth import FIVE_HOUR_LABEL, REJECTED_LABEL
+from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.poll_policy import NO_PLAN_ERROR
 from claude_swap.settings import (
     AUTOSWITCH_STRATEGIES,
@@ -100,17 +100,16 @@ def _candidate_chips(
         return {}
 
     def passed(window: tuple) -> bool:
-        return window[0] != REJECTED_LABEL and oauth.window_reset_passed(
-            {"resets_at": window[2]}, now
-        )
+        return oauth.window_reset_passed({"resets_at": window[2]}, now)
 
     # Without its ``source``: a header reading short of a window is not fit to
-    # rank, but its figures are still figures.
-    windows = oauth.relevant_windows({**last_good, "source": None}, ("all",))
+    # rank, but its figures are still figures. A refusal is a note, no window.
+    read = {**last_good, "source": None, "rejected": None}
+    windows = oauth.relevant_windows(read, ("all",))
     spend = spend_chip(acc, now, palette)
     kept = [
         window for window in windows
-        if window[0] in (FIVE_HOUR_LABEL, "7d", REJECTED_LABEL)
+        if window[0] in (FIVE_HOUR_LABEL, "7d")
         or window[0].lower() in configured or "all" in configured
         or (window[1] >= 100 and not passed(window))
     ]
@@ -165,6 +164,8 @@ def _candidate_note(
     cap = acc.policy.weekly_cap
     if weekly_capped(cap, reading):
         return warn(f"limit {cap:g}% reached")
+    if oauth.unexplained_refusal(usage.last_good, now) is not None:
+        return muted("refused")
     for label, pct, _resets_at in oauth.relevant_windows(reading, models):
         if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
             return muted(f"{label} limit reached")
