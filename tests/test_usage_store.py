@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import menubar, oauth, usage_rows, usage_store
+from claude_swap import json_output, menubar, oauth, usage_rows, usage_store
 from claude_swap.tui import widgets
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
@@ -2384,6 +2385,321 @@ class TestRefusedReading:
         self._adopt(store, _room(clock))
         assert store.entries(IDENT)["1"].refused_at is None
         assert not self._check(store, FetchRecord(usage=_room(clock)))
+
+
+def _bare(clock, ahead: float | None = 1800.0) -> dict:
+    """A hand-over that says only that the account was refused."""
+    rejected: dict = {"retry_after_s": None}
+    if ahead is not None:
+        rejected["resets_at"] = _window(clock, 0.0, ahead)["resets_at"]
+    return {"rejected": rejected}
+
+
+def _row(store) -> dict:
+    return json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+
+
+class TestRefusalWithoutFigures:
+    """An adopted refusal alone leaves the stored figures and their date."""
+
+    def _refuse(self, store, reading, age_s=0.0, **kwargs) -> set[str]:
+        return store.adopt({"1": (reading, age_s)}, IDENT, **kwargs)
+
+    def _old_figures(self, store, clock) -> dict:
+        figures = _room(clock, 99.0)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        clock.advance(5400.0)
+        return figures
+
+    def _check(self, store, outcome, **mode) -> bool:
+        claims = store.reserve(["1"], IDENT, **(mode or {"respect_plans": True}))
+        if claims:
+            store.record({"1": outcome}, IDENT, claims)
+        return bool(claims)
+
+    @pytest.mark.parametrize("error", ["timeout", "http-429"])
+    def test_old_figures_stay_and_the_account_is_out(self, store, clock, error):
+        figures = self._old_figures(store, clock)
+        read_at = clock.now - 5400.0
+        refused = _bare(clock, 7200.0)
+        assert self._refuse(store, refused) == {"1"}
+        assert self._check(store, FetchRecord(error=error))
+        for wait in (0.0, 3601.0):
+            clock.advance(wait)
+            entry = store.entries(IDENT)["1"]
+            assert oauth.account_headroom(entry.decision_value()) == 0
+            assert entry.last_good == {**figures, **refused}
+            assert entry.fetched_at == read_at
+
+    @pytest.mark.parametrize("ahead", [1800.0, None])
+    def test_a_streak_is_checked_once(self, store, clock, ahead):
+        self._old_figures(store, clock)
+        checks = 0
+        for _ in range(10):
+            self._refuse(store, _bare(clock, ahead))
+            checks += self._check(store, FetchRecord(usage=_room(clock)))
+            clock.advance(15)
+        assert checks == 1
+
+    def test_without_a_reset_it_ends_by_itself(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, None))
+        assert self._check(store, FetchRecord(error="timeout"))
+        clock.advance(usage_store.REFUSAL_S - 1)
+        value = store.entries(IDENT)["1"].decision_value()
+        assert oauth.account_headroom(value) == 0
+        clock.advance(1)
+        assert store.entries(IDENT)["1"].decision_value() is None
+
+    @pytest.mark.parametrize(
+        "error, retry_after", [("http-429", 3600.0), ("timeout", None)]
+    )
+    def test_an_ended_one_leaves_the_figures_to_decide(
+        self, store, clock, error, retry_after
+    ):
+        figures = {
+            "five_hour": _window(clock, 50.0, 10_800.0),
+            "seven_day": _window(clock, 40.0, 259_200.0),
+        }
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, None))
+        assert self._check(
+            store, FetchRecord(error=error, retry_after_s=retry_after)
+        )
+        value = store.entries(IDENT)["1"].decision_value()
+        assert oauth.account_headroom(value) == 0
+        clock.advance(usage_store.REFUSAL_S)
+        entry = store.entries(IDENT)["1"]
+        assert STALE_OK_S < entry.age_s < usage_store.RATE_LIMIT_TRUST_MAX_AGE_S
+        assert entry.decision_value() == figures
+        assert oauth.account_headroom(entry.decision_value()) == 50
+        assert "rejected" in _row(store)["lastGood"]
+
+    def test_an_ended_one_leaves_old_figures_as_the_last_resort(self, store, clock):
+        figures = {
+            "five_hour": _window(clock, 50.0, 10_800.0),
+            "seven_day": _window(clock, 40.0, 259_200.0),
+        }
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, None))
+        assert self._check(
+            store, FetchRecord(error="http-429", retry_after_s=3600.0)
+        )
+        clock.advance(usage_store.REFUSAL_S - 1)
+        value = store.entries(IDENT)["1"].ranking_value(clock.now)
+        assert oauth.account_headroom(value) == 0
+        clock.advance(usage_store.RATE_LIMIT_TRUST_MAX_AGE_S)
+        entry = store.entries(IDENT)["1"]
+        assert entry.ranking_value(clock.now) is None
+        assert entry.last_resort_value() == figures
+        assert oauth.account_headroom(entry.last_resort_value()) == 50
+
+    @pytest.mark.parametrize("probed", [False, True])
+    def test_an_ended_one_alone_reads_as_unknown(self, store, clock, probed):
+        if probed:  # A header probe's own reading, which names its source.
+            reading = {**_bare(clock, 60.0), "source": oauth.USAGE_SOURCE_HEADERS}
+            store.record({"1": FetchRecord(usage=reading)}, IDENT)
+            clock.advance(60.0)
+        else:
+            self._refuse(store, _bare(clock, None))
+            clock.advance(usage_store.REFUSAL_S)
+        entry = store.entries(IDENT)["1"]
+        assert json_output.usage_fields(entry.decision_value())[0] != "ok"
+        assert entry.last_good is None
+        assert entry.decision_value() is None
+        assert widgets.usage_rows(entry.last_good, clock.now) == []
+
+    def test_an_ended_one_lifts_no_hold(self, store, clock):
+        figures = _room(clock)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, 300.0))
+        clock.advance(300.0)
+        # The stored figures handed over again: not newer, so only held.
+        self._refuse(store, figures, age_s=300.0, hold_s=600.0)
+        assert store.entries(IDENT)["1"].held_until == clock.now + 600.0
+
+    def test_a_past_reset_counts_like_none(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, -60.0), age_s=100.0)
+        resets_at = store.entries(IDENT)["1"].last_good["rejected"]["resets_at"]
+        assert datetime.fromisoformat(resets_at).timestamp() == (
+            clock.now - 100.0 + usage_store.REFUSAL_S
+        )
+
+    @pytest.mark.parametrize("hold_s", [None, 600.0])
+    def test_an_ended_one_stores_nothing(self, store, clock, hold_s):
+        ended = _bare(clock, None)
+        assert self._refuse(
+            store, ended, age_s=usage_store.REFUSAL_S, hold_s=hold_s
+        ) == set()
+        assert store.entries(IDENT)["1"].last_good is None
+
+    def test_with_nothing_stored_it_is_the_reading(self, store, clock):
+        assert self._refuse(store, _bare(clock), age_s=40.0) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.fetched_at == clock.now - 40.0
+        assert oauth.account_headroom(entry.decision_value()) == 0
+        assert entry.refused_at == clock.now
+
+    def test_one_older_than_the_stored_reading_is_ignored(self, store, clock):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(10)
+        assert self._refuse(store, _bare(clock), age_s=30.0) == set()
+        assert store.entries(IDENT)["1"].last_good == USAGE
+        # The same instant is not older.
+        assert self._refuse(store, _bare(clock), age_s=10.0) == {"1"}
+        assert "rejected" in store.entries(IDENT)["1"].last_good
+
+    def _assert_untouched(self, store, *readings) -> None:
+        before = _row(store)
+        for reading in readings:
+            os.utime(store.path, ns=(0, 0))
+            assert self._refuse(store, reading) == {"1"}
+            assert _row(store) == before
+            assert store.path.stat().st_mtime_ns  # written all the same
+
+    def test_one_covered_by_a_running_refusal_changes_nothing(self, store, clock):
+        self._old_figures(store, clock)
+        refused = _bare(clock)
+        self._refuse(store, refused)
+        clock.advance(15)
+        self._assert_untouched(store, refused, _bare(clock, None))
+
+    def test_a_later_end_replaces_the_stored_one(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, 1800.0))
+        later = _bare(clock, 3600.0)
+        self._refuse(store, later)
+        assert store.entries(IDENT)["1"].last_good["rejected"] == later["rejected"]
+
+    def test_a_running_end_only_moves_later_beside_a_window_without_reset(
+        self, store, clock
+    ):
+        figures = _room(clock, scoped=[{"name": "Fable", "pct": 100.0}])
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        self._refuse(store, _bare(clock, 7200.0))
+        clock.advance(15)
+        self._assert_untouched(store, _bare(clock, None), _bare(clock, 1800.0))
+        later = _bare(clock, 10_800.0)
+        self._refuse(store, later)
+        assert store.entries(IDENT)["1"].last_good["rejected"] == later["rejected"]
+
+    @pytest.mark.parametrize("window_ahead", [1740.0, 86_400.0])
+    def test_one_covered_by_a_full_window_changes_nothing(
+        self, store, clock, window_ahead
+    ):
+        full = _room(clock, seven_day=_window(clock, 100.0, window_ahead))
+        store.record({"1": FetchRecord(usage=full)}, IDENT)
+        self._assert_untouched(store, _bare(clock), _bare(clock, None))
+
+    @pytest.mark.parametrize("why", ["resets sooner", "untrusted", "no end"])
+    def test_one_not_covered_is_merged(self, store, clock, why):
+        full = _room(clock, seven_day=_window(clock, 100.0))
+        if why == "resets sooner":
+            full["seven_day"] = _window(clock, 100.0, 1739.0)
+        elif why == "no end":
+            full["rejected"] = {"retry_after_s": None, "resets_at": None}
+        store.record({"1": FetchRecord(usage=full)}, IDENT)
+        if why == "untrusted":
+            clock.advance(5400.0)
+        refused = _bare(clock)
+        assert self._refuse(store, refused) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good == {**full, **refused}
+        assert oauth.account_headroom(entry.decision_value()) == 0
+
+    @pytest.mark.parametrize(
+        "ahead, held_for", [(None, 900.0), (300.0, 300.0), (7200.0, 900.0)]
+    )
+    def test_the_hold_outlasts_the_check(self, store, clock, ahead, held_for):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, ahead))
+        refused_at = clock.now
+        assert self._check(store, FetchRecord(usage=_room(clock)))
+        assert store.entries(IDENT)["1"].held_until == refused_at + held_for
+        clock.advance(SERVE_TTL_S + 1)
+        for mode in MODES:
+            assert not self._check(store, FetchRecord(usage=_room(clock)), **mode)
+        clock.advance(held_for)
+        assert self._check(store, FetchRecord(usage=_room(clock)))
+
+    @pytest.mark.parametrize(
+        "beside", ["a check owed", "a sentinel check", "a full window"]
+    )
+    def test_figures_from_before_a_running_refusal_are_ignored(
+        self, store, clock, beside
+    ):
+        five_hour = 100.0 if beside == "a full window" else 99.0
+        store.record({"1": FetchRecord(usage=_room(clock, five_hour))}, IDENT)
+        clock.advance(5400.0)
+        self._refuse(store, _bare(clock), age_s=30.0)
+        if beside == "a sentinel check":
+            assert self._check(store, FetchRecord(sentinel="token expired"))
+        clock.advance(10)
+        before = _row(store)
+        assert self._refuse(store, _room(clock), age_s=60.0) == set()
+        assert _row(store) == before
+        # Measured after the refusal: taken.
+        after = _room(clock)
+        assert self._refuse(store, after, age_s=35.0) == {"1"}
+        assert store.entries(IDENT)["1"].last_good == after
+
+    def test_an_older_refusal_does_not_move_that_moment_back(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, 1800.0))
+        clock.advance(20)
+        self._refuse(store, _bare(clock, 3600.0), age_s=50.0)
+        assert self._refuse(store, _room(clock), age_s=30.0) == set()
+
+    def test_once_it_ends_the_figures_date_alone_decides(self, store, clock):
+        self._old_figures(store, clock)
+        self._refuse(store, _bare(clock, 300.0))
+        clock.advance(300)
+        assert self._refuse(store, _room(clock), age_s=400.0) == {"1"}
+
+    def test_a_longer_hold_is_not_shortened(self, store, clock):
+        store.adopt({"1": (_room(clock), 0.0)}, IDENT, hold_s=3600.0)
+        held_until = store.entries(IDENT)["1"].held_until
+        self._refuse(store, _bare(clock, 300.0))
+        assert store.entries(IDENT)["1"].held_until == held_until
+
+    def test_a_full_window_no_longer_trusted_for_a_model_does_not_cover(
+        self, store, clock
+    ):
+        figures = _room(
+            clock, scoped=[{"name": "Fable", **_window(clock, 10.0, 2400.0)}]
+        )
+        figures["five_hour"] = _window(clock, 100.0, 9600.0)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        clock.advance(2401.0)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT, ("Fable",))["1"].decision_value() is None
+        refused = _bare(clock)
+        assert self._refuse(store, refused) == {"1"}
+        entry = store.entries(IDENT, ("Fable",))["1"]
+        assert entry.decision_value() == {**figures, **refused}
+
+    def test_a_probe_reading_unknown_for_a_model_does_not_cover(self, store, clock):
+        figures = _room(clock, 100.0, source=oauth.USAGE_SOURCE_HEADERS)
+        store.record({"1": FetchRecord(usage=figures)}, IDENT)
+        read_at = clock.now
+        refused = _bare(clock)
+        assert self._refuse(store, refused) == {"1"}
+        entry = store.entries(IDENT, ("Fable",))["1"]
+        assert oauth.account_headroom(entry.decision_value(), ("Fable",)) == 0
+        assert entry.last_good == {**figures, **refused}
+        assert entry.fetched_at == read_at
+
+    @pytest.mark.parametrize("ahead", [None, 1800.0])
+    def test_only_a_named_end_is_a_retry_after_deadline(self, store, clock, ahead):
+        self._old_figures(store, clock)
+        reading = _bare(clock, ahead)
+        reading["rejected"]["retry_after_s"] = 30
+        self._refuse(store, reading)
+        until = None if ahead is None else clock.now + ahead
+        assert store.entries(IDENT)["1"].backoff_until == until
+        checked = self._check(store, FetchRecord(usage=_room(clock)))
+        assert checked is (ahead is None)
 
 
 class TestAttemptLedger:

@@ -1349,6 +1349,39 @@ class TestAdaptiveScheduler:
             self._tick(h, counts, usage)
         assert counts[refused] == before + 1
 
+    @pytest.mark.parametrize(
+        "handed, settings",
+        [
+            ("alone", {}),
+            ("beside its figures", {}),
+            ("alone", {"strategy": "dynamic"}),
+        ],
+        ids=["alone", "beside its figures", "alone-dynamic"],
+    )
+    def test_a_refused_active_account_with_old_figures_is_left(
+        self, temp_home, monkeypatch, handed, settings
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2, **settings)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(5400)  # the figures are 90 minutes old
+        reading = {
+            "rejected": {
+                "retry_after_s": None,
+                "resets_at": _iso_at(h.clock.now + 1800),
+            }
+        }
+        age_s = 0.0
+        if handed == "beside its figures":
+            reading, age_s = {**_usage(50), **reading}, 5399.0
+        h.switcher._usage_store.adopt(
+            {"1": (reading, age_s)}, {"1": ("a@example.com", "")}
+        )
+        outcome = self._tick(h, counts, usage, errors_by_num={"1": "timeout"})
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
     def test_near_threshold_escalates_to_full_refresh(self, temp_home, monkeypatch):
         # threshold 90, margin 15 → active at 80% is within the escalation band.
         h = self._harness(temp_home, monkeypatch)
