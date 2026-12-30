@@ -676,18 +676,31 @@ class AutoScreen(Screen):
             else:
                 # The raw pct of the window that binds, and — only once the
                 # lines differ, globally or for this account — the line it is
-                # judged against.
-                if oauth.window_reset_passed({"resets_at": binding.resets_at}, now):
-                    # Ranked as unused, but not a reading: shown as unknown.
-                    # With no "%" to line up, it is all after an empty label.
-                    entry.append(f"  {binding.label} ?", style=palette.muted)
-                else:
-                    style = palette.severity(binding.pct)
-                    label.append(f"  {binding.label}", style=style)
-                    entry.append(f" {binding.pct:3.0f}% used", style=style)
-                if weekly is not None or acc.policy.threshold is not None:
+                # judged against. A refusal proves no figure: it counts in the
+                # ranking, while the row names the window that binds without it
+                # and words the refusal unless that window is full.
+                named = binding
+                if binding.label == oauth.REJECTED_LABEL:
+                    named = data.binding_of(
+                        acc, settings, models, now, refusal=False
+                    )
+                if named is not None:
+                    if oauth.window_reset_passed({"resets_at": named.resets_at}, now):
+                        # Ranked as unused, but not a reading: shown as unknown.
+                        # With no "%" to line up, it is all after an empty label.
+                        entry.append(f"  {named.label} ?", style=palette.muted)
+                    else:
+                        style = palette.severity(named.pct)
+                        label.append(f"  {named.label}", style=style)
+                        entry.append(f" {named.pct:3.0f}% used", style=style)
+                    if weekly is not None or acc.policy.threshold is not None:
+                        entry.append(
+                            f" (line {pct_label(named.line)}%)", style=palette.muted
+                        )
+                if binding.label == oauth.REJECTED_LABEL:
                     entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
+                        " · rejected (!)" if named else "  rejected (!)",
+                        style=palette.sev_crit,
                     )
             short.append((acc, head, label, entry))
         rows = fit_login(

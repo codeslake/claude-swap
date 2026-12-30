@@ -536,12 +536,17 @@ def binding_of(
     settings: AutoSwitchSettings,
     models: tuple[str, ...],
     now: float,
+    *,
+    refusal: bool = True,
 ) -> BindingWindow | None:
     """The window holding ``acc`` back, against its own switch line (else the
-    global one), on the reading and window set the engine ranks by."""
+    global one), on the reading and window set the engine ranks by.
+    ``refusal`` off leaves out the 100% a refused probe stands for, so only
+    what the reading says is named."""
     line = acc.policy.threshold
+    windows = oauth.relevant_windows(acc.usage.ranking_value(now), models)
     return binding_window(
-        oauth.relevant_windows(acc.usage.ranking_value(now), models),
+        [w for w in windows if refusal or w[0] != oauth.REJECTED_LABEL],
         settings.threshold if line is None else line,
         settings.weekly_threshold,
         scale=settings.threshold,
