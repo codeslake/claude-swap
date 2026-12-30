@@ -514,6 +514,9 @@ class TestNearFullWeek:
             == poll_policy.POST_429_MIN_INTERVAL_S
         )
 
+    def test_a_spent_week_keeps_the_exhausted_cadence(self):
+        assert self._flat(_usage7(10, 99)) == poll_policy.EXHAUSTED_INTERVAL_S
+
 
 class TestScopedProbePause:
     """When the header probe may ask about a spent per-model bucket again."""
