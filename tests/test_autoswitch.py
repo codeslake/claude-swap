@@ -1349,11 +1349,19 @@ class TestAdaptiveScheduler:
             self._tick(h, counts, usage)
         assert counts[refused] == before + 1
 
-    @pytest.mark.parametrize("handed", ["alone", "beside its figures"])
+    @pytest.mark.parametrize(
+        "handed, settings",
+        [
+            ("alone", {}),
+            ("beside its figures", {}),
+            ("alone", {"strategy": "dynamic"}),
+        ],
+        ids=["alone", "beside its figures", "alone-dynamic"],
+    )
     def test_a_refused_active_account_with_old_figures_is_left(
-        self, temp_home, monkeypatch, handed
+        self, temp_home, monkeypatch, handed, settings
     ):
-        h = self._harness(temp_home, monkeypatch, accounts=2)
+        h = self._harness(temp_home, monkeypatch, accounts=2, **settings)
         usage = {"1": _usage(50), "2": _usage(10)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
