@@ -853,20 +853,30 @@ def _apply_weekly_caps(
 
 def _paused_landings(
     numbers: Sequence[str],
+    current: str,
     capped: Mapping[str, tuple[str, float]],
     headroom: Mapping[str, float | None],
     usage: Mapping[str, dict | str | None],
     models: tuple[str, ...],
+    spent: bool,
 ) -> list[str]:
-    """Where an account at its weekly cap goes when none can serve: the
-    ``numbers`` at their limit and under their own cap, the one back soonest
-    first, so work pauses there instead of going on past the cap."""
+    """Where to wait when no account can serve: the ``numbers`` at their limit
+    and under their own cap, the one back soonest first. An account at its cap
+    alone goes to any of them, so work pauses there instead of going on past
+    the cap. ``spent``: ``current`` is at its limit too, so its work is paused
+    already, and only one back sooner is worth a move."""
+    back = {
+        n: _limiting_reset_ts(usage.get(n), models) or math.inf
+        for n in (*numbers, current)
+    }
+    latest = back[current] - RECOVERY_HYSTERESIS_S if spent else None
     return sorted(
         (
             n for n in numbers
             if n not in capped and (h := headroom.get(n)) is not None and h <= 0
+            and (latest is None or back[n] < latest)
         ),
-        key=lambda n: _limiting_reset_ts(usage.get(n), models) or math.inf,
+        key=back.__getitem__,
     )
 
 
@@ -2523,12 +2533,15 @@ class AutoSwitchEngine:
             # nudge — those API-key accounts have no weekly window to consume.
             ordered = api_key_candidates
 
-        if (not ordered and trigger in ("weekly-capped", "disabled-active")
-                and current in capped and (own is None or own > 0)):
-            # Nothing can serve. Work at its own limit is paused already and
-            # stays.
+        spent = own is not None and own <= 0
+        if not ordered and (
+            trigger in ("at-limit", "weekly-capped", "disabled-active")
+            and (spent or current in capped)
+        ):
+            # Nothing can serve.
             ordered = _paused_landings(
-                oauth_candidates, capped, headroom, usage, self._decision_models
+                oauth_candidates, current, capped, headroom, usage,
+                self._decision_models, spent,
             )
 
         if not ordered:

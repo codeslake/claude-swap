@@ -519,12 +519,13 @@ def _rank_tick(
         )
     ):
         ordered = [n for n in candidates if accounts[n].kind == "api_key"]
-    # Nothing can serve; work at its own limit is paused already and stays.
+    # Nothing can serve.
     own = measured[current]
-    if (not ordered and trigger in ("weekly-capped", "disabled-active")
-            and current in capped and (own is None or own > 0)):
+    spent = own is not None and own <= 0
+    if (not ordered and trigger in ("at-limit", "weekly-capped", "disabled-active")
+            and (spent or current in capped)):
         ordered = _paused_landings(
-            oauth_candidates, capped, headroom, usage, rules._models
+            oauth_candidates, current, capped, headroom, usage, rules._models, spent
         )
     if ordered:
         return ordered, ""
