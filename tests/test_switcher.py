@@ -5007,6 +5007,48 @@ class TestActiveAccountRefresh:
         mock_fetch.assert_not_called()
         mock_refresh.assert_not_called()
 
+    def test_a_refused_held_row_is_resynced_by_its_fetch_then_by_the_put_off_way(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A refusal to check makes a held row due, so that tick's resync is the
+        fetch path's. Once checked, the hold counts again."""
+        from claude_swap.autoswitch import AutoSwitchEngine
+        from claude_swap.settings import AutoSwitchSettings
+
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        (temp_home / ".claude" / ".credentials.json").write_text(self._REFRESHED)
+        reading = {
+            "five_hour": {"pct": 3},
+            "rejected": {"resets_at": _iso_ahead(days=2)},
+        }
+        switcher._usage_store.adopt(
+            {"1": (reading, 0.0)}, {"1": ("test@example.com", "")}, hold_s=3600
+        )
+        engine = AutoSwitchEngine(switcher, AutoSwitchSettings(), lambda event: None)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self._PROFILE_SELF) as mock_probe, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(
+                       {"five_hour": {"pct": 3}})) as mock_fetch, \
+             patch.object(switcher, "_resync_put_off_login",
+                          wraps=switcher._resync_put_off_login) as put_off, \
+             patch.object(switcher, "_resync_rotated_backup",
+                          wraps=switcher._resync_rotated_backup) as resync:
+            engine.tick()
+            assert (put_off.call_count, resync.call_count) == (0, 1)
+            engine.tick()
+            engine.tick()
+
+        assert (put_off.call_count, resync.call_count) == (2, 2)
+        assert (mock_fetch.call_count, mock_probe.call_count) == (1, 1)
+        mock_refresh.assert_not_called()
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == self._REFRESHED
+
     def test_fresh_fetch_same_lineage_skips_the_resync(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
