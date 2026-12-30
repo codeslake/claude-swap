@@ -1695,6 +1695,7 @@ class AutoSwitchEngine:
             self._min_effective_threshold(thresholds),
             self.settings.weekly_threshold,
             self._decision_models,
+            self._models,
         )
 
     def _load_health_counters(self, state: dict, current: str) -> None:
@@ -2594,7 +2595,13 @@ class AutoSwitchEngine:
             )[0]
             if unread:
                 # A metered key follows only where no measured peer qualified.
-                ordered = ordered + unread if ordered else unread + api_key_candidates
+                # A measured peer spent on a dropped model still goes last.
+                ordered = sorted(
+                    ordered + unread,
+                    key=lambda n: _model_spent(
+                        last.get(n) or usage.get(n), self._models
+                    ),
+                ) if ordered else unread + api_key_candidates
 
         if (
             self.switcher.account_kind_for(current) == "api_key"
@@ -3419,7 +3426,8 @@ class AutoSwitchEngine:
         Ordered as the strategy orders a forced move: by tier then soonest
         weekly reset under ``priority-consume-first``, soonest weekly reset
         under ``consume-first``, ``dynamic`` and ``weekly-first``, else most
-        headroom against the account's own lines.
+        headroom against the account's own lines. Ahead of that order, an
+        account spent on a model ``dynamic`` is not counting goes last.
         """
         by_reset = settings.strategy in ("consume-first", "dynamic", "weekly-first")
         by_tier = settings.strategy == "priority-consume-first"
@@ -3443,7 +3451,7 @@ class AutoSwitchEngine:
                 key = (soonest, -lh)
             else:
                 key = (-lh,)
-            ranked.append((key, num))
+            ranked.append(((_model_spent(usage.get(num), self._models), *key), num))
         # List order (sequence order) breaks ties.
         ranked.sort(key=lambda t: t[0])
         return [num for _, num in ranked]
@@ -3583,7 +3591,7 @@ class AutoSwitchEngine:
                 continue  # the account we just left; see _no_return_account
             # Spent on a watched model that ``dynamic`` is not counting now (a
             # counted one leaves no headroom): no move by choice onto it while
-            # the active account still has its own, and last for a forced one.
+            # the active account still has its own, and last under any trigger.
             model_spent = _model_spent(usage.get(num), self._models)
             if (model_spent and trigger == "consume-first"
                     and not _model_spent(usage.get(current), self._models)):
@@ -3701,9 +3709,7 @@ class AutoSwitchEngine:
                     # over 44%. Most raw headroom instead, as when nothing is
                     # under its lines (all_above, above), under-line first.
                     key = (1, over, *most_room(num, h))
-            if trigger == "proactive":
-                key = (model_spent, *key)
-            qualifying.append((key, num))
+            qualifying.append(((model_spent, *key), num))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying.sort(key=lambda t: t[0])
         return [num for _, num in qualifying], any_known, active_reset_ts
@@ -4428,11 +4434,7 @@ class AutoSwitchEngine:
         self.settings = replace(self.settings, threshold=threshold)
         # Recomputed, not passed through: a per-account override may still be
         # lower than the new session global, and cadence follows the minimum.
-        self.switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(),
-            self.settings.weekly_threshold,
-            self._decision_models,
-        )
+        self._refresh_poll_policy_inputs(None)
 
     def apply_strategy(self, strategy: str) -> None:
         """Session override from the TUI: the strategy the next tick picks by.

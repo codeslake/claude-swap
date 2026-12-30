@@ -1445,6 +1445,46 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)  # urgent plan due after only 60s
         assert counts["1"] == 3
 
+    def test_the_account_in_use_is_watched_on_a_dropped_model_until_spent(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(
+            temp_home, monkeypatch, accounts=2, strategy="dynamic",
+            model="Fable", weekly_threshold=95.0,
+        )
+
+        def reading(fable: float) -> dict:
+            return {
+                "five_hour": {"pct": 10.0}, "seven_day": {"pct": 50.0},
+                "scoped": [{"name": "Fable", "pct": fable}],
+            }
+
+        counts: dict[str, int] = {}
+        usage = {"1": reading(96), "2": reading(96)}
+
+        def read(wait: float, own: float, peer: float = 96) -> list[float]:
+            h.clock.advance(wait)
+            usage.update({"1": reading(own), "2": reading(peer)})
+            self._tick(h, counts, usage)
+            entries = h.switcher.usage_entries_by_account(fetch=set())
+            return [entries[n].poll_interval_s for n in ("1", "2")]
+
+        read(0, 96)
+        assert h.events[-1].kind != "error"
+        assert h.engine._models_full is True
+        # A move on the model puts a peer on half its interval, so that
+        # counting it would show in the peer's plan.
+        assert read(330, 97, 97) == [60, 300 * 1.5]
+        assert read(67, 97, 97)[0] == 90
+        assert read(100, 97, 97)[0] == 135
+        assert read(150, 98, 98)[0] == 60
+        assert read(67, 98, 98)[0] == 90
+        assert read(100, 98, 98)[0] == 135
+        # Spent, with no peer to take over: not on the exhausted cadence.
+        assert read(150, 99, 99)[0] <= poll_policy.ACTIVE_MAX_INTERVAL_S
+        assert h.engine._models_full is True
+        assert h.active_number() == 1
+
     def test_in_band_without_movement_keeps_the_floor(self, temp_home, monkeypatch):
         # In the escalation band but not burning: no urgency — the normal
         # 180s floor applies (escalation keeps candidates fresh; it must not
@@ -7273,6 +7313,57 @@ class TestDynamicStrategy:
         assert self._poll(h).models_full is True
         assert self._live(h) == "3"
         assert self._switch(h).trigger == "proactive"
+
+    @pytest.mark.parametrize("trigger", [
+        "at-limit", "weekly-capped", "disabled-active", "failover",
+        "active-stale",
+    ])
+    @pytest.mark.parametrize("peers, lands", [(2, "3"), (1, "2")])
+    def test_every_forced_move_takes_a_peer_with_the_model_left_first(
+        self, temp_home, trigger, peers, lands
+    ):
+        h = self._harness(
+            temp_home, n=1 + peers, model="Fable", weekly_threshold=95.0,
+            unhealthy_ticks=1,
+        )
+        now = h.clock.now
+        pct5 = {"at-limit": 100.0, "disabled-active": 92.0}.get(trigger, 10.0)
+        own = {**self._fable(h, 50, 100, 60), "five_hour": {"pct": pct5}}
+        entries = {
+            "1": _entry_for(None if trigger == "failover" else own, now),
+            "2": _entry_for(self._fable(h, 99, 10), now),  # resets first
+            "3": _entry_for(self._fable(h, 96, 200), now),
+        }
+        if trigger == "active-stale":
+            entries["1"] = TestActiveStaleLanding._blind(own, now, trusted=False)
+        if trigger == "weekly-capped":
+            h.switcher.set_account_weekly_cap("1", 60.0)
+        if trigger == "disabled-active":
+            h.switcher.set_account_disabled("1", True)
+        h.tick_with_entries(
+            {num: entries[num] for num in map(str, range(1, 2 + peers))}
+        )
+        assert self._poll(h).models_full is True
+        assert [(e.trigger, str(e.to_ref["number"])) for e in h.events
+                if isinstance(e, SwitchEvent)] == [(trigger, lands)]
+
+    def test_a_throttled_peer_with_the_model_left_comes_before_a_spent_one(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, n=3, model="Fable", weekly_threshold=95.0)
+        now = h.clock.now
+        h.tick_with_entries({
+            "1": _entry_for(
+                {**self._fable(h, 50, 100), "five_hour": {"pct": 100.0}}, now
+            ),
+            "2": _entry_for(self._fable(h, 99, 10), now),
+            # Refused since it was last read, too long ago to be measured.
+            "3": UsageEntry(
+                last_good=self._fable(h, 96, 200), fetched_at=now - 90_000,
+                age_s=90_000.0, last_error="http-429", consecutive_failures=3,
+            ),
+        })
+        assert self._live(h) == "3"
 
     def test_a_full_5h_leaves_although_no_peer_has_model_room(
         self, temp_home

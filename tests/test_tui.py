@@ -253,7 +253,8 @@ class FakeSwitcher:
         print("Added Account 9: signed-in@example.com")
 
     def set_poll_policy_inputs(
-        self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
+        self, threshold: float, weekly_threshold: float | None,
+        models: tuple[str, ...], active_models: tuple[str, ...] | None = None,
     ) -> None:
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
@@ -3501,6 +3502,7 @@ class TestAutoScreen:
         (2, (10.0, 96.0), {1: (99.0, 1), 3: (96.0, 6)}, ["active", "3", "1"]),
         # Leaving by the 5h, the same way round.
         (1, (92.0, 50.0), {2: (99.0, 1), 3: (96.0, 6)}, ["3", "2"]),
+        (1, (100.0, 50.0), {2: (99.0, 1), 3: (96.0, 6)}, ["3", "2"]),
     ])
     async def test_candidates_put_a_peer_spent_on_a_dropped_model_last(
         self, tmp_path, fake_engine, own, active, peers, order
@@ -3522,6 +3524,30 @@ class TestAutoScreen:
         )
 
         assert [line.split()[0] for line in lines[1:]] == order
+
+    async def test_candidates_put_a_throttled_peer_before_one_spent_on_the_model(
+        self, tmp_path, fake_engine
+    ):
+        """Off a spent account, a peer judged on an old reading that shows the
+        model left goes before a measured one that is spent on it."""
+        throttled = dataclasses.replace(
+            make_entry(10.0, 10.0, scoped=[("Fable", 96.0)], age_s=90_000),
+            last_error="http-429", consecutive_failures=3,
+        )
+
+        lines = await self._panel(
+            tmp_path, "dynamic",
+            [
+                make_account(1, active=True, entry=make_entry(
+                    100.0, 10.0, scoped=[("Fable", 50.0)])),
+                make_account(2, entry=make_entry(
+                    10.0, 10.0, scoped=[("Fable", 99.0)])),
+                make_account(3, entry=throttled),
+            ],
+            model="Fable", weeklyThreshold=95.0,
+        )
+
+        assert [line.split()[0] for line in lines[1:]] == ["3", "2"]
 
     @pytest.mark.parametrize("strategy", ["best", "dynamic"])
     async def test_candidates_keep_a_capped_account_in_rotation(

@@ -684,6 +684,7 @@ class ClaudeAccountSwitcher:
             tuple[float, float | None, tuple[str, ...]],
         ] | None = None
         self._poll_inputs_override: tuple[float, float | None, tuple[str, ...]] | None = None
+        self._poll_active_models: tuple[str, ...] | None = None
         # (settings mtimes, the usage section), see _usage_settings.
         self._usage_settings_cache: tuple[
             tuple[float | None, float | None], UsageSettings
@@ -2635,11 +2636,14 @@ class ClaudeAccountSwitcher:
         threshold: float,
         weekly_threshold: float | None,
         models: tuple[str, ...],
+        active_models: tuple[str, ...] | None = None,
     ) -> None:
         """Pin the switch lines/models poll planning keys on (set by a hosted
         auto engine so cadence follows its effective, CLI-merged settings
-        instead of the settings file)."""
+        instead of the settings file). ``active_models`` plans the active
+        account instead of ``models`` while it has room on them."""
         self._poll_inputs_override = (threshold, weekly_threshold, models)
+        self._poll_active_models = active_models
 
     def clear_poll_policy_inputs(self) -> None:
         """Drop the hosted engine's pin so poll planning falls back to the
@@ -2647,6 +2651,7 @@ class ClaudeAccountSwitcher:
         session threshold override would keep steering cadence after the
         engine it belonged to is gone."""
         self._poll_inputs_override = None
+        self._poll_active_models = None
 
     def _poll_policy_inputs(self) -> tuple[float, float | None, tuple[str, ...]]:
         """Switch lines (threshold, weekly threshold or None) + configured
@@ -8990,14 +8995,23 @@ class ClaudeAccountSwitcher:
                 continue
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
+            is_active = bool(info_by_num[num][4])
+            # Not once spent on one of them: that would put the account in use
+            # on the exhausted cadence while its other windows are at work.
+            planned = models
+            watched = self._poll_active_models
+            if is_active and watched is not None and (
+                oauth.account_headroom(rec.usage, watched) or 0.0
+            ) > 0:
+                planned = watched
             plans[num] = poll_policy.plan_after_fetch(
                 prev_interval_s=before.poll_interval_s if before else None,
                 prev_usage=before.last_good if before else None,
                 new_usage=rec.usage,
-                is_active=bool(info_by_num[num][4]),
+                is_active=is_active,
                 threshold=threshold,
                 weekly_threshold=weekly_threshold,
-                models=models,
+                models=planned,
                 recent_429=recent_429,
                 now=now,
             )
