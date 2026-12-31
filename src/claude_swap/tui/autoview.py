@@ -197,8 +197,9 @@ def _full_candidates(
 ) -> tuple[list[Text], list[str]] | None:
     """``accs`` as full "Next best" rows in their order, and the numbers of
     those the heading is read off: whom ``ranked`` names, and rows nothing sets
-    apart. ``staying``: those in ``ranked`` would only follow, so their rows
-    read as any other. None where ``width`` has no room for the rows."""
+    apart (``order_name`` then drops the spent and capped). ``staying``: those
+    in ``ranked`` would only follow, so their rows read as any other. None where
+    ``width`` has no room for the rows."""
     taken = [] if staying else ranked
     configured = {name.lower() for name in parse_model_names(settings.model)}
     usage = []
