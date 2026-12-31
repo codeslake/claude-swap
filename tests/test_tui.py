@@ -4599,6 +4599,8 @@ class TestFullRows:
             # Spent too: the engine names "2" alone to wait on, and the name
             # holds for the row behind it as well.
             ("priority-consume-first", 100),
+            ("best", 64),
+            ("weekly-first", 64),
         ],
     )
     async def test_accounts_back_by_their_5h_window_are_headed_soonest_back(
@@ -4621,6 +4623,67 @@ class TestFullRows:
 
         assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
         assert best[0] == "Next best (soonest back)", best
+
+    @pytest.mark.parametrize(
+        ("back_s", "heading"),
+        [
+            ((3600, 10800), "Next best (soonest back)"),
+            ((None, None), "Next best"),
+        ],
+    )
+    async def test_unknown_resets_alone_name_no_order(
+        self, tmp_path, fake_engine, back_s, heading
+    ):
+        _rows_settings(tmp_path)
+
+        def entry(back: float | None) -> UsageEntry:
+            """Spent by its 5h window, with no 7d reset known."""
+            made = _week(10)
+            del made.last_good["seven_day"]["resets_at"]
+            made.last_good["five_hour"] = {"pct": 100}
+            if back is not None:
+                made.last_good["five_hour"]["resets_at"] = _iso_in(back)
+            return made
+
+        accounts = [
+            make_account(1, active=True, entry=_week(64, 1)),
+            make_account(2, entry=entry(back_s[0])),
+            make_account(3, entry=entry(back_s[1])),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
+        assert best[0] == heading, best
+
+    @pytest.mark.parametrize(
+        ("strategy", "heading"),
+        [
+            ("best", "Next best (most headroom)"),
+            # Nothing trusted to read a reset off.
+            ("dynamic", "Next best"),
+        ],
+    )
+    async def test_a_throttled_pick_is_not_headed_as_spent(
+        self, tmp_path, fake_engine, strategy, heading
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+        # Its last reading has room, and its week resets after the one of "3".
+        throttled = dataclasses.replace(
+            _week(40, 1, 6 * 86400, consecutive_failures=2),
+            last_error="http-429",
+            fetched_at=time.time() - STALE_OK_S - 60, age_s=STALE_OK_S + 60,
+        )
+        accounts = [
+            make_account(1, active=True, entry=_week(100, 1)),
+            make_account(2, entry=throttled),
+            make_account(3, entry=_week(100, 1, 86400)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
+        assert best[0] == heading, best
 
 
 @pytest.mark.parametrize("out, cap, error, note", [

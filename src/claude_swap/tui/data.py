@@ -660,10 +660,12 @@ def order_name(
     """What the "Next best" rows are sorted by, ``""`` where no one key holds.
 
     Where every row in ``rotation`` (those not out of it) that has a reading is
-    spent or at its weekly cap, the name is "soonest 7d reset" where their 7d
-    resets run in order, else "soonest back" where the moments they can serve
-    again do, else ``""``: the engine's picks stand first even where an account
-    at its cap is back sooner.
+    spent or at its weekly cap, and ``ranked`` adds none without one but API
+    keys, the name is "soonest 7d reset" where their 7d resets run in order,
+    else "soonest back" where the moments they can serve again do, each with at
+    least one time known, else ``""``: the engine's picks stand first even
+    where an account at its cap is back sooner. Where ``ranked`` does add one,
+    no 7d reset is named.
 
     Otherwise ``ranked`` is whom the engine would switch to, or who would
     follow; with nobody there, or only API keys, which have no quota to sort
@@ -685,11 +687,18 @@ def order_name(
         n: answer for n in rotation
         if (answer := _spent_or_capped(accounts[n], models, now)) is not None
     }
-    if spent and all(spent.values()):
-        if in_order([reset(accounts[n].usage.ranking_value(now)) for n in spent]):
+    all_spent = bool(spent) and all(spent.values())
+    # A pick with no trusted reading (throttled since) may have room.
+    if all_spent and all(
+        n in spent or accounts[n].kind == "api_key" for n in ranked
+    ):
+        def by_time(times: list[float]) -> bool:
+            return in_order(times) and min(times) < float("inf")
+
+        if by_time([reset(accounts[n].usage.ranking_value(now)) for n in spent]):
             return "soonest 7d reset"
         back = _back_at(snap, settings, now)
-        if in_order([back(accounts[n]) for n in spent]):
+        if by_time([back(accounts[n]) for n in spent]):
             return "soonest back"
         return ""
     if settings.strategy == "best" or all(
@@ -704,6 +713,8 @@ def order_name(
             for n, reading in zip(shown, readings)
         ]):
             return "priority"
+    elif all_spent:
+        return ""  # ``shown`` holds no trusted reading to take a reset from
     elif in_order([reset(reading) for reading in readings]):
         return "soonest 7d reset"
     room = [oauth.account_headroom(reading, models) for reading in readings]
