@@ -4530,27 +4530,16 @@ class TestFullRows:
         assert best[0] == "Next best (most headroom)", best
         assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
 
+    @pytest.mark.parametrize("line", [95, 99])
     @pytest.mark.parametrize(
-        ("active", "order", "heading"),
-        [
-            (
-                _week(64, 1),
-                ["8", "7", "5", "4", "3", "2", "9", "1"],
-                "Next best (soonest 7d reset)",
-            ),
-            # Spent too, back last: the engine's picks stand on top, ahead of a
-            # capped account back sooner, so no one key sorts the rows.
-            (
-                _week(100, 1, 7 * 86400),
-                ["7", "5", "4", "3", "2", "8", "9", "1"],
-                "Next best",
-            ),
-        ],
+        "active",
+        [_week(67, 1), _week(100, 1, 7 * 86400)],  # spent: its week resets last
+        ids=["active-with-room", "active-spent"],
     )
     async def test_accounts_that_cannot_serve_stand_by_who_is_back_first(
-        self, tmp_path, fake_engine, active, order, heading
+        self, tmp_path, fake_engine, line, active
     ):
-        _rows_settings(tmp_path, threshold=95)
+        _rows_settings(tmp_path, threshold=line)
         # Days until each week resets. 1, 8 and 9 are held by their own caps,
         # the others are spent.
         days = {1: 6, 2: 4, 3: 3, 4: 2.5, 5: 2, 7: 1.5, 8: 1, 9: 5}
@@ -4566,18 +4555,27 @@ class TestFullRows:
 
         dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
 
+        order = ["8", "7", "5", "4", "3", "2", "9", "1"]
         assert [row.split()[0] for row in best if "@" in row] == order, best
         assert [row.split()[0] for row in dashboard] == order, dashboard
-        assert best[0] == heading, best
+        assert best[0] == "Next best (soonest 7d reset)", best
 
+    @pytest.mark.parametrize(
+        ("strategy", "active"),
+        [
+            ("dynamic", 64),
+            # Spent: the engine names "4" to wait on.
+            ("priority-consume-first", 100),
+        ],
+    )
     async def test_room_over_its_line_stands_ahead_of_every_spent_account(
-        self, tmp_path, fake_engine
+        self, tmp_path, fake_engine, strategy, active
     ):
-        _rows_settings(tmp_path, threshold=95)
+        _rows_settings(tmp_path, strategy=strategy, threshold=95)
         undated = _week(100)
         del undated.last_good["seven_day"]["resets_at"]
         accounts = [
-            make_account(1, active=True, entry=_week(64, 1)),
+            make_account(1, active=True, entry=_week(active, 1)),
             make_account(2, entry=undated),
             make_account(3, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
             make_account(4, entry=_week(100, after_s=2 * 86400)),

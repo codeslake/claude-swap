@@ -597,11 +597,11 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """The accounts the engine would switch to, or while it stays those
-        that would follow, in its own order, then the other switchable ones
-        (``data.next_best_order``). In the short form those out of rotation
-        stand under a heading for each reason; the full form (``ui.rows``) says
-        it on each row."""
+        """The accounts with room that the engine would switch to, or while it
+        stays those that would follow, in its own order, then the other
+        switchable ones (``data.next_best_order``). In the short form those out
+        of rotation stand under a heading for each reason; the full form
+        (``ui.rows``) says it on each row."""
         # The rows' figures read the same window set and lines as the engine:
         # autoswitch.model, each account's own line (its policy threshold, else
         # the session threshold, `_settings` being what `_set_threshold`
