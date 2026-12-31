@@ -290,6 +290,8 @@ def rank_switch_candidates(
 ) -> tuple[list[str], str]:
     """``(ordered, note)``: accounts best first, and the line that says why a
     tick on these readings and this engine state would switch to nobody.
+    ``ordered`` can name a spent account to wait on: "Next best" gives it no
+    place of its own (``next_best_order``).
 
     With a note of ``""``, ``ordered`` is whom that tick would switch to. With
     ``STAYING`` it is who would follow: whom the tick would switch to with the
@@ -602,24 +604,26 @@ def next_best_order(
     lists them: ``ranked`` (``rank_switch_candidates``) first, then those with
     room, by headroom against their own switch lines. Spent accounts and those
     at their weekly cap follow, the one that can serve again soonest first and
-    an unknown moment last: the engine does not land on either. Behind them
-    stand the accounts with no reading to judge. Those out of rotation stand
-    last, together by reason."""
+    an unknown moment last, any that ``ranked`` names to wait on included.
+    Behind them stand the accounts with no reading to judge. Those out of
+    rotation stand last, together by reason."""
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}
     back = _back_at(snap, settings, now)
 
     def key(acc: AccountSnapshot) -> tuple:
+        named = place.get(acc.number, len(place))
         if acc.usage.sentinel is not None:
             tier = (2, 0.0)
         elif _spent_or_capped(acc, models, now):
-            tier = (1, back(acc))
+            # A name to wait on is no pick: it goes by when it is back.
+            named, tier = len(place), (1, back(acc))
         elif (binding := binding_of(acc, settings, models, now)) is None:
             tier = (3, 0.0)
         else:
             tier = (0, -binding.line_headroom)
-        return place.get(acc.number, len(place)), out.get(acc.number, ""), tier, acc.number
+        return named, out.get(acc.number, ""), tier, acc.number
 
     others = [
         acc for acc in snap.accounts
@@ -659,13 +663,14 @@ def order_name(
 ) -> str:
     """What the "Next best" rows are sorted by, ``""`` where no one key holds.
 
-    Where every row in ``rotation`` (those not out of it) that has a reading is
-    spent or at its weekly cap, and ``ranked`` adds none without one but API
-    keys, the name is "soonest 7d reset" where their 7d resets run in order,
-    else "soonest back" where the moments they can serve again do, each with at
-    least one time known, else ``""``: the engine's picks stand first even
-    where an account at its cap is back sooner. Where ``ranked`` does add one,
-    no 7d reset is named.
+    Spent and capped accounts are left out of ``ranked`` and ``shown`` first:
+    they stand by when they are back, not where the engine named them.
+
+    Where every row in ``rotation`` (those not out of it, in the order drawn)
+    that has a reading is spent or at its weekly cap, and ``ranked`` adds none
+    without one but API keys, the name is "soonest 7d reset" where their 7d
+    resets run in order, else "soonest back", each with at least one time
+    known, else ``""``. Where ``ranked`` does add one, no 7d reset is named.
 
     Otherwise ``ranked`` is whom the engine would switch to, or who would
     follow; with nobody there, or only API keys, which have no quota to sort
@@ -683,27 +688,26 @@ def order_name(
         ts = _seven_day_reset_ts(reading, now)
         return float("inf") if ts is None else ts
 
+    def unspent(numbers: list[str]) -> list[str]:
+        return [n for n in numbers if not _spent_or_capped(accounts[n], models, now)]
+
+    ranked, shown = unspent(ranked), unspent(shown)
     spent = {
         n: answer for n in rotation
         if (answer := _spent_or_capped(accounts[n], models, now)) is not None
     }
     all_spent = bool(spent) and all(spent.values())
     # A pick with no trusted reading (throttled since) may have room.
-    if all_spent and all(
-        n in spent or accounts[n].kind == "api_key" for n in ranked
-    ):
-        def by_time(times: list[float]) -> bool:
-            return in_order(times) and min(times) < float("inf")
-
-        if by_time([reset(accounts[n].usage.ranking_value(now)) for n in spent]):
+    keys_alone = all(accounts[n].kind == "api_key" for n in ranked)
+    if all_spent and keys_alone:
+        resets = [reset(accounts[n].usage.ranking_value(now)) for n in spent]
+        if in_order(resets) and min(resets) < float("inf"):
             return "soonest 7d reset"
+        # The rows run by these moments already.
         back = _back_at(snap, settings, now)
-        if by_time([back(accounts[n]) for n in spent]):
-            return "soonest back"
-        return ""
-    if settings.strategy == "best" or all(
-        accounts[n].kind == "api_key" for n in ranked
-    ):
+        known = min(back(accounts[n]) for n in spent) < float("inf")
+        return "soonest back" if known else ""
+    if settings.strategy == "best" or keys_alone:
         return "most headroom"
     readings = [accounts[n].usage.ranking_value(now) for n in shown]
 
