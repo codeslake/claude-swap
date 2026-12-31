@@ -4056,12 +4056,12 @@ class TestFullRows:
             mine(4, "7d(⟳4d05h): 96%  Fable(⟳4d05h): 13%", "(ahead) · Ultra"),
             mine(3, "7d(⟳4d19h): 97%  Fable(⟳4d19h): 22%", "(ahead) · Ultra"),
             mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "cap 90% · Ultra"),
-            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
-            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
             mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
                  "cap 90% CAPPED ○ cloud · Ultra"),
             mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
                  "cap 80% CAPPED (ahead) · Ultra"),
+            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
+            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
             mine(10, "7d(⟳4d20h):  0%", "(disabled) · Enterprise",
                  f" · re-login in {login}"),
         ]
@@ -4077,11 +4077,11 @@ class TestFullRows:
             theirs(4, "7d(⟳4d05h):96% · Fable(⟳4d05h):13%"),
             theirs(3, "7d(⟳4d19h):97% · Fable(⟳4d19h):22%"),
             theirs(9, "7d(⟳6d07h): 0% · Fable(⟳6d07h): 0%", "cap: 90%"),
-            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%"),
-            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%"),
             theirs(1, "7d(⟳6h22m):91% · Fable(⟳6h22m): 4%",
                    "cap: 90% reached · ○ cloud"),
             theirs(8, "7d(⟳3d02h):80% · Fable(⟳3d02h): 5%", "cap: 80% reached"),
+            theirs(7, "7d(⟳3d16h):99% · Fable(⟳3d16h): 2%"),
+            theirs(5, "7d(⟳3d17h):99% · Fable(⟳3d17h): 0%"),
             theirs(10, "7d(⟳4d20h): 0%", "auto-swap off", f"  re-login in {login}"),
         ]
         for rows in (dashboard, best[1:]):
@@ -4187,12 +4187,12 @@ class TestFullRows:
                  "[Acme]", address=6),
             mine(3, "7d(⟳4d19h): 97%  Fable(⟳4d19h): 22%", "(ahead) · Ultra"),
             mine(9, "7d(⟳6d07h):  0%  Fable(⟳6d07h):  0%", "cap 80% · Ultra"),
-            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
-            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
             mine(1, "7d(⟳6h22m): 91%  Fable(⟳6h22m):  4%",
                  "cap 90% CAPPED ○ cloud · Ultra"),
             mine(8, "7d(⟳3d02h): 80%  Fable(⟳3d02h):  5%",
                  "cap 80% CAPPED (ahead) · Ultra"),
+            mine(7, "7d(⟳3d16h): 99%  Fable(⟳3d16h):  2%", "(ahead) · Ultra"),
+            mine(5, "7d(⟳3d17h): 99%  Fable(⟳3d17h):  0%", "(ahead) · Ultra"),
             mine(10, "$$ 100% · $512.30 / $512.00", "(disabled) · Enterprise"),
         ]
 
@@ -4529,6 +4529,161 @@ class TestFullRows:
 
         assert best[0] == "Next best (most headroom)", best
         assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
+
+    @pytest.mark.parametrize(
+        ("active", "order", "heading"),
+        [
+            (
+                _week(64, 1),
+                ["8", "7", "5", "4", "3", "2", "9", "1"],
+                "Next best (soonest 7d reset)",
+            ),
+            # Spent too, back last: the engine's picks stand on top, ahead of a
+            # capped account back sooner, so no one key sorts the rows.
+            (
+                _week(100, 1, 7 * 86400),
+                ["7", "5", "4", "3", "2", "8", "9", "1"],
+                "Next best",
+            ),
+        ],
+    )
+    async def test_accounts_that_cannot_serve_stand_by_who_is_back_first(
+        self, tmp_path, fake_engine, active, order, heading
+    ):
+        _rows_settings(tmp_path, threshold=95)
+        # Days until each week resets. 1, 8 and 9 are held by their own caps,
+        # the others are spent.
+        days = {1: 6, 2: 4, 3: 3, 4: 2.5, 5: 2, 7: 1.5, 8: 1, 9: 5}
+        accounts = [make_account(6, active=True, entry=active)]
+        for number, ahead in days.items():
+            held = number in (1, 8, 9)
+            acc = make_account(
+                number, entry=_week(91 if held else 100, 1, ahead * 86400)
+            )
+            if held:
+                acc = dataclasses.replace(acc, policy=AccountPolicy(weekly_cap=90.0))
+            accounts.append(acc)
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == order, best
+        assert [row.split()[0] for row in dashboard] == order, dashboard
+        assert best[0] == heading, best
+
+    async def test_room_over_its_line_stands_ahead_of_every_spent_account(
+        self, tmp_path, fake_engine
+    ):
+        _rows_settings(tmp_path, threshold=95)
+        undated = _week(100)
+        del undated.last_good["seven_day"]["resets_at"]
+        accounts = [
+            make_account(1, active=True, entry=_week(64, 1)),
+            make_account(2, entry=undated),
+            make_account(3, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
+            make_account(4, entry=_week(100, after_s=2 * 86400)),
+            # Has room, and its week resets after the one of "4".
+            make_account(5, entry=_week(97, after_s=3 * 86400)),
+        ]
+
+        dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        order = ["5", "4", "2", "3"]
+        assert [row.split()[0] for row in best if "@" in row] == order, best
+        assert [row.split()[0] for row in dashboard] == order, dashboard
+        assert best[0] == "Next best (most headroom)", best
+
+    @pytest.mark.parametrize(
+        ("strategy", "active"),
+        [
+            ("dynamic", 64),
+            # Spent too: the engine names "2" alone to wait on, and the name
+            # holds for the row behind it as well.
+            ("priority-consume-first", 100),
+            ("best", 64),
+            ("weekly-first", 64),
+        ],
+    )
+    async def test_accounts_back_by_their_5h_window_are_headed_soonest_back(
+        self, tmp_path, fake_engine, strategy, active
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+
+        def entry(pct: float, back_s: float, week_days: float) -> UsageEntry:
+            made = _week(10, after_s=week_days * 86400)
+            made.last_good["five_hour"] = {"pct": pct, "resets_at": _iso_in(back_s)}
+            return made
+
+        accounts = [
+            make_account(1, active=True, entry=entry(active, 7200, 5)),
+            make_account(2, entry=entry(100, 3600, 4)),
+            make_account(3, entry=entry(100, 10800, 2)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
+        assert best[0] == "Next best (soonest back)", best
+
+    @pytest.mark.parametrize(
+        ("back_s", "heading"),
+        [
+            ((3600, 10800), "Next best (soonest back)"),
+            ((None, None), "Next best"),
+        ],
+    )
+    async def test_unknown_resets_alone_name_no_order(
+        self, tmp_path, fake_engine, back_s, heading
+    ):
+        _rows_settings(tmp_path)
+
+        def entry(back: float | None) -> UsageEntry:
+            """Spent by its 5h window, with no 7d reset known."""
+            made = _week(10)
+            del made.last_good["seven_day"]["resets_at"]
+            made.last_good["five_hour"] = {"pct": 100}
+            if back is not None:
+                made.last_good["five_hour"]["resets_at"] = _iso_in(back)
+            return made
+
+        accounts = [
+            make_account(1, active=True, entry=_week(64, 1)),
+            make_account(2, entry=entry(back_s[0])),
+            make_account(3, entry=entry(back_s[1])),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
+        assert best[0] == heading, best
+
+    @pytest.mark.parametrize(
+        ("strategy", "heading"),
+        [
+            ("best", "Next best (most headroom)"),
+            # Nothing trusted to read a reset off.
+            ("dynamic", "Next best"),
+        ],
+    )
+    async def test_a_throttled_pick_is_not_headed_as_spent(
+        self, tmp_path, fake_engine, strategy, heading
+    ):
+        _rows_settings(tmp_path, strategy=strategy)
+        # Its last reading has room, and its week resets after the one of "3".
+        throttled = dataclasses.replace(
+            _week(40, 1, 6 * 86400, consecutive_failures=2),
+            last_error="http-429",
+            fetched_at=time.time() - STALE_OK_S - 60, age_s=STALE_OK_S + 60,
+        )
+        accounts = [
+            make_account(1, active=True, entry=_week(100, 1)),
+            make_account(2, entry=throttled),
+            make_account(3, entry=_week(100, 1, 86400)),
+        ]
+
+        _dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
+
+        assert [row.split()[0] for row in best if "@" in row] == ["2", "3"], best
+        assert best[0] == heading, best
 
 
 @pytest.mark.parametrize("out, cap, error, note", [
@@ -4983,8 +5138,8 @@ class TestRowForms:
             " 2  dev@example.com             5h(⟳4h10m):  4%  7d(⟳5d02h): 20%  Fable(⟳5d02h):  0%",
             " 5  research.group@example.org  5h(⟳0h40m): 61%  7d(⟳6d06h):  9%  Fable(⟳6d06h): 13%              · re-login in 5d",
             " 3  firstname.lastname@mail.e…  5h(⟳1h45m): 33%  7d(⟳1d18h): 96%  Fable(⟳1d18h):  2%      (ahead)",
-            " 4  operations@example.com      5h(⟳4h55m):  0%  7d(⟳3d01h): 88%  Fable(⟳3d01h):100% (!)  (ahead)",
             " 6  billing@example.com         5h(⟳2h04m):100%  7d(⟳0h50m): 57%  Fable(⟳0h50m): 21%",
+            " 4  operations@example.com      5h(⟳4h55m):  0%  7d(⟳3d01h): 88%  Fable(⟳3d01h):100% (!)  (ahead)",
             " 8  api-key-account@example.c…  API key (no quota)",
             " 7  spending-only@example.com   $$ 95% · $19.00 / $20.00",
             " 9  long.name.of.a.team@examp…  usage unknown",
@@ -4994,8 +5149,8 @@ class TestRowForms:
             "   2  dev@example.com       5h(⟳4h10m):  4% · 7d(⟳5d02h):20% · Fable(⟳5d02h):  0%  limit 97%",
             "   5  research.group@exam…  5h(⟳0h40m): 61% · 7d(⟳6d06h): 9% · Fable(⟳6d06h): 13%  limit 90%          re-login in 5d",
             "   3  firstname.lastname@…  5h(⟳1h45m): 33% · 7d(⟳1d18h):96% · Fable(⟳1d18h):  2%  limit 97%",
-            "   4  operations@example.…  5h(⟳4h55m):  0% · 7d(⟳3d01h):88% · Fable(⟳3d01h):100%  limit 97% reached",
             "   6  billing@example.com   5h(⟳2h04m):100% · 7d(⟳0h50m):57% · Fable(⟳0h50m): 21%  5h limit reached",
+            "   4  operations@example.…  5h(⟳4h55m):  0% · 7d(⟳3d01h):88% · Fable(⟳3d01h):100%  limit 97% reached",
             "   8  api-key-account@exa…  API key (no quota)",
             "   7  spending-only@examp…  $$ 95% · $19.00 / $20.00",
             "   9  long.name.of.a.team…  usage unknown",
