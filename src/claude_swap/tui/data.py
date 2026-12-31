@@ -557,6 +557,20 @@ def binding_of(
     )
 
 
+def _spent_or_capped(
+    acc: AccountSnapshot, models: tuple[str, ...], now: float
+) -> bool | None:
+    """Whether ``acc`` is spent (no headroom) or at its weekly cap, None where
+    there is no reading to tell by."""
+    if acc.usage.sentinel is not None:
+        return None
+    reading = acc.usage.ranking_value(now)
+    if weekly_capped(acc.policy.weekly_cap, reading):
+        return True
+    headroom = oauth.account_headroom(reading, models)
+    return None if headroom is None else headroom <= 0
+
+
 def next_best_order(
     snap: AccountsSnapshot,
     settings: AutoSwitchSettings,
@@ -566,28 +580,34 @@ def next_best_order(
     state: dict,
 ) -> list[str]:
     """Every switchable account but the active one, in the order "Next best"
-    lists them: ``ranked`` (``rank_switch_candidates``) first, then by
-    headroom against their own switch lines. A spent account (no headroom)
-    follows those with room, whatever its lines, and accounts at their weekly
-    cap follow every other reading: the engine does not land on either. Those
-    out of rotation stand last, together by reason."""
+    lists them: ``ranked`` (``rank_switch_candidates``) first, then those with
+    room, by headroom against their own switch lines. Spent accounts and those
+    at their weekly cap follow, the one that can serve again soonest first and
+    an unknown moment last: the engine does not land on either. Behind them
+    stand the accounts with no reading to judge. Those out of rotation stand
+    last, together by reason."""
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}
+    rules = _engine_rules(_models=parse_model_names(settings.model))
+    lines = rules._resolve_thresholds(
+        settings, policies={acc.number: acc.policy for acc in snap.accounts}
+    )
 
     def key(acc: AccountSnapshot) -> tuple:
         if acc.usage.sentinel is not None:
-            room = 998.0
-        elif weekly_capped(acc.policy.weekly_cap, acc.usage.ranking_value(now)):
-            room = 997.0
+            tier = (2, 0.0)
+        elif _spent_or_capped(acc, models, now):
+            back = rules._usable_at(
+                acc.usage.ranking_value(now), acc.policy.weekly_cap,
+                lines[acc.number], settings, now,
+            )
+            tier = (1, float("inf") if back is None else back)
         elif (binding := binding_of(acc, settings, models, now)) is None:
-            room = 999.0
+            tier = (3, 0.0)
         else:
-            room = -binding.line_headroom
-            reading = acc.usage.ranking_value(now)
-            if oauth.account_headroom(reading, models) <= 0:
-                room += 500.0  # behind every account with room, ahead of caps
-        return place.get(acc.number, len(place)), out.get(acc.number, ""), room, acc.number
+            tier = (0, -binding.line_headroom)
+        return place.get(acc.number, len(place)), out.get(acc.number, ""), tier, acc.number
 
     others = [
         acc for acc in snap.accounts
@@ -621,22 +641,24 @@ def order_name(
     now: float,
     ranked: list[str],
     shown: list[str],
+    *,
+    rotation: list[str],
+    models: tuple[str, ...],
 ) -> str:
     """What the "Next best" rows are sorted by, ``""`` where no one key holds.
 
-    ``ranked`` is whom the engine would switch to, or who would follow; with
-    nobody there, or only API keys, which have no quota to sort by, the rows go
-    by headroom.
+    Where every row in ``rotation`` (those not out of it) that has a reading is
+    spent or at its weekly cap, they go by who can serve again first: "soonest
+    7d reset" where their 7d resets run in that order too, else "soonest back".
+
+    Otherwise ``ranked`` is whom the engine would switch to, or who would
+    follow; with nobody there, or only API keys, which have no quota to sort
+    by, the rows go by headroom.
     ``shown`` is those and the rows nothing sets apart, in the order drawn: the
     name is read off them, since a strategy does not always sort by its own key
     (accounts all over their lines go by room).
     """
     accounts = {acc.number: acc for acc in snap.accounts}
-    if settings.strategy == "best" or all(
-        accounts[n].kind == "api_key" for n in ranked
-    ):
-        return "most headroom"
-    readings = [accounts[n].usage.ranking_value(now) for n in shown]
 
     def in_order(keys: list) -> bool:
         return keys == sorted(keys)
@@ -644,6 +666,20 @@ def order_name(
     def reset(reading: object) -> float:
         ts = _seven_day_reset_ts(reading, now)
         return float("inf") if ts is None else ts
+
+    spent = {
+        n: answer for n in rotation
+        if (answer := _spent_or_capped(accounts[n], models, now)) is not None
+    }
+    if spent and all(spent.values()):
+        if in_order([reset(accounts[n].usage.ranking_value(now)) for n in spent]):
+            return "soonest 7d reset"
+        return "soonest back"
+    if settings.strategy == "best" or all(
+        accounts[n].kind == "api_key" for n in ranked
+    ):
+        return "most headroom"
+    readings = [accounts[n].usage.ranking_value(now) for n in shown]
 
     if settings.strategy == "priority-consume-first":
         if in_order([
@@ -653,7 +689,6 @@ def order_name(
             return "priority"
     elif in_order([reset(reading) for reading in readings]):
         return "soonest 7d reset"
-    models = parse_model_names(settings.model)
     room = [oauth.account_headroom(reading, models) for reading in readings]
     if in_order([-h for h in room if h is not None]):
         return "most headroom"

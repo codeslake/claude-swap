@@ -641,7 +641,11 @@ class AutoScreen(Screen):
             )
         if full is not None:
             lines, plain = full
-            if key := data.order_name(snap, settings, now, ordered, plain):
+            if key := data.order_name(
+                snap, settings, now, ordered, plain,
+                rotation=[acc.number for acc in order if acc.number not in out],
+                models=models,
+            ):
                 text.append(f" ({key})", style=palette.muted)
             if note:
                 text.append(f"\n  {note}", style=palette.muted)
