@@ -4530,14 +4530,31 @@ class TestFullRows:
         assert best[0] == "Next best (most headroom)", best
         assert [row.split()[0] for row in best[1:]] == ["2", "3"], best
 
+    @pytest.mark.parametrize(
+        ("active", "order", "heading"),
+        [
+            (
+                _week(64, 1),
+                ["8", "7", "5", "4", "3", "2", "9", "1"],
+                "Next best (soonest 7d reset)",
+            ),
+            # Spent too, back last: the engine's picks stand on top, ahead of a
+            # capped account back sooner, so no one key sorts the rows.
+            (
+                _week(100, 1, 7 * 86400),
+                ["7", "5", "4", "3", "2", "8", "9", "1"],
+                "Next best",
+            ),
+        ],
+    )
     async def test_accounts_that_cannot_serve_stand_by_who_is_back_first(
-        self, tmp_path, fake_engine
+        self, tmp_path, fake_engine, active, order, heading
     ):
         _rows_settings(tmp_path, threshold=95)
         # Days until each week resets. 1, 8 and 9 are held by their own caps,
         # the others are spent.
         days = {1: 6, 2: 4, 3: 3, 4: 2.5, 5: 2, 7: 1.5, 8: 1, 9: 5}
-        accounts = [make_account(6, active=True, entry=_week(64, 1))]
+        accounts = [make_account(6, active=True, entry=active)]
         for number, ahead in days.items():
             held = number in (1, 8, 9)
             acc = make_account(
@@ -4549,10 +4566,9 @@ class TestFullRows:
 
         dashboard, best = await _both_lists(tmp_path, accounts, (160, 50))
 
-        order = ["8", "7", "5", "4", "3", "2", "9", "1"]
         assert [row.split()[0] for row in best if "@" in row] == order, best
         assert [row.split()[0] for row in dashboard] == order, dashboard
-        assert best[0] == "Next best (soonest 7d reset)", best
+        assert best[0] == heading, best
 
     async def test_room_over_its_line_stands_ahead_of_every_spent_account(
         self, tmp_path, fake_engine

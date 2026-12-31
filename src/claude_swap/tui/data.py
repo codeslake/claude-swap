@@ -571,6 +571,25 @@ def _spent_or_capped(
     return None if headroom is None else headroom <= 0
 
 
+def _back_at(
+    snap: AccountsSnapshot, settings: AutoSwitchSettings, now: float
+) -> Callable[[AccountSnapshot], float]:
+    """When an account can serve again, by the engine's rule, inf where unknown."""
+    rules = _engine_rules(_models=parse_model_names(settings.model))
+    lines = rules._resolve_thresholds(
+        settings, policies={acc.number: acc.policy for acc in snap.accounts}
+    )
+
+    def back(acc: AccountSnapshot) -> float:
+        ts = rules._usable_at(
+            acc.usage.ranking_value(now), acc.policy.weekly_cap,
+            lines[acc.number], settings, now,
+        )
+        return float("inf") if ts is None else ts
+
+    return back
+
+
 def next_best_order(
     snap: AccountsSnapshot,
     settings: AutoSwitchSettings,
@@ -589,20 +608,13 @@ def next_best_order(
     models = decision_models(snap, settings, now, snap.active_number, state=state)
     out = out_of_rotation(snap, state, now)
     place = {number: i for i, number in enumerate(ranked)}
-    rules = _engine_rules(_models=parse_model_names(settings.model))
-    lines = rules._resolve_thresholds(
-        settings, policies={acc.number: acc.policy for acc in snap.accounts}
-    )
+    back = _back_at(snap, settings, now)
 
     def key(acc: AccountSnapshot) -> tuple:
         if acc.usage.sentinel is not None:
             tier = (2, 0.0)
         elif _spent_or_capped(acc, models, now):
-            back = rules._usable_at(
-                acc.usage.ranking_value(now), acc.policy.weekly_cap,
-                lines[acc.number], settings, now,
-            )
-            tier = (1, float("inf") if back is None else back)
+            tier = (1, back(acc))
         elif (binding := binding_of(acc, settings, models, now)) is None:
             tier = (3, 0.0)
         else:
@@ -648,8 +660,10 @@ def order_name(
     """What the "Next best" rows are sorted by, ``""`` where no one key holds.
 
     Where every row in ``rotation`` (those not out of it) that has a reading is
-    spent or at its weekly cap, they go by who can serve again first: "soonest
-    7d reset" where their 7d resets run in that order too, else "soonest back".
+    spent or at its weekly cap, the name is "soonest 7d reset" where their 7d
+    resets run in order, else "soonest back" where the moments they can serve
+    again do, else ``""``: the engine's picks stand first even where an account
+    at its cap is back sooner.
 
     Otherwise ``ranked`` is whom the engine would switch to, or who would
     follow; with nobody there, or only API keys, which have no quota to sort
@@ -674,7 +688,10 @@ def order_name(
     if spent and all(spent.values()):
         if in_order([reset(accounts[n].usage.ranking_value(now)) for n in spent]):
             return "soonest 7d reset"
-        return "soonest back"
+        back = _back_at(snap, settings, now)
+        if in_order([back(accounts[n]) for n in spent]):
+            return "soonest back"
+        return ""
     if settings.strategy == "best" or all(
         accounts[n].kind == "api_key" for n in ranked
     ):
