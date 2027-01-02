@@ -16,7 +16,7 @@ from textual.widgets import ListItem, Static
 
 from claude_swap import oauth, pace, subscription
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
-from claude_swap.lines import weekly_capped
+from claude_swap.lines import weekly_capped, window_line
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.poll_policy import NO_PLAN_ERROR
@@ -249,8 +249,9 @@ def account_card_text(
     """The full account card: header line + per-window bar rows. Each row's
     tick is the switch line that row is judged against: ``threshold`` on the
     5h (and spend) rows, ``weekly_threshold`` — when set — on the 7d and
-    per-model rows, which reset weekly. ``login`` is the form of the re-login
-    note that ends the header while the login is due (see ``LOGIN_FORMS``)."""
+    per-model rows, which reset weekly, and on a counted spend. ``login`` is
+    the form of the re-login note that ends the header while the login is due
+    (see ``LOGIN_FORMS``)."""
     now = now if now is not None else time.time()
 
     text = Text()
@@ -306,6 +307,9 @@ def account_card_text(
             text.append(f" · {note}", style=palette.muted)
         return text
 
+    if "spend_window" in acc.usage.last_good:
+        # A counted spend is judged like a weekly window, and so ticked.
+        threshold = window_line(oauth.SPEND_LABEL, threshold, weekly_threshold)
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     label_width = max(len(label) for label, _pct, _suffix, _full in rows)
     bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))

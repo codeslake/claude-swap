@@ -48,6 +48,7 @@ class TestConfigList:
             "autoswitch.hysteresisPct",
             "autoswitch.strategy",
             "autoswitch.includeApiKeyAccounts",
+            "autoswitch.includeUsageBilledAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
             "autoswitch.returnAfterLogin",

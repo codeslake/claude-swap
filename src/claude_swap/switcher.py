@@ -108,7 +108,7 @@ from claude_swap.paths import (
 )
 from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
-from claude_swap.lines import weekly_capped
+from claude_swap.lines import weekly_capped, window_line
 from claude_swap.settings import (
     UsageSettings,
     load_settings,
@@ -381,6 +381,24 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
     return oauth.format_countdown(avail.resets_ts - now)
 
 
+class _PollInputs(tuple):
+    """``(threshold, weekly_threshold, models)``, carrying whether spend-only
+    accounts are counted, so that one read answers both."""
+
+    usage_billed: bool
+
+    def __new__(cls, inputs: tuple, usage_billed: bool) -> _PollInputs:
+        self = super().__new__(cls, inputs)
+        self.usage_billed = usage_billed
+        return self
+
+
+def _spend_spent(usage: object) -> bool:
+    """Whether a counted spend is at its limit, which is no 5h/7d limit."""
+    window = usage.get("spend_window") if isinstance(usage, dict) else None
+    return window is not None and window["pct"] >= 100.0
+
+
 def _with_own_line(layout: BarLayout | None, policy: AccountPolicy) -> BarLayout | None:
     """``layout`` with one account's own switch threshold, where it has one."""
     if layout is None or policy.threshold is None:
@@ -525,6 +543,12 @@ def _bar_entry_lines(
         return [list_view.to_ansi(t) for t in (head, *list_view.tree(children))]
 
     if entry.last_good is not None:
+        if "spend_window" in entry.last_good:
+            # A counted spend is judged like a weekly window, and so ticked.
+            line = window_line(
+                oauth.SPEND_LABEL, layout.threshold, layout.weekly_threshold
+            )
+            layout = dataclasses.replace(layout, threshold=line)
         rows = build_usage_rows(entry.last_good, entry.fetched_at)
         stale = entry.age_s is not None and entry.age_s > STALE_OK_S
         lines = [list_view.usage_row_text(r, layout, stale=stale) for r in rows]
@@ -676,14 +700,15 @@ class ClaudeAccountSwitcher:
         self.credentials_dir = self.backup_dir / "credentials"
         self.lock_file = self.backup_dir / ".lock"
         self._logger = setup_logging(self.backup_dir, debug=debug)
-        self._usage_store = UsageStore(self.backup_dir / "cache")
+        self._usage_store = UsageStore(
+            self.backup_dir / "cache", usage_billed=self._counts_usage_billed
+        )
         # (settings mtimes, (threshold, weekly_threshold, models)) — see
         # _poll_policy_inputs.
         self._poll_inputs_cache: tuple[
-            tuple[float | None, float | None],
-            tuple[float, float | None, tuple[str, ...]],
+            tuple[float | None, float | None], _PollInputs
         ] | None = None
-        self._poll_inputs_override: tuple[float, float | None, tuple[str, ...]] | None = None
+        self._poll_inputs_override: _PollInputs | None = None
         self._poll_active_models: tuple[str, ...] | None = None
         # (settings mtimes, the usage section), see _usage_settings.
         self._usage_settings_cache: tuple[
@@ -2637,12 +2662,16 @@ class ClaudeAccountSwitcher:
         weekly_threshold: float | None,
         models: tuple[str, ...],
         active_models: tuple[str, ...] | None = None,
+        include_usage_billed: bool = False,
     ) -> None:
-        """Pin the switch lines/models poll planning keys on (set by a hosted
-        auto engine so cadence follows its effective, CLI-merged settings
-        instead of the settings file). ``active_models`` plans the active
-        account instead of ``models`` while it has room on them."""
-        self._poll_inputs_override = (threshold, weekly_threshold, models)
+        """Pin the switch lines/models poll planning keys on, and whether
+        spend-only accounts are counted (set by a hosted auto engine so both
+        follow its effective, CLI-merged settings instead of the settings
+        file). ``active_models`` plans the active account instead of
+        ``models`` while it has room on them."""
+        self._poll_inputs_override = _PollInputs(
+            (threshold, weekly_threshold, models), include_usage_billed
+        )
         self._poll_active_models = active_models
 
     def clear_poll_policy_inputs(self) -> None:
@@ -2653,7 +2682,7 @@ class ClaudeAccountSwitcher:
         self._poll_inputs_override = None
         self._poll_active_models = None
 
-    def _poll_policy_inputs(self) -> tuple[float, float | None, tuple[str, ...]]:
+    def _poll_policy_inputs(self) -> _PollInputs:
         """Switch lines (threshold, weekly threshold or None) + configured
         model names for poll planning: the hosting engine's pinned values when
         present, else the settings file (reloaded only when it changes — one
@@ -2664,13 +2693,21 @@ class ClaudeAccountSwitcher:
         if self._poll_inputs_cache is not None and self._poll_inputs_cache[0] == mtime:
             return self._poll_inputs_cache[1]
         loaded = load_settings(self.backup_dir)
-        inputs = (
-            loaded.threshold,
-            loaded.weekly_threshold,
-            parse_model_names(loaded.model),
+        inputs = _PollInputs(
+            (
+                loaded.threshold,
+                loaded.weekly_threshold,
+                parse_model_names(loaded.model),
+            ),
+            loaded.include_usage_billed_accounts,
         )
         self._poll_inputs_cache = (mtime, inputs)
         return inputs
+
+    def _counts_usage_billed(self) -> bool:
+        """``autoswitch.includeUsageBilledAccounts``, from the same source as
+        :meth:`_poll_policy_inputs`."""
+        return self._poll_policy_inputs().usage_billed
 
     def _usage_settings(self) -> UsageSettings:
         """The ``usage`` section of the settings files (reloaded only when
@@ -8989,6 +9026,7 @@ class ClaudeAccountSwitcher:
         """
         now = self._usage_store.clock()
         threshold, weekly_threshold, models = self._poll_policy_inputs()
+        billed = self._counts_usage_billed()
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
@@ -8996,18 +9034,21 @@ class ClaudeAccountSwitcher:
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
             is_active = bool(info_by_num[num][4])
+            new_usage = (
+                oauth.with_spend_window(rec.usage, now) if billed else rec.usage
+            )
             # Not once spent on one of them: that would put the account in use
             # on the exhausted cadence while its other windows are at work.
             planned = models
             watched = self._poll_active_models
             if is_active and watched is not None and (
-                oauth.account_headroom(rec.usage, watched) or 0.0
+                oauth.account_headroom(new_usage, watched) or 0.0
             ) > 0:
                 planned = watched
             plans[num] = poll_policy.plan_after_fetch(
                 prev_interval_s=before.poll_interval_s if before else None,
                 prev_usage=before.last_good if before else None,
-                new_usage=rec.usage,
+                new_usage=new_usage,
                 is_active=is_active,
                 threshold=threshold,
                 weekly_threshold=weekly_threshold,
@@ -10062,8 +10103,12 @@ class ClaudeAccountSwitcher:
                 )
                 return None
             if note in ("exhausted", "capped"):
-                # With model limits in play the binding window may be scoped.
-                limits_label = "usage limits" if models else "5h/7d limit"
+                # A scoped window or a counted spend may be what binds.
+                limits_label = (
+                    "usage limits"
+                    if models or any(map(_spend_spent, best_usage.values()))
+                    else "5h/7d limit"
+                )
                 if note == "capped":
                     limits_label = "usage limits or weekly caps"
                 if json_output:
@@ -10159,8 +10204,8 @@ class ClaudeAccountSwitcher:
                 if headroom is not None and headroom <= 0:
                     skipped_exhausted.append(candidate)
                     label = "5h/7d"
-                    if models:
-                        # Name what actually binds ("Fable", "5h/Fable", ...)
+                    if models or _spend_spent(usage.get(candidate)):
+                        # Name what actually binds ("Fable", "spend", ...)
                         # so a config-driven skip is never mysterious.
                         at = [
                             name
@@ -10184,9 +10229,13 @@ class ClaudeAccountSwitcher:
         # Every rotation target is at its limit. Switching onto an exhausted
         # account would not help, so stay on the current one instead.
         if next_account is None and skipped_exhausted:
-            # With model limits in play the binding window may be a scoped
-            # one (the per-skip lines name it), so don't claim "5h/7d".
-            limits_label = "usage limits" if models else "5h/7d limit"
+            # A scoped window or a counted spend may be what binds (the
+            # per-skip lines name it), so don't claim "5h/7d".
+            limits_label = (
+                "usage limits"
+                if models or any(_spend_spent(usage.get(n)) for n in skipped_exhausted)
+                else "5h/7d limit"
+            )
             if skipped_capped:
                 limits_label += " or weekly cap"
             if json_output:
