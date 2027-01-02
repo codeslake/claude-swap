@@ -732,7 +732,9 @@ def _may_lapse(
     ``FLEET_LOAD`` of all ``accounts``. Plans are counted alike."""
     reset = _seven_day_reset_ts(value, now)
     pcts = _window_pcts(value if isinstance(value, dict) else None)
-    left = (line - pcts.get("7d", 0.0)) / 100.0
+    # An account billed by use has its spend as its one window.
+    used = pcts.get("7d", pcts.get(oauth.SPEND_LABEL, 0.0))
+    left = (line - used) / 100.0
     need = left * WEEKLY_PERIOD_S / (FLEET_LOAD * accounts)
     return reset is not None and reset - now < need
 

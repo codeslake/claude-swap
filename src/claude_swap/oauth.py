@@ -1653,7 +1653,7 @@ def relevant_windows(
         windows.append((REJECTED_LABEL, 100.0, rejected.get("resets_at")))
     spend = usage.get("spend_window")
     if isinstance(spend, dict):
-        windows.append((SPEND_LABEL, spend["pct"], spend["resets_at"]))
+        windows.append((SPEND_LABEL, spend["pct"], spend.get("resets_at")))
     return windows
 
 
