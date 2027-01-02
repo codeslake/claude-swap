@@ -5275,7 +5275,7 @@ class TestRowForms:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("marked", [False, True])
-async def test_next_best_stays_only_without_the_mark(tmp_path, fake_engine, marked):
+async def test_next_best_is_paused_only_without_the_mark(tmp_path, fake_engine, marked):
     (tmp_path / "settings.json").write_text(json.dumps(
         {"autoswitch": {"strategy": "best"}, "ui": {"rows": "short"}}
     ))
@@ -5292,5 +5292,5 @@ async def test_next_best_stays_only_without_the_mark(tmp_path, fake_engine, mark
         await settle(pilot)
         best = _best_lines(app)
 
-    assert any("staying" in line for line in best) is not marked, best
+    assert any("paused" in line for line in best) is not marked, best
     assert [line.split()[0] for line in best if "@" in line] == ["3", "2"], best

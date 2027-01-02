@@ -1876,7 +1876,13 @@ class AutoSwitchEngine:
             weekly_cap=policies.get(current, AccountPolicy()).weekly_cap,
             thresholds=thresholds,
             disabled_in_use=disabled_in_use,
-            paused=self.held_out_active is not None,
+            # Not while the way back after a `/login` may still run: it is
+            # judged on the readings of this check.
+            paused=self.held_out_active is not None and not (
+                settings.return_after_login
+                and self._agreed_account is not None
+                and current != self.switcher.recorded_account_number()
+            ),
         )
         # An ended login is no target. The live one is not judged by its copy.
         # Ended logins are still polled: a poll takes over one renewed in a session.
@@ -2016,7 +2022,8 @@ class AutoSwitchEngine:
                         recorded, quarantined, usage, settings, thresholds,
                         policies,
                     ):
-                        if dynamic and (
+                        # A paused account is not left, whatever it reads.
+                        if dynamic and self.held_out_active is None and (
                             disabled_in_use
                             or not below
                             or _active_reading_blind(active_entry, self.clock())
@@ -4064,6 +4071,9 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             # The record and the live login agree on it.
             self._agreed_account = number
+            # The way back is the one switch made from a paused account, and
+            # its target is in rotation.
+            self.held_out_active = None
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = at = self.clock()

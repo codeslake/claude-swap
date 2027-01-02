@@ -391,6 +391,8 @@ def _rank_tick(
     if current not in accounts:
         return [], "no managed active account: nothing judged"
     leaving = accounts[current].disabled_in_use
+    if accounts[current].disabled and not leaving:
+        return [], "auto-switch paused: the active account is held out"
     if (accounts[current].kind == "api_key" and not leaving
             and not settings.include_api_key_accounts):
         return [], "active account is an API key with no quota to watch: nothing judged"
