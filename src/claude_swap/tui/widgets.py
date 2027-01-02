@@ -110,11 +110,17 @@ def usage_rows(
     rows: list[tuple[str, float | None, str, str]] = []
     spend = last_good.get("spend")
     if spend:
-        amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
-        reset, reset_full = _reset_parts(spend, now)
-        suffix = f"{reset}  {amounts}" if reset else amounts
-        suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
-        rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
+        # A counted spend is dated, and ends, as its window does.
+        counted = last_good.get("spend_window")
+        if counted and oauth.window_reset_passed(counted, now):
+            rows.append(("$$", None, *_passed_reset_parts(counted, now)))
+        else:
+            amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
+            window = counted or spend
+            reset, reset_full = _reset_parts(window, now)
+            suffix = f"{reset}  {amounts}" if reset else amounts
+            suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
+            rows.append(("$$", float(window["pct"]), suffix, suffix_full))
     for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
         window = last_good.get(key)
         if window:
@@ -354,13 +360,17 @@ def _end_mini(text: Text, acc: AccountSnapshot, form: str | None, now: float, pa
     return text
 
 
-def spend_mini(acc: AccountSnapshot, palette: Palette) -> Text | None:
-    """The mini ``$$ 95%`` of an account's spend, or None when it reports none."""
+def spend_mini(acc: AccountSnapshot, palette: Palette, now: float) -> Text | None:
+    """The mini ``$$ 95%`` of an account's spend, or None when it reports none.
+    ``$$ ?`` once a counted spend's window has reset."""
     last_good = acc.usage.last_good
     spend = last_good.get("spend") if isinstance(last_good, dict) else None
     if not spend:
         return None
-    pct = float(spend["pct"])
+    counted = last_good.get("spend_window")
+    if counted and oauth.window_reset_passed(counted, now):
+        return Text.assemble(("$$ ", palette.muted), ("?", palette.muted))
+    pct = float((counted or spend)["pct"])
     color = palette.severity(pct)
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     return Text.assemble(
@@ -465,11 +475,15 @@ def mini_account_text(
             text.append(" · ", style=palette.track)
         text.append(f"{name} (!)", style=palette.sev_crit)
         parts += 1
-    spend = spend_mini(acc, palette)
+    spend = spend_mini(acc, palette, now)
     if spend:
         if parts:
             text.append(" · ", style=palette.track)
         text.append_text(spend)
+        counted = last_good.get("spend_window")
+        # As a full 5h or 7d window above: with the time to its reset.
+        if oauth.window_full(counted, now) and (reset := data.reset_text(counted, now)):
+            text.append(f" ({reset})", style=palette.muted)
         parts += 1
     if not parts:
         text.append("usage unknown", style=palette.muted)
@@ -657,16 +671,12 @@ def full_rows(
 def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | None:
     """``$$ 95% · resets 9d  $19.00 / $20.00``, or None without spend. A
     counted spend shows when its window resets, and ``$$ ?`` once it has."""
-    if (text := spend_mini(acc, palette)) is None:
+    if (text := spend_mini(acc, palette, now)) is None:
         return None
-    last_good = acc.usage.last_good
-    if window := last_good.get("spend_window"):
-        if oauth.window_reset_passed(window, now):
-            return Chip(Text(f"{SPEND_LABEL} ?", style=palette.muted))
-        spend = {**last_good["spend"], "resets_at": window["resets_at"]}
-        last_good = {"spend": spend}
     # ``usage_rows`` lists spend first.
-    text.append(f" · {usage_rows(last_good, now)[0][2]}", style=palette.muted)
+    _label, pct, suffix, _full = usage_rows(acc.usage.last_good, now)[0]
+    if pct is not None:
+        text.append(f" · {suffix}", style=palette.muted)
     return Chip(text)
 
 

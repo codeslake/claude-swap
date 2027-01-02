@@ -237,6 +237,13 @@ class TestAccountHeadroom:
             ("spend", 40.0, reset + "T00:00:00+00:00")
         ]
 
+    def test_a_refusal_does_not_take_the_spend_window_away(self):
+        usage = {"spend": {"pct": 40.0}, "rejected": {}}
+        marked = oauth.with_spend_window(usage, 0.0)
+        assert [w[:2] for w in oauth.relevant_windows(marked)] == [
+            ("rejected", 100.0), ("spend", 40.0)
+        ]
+
     def test_spend_window_keeps_its_own_reset(self):
         spend = {"pct": 40.0, "resets_at": "2027-03-09T00:00:00Z"}
         marked = oauth.with_spend_window({"spend": spend}, 0.0)
@@ -559,7 +566,7 @@ class TestUnexplainedRefusal:
         usage = self._usage(seven_day=self._window(100.0, -1.0))
         assert oauth.unexplained_refusal(usage, self.NOW) is usage["rejected"]
 
-    @pytest.mark.parametrize("key", ["five_hour", "seven_day", "scoped"])
+    @pytest.mark.parametrize("key", ["five_hour", "seven_day", "scoped", "spend_window"])
     @pytest.mark.parametrize("ahead", [3600.0, None])
     def test_a_full_window_explains_it(self, key, ahead):
         window = self._window(100.0, ahead)

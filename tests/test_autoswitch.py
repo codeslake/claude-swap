@@ -3826,6 +3826,44 @@ class TestUsageBilledAccounts:
         moves = (pct >= 50) if billed == "1" else (pct < 50)
         assert h.active_number() == (2 if moves else 1)
 
+    def _refused(self, window: str, pct: float) -> dict:
+        """A spend, or else a 7d window, at ``pct`` that resets in nine days,
+        under a refusal that ends in half an hour."""
+        now = FakeClock().now
+        reset = _iso_at(now + 9 * 86400)
+        if window == "spend":
+            reading = _spend(pct)
+            reading["spend"]["resets_at"] = reset
+        else:
+            reading = {"seven_day": {"pct": pct, "resets_at": reset}}
+        return {**reading, "rejected": {"resets_at": _iso_at(now + 1800)}}
+
+    @pytest.mark.parametrize("window", ["spend", "7d"])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    def test_a_refused_account_past_its_cap_is_not_landed_on(
+        self, temp_home, monkeypatch, strategy, window
+    ):
+        spent = _usage(100, _iso_at(FakeClock().now + 5 * 86400))
+        usage = {"1": spent, "2": self._refused(window, 85.0)}
+        h = self._tick(
+            temp_home, monkeypatch, usage, caps=[("2", 80.0)], strategy=strategy
+        )
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize("window", ["spend", "7d"])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    def test_a_refused_spent_account_is_back_at_the_later_date(
+        self, temp_home, monkeypatch, strategy, window
+    ):
+        reset = _iso_at(FakeClock().now + 2 * 86400)
+        usage = {"1": _usage(100, reset), "2": self._refused(window, 100.0)}
+        h = self._tick(temp_home, monkeypatch, usage, strategy=strategy)
+        assert h.active_number() == 1
+        if strategy == "priority-consume-first":  # reports no date
+            return
+        (waits,) = [e for e in h.events if isinstance(e, AllExhaustedEvent)]
+        assert (waits.waiting_on["number"], waits.earliest_reset_at) == (1, reset)
+
     def test_the_poll_plan_reads_the_spend(self, temp_home, monkeypatch):
         h = self._tick(temp_home, monkeypatch, {"1": _spend(100.0)})
         entry = h.switcher._usage_store.entries({"1": ("1@example.com", "")})["1"]

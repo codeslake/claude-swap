@@ -154,6 +154,29 @@ class TestRows:
         counted = oauth.with_spend_window({"spend": spend}, time.time())
         assert tick(counted) > tick({"spend": spend})
 
+    @pytest.mark.parametrize("past", [False, True])
+    def test_a_counted_spend_is_dated_by_its_window(self, past):
+        printer._colors_enabled = False
+        spend = {"used": 5.0, "limit": 10.0, "pct": 50.0, "currency": "USD"}
+        if past:
+            spend["resets_at"] = _iso_in(-60)
+
+        def row(usage):
+            entry = UsageEntry(last_good=usage, fetched_at=time.time())
+            (line,) = _usage_entry_lines(entry, None, 1, _layout())
+            return line
+
+        counted = row(oauth.with_spend_window({"spend": spend}, time.time()))
+        if past:
+            assert "   ?   reset " in counted and BAR_FILLED not in counted
+            assert "50%" not in counted and "$5.00" not in counted
+        else:  # no reset of its own: the month's end
+            assert "50%   resets " in counted and "$5.00 / $10.00" in counted
+        # Uncounted, it reads as it is.
+        plain = row({"spend": spend})
+        assert "50%" in plain and "$5.00 / $10.00" in plain
+        assert ("resets " in plain) is past
+
     def test_passed_window_draws_an_empty_bar(self):
         printer._colors_enabled = False
         usage = {"five_hour": {"pct": 50.0, "resets_at": _iso_in(-60)}}

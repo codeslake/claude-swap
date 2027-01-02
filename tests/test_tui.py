@@ -4027,6 +4027,51 @@ class TestWeeklyTick:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("past", [False, True])
+@pytest.mark.parametrize("counted", [True, False])
+async def test_card_and_short_rows_date_a_counted_spend_by_its_window(
+    tmp_path, fake_engine, counted, past
+):
+    """A counted spend without a reset of its own ends with the month, and one
+    past its reset has no figure. An uncounted one reads as it is."""
+    def billed(number: int, pct: float, **account) -> object:
+        spend = _spend(pct)
+        del spend["resets_at"]
+        if past:
+            spend["resets_at"] = _iso_in(-3600)
+        entry = make_entry(None, None, spend=spend)
+        if counted:
+            entry = dataclasses.replace(
+                entry,
+                last_good=oauth.with_spend_window(entry.last_good, time.time()),
+            )
+        return make_account(number, entry=entry, **account)
+
+    app = make_app(
+        FakeSwitcher([billed(1, 95.0, active=True), billed(2, 100.0)], tmp_path)
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await settle(pilot)
+        from claude_swap.tui.widgets import AccountsPanel
+
+        panel = app.screen.query_one(AccountsPanel).render().plain
+        (card,) = [ln for ln in panel.splitlines() if ln.strip().startswith("$$")]
+        (mini,) = _panel_rows(app)
+
+    if counted and past:
+        assert "usage unknown" in card and "reset 1h" in card and " ago" in card
+        assert "95%" not in card and "$95.00" not in card
+        assert mini.rstrip().endswith("$$ ?")
+    elif counted:
+        assert "95%  resets " in card and card.rstrip().endswith("$95.00 / $100.00")
+        assert "$$ 100% (resets " in mini
+    else:
+        reset = "resets now  " if past else ""
+        assert f"95%  {reset}$95.00 / $100.00" in card
+        assert mini.rstrip().endswith("$$ 100%")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("live", ["1", "3"])  # the card form, the mini form
 async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, live):
     from claude_swap.tui.widgets import AccountsPanel

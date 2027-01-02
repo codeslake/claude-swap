@@ -1475,6 +1475,12 @@ class UsageStore:
             return set()
         now = self.clock()
         adopted: set[str] = set()
+        billed = self.usage_billed()
+
+        def unexplained(reading: object, at: float | None) -> bool:
+            if billed:  # a counted spend explains as a window does
+                reading = oauth.with_spend_window(reading, at)
+            return oauth.unexplained_refusal(reading, now) is not None
 
         def apply(num: str, row: dict) -> None:
             usage, age_s = readings[num]
@@ -1518,14 +1524,14 @@ class UsageStore:
                 # Figures from before a running refusal say nothing about it.
                 take = fetched_at > (_num_or_none(row.get("rejectedAt")) or 0.0)
             if take:
-                if oauth.unexplained_refusal(usage, now) is None:
+                if not unexplained(usage, fetched_at):
                     row.pop("refusedAt", None)
                     row.pop("refusalChecked", None)
                 elif not _refusal_runs(last, now) or not (
                     "refusedAt" in row
                     or (
                         "refusalChecked" in row
-                        and oauth.unexplained_refusal(last, now) is not None
+                        and unexplained(last, stored)
                     )
                 ):
                     # Never moved forward: a fetch under way would stop counting.
@@ -1554,7 +1560,7 @@ class UsageStore:
             # the store does not know them, and a hold lifted early costs one
             # fetch at most.
             reading = _without_ended_refusal(row.get("lastGood"), now)
-            if self.usage_billed():
+            if billed:
                 reading = oauth.with_spend_window(reading, stored)
             reset_at = _earliest_reset(reading, ("all",))
             if reset_at is not None:

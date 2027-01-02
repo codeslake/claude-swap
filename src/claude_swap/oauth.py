@@ -832,7 +832,7 @@ def unexplained_refusal(
     rejected = usage.get("rejected") if isinstance(usage, dict) else None
     if not isinstance(rejected, dict) or window_reset_passed(rejected, now):
         return None
-    windows = (usage.get("five_hour"), usage.get("seven_day"))
+    windows = [usage.get(k) for k in ("five_hour", "seven_day", "spend_window")]
     if any(window_full(w, now) for w in (*windows, *(usage.get("scoped") or []))):
         return None
     return rejected
@@ -1662,7 +1662,8 @@ def spend_only(usage: object) -> dict | None:
 
     Judged by the reading's keys, not by :func:`relevant_windows`: a window
     without a figure, or one an incomplete header reading holds back, still
-    belongs to an account that has limits. None without a numeric ``pct``.
+    belongs to an account that has limits. A refusal counts as one: nothing
+    stays on a refused account by its spend. None without a numeric ``pct``.
     """
     if not isinstance(usage, dict) or any(
         key in usage for key in ("five_hour", "seven_day", "scoped", "rejected")
@@ -1676,14 +1677,17 @@ def spend_only(usage: object) -> dict | None:
 
 def with_spend_window(usage: dict | None, fetched_at: float | None) -> dict | None:
     """A spend-only reading as a copy with its spend as its one window, under
-    ``spend_window``; any other reading is returned as it is.
+    ``spend_window``; any other reading is returned as it is. A refusal beside
+    the spend takes no window from it.
 
     For ``autoswitch.includeUsageBilledAccounts``, and derived on each read:
     the key is never stored or sent. A spend without its own ``resets_at``
     resets at the start of the month after the reading was fetched (UTC).
     """
-    spend = spend_only(usage)
-    if spend is None or fetched_at is None:
+    if not isinstance(usage, dict) or fetched_at is None:
+        return usage
+    spend = spend_only({k: v for k, v in usage.items() if k != "rejected"})
+    if spend is None:
         return usage
     resets_at = spend.get("resets_at")
     if not resets_at:

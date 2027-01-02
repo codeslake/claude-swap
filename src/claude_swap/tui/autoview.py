@@ -696,7 +696,7 @@ class AutoScreen(Screen):
                     f" (cap {acc.policy.weekly_cap:g}%)", style=palette.muted
                 )
             elif binding is None:
-                spend = spend_mini(acc, palette)
+                spend = spend_mini(acc, palette, now)
                 if spend is None:
                     entry.append("  ")
                     entry.append("usage unknown", style=palette.muted)

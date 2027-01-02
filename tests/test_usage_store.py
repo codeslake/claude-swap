@@ -2850,6 +2850,15 @@ class TestSpendWindow:
         assert off.entries(IDENT)["1"].last_good == self.SPEND
 
     @pytest.mark.parametrize("billed", [True, False])
+    def test_a_spent_counted_limit_explains_a_refusal(self, tmp_path, clock, billed):
+        store = self._store(tmp_path, clock, billed)
+        spent = {"spend": {**self.SPEND["spend"], "pct": 100.0}}
+        ends = _window(clock, 0.0, 1800.0)["resets_at"]
+        refusal = {"rejected": {"resets_at": ends}}
+        store.adopt({"1": ({**spent, **refusal}, 0.0)}, IDENT)
+        assert (store.entries(IDENT)["1"].refused_at is None) is billed
+
+    @pytest.mark.parametrize("billed", [True, False])
     def test_429_trust_and_an_adopted_hold_end_at_the_months_turn(
         self, tmp_path, clock, billed
     ):
