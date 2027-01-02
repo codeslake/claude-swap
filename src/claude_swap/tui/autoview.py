@@ -90,6 +90,12 @@ def event_text(event: AutoSwitchEvent, *, palette: Palette = Palette.DARK) -> Te
     return text
 
 
+def _column(label: str) -> str:
+    """A window's name in a row: a counted spend stands under ``$$``, as an
+    uncounted one does."""
+    return SPEND_LABEL if label == oauth.SPEND_LABEL else label
+
+
 def _candidate_chips(
     acc: AccountSnapshot, configured: set[str], now: float, palette: Palette
 ) -> dict[str, Chip]:
@@ -105,7 +111,11 @@ def _candidate_chips(
     # Without its ``source``: a header reading short of a window is not fit to
     # rank, but its figures are still figures. A refusal is a note, no window.
     read = {**last_good, "source": None, "rejected": None}
-    windows = oauth.relevant_windows(read, ("all",))
+    # A counted spend is the ``$$`` chip, no window of its own beside it.
+    windows = [
+        window for window in oauth.relevant_windows(read, ("all",))
+        if window[0] != oauth.SPEND_LABEL
+    ]
     spend = spend_chip(acc, now, palette)
     kept = [
         window for window in windows
@@ -164,7 +174,7 @@ def _candidate_note(
     if weekly_capped(acc.policy.weekly_cap, reading):
         return Text(), True  # the cap's note says it
     for label, pct, _resets_at in oauth.relevant_windows(reading, models):
-        if label in (FIVE_HOUR_LABEL, "7d") and pct >= 100:
+        if label in (FIVE_HOUR_LABEL, "7d", oauth.SPEND_LABEL) and pct >= 100:
             return muted(f"{label} limit reached")
     if oauth.unexplained_refusal(usage.last_good, now) is not None:
         return muted("refused")
@@ -680,7 +690,7 @@ class AutoScreen(Screen):
             ):
                 window, pct = hit
                 style = palette.severity(pct)
-                label.append(f"  {window}", style=style)
+                label.append(f"  {_column(window)}", style=style)
                 entry.append(f" {pct:3.0f}% used", style=style)
                 entry.append(
                     f" (cap {acc.policy.weekly_cap:g}%)", style=palette.muted
@@ -712,10 +722,10 @@ class AutoScreen(Screen):
                     if oauth.window_reset_passed({"resets_at": named.resets_at}, now):
                         # Ranked as unused, but not a reading: shown as unknown.
                         # With no "%" to line up, it is all after an empty label.
-                        entry.append(f"  {named.label} ?", style=palette.muted)
+                        entry.append(f"  {_column(named.label)} ?", style=palette.muted)
                     else:
                         style = palette.severity(named.pct)
-                        label.append(f"  {named.label}", style=style)
+                        label.append(f"  {_column(named.label)}", style=style)
                         entry.append(f" {named.pct:3.0f}% used", style=style)
                     if weekly is not None or acc.policy.threshold is not None:
                         entry.append(

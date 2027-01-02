@@ -655,11 +655,18 @@ def full_rows(
 
 
 def spend_chip(acc: AccountSnapshot, now: float, palette: Palette) -> Chip | None:
-    """``$$ 95% · resets 9d  $19.00 / $20.00``, or None without spend."""
+    """``$$ 95% · resets 9d  $19.00 / $20.00``, or None without spend. A
+    counted spend shows when its window resets, and ``$$ ?`` once it has."""
     if (text := spend_mini(acc, palette)) is None:
         return None
+    last_good = acc.usage.last_good
+    if window := last_good.get("spend_window"):
+        if oauth.window_reset_passed(window, now):
+            return Chip(Text(f"{SPEND_LABEL} ?", style=palette.muted))
+        spend = {**last_good["spend"], "resets_at": window["resets_at"]}
+        last_good = {"spend": spend}
     # ``usage_rows`` lists spend first.
-    text.append(f" · {usage_rows(acc.usage.last_good, now)[0][2]}", style=palette.muted)
+    text.append(f" · {usage_rows(last_good, now)[0][2]}", style=palette.muted)
     return Chip(text)
 
 

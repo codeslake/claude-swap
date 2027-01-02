@@ -3674,9 +3674,57 @@ class TestAutoScreen:
             rows = plain.splitlines()[2:]  # after the title and the heading
             assert [row.split()[1:] for row in rows] == [
                 ["user4@example.com", "5h", "42%", "used"],
-                ["user3@example.com", "spend", "95%", "used"],
+                ["user3@example.com", "$$", "95%", "used"],
                 ["user2@example.com", "5h", "97%", "used"],
             ]
+
+
+    @pytest.mark.parametrize("rows", ["short", "full"])
+    async def test_candidates_show_a_counted_spend_once(
+        self, tmp_path, fake_engine, rows
+    ):
+        """``$$`` once a row, with its percent, and in the full rows the reset
+        of the window the engine ranks by."""
+        def billed(number: int, pct: float, ahead_s: float | None) -> object:
+            spend = _spend(pct)
+            del spend["resets_at"]
+            if ahead_s is not None:
+                spend["resets_at"] = _iso_in(ahead_s)
+            entry = make_entry(None, None, spend=spend)
+            counted = oauth.with_spend_window(entry.last_good, time.time())
+            return make_account(
+                number, entry=dataclasses.replace(entry, last_good=counted)
+            )
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"includeUsageBilledAccounts": True},
+            "ui": {"rows": rows},
+        }))
+        dashboard, best = await _both_lists(
+            tmp_path,
+            [
+                make_account(1, active=True, entry=make_entry(95.0)),
+                billed(2, 95.0, None),  # resets with the month
+                billed(3, 100.0, 86400 * 9),
+                billed(4, 95.0, -60),
+            ],
+            (160, 50),
+        )
+
+        by_number = {line.split()[0]: line for line in best if "@" in line}
+        assert sorted(by_number) == ["2", "3", "4"]
+        for line in by_number.values():
+            assert line.count("$$") == 1 and "spend(" not in line, line
+        assert "$$ ?" in by_number["4"] and "95%" not in by_number["4"]
+        assert "100%" in by_number["3"]
+        assert "spend limit reached" in by_number["3"] or rows == "short"
+        words = by_number["2"].split()
+        assert words[words.index("$$") + 1] == "95%"
+        if rows == "full":
+            assert "resets" in by_number["2"]
+            (listed,) = [line for line in dashboard if line.split()[0] == "2"]
+            assert listed.count("$$") == 1 and "resets" in listed
 
 
 class _ContendedFakeEngine:
