@@ -394,9 +394,9 @@ class _PollInputs(tuple):
 
 
 def _spend_spent(usage: object) -> bool:
-    """Whether a counted spend is at its limit, which is no 5h/7d limit."""
+    """Whether a counted spend is spent, which is no 5h/7d limit."""
     window = usage.get("spend_window") if isinstance(usage, dict) else None
-    return window is not None and window["pct"] >= 100.0
+    return window is not None and oauth.window_spent(oauth.SPEND_LABEL, window["pct"])
 
 
 def _with_own_line(layout: BarLayout | None, policy: AccountPolicy) -> BarLayout | None:

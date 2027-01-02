@@ -10280,15 +10280,16 @@ class TestUsageAwareSwitch:
         ],
     )
     @pytest.mark.parametrize("json_output", [False, True])
+    @pytest.mark.parametrize("spent", [99.0, 100.0])  # as a weekly window
     def test_a_spent_billed_account_is_not_said_to_be_at_5h_7d(
-        self, temp_home, capsys, strategy, current, said, json_output
+        self, temp_home, capsys, strategy, current, said, json_output, spent
     ):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
         self._make_live(temp_home, "a@example.com", 1)
         set_setting(s.backup_dir, "autoswitch.includeUsageBilledAccounts", "true")
-        spend = {"used": 466.0, "limit": 466.0, "pct": 100.0, "currency": "USD"}
+        spend = {"used": 466.0, "limit": 466.0, "pct": spent, "currency": "USD"}
         usage = {"1": self._usage(current), "2": {"spend": spend}}
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account",
