@@ -402,7 +402,9 @@ def usage_summary(
                 seg += f" ({countdown})"
             parts.append(seg)
     spend = usage.get("spend")
-    if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
+    if oauth.window_reset_passed(usage.get("spend_window"), now):
+        parts.append("$ ?")  # a counted spend, as the 5h/7d rows above
+    elif isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
         parts.append(f"$ {spend['pct']:.0f}%")
     return " · ".join(parts) if parts else "usage unavailable"
 

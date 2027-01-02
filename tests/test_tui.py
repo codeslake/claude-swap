@@ -3726,6 +3726,36 @@ class TestAutoScreen:
             (listed,) = [line for line in dashboard if line.split()[0] == "2"]
             assert listed.count("$$") == 1 and "resets" in listed
 
+    @pytest.mark.parametrize(
+        "rows, columns, form",
+        [("short", 100, "short"), ("full", 160, "full"), ("full", 44, "short")],
+    )
+    async def test_candidates_show_an_ended_spend_too_old_to_rank_by(
+        self, tmp_path, fake_engine, rows, columns, form
+    ):
+        spend = {**_spend(95.0), "resets_at": _iso_in(-60)}
+        entry = make_entry(None, None, spend=spend, age_s=400.0)
+        ended = dataclasses.replace(
+            entry,
+            last_good=oauth.with_spend_window(entry.last_good, entry.fetched_at),
+            trust_extended=False,
+        )
+        _rows_settings(tmp_path, rows, includeUsageBilledAccounts=True)
+
+        _dashboard, best = await _both_lists(
+            tmp_path,
+            [
+                make_account(1, active=True),
+                make_account(2, entry=ended),
+                make_account(3, entry=make_entry(42.0, 10.0)),
+            ],
+            (columns, 40),
+        )
+
+        (line,) = [line for line in best if line.split()[:1] == ["2"]]
+        assert "$$ ?" in line and "95%" not in line, line
+        assert ("used" in "\n".join(best)) == (form == "short"), best
+
 
 class _ContendedFakeEngine:
     """An engine that always starts demoted, as one does while another holds

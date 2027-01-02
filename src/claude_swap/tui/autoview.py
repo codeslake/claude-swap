@@ -700,10 +700,13 @@ class AutoScreen(Screen):
                 if spend is None:
                     entry.append("  ")
                     entry.append("usage unknown", style=palette.muted)
-                else:  # "$$" stands where a window's label does
+                elif "%" in spend.plain:  # "$$" stands where a window's label does
                     label.append("  ")
                     label.append_text(spend[:2])
                     entry.append_text(spend[2:])
+                else:  # no "%" to line up, as for a window past its reset below
+                    entry.append("  ")
+                    entry.append_text(spend)
                 # Too old to rank by, and the refusal still runs.
                 if oauth.unexplained_refusal(acc.usage.last_good, now) is not None:
                     entry.append(" · rejected (!)", style=palette.sev_crit)
