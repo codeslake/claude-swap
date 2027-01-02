@@ -13453,6 +13453,20 @@ class TestDisabledWhileInUse:
         over = {**self.LOW, "1": _usage(95)}
         assert harness.tick_with_usage(over) is TickOutcome.SWITCHED
 
+    def test_enabled_again_an_idle_hold_starts_afresh(self, harness):
+        idle = {**self.LOW, "1": USAGE_TOKEN_EXPIRED}
+        harness.tick_with_usage(idle)
+        harness.switcher.set_account_disabled("1", True)
+        harness.switcher.switch_to("1", json_output=True)
+        harness.tick_with_usage(idle)
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.switcher.set_account_disabled("1", False)
+        harness.events.clear()
+
+        assert harness.tick_with_usage(idle) is TickOutcome.NO_ACTION
+        assert self._reasons(harness) == ["active-idle"]
+        assert harness.engine._idle_hold_since == harness.clock.now
+
     @pytest.mark.parametrize("strategy", ["consume-first", "priority-consume-first"])
     def test_an_account_switched_to_by_hand_is_left_once_disabled(
         self, temp_home, strategy
