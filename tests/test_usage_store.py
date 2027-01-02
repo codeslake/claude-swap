@@ -2864,3 +2864,14 @@ class TestSpendWindow:
         store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
         value = store.entries(IDENT)["1"].decision_value()
         assert value == (None if billed else self.SPEND)
+
+
+@pytest.mark.parametrize("ahead_s, pct", [(-60, 0.0), (60, 100.0)])
+def test_a_counted_spend_past_its_reset_counts_as_unused(ahead_s, pct):
+    now = time.time()
+    resets_at = datetime.fromtimestamp(now + ahead_s, tz=timezone.utc).isoformat()
+    spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "resets_at": resets_at}
+    entry = UsageEntry(
+        last_good=oauth.with_spend_window({"spend": spend}, now), age_s=0.0
+    )
+    assert entry.ranking_value(now)["spend_window"]["pct"] == pct

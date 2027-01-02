@@ -472,7 +472,7 @@ class UsageEntry:
             return window
 
         result = dict(value)  # ``last_good`` is shared; never edit it
-        for key in ("five_hour", "seven_day"):
+        for key in ("five_hour", "seven_day", "spend_window"):
             if key in result:
                 result[key] = as_of_now(result[key])
         if isinstance(result.get("scoped"), list):
