@@ -82,16 +82,22 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
     rows: list[UsageRow] = []
     spend = usage.get("spend")
     if spend:
-        rows.append(
-            UsageRow(
-                label="$$",
-                kind="spend",
-                pct=spend["pct"],
-                reset=oauth.fresh_reset_strings(spend),
-                resets_in_s=_resets_in_s(spend, now),
-                amounts=f"${spend['used']:,.2f} / ${spend['limit']:,.2f}",
+        # A counted spend is dated, and ends, as its window does.
+        counted = usage.get("spend_window")
+        if counted and oauth.window_reset_passed(counted):
+            rows.append(_passed_row("$$", counted))
+        else:
+            window = counted or spend
+            rows.append(
+                UsageRow(
+                    label="$$",
+                    kind="spend",
+                    pct=window["pct"],
+                    reset=oauth.fresh_reset_strings(window),
+                    resets_in_s=_resets_in_s(window, now),
+                    amounts=f"${spend['used']:,.2f} / ${spend['limit']:,.2f}",
+                )
             )
-        )
     for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
         if not w:
             continue

@@ -19,7 +19,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 
-from claude_swap import oauth, poll_policy
+from claude_swap import autoswitch, oauth, poll_policy
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     MAX_SLEEP_S,
@@ -1405,6 +1405,17 @@ class TestAdaptiveScheduler:
         assert counts == {"1": 1, "2": 1, "3": 1}
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
+
+    def test_a_healthy_spend_only_active_does_not_poll_its_peers(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _spend(0.0), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)  # every account read once
+        h.clock.advance(200)  # past the serve TTL, inside the peers' plans
+        self._tick(h, counts, usage)
+        assert counts == {"1": 2, "2": 1, "3": 1}
 
     def test_active_cadence_floor_and_decay(self, temp_home, monkeypatch):
         # The active account polls at MIN_INTERVAL_S first; unmoved usage
@@ -3402,6 +3413,22 @@ class TestActiveStaleLanding:
         assert [e.reason for e in hold] == ["no-verified-target"]
         assert hold[0].detail.startswith(f"{known}, usage refresh rate-limited")
 
+    def test_a_blind_spend_only_account_is_not_held_on_its_spend(self, temp_home):
+        h = self._harness(temp_home, unhealthy_ticks=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_spend(0.0), now),
+            "2": self._read(_usage(10), now),
+        }
+        for _ in range(2):
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        holds = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert holds == ["active-usage-stale"] * 2
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert switch.trigger == "active-stale"
+        assert h.active_number() == 2
+
     def test_an_api_key_account_is_not_a_landing(self, temp_home):
         # The last resort is for an account that must be left. A blind one
         # last read below its line is not that.
@@ -3650,6 +3677,277 @@ class TestApiKeyAccounts:
             assert h.active_number() == 1
         assert outcome is TickOutcome.NO_ACTION
         assert h.events[-1].reason == "active-api-key"
+
+
+def _spend(pct: float) -> dict:
+    """The reading of an account billed by use: no rate-limit window at all."""
+    return {"spend": {"used": 0.0, "limit": 466.0, "pct": pct, "currency": "USD"}}
+
+
+class TestSpendOnlyActive:
+    PEERS = {"2": _usage(10), "3": _usage(20)}
+
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("pct", [0.0, 50.0, 99.0])
+    def test_stays_under_its_limit(self, harness, strategy, pct):
+        harness.engine.settings = replace(harness.settings, strategy=strategy)
+        for _ in range(2):
+            harness.tick_with_usage({"1": None, **self.PEERS})
+        harness.events.clear()
+        for _ in range(4):  # past unhealthy_ticks (3)
+            outcome = harness.tick_with_usage({"1": _spend(pct), **self.PEERS})
+            assert outcome is TickOutcome.NO_ACTION
+        stays = [e for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in stays] == ["active-spend-only"] * 4
+        assert f"{pct:.0f}% of its spend limit" in stays[0].detail
+        # Unknown ticks from before the stay do not add up with later ones.
+        harness.tick_with_usage({"1": None, **self.PEERS})
+        assert harness.engine._unhealthy_ticks == 1
+        assert harness.active_number() == 1
+
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("reading", [
+        _spend(100.0),
+        {**_spend(0.0), "five_hour": {"pct": None}},
+    ])
+    def test_spent_or_windowed_still_fails_over(self, harness, strategy, reading):
+        harness.engine.settings = replace(harness.settings, strategy=strategy)
+        outcomes = [
+            harness.tick_with_usage({"1": reading, **self.PEERS}) for _ in range(3)
+        ]
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        assert [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)] == [
+            "active-usage-unknown"
+        ] * 2
+
+    def test_spend_beside_windows_is_judged_by_the_windows(self, harness):
+        reading = {**_usage(95), **_spend(0.0)}
+        outcome = harness.tick_with_usage({"1": reading, **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED
+
+
+class TestUsageBilledAccounts:
+    """``autoswitch.includeUsageBilledAccounts``, through the real store."""
+
+    SOON, LATE = 5, 40  # days: before and after the next month's start
+
+    def _tick(
+        self, temp_home, monkeypatch, usage, *, on=True, own_line=None, caps=(),
+        **settings
+    ) -> EngineHarness:
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        h = EngineHarness(temp_home, include_usage_billed_accounts=on, **settings)
+        for num in usage:
+            h.seed(int(num), f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+        if own_line is not None:
+            h.switcher.set_account_threshold("1", own_line)
+        for num, cap in caps:
+            h.switcher.set_account_weekly_cap(num, cap)
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            side_effect=lambda num, *a, **k: oauth.UsageOutcome(dict(usage[num])),
+        ), patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            h.engine.tick()
+        return h
+
+    def _weekly(self, pct: float, days: int) -> dict:
+        reset = _iso_at(FakeClock().now + days * 86400)
+        return {"seven_day": {"pct": pct, "resets_at": reset}}
+
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("pct", [0.0, 50.0, 99.0, 100.0])
+    def test_as_a_candidate(self, temp_home, monkeypatch, pct, strategy, on):
+        usage = {"1": _usage(95), "2": _spend(pct)}
+        h = self._tick(temp_home, monkeypatch, usage, on=on, strategy=strategy)
+        assert h.active_number() == (2 if on and pct <= 50 else 1)
+
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("pct", [0.0, 50.0, 99.0, 100.0])
+    @pytest.mark.parametrize("days", [SOON, LATE])
+    def test_as_the_active_account(
+        self, temp_home, monkeypatch, days, pct, strategy, on
+    ):
+        usage = {"1": _spend(pct), "2": self._weekly(10.0, days)}
+        h = self._tick(temp_home, monkeypatch, usage, on=on, strategy=strategy)
+        # Under its line only the strategies that rank by reset move it, and
+        # only to a sooner one.
+        by_reset = strategy in (
+            "consume-first", "priority-consume-first", "dynamic"
+        )
+        moves = on and (pct >= 99 or (by_reset and days == self.SOON))
+        assert h.active_number() == (2 if moves else 1)
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        if not on:
+            assert reasons == [
+                "active-spend-only" if pct < 100 else "active-usage-unknown"
+            ]
+        elif not moves and strategy in ("best", "weekly-first"):
+            assert h.events[-1].detail == f"spend {pct:.0f}% < 90%"
+
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("days", [SOON, LATE])
+    def test_room_under_best_and_else_the_sooner_reset(
+        self, temp_home, monkeypatch, days, strategy
+    ):
+        usage = {"1": _usage(95), "2": self._weekly(10.0, days), "3": _spend(0.0)}
+        h = self._tick(temp_home, monkeypatch, usage, strategy=strategy)
+        sooner = 2 if days == self.SOON else 3
+        assert h.active_number() == (3 if strategy == "best" else sooner)
+
+    @pytest.mark.parametrize("pct, weekly, own_line, moves", [
+        (50.0, None, 45.0, True),
+        (50.0, 50.0, None, True),
+        (95.0, 97.0, None, False),
+    ])
+    def test_it_is_held_to_the_weekly_and_per_account_lines(
+        self, temp_home, monkeypatch, pct, weekly, own_line, moves
+    ):
+        usage = {"1": _spend(pct), "2": _usage(10)}
+        h = self._tick(
+            temp_home, monkeypatch, usage,
+            own_line=own_line, weekly_threshold=weekly,
+        )
+        assert h.active_number() == (2 if moves else 1)
+
+    @pytest.mark.parametrize("billed", ["1", "2"])
+    @pytest.mark.parametrize("pct", [49.0, 50.0])
+    def test_a_weekly_cap_holds_on_the_spend(
+        self, temp_home, monkeypatch, billed, pct
+    ):
+        usage = {"1": _usage(95), "2": _spend(pct)}
+        if billed == "1":
+            usage = {"1": _spend(pct), "2": _usage(10)}
+        h = self._tick(temp_home, monkeypatch, usage, caps=[(billed, 50.0)])
+        # Off the account at its cap, and never onto it.
+        moves = (pct >= 50) if billed == "1" else (pct < 50)
+        assert h.active_number() == (2 if moves else 1)
+
+    def _refused(self, window: str, pct: float) -> dict:
+        """A spend, or else a 7d window, at ``pct`` that resets in nine days,
+        under a refusal that ends in half an hour."""
+        now = FakeClock().now
+        reset = _iso_at(now + 9 * 86400)
+        if window == "spend":
+            reading = _spend(pct)
+            reading["spend"]["resets_at"] = reset
+        else:
+            reading = {"seven_day": {"pct": pct, "resets_at": reset}}
+        return {**reading, "rejected": {"resets_at": _iso_at(now + 1800)}}
+
+    @pytest.mark.parametrize("window", ["spend", "7d"])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    def test_a_refused_account_past_its_cap_is_not_landed_on(
+        self, temp_home, monkeypatch, strategy, window
+    ):
+        spent = _usage(100, _iso_at(FakeClock().now + 5 * 86400))
+        usage = {"1": spent, "2": self._refused(window, 85.0)}
+        h = self._tick(
+            temp_home, monkeypatch, usage, caps=[("2", 80.0)], strategy=strategy
+        )
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize("window", ["spend", "7d"])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    def test_a_refused_spent_account_is_back_at_the_later_date(
+        self, temp_home, monkeypatch, strategy, window
+    ):
+        reset = _iso_at(FakeClock().now + 2 * 86400)
+        usage = {"1": _usage(100, reset), "2": self._refused(window, 100.0)}
+        h = self._tick(temp_home, monkeypatch, usage, strategy=strategy)
+        assert h.active_number() == 1
+        if strategy == "priority-consume-first":  # reports no date
+            return
+        (waits,) = [e for e in h.events if isinstance(e, AllExhaustedEvent)]
+        assert (waits.waiting_on["number"], waits.earliest_reset_at) == (1, reset)
+
+    def test_the_poll_plan_reads_the_spend(self, temp_home, monkeypatch):
+        h = self._tick(temp_home, monkeypatch, {"1": _spend(100.0)})
+        entry = h.switcher._usage_store.entries({"1": ("1@example.com", "")})["1"]
+        assert entry.poll_interval_s >= poll_policy.EXHAUSTED_INTERVAL_S
+
+
+@pytest.mark.parametrize("pct, hours, lapses", [
+    # 40 points to a line of 90 take 67.2 hours with two accounts.
+    (50.0, 68, False), (50.0, 67, True), (0.0, 68, True),
+])
+def test_the_lapse_rule_reads_a_counted_spend(pct, hours, lapses):
+    now = FakeClock().now
+    reading = _spend(pct)
+    reading["spend"]["resets_at"] = _iso_at(now + hours * 3600)
+    value = oauth.with_spend_window(reading, now)
+    assert autoswitch._may_lapse(value, 90.0, 2, now) is lapses
+
+
+class TestNextBestOnASpendOnlyAccount:
+    """The screens say what the tick does."""
+
+    def _both(
+        self, temp_home, usage, *, on=True, strategy="best"
+    ) -> tuple[list, list[str], str]:
+        """``(events, ordered, note)`` of a tick and of "Next best"."""
+        h = EngineHarness(
+            temp_home, strategy=strategy, include_usage_billed_accounts=on,
+            unhealthy_ticks=1,
+        )
+        h.clock.now = time.time()  # the screens read the real clock
+        for num in usage:
+            h.seed(int(num), f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        entries = {
+            num: _entry_for(
+                oauth.with_spend_window(value, h.clock.now) if on else value,
+                h.clock.now,
+            )
+            for num, value in usage.items()
+        }
+        with patch.object(
+            h.switcher, "_collect_usage_entries", return_value=entries
+        ):
+            snap = h.switcher.accounts_snapshot(fetch=set())
+        ordered, note = tui_data.rank_switch_candidates(
+            snap, h.settings, h.clock.now, "1", state={}
+        )
+        h.engine = h._make_engine(dry_run=True)
+        h.tick_with_entries(entries)
+        return h.events, ordered, note
+
+    @pytest.mark.parametrize("on", [True, False])
+    @pytest.mark.parametrize("strategy", AUTOSWITCH_STRATEGIES)
+    @pytest.mark.parametrize("pct", [0.0, 50.0, 99.0, 100.0])
+    @pytest.mark.parametrize("billed", ["1", "2"])
+    def test_next_best_and_the_tick_agree(
+        self, temp_home, billed, pct, strategy, on
+    ):
+        usage = {"1": _usage(95), "2": _spend(pct)}
+        if billed == "1":
+            usage = {"1": _spend(pct), "2": _usage(10)}
+        events, ordered, note = self._both(
+            temp_home, usage, on=on, strategy=strategy
+        )
+        taken = [str(e.to_ref["number"]) for e in events if isinstance(e, SwitchEvent)]
+        if taken:
+            assert (ordered[:1], note) == (taken, "")
+        else:
+            assert note
+        if "active-spend-only" in [
+            e.reason for e in events if isinstance(e, NoSwitchEvent)
+        ]:
+            assert (ordered, note) == (
+                [], "active account is billed by use, under its spend limit: staying"
+            )
+
+    def test_who_follows_a_spend_window_past_its_reset(self, temp_home):
+        spend = _spend(95.0)
+        spend["spend"]["resets_at"] = _iso_at(time.time() - 60)
+        events, ordered, note = self._both(
+            temp_home, {"1": spend, "2": _usage(10)}, strategy="weekly-first"
+        )
+        assert (ordered, note) == (["2"], tui_data.STAYING)
+        assert not [e for e in events if isinstance(e, SwitchEvent)]
 
 
 class TestFreshening:

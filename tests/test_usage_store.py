@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import pytest
 
 from claude_swap import json_output, menubar, oauth, usage_rows, usage_store
+from claude_swap.json_output import usage_to_json
 from claude_swap.tui import widgets
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
@@ -2827,3 +2828,59 @@ def test_a_no_plan_answer_backs_off_for_a_day(store, clock):
     store.record(no_plan, IDENT)
     store.clear_dead_token(["1"], IDENT)  # a new login
     assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+
+class TestSpendWindow:
+    """The derived window of a spend-only account, added where rows are read."""
+
+    SPEND = {"spend": {"used": 0.0, "limit": 466.0, "pct": 10.0, "currency": "USD"}}
+    TURN = 2_678_400.0  # 1970-02-01, the next month's start after FakeClock
+
+    def _store(self, tmp_path, clock, billed=True):
+        return UsageStore(tmp_path / "cache", clock=clock, usage_billed=lambda: billed)
+
+    def test_marked_on_read_and_never_stored_or_exported(self, tmp_path, clock):
+        store = self._store(tmp_path, clock)
+        store.adopt({"1": (self.SPEND, 0.0)}, IDENT)
+        reading = store.entries(IDENT)["1"].last_good
+        assert reading["spend_window"]["pct"] == 10.0
+        assert "spend_window" not in store.path.read_text()
+        assert usage_to_json(reading) == usage_to_json(self.SPEND)
+        off = self._store(tmp_path, clock, billed=False)
+        assert off.entries(IDENT)["1"].last_good == self.SPEND
+
+    @pytest.mark.parametrize("billed", [True, False])
+    def test_a_spent_counted_limit_explains_a_refusal(self, tmp_path, clock, billed):
+        store = self._store(tmp_path, clock, billed)
+        spent = {"spend": {**self.SPEND["spend"], "pct": 100.0}}
+        ends = _window(clock, 0.0, 1800.0)["resets_at"]
+        refusal = {"rejected": {"resets_at": ends}}
+        store.adopt({"1": ({**spent, **refusal}, 0.0)}, IDENT)
+        assert (store.entries(IDENT)["1"].refused_at is None) is billed
+
+    @pytest.mark.parametrize("billed", [True, False])
+    def test_429_trust_and_an_adopted_hold_end_at_the_months_turn(
+        self, tmp_path, clock, billed
+    ):
+        clock.now = self.TURN - 60
+        store = self._store(tmp_path, clock, billed)
+        store.adopt({"1": (self.SPEND, 0.0)}, IDENT, hold_s=3600)
+        assert store.entries(IDENT)["1"].held_until == (
+            self.TURN if billed else clock.now + 3600
+        )
+        clock.now = self.TURN + 3600
+        claims = store.reserve(["1"], IDENT, respect_plans=False)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
+        value = store.entries(IDENT)["1"].decision_value()
+        assert value == (None if billed else self.SPEND)
+
+
+@pytest.mark.parametrize("ahead_s, pct", [(-60, 0.0), (60, 100.0)])
+def test_a_counted_spend_past_its_reset_counts_as_unused(ahead_s, pct):
+    now = time.time()
+    resets_at = datetime.fromtimestamp(now + ahead_s, tz=timezone.utc).isoformat()
+    spend = {"used": 5.0, "limit": 5.0, "pct": 100.0, "resets_at": resets_at}
+    entry = UsageEntry(
+        last_good=oauth.with_spend_window({"spend": spend}, now), age_s=0.0
+    )
+    assert entry.ranking_value(now)["spend_window"]["pct"] == pct

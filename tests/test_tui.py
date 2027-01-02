@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 from rich.cells import cell_len
 
-from claude_swap import pin
+from claude_swap import oauth, pin
 from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import (
     USAGE_API_KEY,
@@ -255,6 +255,7 @@ class FakeSwitcher:
     def set_poll_policy_inputs(
         self, threshold: float, weekly_threshold: float | None,
         models: tuple[str, ...], active_models: tuple[str, ...] | None = None,
+        include_usage_billed: bool = False,
     ) -> None:
         self._poll_inputs_override = (threshold, weekly_threshold, models)
 
@@ -3647,6 +3648,114 @@ class TestAutoScreen:
             "  staying on the API key until an account is below its switch lines"
         )
 
+    async def test_candidates_rank_a_counted_spend_among_the_others(
+        self, tmp_path, fake_engine
+    ):
+        billed = make_entry(None, None, spend=_spend(95.0))
+        billed = dataclasses.replace(
+            billed, last_good=oauth.with_spend_window(billed.last_good, time.time())
+        )
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(97.0, 10.0)),
+                make_account(3, entry=billed),
+                make_account(4, entry=make_entry(42.0, 10.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = plain.splitlines()[2:]  # after the title and the heading
+            assert [row.split()[1:] for row in rows] == [
+                ["user4@example.com", "5h", "42%", "used"],
+                ["user3@example.com", "$$", "95%", "used"],
+                ["user2@example.com", "5h", "97%", "used"],
+            ]
+
+
+    @pytest.mark.parametrize("rows", ["short", "full"])
+    async def test_candidates_show_a_counted_spend_once(
+        self, tmp_path, fake_engine, rows
+    ):
+        """``$$`` once a row, with its percent, and in the full rows the reset
+        of the window the engine ranks by."""
+        def billed(number: int, pct: float, ahead_s: float | None) -> object:
+            spend = _spend(pct)
+            del spend["resets_at"]
+            if ahead_s is not None:
+                spend["resets_at"] = _iso_in(ahead_s)
+            entry = make_entry(None, None, spend=spend)
+            counted = oauth.with_spend_window(entry.last_good, time.time())
+            return make_account(
+                number, entry=dataclasses.replace(entry, last_good=counted)
+            )
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"includeUsageBilledAccounts": True},
+            "ui": {"rows": rows},
+        }))
+        dashboard, best = await _both_lists(
+            tmp_path,
+            [
+                make_account(1, active=True, entry=make_entry(95.0)),
+                billed(2, 95.0, None),  # resets with the month
+                billed(3, 100.0, 86400 * 9),
+                billed(4, 95.0, -60),
+            ],
+            (160, 50),
+        )
+
+        by_number = {line.split()[0]: line for line in best if "@" in line}
+        assert sorted(by_number) == ["2", "3", "4"]
+        for line in by_number.values():
+            assert line.count("$$") == 1 and "spend(" not in line, line
+        assert "$$ ?" in by_number["4"] and "95%" not in by_number["4"]
+        assert "100%" in by_number["3"]
+        assert "spend limit reached" in by_number["3"] or rows == "short"
+        words = by_number["2"].split()
+        assert words[words.index("$$") + 1] == "95%"
+        if rows == "full":
+            assert "resets" in by_number["2"]
+            (listed,) = [line for line in dashboard if line.split()[0] == "2"]
+            assert listed.count("$$") == 1 and "resets" in listed
+
+    @pytest.mark.parametrize(
+        "rows, columns, form",
+        [("short", 100, "short"), ("full", 160, "full"), ("full", 44, "short")],
+    )
+    async def test_candidates_show_an_ended_spend_too_old_to_rank_by(
+        self, tmp_path, fake_engine, rows, columns, form
+    ):
+        spend = {**_spend(95.0), "resets_at": _iso_in(-60)}
+        entry = make_entry(None, None, spend=spend, age_s=400.0)
+        ended = dataclasses.replace(
+            entry,
+            last_good=oauth.with_spend_window(entry.last_good, entry.fetched_at),
+            trust_extended=False,
+        )
+        _rows_settings(tmp_path, rows, includeUsageBilledAccounts=True)
+
+        _dashboard, best = await _both_lists(
+            tmp_path,
+            [
+                make_account(1, active=True),
+                make_account(2, entry=ended),
+                make_account(3, entry=make_entry(42.0, 10.0)),
+            ],
+            (columns, 40),
+        )
+
+        (line,) = [line for line in best if line.split()[:1] == ["2"]]
+        assert "$$ ?" in line and "95%" not in line, line
+        assert ("used" in "\n".join(best)) == (form == "short"), best
+
 
 class _ContendedFakeEngine:
     """An engine that always starts demoted, as one does while another holds
@@ -3923,6 +4032,73 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
+
+    def test_a_counted_spend_ticks_at_the_weekly_line(self):
+        from claude_swap.tui.widgets import account_card_text
+        from claude_swap.usage_bars import BAR_TICK
+
+        plain_entry = make_entry(None, None, spend=_spend(50.0))
+        counted = oauth.with_spend_window(plain_entry.last_good, time.time())
+
+        def tick(last_good, **lines):
+            acc = make_account(
+                1, active=True, entry=dataclasses.replace(plain_entry, last_good=last_good)
+            )
+            card = account_card_text(acc, 100, **lines).plain
+            (row,) = [ln for ln in card.splitlines() if ln.strip().startswith("$$")]
+            return row.index(BAR_TICK)
+
+        at_threshold = tick(plain_entry.last_good, threshold=85.0)
+        assert tick(plain_entry.last_good, threshold=85.0, weekly_threshold=97.0) == (
+            at_threshold
+        )
+        assert tick(counted, threshold=85.0) == at_threshold
+        assert tick(counted, threshold=85.0, weekly_threshold=97.0) > at_threshold
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("past", [False, True])
+@pytest.mark.parametrize("counted", [True, False])
+async def test_card_and_short_rows_date_a_counted_spend_by_its_window(
+    tmp_path, fake_engine, counted, past
+):
+    """A counted spend without a reset of its own ends with the month, and one
+    past its reset has no figure. An uncounted one reads as it is."""
+    def billed(number: int, pct: float, **account) -> object:
+        spend = _spend(pct)
+        del spend["resets_at"]
+        if past:
+            spend["resets_at"] = _iso_in(-3600)
+        entry = make_entry(None, None, spend=spend)
+        if counted:
+            entry = dataclasses.replace(
+                entry,
+                last_good=oauth.with_spend_window(entry.last_good, time.time()),
+            )
+        return make_account(number, entry=entry, **account)
+
+    app = make_app(
+        FakeSwitcher([billed(1, 95.0, active=True), billed(2, 100.0)], tmp_path)
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await settle(pilot)
+        from claude_swap.tui.widgets import AccountsPanel
+
+        panel = app.screen.query_one(AccountsPanel).render().plain
+        (card,) = [ln for ln in panel.splitlines() if ln.strip().startswith("$$")]
+        (mini,) = _panel_rows(app)
+
+    if counted and past:
+        assert "usage unknown" in card and "reset 1h" in card and " ago" in card
+        assert "95%" not in card and "$95.00" not in card
+        assert mini.rstrip().endswith("$$ ?")
+    elif counted:
+        assert "95%  resets " in card and card.rstrip().endswith("$95.00 / $100.00")
+        assert "$$ 100% (resets " in mini
+    else:
+        reset = "resets now  " if past else ""
+        assert f"95%  {reset}$95.00 / $100.00" in card
+        assert mini.rstrip().endswith("$$ 100%")
 
 
 @pytest.mark.asyncio

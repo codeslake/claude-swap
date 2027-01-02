@@ -890,6 +890,18 @@ def test_usage_summary_passed_from_the_reset_instant_on():
     assert menubar.usage_summary(a_minute_left, _NOW) == "5h 53% (1m)"
 
 
+def test_usage_summary_dates_a_counted_spend_by_its_window():
+    # A spend without a reset of its own ends with the month it was read in.
+    counted = oauth.with_spend_window({"spend": {"pct": 95.0}}, _NOW)
+    assert menubar.usage_summary(counted, _NOW) == "$ 95%"
+    assert menubar.usage_summary(counted, _NOW + 40 * 86400) == "$ ?"
+
+
+def test_usage_summary_keeps_an_uncounted_spend_past_its_reset():
+    usage = {"spend": {"pct": 95.0, "resets_at": _iso(-60)}}
+    assert menubar.usage_summary(usage, _NOW) == "$ 95%"
+
+
 def test_measured_zero_and_missing_window_are_not_a_passed_reset():
     # A measured 0% is a figure, and a window the account lacks has no row;
     # neither is the "?" of a window whose reset has passed.

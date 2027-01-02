@@ -272,6 +272,12 @@ def pct_label(value: float) -> str:
     return f"{value:.10g}"
 
 
+def _spend_under_limit(value: object) -> dict | None:
+    """The spend of a reading that is healthy on it alone, else None."""
+    spend = oauth.spend_only(value)
+    return spend if spend is not None and spend["pct"] < 100.0 else None
+
+
 def _below_line_detail(
     binding: BindingWindow | None, active_headroom: float, threshold: float
 ) -> str:
@@ -615,7 +621,8 @@ def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
     imminent reset into a false reset-unknown hold.
     """
     if isinstance(usage, dict):
-        window = usage.get("seven_day")
+        # An account billed by use has its spend as its one window.
+        window = usage.get("seven_day") or usage.get("spend_window")
         if isinstance(window, dict):
             ts = _parse_reset_ts(window.get("resets_at"))
             if ts is not None and ts > now:
@@ -725,7 +732,9 @@ def _may_lapse(
     ``FLEET_LOAD`` of all ``accounts``. Plans are counted alike."""
     reset = _seven_day_reset_ts(value, now)
     pcts = _window_pcts(value if isinstance(value, dict) else None)
-    left = (line - pcts.get("7d", 0.0)) / 100.0
+    # An account billed by use has its spend as its one window.
+    used = pcts.get("7d", pcts.get(oauth.SPEND_LABEL, 0.0))
+    left = (line - used) / 100.0
     need = left * WEEKLY_PERIOD_S / (FLEET_LOAD * accounts)
     return reset is not None and reset - now < need
 
@@ -1050,7 +1059,10 @@ class AutoSwitchEngine:
         # the minimum can only make collection earlier, never lazier — the
         # safe direction when accounts disagree about where their line is.
         switcher.set_poll_policy_inputs(
-            self._min_effective_threshold(), settings.weekly_threshold, self._models
+            self._min_effective_threshold(),
+            settings.weekly_threshold,
+            self._models,
+            include_usage_billed=settings.include_usage_billed_accounts,
         )
         self.on_event = on_event
         self.dry_run = dry_run
@@ -1699,6 +1711,7 @@ class AutoSwitchEngine:
             self.settings.weekly_threshold,
             self._decision_models,
             self._models,
+            self.settings.include_usage_billed_accounts,
         )
 
     def _load_health_counters(self, state: dict, current: str) -> None:
@@ -2177,6 +2190,22 @@ class AutoSwitchEngine:
                 # Exhaustion is physical: at-limit reads the raw headroom.
                 trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
+            spend = _spend_under_limit(usage.get(current))
+            if spend is not None:
+                # Readable and under its limit, so nothing to fail over from.
+                self._unhealthy_ticks = 0
+                self._idle_hold_since = None
+                self._network_outage_logged = False
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-spend-only",
+                        detail=(
+                            f"billed by use, {pct_label(spend['pct'])}% of its "
+                            "spend limit; no rate limit to watch"
+                        ),
+                    )
+                )
+                return TickOutcome.NO_ACTION
             if usage.get(current) == USAGE_TOKEN_EXPIRED:
                 # Expired and the refresh could not complete this pass (lock
                 # contention, unattributable lineage, failed persist, or the
@@ -3926,9 +3955,16 @@ class AutoSwitchEngine:
                 for label, pct, _ in active_windows
             )
         )
+        # An active account the tick stays on by its spend is not unknown:
+        # that stay can last for days, and would drain the peers' budgets.
+        unknown = (
+            active_headroom is None
+            and active_value != USAGE_TOKEN_EXPIRED
+            and _spend_under_limit(active_value) is None
+        )
         escalate = bool(candidates) and not (paused or waiting_blind) and (
             at_cap
-            or (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
+            or unknown
             or (active_headroom is not None and near_a_line)
         )
         if escalate or (disabled_in_use and candidates):

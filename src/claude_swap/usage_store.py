@@ -293,7 +293,8 @@ class UsageEntry:
 
     ``sentinel`` is the collector's live overlay (never persisted); all other
     fields mirror the stored row, except ``age_s`` (the age of ``last_good``)
-    and ``trust_extended``, both computed at snapshot time.
+    and ``trust_extended``, both computed at snapshot time, and the derived
+    ``spend_window`` that ``last_good`` may carry (``oauth.with_spend_window``).
     """
 
     sentinel: str | None = None
@@ -471,7 +472,7 @@ class UsageEntry:
             return window
 
         result = dict(value)  # ``last_good`` is shared; never edit it
-        for key in ("five_hour", "seven_day"):
+        for key in ("five_hour", "seven_day", "spend_window"):
             if key in result:
                 result[key] = as_of_now(result[key])
         if isinstance(result.get("scoped"), list):
@@ -1016,10 +1017,17 @@ class UsageStore:
     on a single slot).
     """
 
-    def __init__(self, cache_dir: Path, clock: Callable[[], float] = time.time):
+    def __init__(
+        self,
+        cache_dir: Path,
+        clock: Callable[[], float] = time.time,
+        usage_billed: Callable[[], bool] = lambda: False,
+    ):
         self.path = cache_dir / "usage.json"
         self._lock_path = cache_dir / ".usage.lock"
         self.clock = clock
+        # Whether the spend of a spend-only account counts as its window.
+        self.usage_billed = usage_billed
 
     # -- raw I/O ------------------------------------------------------------
 
@@ -1068,6 +1076,7 @@ class UsageStore:
         only read timestamps/last-good and never consult scoped resets."""
         now = self.clock()
         rows = self._read_rows()
+        billed = self.usage_billed()
         out: dict[str, UsageEntry] = {}
         for num, identity in identities.items():
             row = rows.get(num)
@@ -1079,6 +1088,8 @@ class UsageStore:
             if not isinstance(fetched_at, (int, float)):
                 fetched_at = None
             last_good = _without_ended_refusal(row.get("lastGood"), now)
+            if billed:
+                last_good = oauth.with_spend_window(last_good, fetched_at)
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
@@ -1464,6 +1475,12 @@ class UsageStore:
             return set()
         now = self.clock()
         adopted: set[str] = set()
+        billed = self.usage_billed()
+
+        def unexplained(reading: object, at: float | None) -> bool:
+            if billed:  # a counted spend explains as a window does
+                reading = oauth.with_spend_window(reading, at)
+            return oauth.unexplained_refusal(reading, now) is not None
 
         def apply(num: str, row: dict) -> None:
             usage, age_s = readings[num]
@@ -1507,14 +1524,14 @@ class UsageStore:
                 # Figures from before a running refusal say nothing about it.
                 take = fetched_at > (_num_or_none(row.get("rejectedAt")) or 0.0)
             if take:
-                if oauth.unexplained_refusal(usage, now) is None:
+                if not unexplained(usage, fetched_at):
                     row.pop("refusedAt", None)
                     row.pop("refusalChecked", None)
                 elif not _refusal_runs(last, now) or not (
                     "refusedAt" in row
                     or (
                         "refusalChecked" in row
-                        and oauth.unexplained_refusal(last, now) is not None
+                        and unexplained(last, stored)
                     )
                 ):
                     # Never moved forward: a fetch under way would stop counting.
@@ -1542,9 +1559,10 @@ class UsageStore:
             # Every scoped window, not only the models this machine watches:
             # the store does not know them, and a hold lifted early costs one
             # fetch at most.
-            reset_at = _earliest_reset(
-                _without_ended_refusal(row.get("lastGood"), now), ("all",)
-            )
+            reading = _without_ended_refusal(row.get("lastGood"), now)
+            if billed:
+                reading = oauth.with_spend_window(reading, stored)
+            reset_at = _earliest_reset(reading, ("all",))
             if reset_at is not None:
                 held_until = min(held_until, reset_at)
             if held_until > now:

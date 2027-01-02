@@ -31,6 +31,7 @@ from claude_swap.autoswitch import (
     _headroom_by_account,
     _models_block_all,
     _seven_day_reset_ts,
+    _spend_under_limit,
 )
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.lines import (
@@ -345,7 +346,11 @@ def _with_active_at_its_line(
             del window["resets_at"]
         return window
 
-    key = {oauth.FIVE_HOUR_LABEL: "five_hour", "7d": "seven_day"}.get(label)
+    key = {
+        oauth.FIVE_HOUR_LABEL: "five_hour",
+        "7d": "seven_day",
+        oauth.SPEND_LABEL: "spend_window",
+    }.get(label)
     if key:
         changed = {key: raised(usage[key])}
     else:  # a per-model window
@@ -424,6 +429,8 @@ def _rank_tick(
     ):
         trigger = "active-stale"
     elif active_headroom is None:
+        if _spend_under_limit(usage[current]) is not None:
+            return [], "active account is billed by use, under its spend limit: staying"
         trigger = "failover"
     elif current in capped:
         trigger = "weekly-capped"
